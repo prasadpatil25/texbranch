@@ -244,6 +244,31 @@ console.log("\nthe race the lease exists for");
   check("holder names do not collide in practice", names.size === 200);
   check("and say what they are", [...names][0].startsWith("tab-"));
 }
+{
+  // Stability across a reload is what saves a tab from its own predecessor:
+  // the unload-time release is a best-effort commit racing the teardown, so
+  // the next load has to be recognized as the same holder. The tab's session
+  // storage is that memory; a different tab brings its own.
+  const storage = () => {
+    const map = new Map();
+    return {
+      getItem: (key) => (map.has(key) ? map.get(key) : null),
+      setItem: (key, value) => map.set(key, String(value))
+    };
+  };
+
+  globalThis.sessionStorage = storage();
+  let first;
+  try {
+    first = holderName();
+    check("a reloaded tab keeps the name it had", holderName() === first);
+  } finally { delete globalThis.sessionStorage; }
+
+  globalThis.sessionStorage = storage();
+  try {
+    check("a different tab is a different holder", holderName() !== first);
+  } finally { delete globalThis.sessionStorage; }
+}
 
 
 // ------------------------------------------------- the engine refusing to write

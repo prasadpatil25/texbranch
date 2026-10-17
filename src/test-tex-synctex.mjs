@@ -9,7 +9,7 @@
 // Run with: node src/test-tex-synctex.mjs
 
 import { readFileSync } from "node:fs";
-import { gunzip, parse, parseBytes, toPdfPoint, fromPdfPoint, toPoints, SP_PER_POINT } from "./tex/synctex.js";
+import { gunzip, parse, parseBytes, toPdfPoint, fromPdfPoint, toPoints, tagForFile, SP_PER_POINT } from "./tex/synctex.js";
 
 let passed = 0, failed = 0;
 const failures = [];
@@ -81,6 +81,47 @@ console.log("\nPDF to editor");
   const farRight = fromPdfPoint(doc, 1, 40000000, 8865054);
   eq("width cannot pull a click off its line", farRight.line, 3);
   eq("an empty page has nothing to jump to", fromPdfPoint(doc, 2, 0, 0), null);
+}
+
+console.log("\nmarks name the file they came from");
+{
+  check("every fixture mark belongs to the document", doc.marks.every((m) => m.tag === 1));
+  eq("tagForFile matches the document by name", tagForFile(doc, "warn.tex"), 1);
+  eq("a leading ./ is not the difference", tagForFile(doc, "./warn.tex"), 1);
+  eq("a name no input carries has no tag", tagForFile(doc, "main.tex"), null);
+}
+
+console.log("\na chapter's records point at the chapter");
+{
+  const chapter = parse(
+    "SyncTeX Version:1\n" +
+    "Input:1:./main.tex\n" +
+    "Input:2:./chapters/intro.tex\n" +
+    "Content:\n" +
+    "{1\n" +
+    "[1,2:0,0:0,0,0\n" +
+    "(1,2:100,100:0,0,0\n" +
+    "g1,2:100,100\n" +
+    ")\n" +
+    "]\n" +
+    "}1\n" +
+    "{2\n" +
+    "[2,7:0,0:0,0,0\n" +
+    "(3,7:500,500:0,0,0\n" +
+    "g2,7:500,500\n" +
+    ")\n" +
+    "]\n" +
+    "}2\n"
+  );
+  const mark = fromPdfPoint(chapter, 3, 500, 500);
+  eq("a click on page three stays on page three", mark.page, 3);
+  eq("and names the file that was typeset", mark.tag, 2);
+  eq("with the chapter's own line number", mark.line, 7);
+  const anchor = chapter.anchors.find((a) => a.page === 3);
+  eq("an anchor inherits the tag of the box it sits in", anchor.tag, 2);
+  eq("editor to PDF stays inside the open file", toPdfPoint(chapter, 7, 1).line, 2);
+  eq("and the unfiltered lookup still prefers the nearest", toPdfPoint(chapter, 7).line, 7);
+  eq("the tag names the chapter file", tagForFile(chapter, "chapters/intro.tex"), 2);
 }
 
 console.log("\nunits and tolerances");

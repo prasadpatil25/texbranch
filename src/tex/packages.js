@@ -20,6 +20,13 @@
 // it. mergeInstallIndex and packagesToFetch below are that half: the merge,
 // and the list of packages whose bytes an install must fetch from the same
 // origin before apk can run.
+//
+// Fonts a XeTeX or LuaLaTeX document names are a third input, read from the
+// source like imports are. They cannot wait for a log to name them: a run
+// that cannot find a family makes LuaTeX rebuild its whole font database
+// looking for it, and under emulation that is minutes per attempt -- paid
+// again after an install lands, because the rebuilt database predates it.
+// texFonts below is that head start.
 
 /** Extensions an import is looked up by: \usepackage and \documentclass are one lookup, two conventions. */
 const IMPORT_EXTENSIONS = [".sty", ".cls"];
@@ -104,6 +111,35 @@ export function texImports(text) {
 }
 
 /**
+ * The font families a .tex source names: \setmainfont, \setsansfont,
+ * \setmonofont, \setmathfont, \newfontfamily, \newfontface and \fontspec,
+ * each with an optional [options] argument between the command and the name.
+ * Families can contain spaces ("EB Garamond"); a braced argument that still
+ * looks like markup or an option list is skipped rather than guessed at.
+ * Commented-out lines are stripped the way texImports strips them.
+ *
+ * @returns {string[]}
+ */
+export function texFonts(text) {
+  const stripped = (text || "").replace(/(^|[^\\])%.*$/gm, "$1");
+  const names = [];
+  const seen = new Set();
+  const add = (raw) => {
+    const name = (raw || "").trim();
+    if (!name || /[\\{}=]/.test(name)) return;
+    if (seen.has(name)) return;
+    seen.add(name);
+    names.push(name);
+  };
+  for (const m of stripped.matchAll(
+    /\\(?:setmainfont|setsansfont|setmonofont|setmathfont|newfontfamily|newfontface|fontspec)\s*(?:\\[A-Za-z@]+\s*)?(?:\[[^\]]*\]\s*)?\{([^{}]*)\}/g
+  )) {
+    add(m[1]);
+  }
+  return names;
+}
+
+/**
  * Which packages a set of needs resolves to, and which the map cannot explain.
  *
  * An import is looked up as foo.sty then foo.cls; a missing file is looked up
@@ -124,11 +160,12 @@ export function texImports(text) {
  * @param {Object} options
  * @param {Map<string, string[]>} options.map from parseOwnerMap
  * @param {string[]} [options.imports] from texImports
+ * @param {string[]} [options.fonts] from texFonts
  * @param {string[]} [options.missingFiles] from the parsed log
  * @param {Set<string>} [options.installable] package names the repository carries
  * @returns {{packages: string[], reasons: Map<string, string[]>, unresolved: string[]}}
  */
-export function planInstall({ map, imports = [], missingFiles = [], installable = null } = {}) {
+export function planInstall({ map, imports = [], fonts = [], missingFiles = [], installable = null } = {}) {
   const packages = [];
   const reasons = new Map();
   const add = (pkg, why) => {
@@ -142,6 +179,12 @@ export function planInstall({ map, imports = [], missingFiles = [], installable 
   const pick = (owners) =>
     installable ? (owners.find((pkg) => installable.has(pkg)) || null) : owners[0];
 
+  // A name is looked up as an exact file first, then -- when it has no path
+  // in it -- against the stems of the font files the map lists, because a
+  // document names families and the map holds file names.
+  const resolveName = (name) =>
+    map.get(name) || (name.includes("/") ? null : fontOwners(map, name));
+
   const unresolved = [];
   if (map) {
     for (const name of imports) {
@@ -151,9 +194,15 @@ export function planInstall({ map, imports = [], missingFiles = [], installable 
       const owner = owners && pick(owners);
       if (owner) add(owner, name);
     }
+    // A family the map cannot explain stays quiet, the way an unknown import
+    // does: the log path below will name it again if it really is missing.
+    for (const name of fonts) {
+      const owners = resolveName(name);
+      const owner = owners && pick(owners);
+      if (owner) add(owner, name);
+    }
     for (const file of missingFiles) {
-      const owners = map.get(file) ||
-        (file.includes("/") ? null : fontOwners(map, file));
+      const owners = resolveName(file);
       if (!owners) { unresolved.push(file); continue; }
       const owner = pick(owners);
       if (!owner) { unresolved.push(file); continue; }

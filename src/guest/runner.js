@@ -77,3 +77,28 @@ export function makeRunner({ send, tail, reset, prompt, pollMs = 120 }) {
     return tail();
   };
 }
+
+/**
+ * Put one guest command on the wire at a time.
+ *
+ * Every caller waits for its own completion, but completion is read from a
+ * shared console tail, so two callers with commands in flight at once can each
+ * match the other's completion. The shell would still run both commands -- the
+ * tty buffers what is typed while something else runs -- but the waiter that
+ * matched early reads the other command's output, and for a read that is empty
+ * bytes where a file was expected. This is not hypothetical: a debounced save
+ * races a compile that is reading the same console.
+ *
+ * Chaining the calls removes the overlap: a command starts only once the
+ * previous call's waiter has returned. A failure is not the next caller's
+ * failure, so the chain swallows it and the original promise still rejects
+ * for whoever made the call.
+ */
+export function serialize(run) {
+  let chain = Promise.resolve();
+  return function queued(command, options) {
+    const result = chain.then(() => run(command, options));
+    chain = result.catch(() => {});
+    return result;
+  };
+}

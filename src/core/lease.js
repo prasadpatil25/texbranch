@@ -224,9 +224,26 @@ export class Lease {
  * A name for whoever is asking.
  *
  * Stable for as long as a tab lives and different between tabs, which is the
- * whole requirement: two tabs must not accidentally share one.
+ * whole requirement: two tabs must not accidentally share one. Stable has to
+ * include across a reload, because a page cannot count on its unload-time
+ * release reaching the host before the browser kills it -- that commit is
+ * fired from pagehide and races the teardown. If the next load minted a fresh
+ * name, the tab would then be refused by the lease its own predecessor took
+ * and lose the machine for the rest of the TTL. Keeping the name in the tab's
+ * own storage means the retake is recognized as the same holder.
  */
+const HOLDER_KEY = "machine-holder";
+
 export function holderName(prefix = "tab") {
-  const random = Math.random().toString(36).slice(2, 8);
-  return `${prefix}-${random}`;
+  try {
+    const stored = sessionStorage.getItem(HOLDER_KEY);
+    if (stored) return stored;
+    const name = `${prefix}-${Math.random().toString(36).slice(2, 8)}`;
+    sessionStorage.setItem(HOLDER_KEY, name);
+    return name;
+  } catch {
+    // No storage -- a worker, a test, a sandboxed frame. A fresh name per call
+    // is the older behaviour, and nothing that has storage ever sees it.
+    return `${prefix}-${Math.random().toString(36).slice(2, 8)}`;
+  }
 }

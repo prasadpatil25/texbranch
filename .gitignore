@@ -38,3 +38,26 @@ Thumbs.db
 # was killed rather than stopped -- and the fixtures in it are rewritten from
 # app/idp.js on every start, so there is never anything here worth keeping.
 .fake-github*/
+
+# The TeX spike's downloaded inputs: ~300 MB of Alpine packages and the package
+# indexes. prepare.mjs re-fetches both from the CDN, so a copy here is a cache,
+# not a source file. The spike scripts and manifest.json stay tracked.
+spikes/tex/packages/
+spikes/tex/index/
+
+# The prebuilt TeX image and the inputs built for it: ~620 MB of extra packages
+# and a 2.5 GB disk dump, both regenerable (prepare.mjs fetches the first,
+# build-image.mjs rebuilds the second from it plus packages/). Two extras are
+# different: the fontawesome5 and lato packages are made rather than fetched
+# (make-apk.mjs), so their .apk files are tracked while their source archives
+# and the trees they extract to are not. repo/ is refresh-repo.mjs's copy of
+# the repository index, served to the page beside the extras.
+spikes/tex/extras/*
+!spikes/tex/extras/texmf-dist-fontawesome5-2024.0-r0.apk
+!spikes/tex/extras/texmf-dist-lato-2024.0-r0.apk
+spikes/tex/fontawesome5.tar.xz
+spikes/tex/fontawesome5/
+spikes/tex/lato.tar.xz
+spikes/tex/lato/
+spikes/tex/repo/
+spikes/tex/image/

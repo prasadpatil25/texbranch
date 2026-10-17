@@ -51,6 +51,14 @@ export class Terminal {
     /** Draw a cursor at the write position. A terminal without one gives the
         typist no idea where their next character will land. */
     this.showCursor = false;
+    /**
+     * Called with the plain text of every completed line, escapes already
+     * resolved. A second reader that wants the transcript without writing a
+     * parser of its own -- the page keeps a boot log this way -- subscribes
+     * here instead of re-reading the markup.
+     * @type {?((text: string) => void)}
+     */
+    this.onLine = null;
     this.clear();
   }
 
@@ -142,6 +150,11 @@ export class Terminal {
   }
 
   _newline() {
+    if (this.onLine) {
+      // The plain text of the line, with the padding spaces a cursor move
+      // leaves behind trimmed: a boot log does not need trailing blanks.
+      this.onLine(this.current.map((c) => c.ch).join("").replace(/\s+$/, ""));
+    }
     // No cursor on a line that is finished; it belongs on the one being written.
     this._node.innerHTML = renderLine(this.current, -1);
     this.current = [];

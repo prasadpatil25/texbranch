@@ -1,0 +1,106 @@
+building a 2560 MiB TeX image
+prepared set: 62 packages (294.9 MB compressed)
+repository:   27 packages (613.0 MB compressed, 1364.7 MB installed)
+fetching the repository set into spikes/tex/extras
+  20/26 packages (0 fetched)  26/26 packages (0 fetched)
+  0 fetched, 26 already present
+building the owner map from the archives' file lists
+  15629 files, 0.6 MB, 25 packages with font maps
+  repository index: 27 packages, 4 in-repository dependencies
+
+booting the guest
+  format ... ok
+  stage rootfs, 62 prepared, 27 repository packages, owner map ... ok
+  unpack Alpine ... ok
+  silence apk's repository line ... ok
+  apk install (the prepared set; this is the long part)
+    apk: 20 s  ~% 
+    apk: 40 s  ~% 
+    apk: 60 s            3% #                                             4% #         
+    apk: 80 s   18% #######                                      18% ########          
+    apk: 100 s           30% #############                                31% ##########
+    apk: 120 s   45% ####################                         46% ##################
+    apk: 140 s   62% ###########################                  63% ##################
+    apk: 160 s           74% ################################             75% ##########
+    apk: 180 s   89% #######################################      90% ##################
+    apk: 200 s   --> mktexlsr                                     
+    apk: 220 s   --> updmap-sys --syncwithtrees                   
+    apk: 240 s   --> updmap-sys                                   
+    apk: 260 s        to generate.
+    apk: 280 s        to generate.
+    apk: 300 s        to generate.
+    apk: 320 s        to generate.
+    apk: 340 s        to generate.
+    apk: 360 s        to generate.
+    apk: 380 s        to generate.
+    apk: 400 s        to generate.
+    apk: 420 s        to generate.
+    apk: 440 s        to generate.
+    apk: 460 s        to generate.
+    apk: 480 s        to generate.
+    apk: 500 s        to generate.
+    apk: 520 s        to generate.
+    apk: 540 s        to generate.
+    apk: 560 s        to generate.
+    apk: 580 s        to generate.
+    apk: 600 s        to generate.
+    apk: 620 s        to generate.
+    apk: 640 s        to generate.
+    apk: 660 s        to generate.
+    apk: 680 s        to generate.
+    apk: 700 s        to generate.
+    apk: 720 s        to generate.
+    apk: 740 s        to generate.
+    apk: 760 s        to generate.
+    apk: 780 s        to generate.
+    apk: 800 s        to generate.
+    apk: 820 s        to generate.
+    apk: 840 s        to generate.
+    apk: 860 s        to generate.
+    apk: 880 s        to generate.
+    apk: 900 s        to generate.
+    apk: 920 s        to generate.
+    apk: 940 s        to generate.
+    apk: 960 s        to generate.
+    apk: 980 s        to generate.
+    apk: 1000 s        to generate.
+    apk: 1020 s        to generate.
+    apk: 1040 s        to generate.
+    apk: 1060 s        to generate.
+    apk: 1080 s        to generate.
+    apk: 1100 s        to generate.
+    apk: 1120 s        to generate.
+    apk: 1140 s        to generate.
+    apk: 1160 s        to generate.
+    apk: 1180 s        to generate.
+    apk: 1200 s        to generate.
+    apk: 1220 s        to generate.
+    apk: 1240 s        to generate.
+    apk: 1260 s        to generate.
+    apk: 1280 s        to generate.
+    apk: 1300 s        to generate.
+    apk: 1320 s        to generate.
+    apk: 1340 s        to generate.
+    apk: 1360 s        to generate.
+    apk: 1380 s        to generate.
+    apk: 1400 s        to generate.
+    apk: 1420 s        to generate.
+    apk: 1440 s        to generate.
+    apk: 1460 s        to generate.
+    apk: 1480 s        to generate.
+    apk: 1500 s        to generate.
+    apk: 1520 s        to generate.
+    apk: 1540 s        to generate.
+    apk: 1560 s        to generate.
+    apk: 1580 s        to generate.
+    apk: 1600 s        to generate.
+    apk: 1620 s        to generate.
+    apk: 1640 s        to generate.
+    apk: 1660 s        to generate.
+    54 packages on disk
+  stage the repository (613.0 MB) into /var/cache/packages ... 10/27  stage the repository 20/27  stage the repository 27/27  stage the repository ok
+  validate the repository ... ok (every package resolves, dependencies here and installed alike)
+  sync and unmount ... ok
+  dump the image ... ok (2560.0 MB, 29.5 min in the guest)
+wrote spikes/tex/image/tex-disk.img (sha256 9e3c612b3bf75758...)
+wrote spikes/tex/image/image.json

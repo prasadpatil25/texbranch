@@ -204,6 +204,7 @@ code { background: var(--code-bg); padding: .1em .35em; border-radius: 3px; }
   <p class="eyebrow">Reference implementation</p>
   <h1>Repo as Root Disk</h1>
   <p class="lede">A Linux machine running in this tab, whose disk is stored as ordinary git objects in your own repository. Sync commits the blocks the guest has written; restore rebuilds the machine from a commit alone. Nothing runs on a server.</p>
+  <p class="lede">There is a second page built on the same engine: <a href="./tex.html">the LaTeX editor</a> — a full TeX Live distribution inside the tab, an editor, a PDF preview, and a paper you can publish without a server.</p>
   <div class="danger">
     <b>Use a throwaway repository.</b> This writes real git objects and spends your account's write budget. Compaction rewrites the branch and discards its history.
   </div>

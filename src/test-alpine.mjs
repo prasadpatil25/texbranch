@@ -8,7 +8,7 @@
 
 import {
   isInstalled, release, unpack, prepare, release_, inside,
-  useLocalRepository, addLocal, installed, bootstrap, stage, installPackages, RELEASE
+  useLocalRepository, addLocal, installFromRepo, installed, bootstrap, stage, installPackages, RELEASE
 } from "./guest/alpine.js";
 import { MountError, MISSING, UNKNOWN } from "./guest/fs.js";
 
@@ -110,7 +110,10 @@ console.log("\nunpacking a rootfs onto the disk");
 }
 {
   // The 9p share is browser memory and is empty again after a reload.
-  const guest = scriptedGuest([[/test -f \/mnt\//, ["", 1]]]);
+  const guest = scriptedGuest([
+    [/test -f \/disk\/etc\/alpine-release/, ["", 1]],
+    [/test -f \/mnt\//, ["", 1]]
+  ]);
   let err = null;
   try { await unpack(guest, { name: "gone.tar.gz" }); } catch (e) { err = e; }
   eq("a rootfs that is not in the share is reported as missing", err.reason, MISSING);
@@ -128,6 +131,19 @@ console.log("\nunpacking a rootfs onto the disk");
   check("nothing was extracted", !guest.seen.some((c) => c.includes("tar -x")));
 }
 {
+  // The disk's state is the fact that decides; the share is staging the caller
+  // arranges. With both wrong, the disk's refusal is the one that helps -- the
+  // other would send the caller to fetch an archive that cannot be unpacked.
+  const guest = livingGuest({ hasRelease: true });
+  let err = null;
+  try { await unpack(guest, { name: "never-staged.tar.gz" }); } catch (e) { err = e; }
+  check("a disk with a distribution is refused before the share is even checked",
+        /already carries/.test(err.message), err.message);
+  check("and the share was never consulted",
+        !guest.seen.some((c) => /test -f \/mnt\//.test(c)),
+        JSON.stringify(guest.seen.filter((c) => c.includes("/mnt/"))));
+}
+{
   // An archive that extracts but is not a rootfs.
   const guest = scriptedGuest([
     [/test -f \/mnt\//, ["", 0]],
@@ -139,6 +155,59 @@ console.log("\nunpacking a rootfs onto the disk");
   try { await unpack(guest, { name: "not-a-rootfs.tar.gz" }); } catch (e) { err = e; }
   check("an archive that is not a rootfs is caught", err instanceof MountError);
   check("and says so", new RegExp(RELEASE).test(err.message), err.message);
+}
+{
+  // A short read from the share aborts tar mid-extract. The retry reads from
+  // the beginning and completes; a user sees a slow unpack, not a failure.
+  const state = { attempts: 0, hasRelease: false };
+  const guest = scriptedGuest([
+    [/test -f \/mnt\//, ["", 0]],
+    [/test -f \/disk\/etc\/alpine-release/, () => ["", state.hasRelease ? 0 : 1]],
+    [/^cat \/disk\/etc\/alpine-release/, () => (state.hasRelease ? ["3.20.10", 0] : ["", 1])],
+    [/gzip -dc .* \| tar -x/, () => {
+      state.attempts += 1;
+      if (state.attempts === 1) return ["tar: short read", 2];
+      state.hasRelease = true;
+      return ["", 0];
+    }]
+  ]);
+  const steps = [];
+  const result = await unpack(guest, {
+    name: "alpine-minirootfs-3.20.10-x86.tar.gz", onStep: (s) => steps.push(s.type)
+  });
+  eq("a failed extraction is retried once", state.attempts, 2);
+  eq("and the caller sees the retry", steps, ["unpacking", "retrying", "unpacked"]);
+  eq("the retry still reports the release", result.release, "3.20.10");
+  check("no cleanup ran between the attempts",
+        !guest.seen.some((c) => /^rm -rf/.test(c)));
+}
+{
+  // Failing twice is worth reporting: by then it is the archive or the share,
+  // not a race. A truncated extraction can leave the release file behind, and
+  // the guard above would refuse the next attempt because of it -- so the
+  // partial tree is cleared, and the error carries what the guest actually
+  // printed, which is the only place the reason is.
+  const state = { attempts: 0 };
+  const guest = scriptedGuest([
+    [/test -f \/mnt\//, ["", 0]],
+    [/test -f \/disk\/etc\/alpine-release/, ["", 1]],
+    [/^cat \/disk\/etc\/alpine-release/, ["", 1]],
+    [/gzip -dc .* \| tar -x/, () => {
+      state.attempts += 1;
+      return [`tar: short read (${state.attempts})`, 2];
+    }]
+  ]);
+  let err = null;
+  try { await unpack(guest, { name: "alpine.tar.gz" }); } catch (e) { err = e; }
+  eq("an extraction that fails twice is not retried again", state.attempts, 2);
+  check("an extraction that fails twice gives up", err instanceof MountError);
+  check("the message quotes the second attempt",
+        /failed twice/.test(err.message) && /short read \(2\)/.test(err.message), err.message);
+  check("both attempts are kept in the output",
+        /first attempt[\s\S]*short read \(1\)[\s\S]*second attempt[\s\S]*short read \(2\)/.test(
+          err.output || ""), err.output);
+  eq("the partial tree was cleared afterwards",
+     guest.seen.filter((c) => /^rm -rf \/disk\/\* \/disk\/\.\[!\.\]\*/.test(c)).length, 1);
 }
 
 // --------------------------------------------------------------- chroot
@@ -191,9 +260,15 @@ console.log("\napk, offline");
         JSON.stringify(guest.seen.filter((c) => c.includes("repositories"))));
 }
 {
-  const guest = livingGuest({ hasRelease: true });
-  const list = await installed(guest);
-  eq("apk lists what is installed", list, ["busybox", "musl", "apk-tools"]);
+  // The installed list is read from apk's database by name, not from apk
+  // info: the console keeps only the last 400 characters of a command's
+  // output, and the full package list is far longer than that. Names that are
+  // not asked about -- or that are not P: records -- do not leak in.
+  const guest = scriptedGuest([
+    [/lib\/apk\/db\/installed/, ["P:busybox\nsome prose about the database\nP:apk-tools\nP:musl", 0]]
+  ]);
+  const list = await installed(guest, { names: ["busybox", "musl", "bash"] });
+  eq("the database answers for exactly the names asked", list, ["busybox", "musl"]);
 }
 {
   const guest = scriptedGuest([
@@ -223,9 +298,9 @@ console.log("\ninstalling packages the same way the rootfs arrived");
   const guest = scriptedGuest([
     [/test -f \/mnt\//, ["", 0]],
     [/^cp \/mnt\//, ["", 0]],
-    [/apk info/, (cmd, seen) => {
+    [/lib\/apk\/db\/installed/, (cmd, seen) => {
       const done = seen.some((c) => c.includes("apk add"));
-      return [done ? "busybox\nmusl\nncurses-libs\nvim" : "busybox\nmusl", 0];
+      return [done ? "P:busybox\nP:musl\nP:ncurses-libs\nP:vim" : "P:busybox\nP:musl", 0];
     }],
     [/apk add/, ["OK: 30 MiB in 18 packages", 0]]
   ]);
@@ -243,8 +318,21 @@ console.log("\ninstalling packages the same way the rootfs arrived");
   // and succeeds when its dependencies are named alongside it, because apk
   // resolves the set it is handed.
   eq("only one apk invocation", guest.seen.filter((c) => c.includes("apk add")).length, 1);
-  check("carrying both packages",
-        add.includes("vim-9.1.apk") && add.includes("ncurses-libs-6.4.apk"), add);
+  // The file names never go on the console. A selection large enough to spell
+  // out is kilobytes of command line, and the guest's console drops the end of
+  // a line past ~900 bytes -- the shell then waits forever on a command it
+  // never fully received. A glob in a per-install batch directory keeps the
+  // line short and still hands apk exactly this set.
+  const batch = (add.match(/\/var\/cache\/packages\/(\S+?)\/\*\.apk/) || [])[1];
+  check("apk is handed a glob in a batch directory, not a spelled-out list",
+        batch != null && !add.includes("vim-9.1.apk"), add);
+  const copies = guest.seen.filter((c) => /^cp \/mnt\//.test(c));
+  check("both packages were staged into that same batch directory",
+        copies.length === 2 && copies.every((c) => c.includes(`/${batch}/`)),
+        JSON.stringify(copies));
+  check("and the staged copies are removed once the install succeeds",
+        guest.seen.some((c) => c === `rm -rf /disk/var/cache/packages/${batch}`),
+        JSON.stringify(guest.seen.filter((c) => c.includes("rm "))));
   check("read from the disk, not the transfer share",
         add.includes("/var/cache/packages/") && !add.includes("/mnt/"), add);
 }
@@ -277,12 +365,223 @@ console.log("\ninstalling packages the same way the rootfs arrived");
         /add that package to the same selection/.test(err.message), err.message);
   check("naming the dependency apk asked for",
         /libncursesw/.test(err.message), err.message);
+  check("the staged files are kept for a retry, not deleted after the failure",
+        !guest.seen.some((c) => c.startsWith("rm -rf")),
+        JSON.stringify(guest.seen.filter((c) => c.includes("rm "))));
 }
 {
   let err = null;
   try { await installPackages(scriptedGuest([]), { names: [] }); } catch (e) { err = e; }
   check("an empty selection is refused rather than running apk with no arguments",
         err instanceof Error, String(err));
+}
+
+// ------------------------------------------------------ installing by name
+
+console.log("\ninstalling from the local repository by name");
+{
+  // The image builder bakes the rest of the distribution into the repository
+  // directory, and repo.json says which file carries which name -- there is no
+  // APKINDEX, so the file path is what apk is handed. What was not installed
+  // before is what gets reported.
+  const repo = new Map([
+    ["texmf-dist-langgerman", { file: "texmf-dist-langgerman-2024.0-r5.apk", deps: [] }]
+  ]);
+  const guest = scriptedGuest([
+    [/apk add/, ["OK: 700 MiB in 400 packages", 0]],
+    [/lib\/apk\/db\/installed/, (cmd, seen) => {
+      const done = seen.some((c) => c.includes("apk add"));
+      return [done ? "P:busybox\nP:musl\nP:apk-tools\nP:texmf-dist-langgerman" : "P:busybox\nP:musl\nP:apk-tools", 0];
+    }]
+  ]);
+  const result = await installFromRepo(guest, { names: ["texmf-dist-langgerman"], repo });
+
+  eq("what appeared is what is reported", result.added, ["texmf-dist-langgerman"]);
+  const add = guest.seen.find((c) => c.includes("apk add"));
+  check("the package's file goes on the command line, where it belongs",
+        /apk add --allow-untrusted --no-network --no-scripts \/var\/cache\/packages\/texmf-dist-langgerman-2024\.0-r5\.apk/.test(add), add);
+  check("offline and untrusted, like every other local install",
+        add.includes("--allow-untrusted") && add.includes("--no-network"), add);
+  check("apk's triggers are suppressed; the map database is not their business here",
+        add.includes("--no-scripts"), add);
+  check("mktexlsr runs by hand instead, so the new files are found",
+        guest.seen.some((c) => c.includes("mktexlsr")), JSON.stringify(guest.seen));
+  check("a language package owes no map rebuild",
+        !guest.seen.some((c) => c.includes("updmap-sys")), JSON.stringify(guest.seen));
+}
+{
+  // With the fragment paths in repo.json, the map database is amended in
+  // place rather than regenerated: appending one small fragment to pdftex.map
+  // is what the next pdflatex needs, and updmap-sys would spend an hour on
+  // this emulator reproducing, byte for byte, the maps that are already there.
+  const repo = new Map([
+    ["texmf-dist-fontawesome5", {
+      file: "texmf-dist-fontawesome5-2024.0-r0.apk", deps: [], maps: true,
+      mapFiles: ["usr/share/texmf-dist/fonts/map/dvips/fontawesome5/fontawesome5.map"]
+    }]
+  ]);
+  const guest = scriptedGuest([
+    [/apk add/, ["", 0]],
+    [/lib\/apk\/db\/installed/, ["", 0]],
+    [/kpsewhich pdftex.map/, ["/usr/share/texmf-var/fonts/map/pdftex/updmap/pdftex.map", 0]]
+  ]);
+  await installFromRepo(guest, { names: ["texmf-dist-fontawesome5"], repo });
+
+  const register = guest.seen.find((c) => c.includes("kpsewhich pdftex.map"));
+  check("a known fragment is registered without rebuilding the map database",
+        Boolean(register), JSON.stringify(guest.seen));
+  check("the live map file and the config are the ones kpsewhich resolves",
+        Boolean(register) && register.includes("pd=$(kpsewhich pdftex.map)") &&
+        register.includes("cfg=$(kpsewhich updmap.cfg)"), register);
+  check("the fragment is verified at the guest path repo.json recorded",
+        Boolean(register) &&
+        register.includes('frag="/usr/share/texmf-dist/fonts/map/dvips/fontawesome5/fontawesome5.map"; test -r "$frag"'),
+        register);
+  check("its Map line is recorded in updmap.cfg when it is not already there",
+        Boolean(register) && register.includes('grep -qxF "Map fontawesome5.map" "$cfg"'),
+        register);
+  check("and the fragment is appended to the map file once, behind a marker",
+        Boolean(register) &&
+        register.includes('grep -qF "% tex-repo: usr/share/texmf-dist/fonts/map/dvips/fontawesome5/fontawesome5.map" "$pd"') &&
+        register.includes('{ echo "% tex-repo: usr/share/texmf-dist/fonts/map/dvips/fontawesome5/fontawesome5.map"; cat "$frag"; } >> "$pd"'),
+        register);
+  check("updmap-sys does not run for it",
+        !guest.seen.some((c) => c.includes("updmap-sys")), JSON.stringify(guest.seen));
+}
+{
+  // The fast path is best-effort: the script prints needs-updmap and exits 9
+  // the moment a lookup fails, and the install falls back to the full rebuild
+  // rather than leaving a fragment unregistered. The exit code is the signal,
+  // not the text -- the console echoes the command, marker text and all.
+  const repo = new Map([
+    ["texmf-dist-fontawesome5", {
+      file: "texmf-dist-fontawesome5-2024.0-r0.apk", deps: [], maps: true,
+      mapFiles: ["usr/share/texmf-dist/fonts/map/dvips/fontawesome5/fontawesome5.map"]
+    }]
+  ]);
+  const guest = scriptedGuest([
+    [/apk add/, ["", 0]],
+    [/lib\/apk\/db\/installed/, ["", 0]],
+    [/kpsewhich pdftex.map/, ["needs-updmap", 9]]
+  ]);
+  await installFromRepo(guest, { names: ["texmf-dist-fontawesome5"], repo });
+  check("a failed lookup falls back to the full map rebuild",
+        guest.seen.some((c) => c.includes("updmap-sys --syncwithtrees && updmap-sys")),
+        JSON.stringify(guest.seen));
+}
+{
+  // A map-carrying package whose fragments repo.json does not name (an older
+  // index, or one like fontsextra whose paths were never recorded) is the
+  // case the rebuild exists for.
+  const repo = new Map([
+    ["texmf-dist-fontutils", { file: "texmf-dist-fontutils-2024.0-r5.apk", deps: [], maps: true }]
+  ]);
+  const guest = scriptedGuest([
+    [/apk add/, ["", 0]],
+    [/lib\/apk\/db\/installed/, ["", 0]]
+  ]);
+  await installFromRepo(guest, { names: ["texmf-dist-fontutils"], repo });
+  check("a map-carrying package with unnamed fragments rebuilds the map database",
+        guest.seen.some((c) => c.includes("updmap-sys --syncwithtrees && updmap-sys")),
+        JSON.stringify(guest.seen));
+}
+{
+  // A package that depends on another repository member drags it into the same
+  // invocation -- apk resolves what it is handed together -- so the installed
+  // database only has to explain the rest.
+  const repo = new Map([
+    ["texmf-dist-langjapanese", { file: "texmf-dist-langjapanese-2024.0-r5.apk", deps: ["texmf-dist-langcjk"] }],
+    ["texmf-dist-langcjk", { file: "texmf-dist-langcjk-2024.0-r5.apk", deps: ["texmf-dist-langkorean"] }],
+    ["texmf-dist-langkorean", { file: "texmf-dist-langkorean-2024.0-r5.apk", deps: [] }]
+  ]);
+  const guest = scriptedGuest([
+    [/apk add/, ["", 0]],
+    [/lib\/apk\/db\/installed/, ["", 0]]
+  ]);
+  await installFromRepo(guest, { names: ["texmf-dist-langjapanese"], repo });
+
+  const adds = guest.seen.filter((c) => c.includes("apk add"));
+  eq("the dependency closure is one invocation", adds.length, 1);
+  const files = adds[0].match(/texmf-dist-lang\w+-\d[\w.-]*\.apk/g) || [];
+  eq("the requested package first, then what it needs, transitively",
+     files, [
+       "texmf-dist-langjapanese-2024.0-r5.apk",
+       "texmf-dist-langcjk-2024.0-r5.apk",
+       "texmf-dist-langkorean-2024.0-r5.apk"
+     ]);
+}
+{
+  // A name asked for twice, or needed and asked for, is installed once.
+  const repo = new Map([
+    ["texmf-dist-pstricks", { file: "texmf-dist-pstricks-2024.0-r5.apk", deps: ["texmf-dist-plaingeneric"] }],
+    ["texmf-dist-plaingeneric", { file: "texmf-dist-plaingeneric-2024.0-r5.apk", deps: [] }]
+  ]);
+  const guest = scriptedGuest([
+    [/apk add/, ["", 0]],
+    [/lib\/apk\/db\/installed/, ["", 0]]
+  ]);
+  await installFromRepo(guest, { names: ["texmf-dist-pstricks", "texmf-dist-plaingeneric"], repo });
+
+  const add = guest.seen.find((c) => c.includes("apk add"));
+  const files = add.match(/texmf-dist-\w+-\d[\w.-]*\.apk/g) || [];
+  eq("no duplicates, requested order kept", files, [
+    "texmf-dist-pstricks-2024.0-r5.apk",
+    "texmf-dist-plaingeneric-2024.0-r5.apk"
+  ]);
+}
+{
+  // A selection longer than one batch becomes one invocation per batch, the
+  // same limit installPackages uses: a console line long enough to threaten
+  // the tail window is chunked rather than risked.
+  const names = Array.from({ length: 12 }, (_, i) => `texmf-dist-p${i}`);
+  const repo = new Map(names.map((name) => [name, { file: `${name}-2024.0-r5.apk`, deps: [] }]));
+  const guest = scriptedGuest([
+    [/apk add/, ["", 0]],
+    [/lib\/apk\/db\/installed/, ["", 0]]
+  ]);
+  await installFromRepo(guest, { names, repo });
+
+  const adds = guest.seen.filter((c) => c.includes("apk add"));
+  eq("twelve names run as two invocations", adds.length, 2);
+  eq("ten then two",
+     adds.map((c) => (c.match(/texmf-dist-p\d+/g) || []).length), [10, 2]);
+  check("every name is named exactly once",
+        names.every((n) => adds.filter(
+          (c) => c.replace(/'/g, " ").split(/\s+/).some((w) => w.includes(`${n}-`))).length === 1));
+}
+{
+  // An unknown name, a malformed one, an empty request and a missing index all
+  // fail before anything runs -- there is no name-only fallback apk could use.
+  const repo = new Map([["texmf-dist-langgerman", { file: "texmf-dist-langgerman-2024.0-r5.apk", deps: [] }]]);
+  const refusals = [
+    ["an unknown name", { names: ["texmf-dist-x"], repo }],
+    ["a malformed name", { names: ["not a name!"], repo }],
+    ["an empty request", { names: [], repo }],
+    ["no repository index", { names: ["texmf-dist-langgerman"] }]
+  ];
+  const guest = scriptedGuest([[/apk info/, ["busybox", 0]]]);
+  for (const [label, options] of refusals) {
+    let err = null;
+    try { await installFromRepo(guest, options); } catch (e) { err = e; }
+    check(`refused before anything ran: ${label}`, err instanceof Error, String(err));
+  }
+  let err = null;
+  const broken = new Map([["a", { file: "a.apk", deps: ["b"] }]]);
+  try { await installFromRepo(guest, { names: ["a"], repo: broken }); } catch (e) { err = e; }
+  check("a dependency the index does not carry is refused too",
+        err instanceof Error && /b is not in this machine's repository/.test(err.message), String(err));
+  eq("and nothing was sent", guest.seen, []);
+}
+{
+  const repo = new Map([["texmf-dist-x", { file: "texmf-dist-x-2024.0-r5.apk", deps: [] }]]);
+  const guest = scriptedGuest([
+    [/lib\/apk\/db\/installed/, ["", 0]],
+    [/apk add/, ["ERROR: unable to select packages: texmf-dist (no such package)", 1]]
+  ]);
+  let err = null;
+  try { await installFromRepo(guest, { names: ["texmf-dist-x"], repo }); } catch (e) { err = e; }
+  check("an apk failure is a MountError", err instanceof MountError);
+  check("with apk's own words kept", err && /no such package/.test(err.output), err && err.message);
 }
 
 // ----------------------------------------------------------- bootstrap

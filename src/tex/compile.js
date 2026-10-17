@@ -27,9 +27,10 @@
 // local repository -- the chain installs what the file needs and runs the pass
 // again, bounded by what was actually installed: a package that does not
 // resolve the file ends the round rather than repeating a pass whose outcome
-// is already known. The document's own imports are resolved first, so a
-// package a document declares is usually on the disk before the first pass
-// runs at all.
+// is already known. The document's own imports -- and the font families it
+// names, which LuaTeX would otherwise hunt for mid-pass by rebuilding its
+// font database -- are resolved first, so a package a document declares is
+// usually on the disk before the first pass runs at all.
 //
 // Everything moves through the 9p share. A log is kilobytes and the console's
 // tail window is 400 characters, so the guest copies artifacts to /mnt and the
@@ -42,7 +43,7 @@ import { parse as parseLog } from "./log.js";
 import { parseBytes as parseSynctex } from "./synctex.js";
 import { read, maybeRead, PROJECT_DIR, PROJECT_IN_CHROOT } from "./files.js";
 import { checkJob, compilerSpec, BIBTEX, DEFAULT_COMPILER } from "./profile.js";
-import { planInstall, texImports } from "./packages.js";
+import { planInstall, texImports, texFonts } from "./packages.js";
 
 /**
  * Compile a project until it settles, or until the pass limit says stop.
@@ -118,14 +119,18 @@ export async function compile(run, emulator, {
     return record.added.length > 0;
   };
 
-  // The imports the document declares, before the first pass: a head start,
-  // not the authority. What the document pulls in transitively is only visible
-  // to pdflatex, and the log loop below is what sees it.
+  // The imports the document declares, and the font families it names, before
+  // the first pass: a head start, not the authority. What the document pulls
+  // in transitively is only visible to pdflatex, and the log loop below is
+  // what sees it. Fonts matter most under LuaLaTeX and XeLaTeX: a family that
+  // is not on the disk makes the engine rebuild its font database mid-pass
+  // looking for it, and pays that again if the install only lands afterwards.
   if (autoInstall) {
     const source = await maybeRead(run, emulator, { path: `${job}.tex` });
     if (source) {
+      const text = new TextDecoder().decode(source);
       const plan = planInstall({
-        map: autoInstall.map, imports: texImports(new TextDecoder().decode(source)),
+        map: autoInstall.map, imports: texImports(text), fonts: texFonts(text),
         installable: autoInstall.installable
       });
       if (plan.packages.length) await install(plan, 0);

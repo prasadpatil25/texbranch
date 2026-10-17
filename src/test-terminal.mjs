@@ -103,6 +103,16 @@ console.log("\nescape sequences are interpreted, never printed");
 }
 {
   const { term } = makeTerm();
+  // ESC 7 also carries the rendition, so text written after the restore uses
+  // the colours that were in effect at the save -- which is what makes apk's
+  // meter mix with coloured output without leaving it coloured.
+  term.write(ESC + "[31mred" + ESC + "7" + ESC + "[32mgreen" + ESC + "8" + "again");
+  eq("a restored cursor brings its colour back", text(term), ["redagain"]);
+  check("and the whole line is in the saved colour",
+        html(term)[0] === '<span class="t r">redagain</span>', html(term)[0]);
+}
+{
+  const { term } = makeTerm();
   term.write("a" + ESC + "[999;7;Zb");
   eq("an unrecognised sequence is swallowed whole", text(term), ["ab"]);
 }
@@ -181,6 +191,12 @@ console.log("\ncursor motion within a line");
 }
 {
   const { term } = makeTerm();
+  term.write("abcdef" + ESC + "7" + "XYZ" + ESC + "8" + "!");
+  eq("a restored cursor writes over what came after the save",
+     text(term), ["abcdef!YZ"]);
+}
+{
+  const { term } = makeTerm();
   term.write("old output\nmore" + ESC + "[2Jfresh");
   eq("clear-screen empties the scrollback", text(term), ["fresh"]);
 }
@@ -230,9 +246,9 @@ console.log("\nscrollback stays bounded");
 
 console.log("\na progress meter redrawing itself");
 {
-  // What apk emits while unpacking: a percentage and a growing bar, rewound with
-  // a carriage return each time. A hundred of these must leave one line, not a
-  // hundred concatenated ones.
+  // A percentage and a growing bar, rewound with a carriage return and redrawn
+  // each time, the way curl and busybox tools do it. A hundred of these must
+  // leave one line, not a hundred concatenated ones.
   const { term, root } = makeTerm();
   for (let pct = 0; pct <= 100; pct += 10) {
     term.write(`${String(pct).padStart(3)}% ${"#".repeat(Math.floor(pct / 2.5))}${CR}`);
@@ -256,6 +272,78 @@ console.log("\na progress meter redrawing itself");
   const erased = makeTerm().term;
   erased.write(`100% ${"#".repeat(20)}${CR}OK${ESC}[K`);
   eq("unless the program erases to end of line", text(erased), ["OK"]);
+}
+{
+  // The same meter read through the tail, which is what the runner returns as
+  // a command's output and what a failure log shows. It must be the one line
+  // the screen shows, not the hundred states the meter passed through. Each
+  // redraw is padded to a fixed width, so the final text is exactly the last
+  // one written.
+  const { term } = makeTerm();
+  for (let pct = 0; pct <= 100; pct += 25) {
+    term.write(`${CR}${String(pct).padStart(3)}% ${"#".repeat(Math.floor(pct / 2.5))}`);
+  }
+  eq("the tail carries the final state once",
+     term.tail, "100% " + "#".repeat(40));
+}
+{
+  // Rewrites are not only progress meters: the tail should read like the
+  // screen, so a rubbed-out character and an erase are both reflected.
+  const { term } = makeTerm();
+  term.write("abX" + BS + " " + BS + "c");
+  eq("the tail reflects a rubbed-out character", term.tail, "abc");
+
+  const erased = makeTerm().term;
+  erased.write("wrong" + CR + "right" + ESC + "[K");
+  eq("and an erase-to-end-of-line", erased.tail, "right");
+}
+{
+  // resetTail is what the runner calls before sending a command. The line
+  // already on screen -- the prompt -- predates the command and must not make
+  // atPrompt() answer before the command's own output arrives.
+  const { term } = makeTerm();
+  term.write("~% ");
+  term.resetTail();
+  eq("a reset tail does not end in the old prompt", term.tail, "");
+  term.write("ls\netc  bin\n~% ");
+  eq("and then carries what arrived after the reset",
+     term.tail, "ls\netc  bin\n~% ");
+}
+
+// --------------------------------------------------------- apk's own meter
+
+console.log("\napk's meter, which saves and restores the cursor");
+{
+  // apk does not rewind with a carriage return. Each frame is drawn between
+  // ESC 7 (save cursor) and ESC 8 ESC [ 0 K (restore, erase to end of line),
+  // so the frame replaces everything from where it started. In the real
+  // stream the erase is one flush behind -- it leaves stdio with the next
+  // frame, or with the log line that follows the meter -- which is why a
+  // frame stays visible until it is replaced, and why the meter finally
+  // reads as that log line rather than as its last frame.
+  const WIDTH = 44;   // a 50-column console, apk's default bar width
+  const bar = (pct, filled) => String(pct).padStart(3) + "% " +
+    "#".repeat(filled) + " ".repeat(WIDTH - filled);
+  const draw = (text) => ESC + "7" + text;
+  const rewind = ESC + "8" + ESC + "[0K";
+
+  const { term } = makeTerm();
+  const header = "(1/1) Installing texmf-dist-lato (2024.0-r0)";
+  term.write(header + "\n");
+  term.write(draw(bar(0, 0)));
+  eq("a frame is drawn where it starts", text(term), [header, bar(0, 0)]);
+
+  term.write(rewind + draw(bar(50, 22)));
+  eq("the next frame replaces it rather than following it",
+     text(term), [header, bar(50, 22)]);
+  eq("the tail sees one frame at a time", term.tail, header + "\n" + bar(50, 22));
+
+  term.write(rewind + draw(bar(100, WIDTH)));
+  eq("the last frame is what the screen shows", text(term), [header, bar(100, WIDTH)]);
+
+  term.write(rewind + "OK: 1042 MiB in 103 packages\n");
+  eq("the log line that ends the meter replaces it",
+     term.tail, header + "\nOK: 1042 MiB in 103 packages\n");
 }
 
 // ------------------------------------------------------------ hidden tab

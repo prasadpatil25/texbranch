@@ -422,6 +422,96 @@ console.log("\nchunks are verified, not just addressed");
   eq("and says how much is covered", [coverage.covered, coverage.total], [1, 2]);
 }
 
+// ------------------------------------------------------------ restore in flight
+
+console.log("\nrestoring a machine fetches a window at a time");
+{
+  // Every chunk is one independent round trip. Serialising them made the wait
+  // for a reboot scale with branch size times request latency; a window keeps
+  // several in flight, and the device writes stay in order because the device
+  // is one. The host here holds each fetch open just long enough to count how
+  // many ran together, so nothing is inferred from the clock.
+  const host = new FakeHost();
+  const first = new MemoryDevice({ diskSize: DISK });
+  const machine = newMachine(host, first);
+  await machine.load({ diskSize: DISK, chunkSize: CHUNK, base: "base.img", baseIsBlank: true });
+  for (let i = 0; i < 16; i++) first.write(i * CHUNK, enc.encode(`chunk ${i} was written here`));
+  await machine.sync({});
+
+  let inFlight = 0, peak = 0;
+  const realRead = host.readObject.bind(host);
+  host.readObject = async (id) => {
+    inFlight++;
+    peak = Math.max(peak, inFlight);
+    try { return await realRead(id); } finally { inFlight--; }
+  };
+
+  const second = new MemoryDevice({ diskSize: DISK });
+  const returning = new Machine({ host, device: second, branch: "machine", governor: fast() });
+  await returning.load();
+  const put = await returning.hydrate();
+  eq("the default window keeps eight fetches in flight", peak, 8);
+  eq("and every chunk still lands", put.chunks, 16);
+  check("with the disk byte for byte the one that wrote it",
+        bytesEqual(second.snapshot(), first.snapshot()));
+
+  inFlight = 0; peak = 0;
+  const third = new MemoryDevice({ diskSize: DISK });
+  const again = new Machine({ host, device: third, branch: "machine", governor: fast() });
+  await again.load();
+  await again.hydrate({ concurrency: 2 });
+  eq("the window is the caller's to size", peak, 2);
+
+  inFlight = 0; peak = 0;
+  const fourth = new MemoryDevice({ diskSize: DISK });
+  const solo = new Machine({ host, device: fourth, branch: "machine", governor: fast() });
+  await solo.load();
+  await solo.hydrate({ concurrency: 1 });
+  eq("and a window of one is the old serial behaviour", peak, 1);
+
+  // A rebuild from the repository alone is the other half of the same wait,
+  // and it takes the same window.
+  inFlight = 0; peak = 0;
+  const rebuilt = await restore({ host, branch: "machine" });
+  eq("a restore from the repository alone keeps the same window in flight", peak, 8);
+  check("and rebuilds the disk byte for byte",
+        bytesEqual(rebuilt.disk, first.snapshot()));
+
+  inFlight = 0; peak = 0;
+  const rebuiltSolo = await restore({ host, branch: "machine", concurrency: 1 });
+  eq("the restore window is the caller's to size too", peak, 1);
+  check("with the same disk either way",
+        bytesEqual(rebuiltSolo.disk, first.snapshot()));
+}
+
+console.log("\nattaching reuses what the peek already read");
+{
+  // Boot reads ref, tree and manifest once to learn the geometry before it can
+  // build a device, then attaches. Handing those reads to load is the
+  // difference between three round trips and none.
+  const host = new FakeHost();
+  const machine = newMachine(host, new MemoryDevice({ diskSize: DISK }));
+  await machine.load({ diskSize: DISK, chunkSize: CHUNK, base: "base.img", baseIsBlank: true });
+  await machine.sync({});
+
+  const ref = await host.resolveRef("machine");
+  const entries = await host.readTree(ref.tree);
+  const manifest = manifestModule.parse(
+    await host.readObject(entries.find((e) => e.path === manifestModule.MANIFEST_PATH).id)
+  );
+
+  const before = host.requestCount;
+  const returning = new Machine({
+    host, device: new MemoryDevice({ diskSize: DISK }), branch: "machine", governor: fast()
+  });
+  const attached = await returning.load({ attached: { ref, entries, manifest } });
+  eq("attaching with the peeked ref, tree and manifest reads nothing",
+     host.requestCount - before, 0);
+  check("and attaches all the same", attached.existing);
+  eq("with the chunk size the manifest carries", returning.chunkSize, CHUNK);
+  eq("and the head the peek saw", returning.head, ref.commit);
+}
+
 // ------------------------------------------------------------------- conflicts
 
 console.log("\nconcurrent writers");

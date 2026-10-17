@@ -9,7 +9,12 @@
 //
 // It also records the base image explicitly. Restore is base plus written
 // chunks, never blank plus written chunks. That distinction is invisible while
-// the base is empty and silently corrupts the disk once it is not.
+// the base is empty and silently corrupts the disk once it is not. The URL
+// alone is not enough either: a served image can be rebuilt with different
+// bytes under the same path, and chunks written against the old generation
+// then hydrate onto blocks the new disk never had. So the manifest carries the
+// base's identity, a digest of the image as it was when the branch was born,
+// and a boot that cannot match it refuses to restore rather than corrupt.
 
 export const MANIFEST_PATH = "manifest.json";
 export const MANIFEST_VERSION = 4;
@@ -21,6 +26,9 @@ export const MANIFEST_VERSION = 4;
  * @property {number} chunkSize     bytes per chunk
  * @property {string} base          URL of the read-only base image
  * @property {boolean} baseIsBlank  true if the base is all zeros
+ * @property {string|null} baseId   digest of the base's content when this
+ *   machine was created; null when the base predates identity tracking or is
+ *   not content that can be digested
  * @property {Object|null} encryption  parameters, never a key
  * @property {Object<string,string>} chunks  chunk index -> object id
  * @property {Object<string,string>} digests chunk index -> SHA-256 of the stored
@@ -35,6 +43,7 @@ export function create({
   chunkSize,
   base,
   baseIsBlank = false,
+  baseId = null,
   encryption = null,
   machine = null
 }) {
@@ -47,6 +56,7 @@ export function create({
     chunkSize,
     base,
     baseIsBlank,
+    baseId,
     encryption,
     machine,
     sync: 0,
@@ -98,7 +108,11 @@ export function parse(bytes) {
   }
   // Version 3 and earlier carry no digests. Such a machine still restores; it
   // just cannot be verified, and verifiable() is how a caller finds that out.
+  // A missing baseId reads the same way: the base's identity was not recorded,
+  // and a caller that needs to know whether base and chunks belong together
+  // has to treat it as unknown rather than as matching.
   if (!manifest.digests) manifest.digests = {};
+  if (manifest.baseId === undefined) manifest.baseId = null;
   return manifest;
 }
 

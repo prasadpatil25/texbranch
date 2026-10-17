@@ -6,7 +6,7 @@
 //
 // Run with: node src/test-runner.mjs
 
-import { makeRunner } from "./guest/runner.js";
+import { makeRunner, MAX_LINE_BYTES } from "./guest/runner.js";
 import { rc, atPrompt } from "./guest/fs.js";
 
 let passed = 0, failed = 0;
@@ -154,6 +154,37 @@ console.log("\nrunning a command");
   let threw = false;
   try { makeRunner({ tail: () => "" }); } catch { threw = true; }
   check("a runner with no way to send is refused", threw);
+}
+
+// ------------------------------------------------------- the line the console will carry
+
+console.log("\ncommands too long for the console");
+{
+  // The guest's console drops the end of a line past ~900 bytes and the shell
+  // then waits forever on a continuation prompt. A sync that hit this hung for
+  // an hour before timing out, so the refusal has to happen before any byte
+  // is sent, and it has to name the limit.
+  let sentAnything = false;
+  let message = "";
+  const run = makeRunner({ send: () => { sentAnything = true; }, tail: () => "x\n~% ", pollMs: 1 });
+  try { await run("x".repeat(901)); } catch (err) { message = err.message; }
+  check("a command past the limit is refused before anything reaches the guest",
+        !sentAnything && /900/.test(message), message);
+  check("and the message says what to do instead",
+        /script/.test(message), message);
+
+  sentAnything = false;
+  await run("x".repeat(MAX_LINE_BYTES));
+  check("a command of exactly the limit is still sent", sentAnything);
+}
+{
+  // rc() adds its marker to whatever it is given, so the guard sees the whole
+  // line, not the caller's part of it.
+  const run = makeRunner({ send: () => {}, tail: () => "x\n~% ", pollMs: 1 });
+  let message = "";
+  try { await rc(run, "x".repeat(MAX_LINE_BYTES - 4)); } catch (err) { message = err.message; }
+  check("the marker rc appends counts towards the limit",
+        /900/.test(message), message);
 }
 
 console.log(`\n${passed} passed, ${failed} failed`);

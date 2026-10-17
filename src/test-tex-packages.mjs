@@ -1,0 +1,270 @@
+// Tests for turning a document's imports and the log's missing files into the
+// packages a machine can install.
+//
+// Everything here is a pure function over facts the image builder wrote down:
+// the owner map is `basename package [package...]` lines and the imports come
+// from a .tex source's own text, so the fixtures are real lines in those
+// formats rather than captured output.
+//
+// Run with: node src/test-tex-packages.mjs
+
+import { parseOwnerMap, texImports, planInstall, mergeInstallIndex, packagesToFetch } from "./tex/packages.js";
+import { baseGeometry, IMAGE, PROFILE } from "./tex/profile.js";
+
+let passed = 0, failed = 0;
+const failures = [];
+function check(name, ok, detail = "") {
+  if (ok) { passed++; console.log("  PASS  " + name); }
+  else { failed++; failures.push(name); console.log("  FAIL  " + name + (detail ? "   [" + detail + "]" : "")); }
+}
+function eq(name, actual, expected) {
+  check(name, JSON.stringify(actual) === JSON.stringify(expected),
+        `got ${JSON.stringify(actual)}, want ${JSON.stringify(expected)}`);
+}
+
+console.log("\nthe owner map parses as what the archives said");
+{
+  const map = parseOwnerMap([
+    "# the files TeX looks up, and the packages that ship them",
+    "",
+    "article.cls texmf-dist-latex-base",
+    "babel.sty texmf-dist-latex-base texmf-dist-langgerman",
+    "ngerman.ldf texmf-dist-langgerman",
+    "orphan.sty",
+    "  padded.def   texmf-dist-one\ttmfd-two  ",
+    "crlf.cls texmf-dist-crlf"
+  ].join("\r\n"));
+
+  eq("comments and blanks are not entries", map.size, 5);
+  eq("one owner is a one-element list", map.get("article.cls"), ["texmf-dist-latex-base"]);
+  eq("several owners keep their order", map.get("babel.sty"),
+     ["texmf-dist-latex-base", "texmf-dist-langgerman"]);
+  eq("a line naming no owner is skipped", map.has("orphan.sty"), false);
+  eq("whitespace collapses either side", map.get("padded.def"), ["texmf-dist-one", "tmfd-two"]);
+  eq("empty text is an empty map", parseOwnerMap("").size, 0);
+}
+
+console.log("\nimports are read from the document, and only the document");
+{
+  const source = [
+    "\\documentclass[11pt]{article}",
+    "% \\usepackage{commentedout}",
+    "  % \\usepackage{indentedcomment}",
+    "\\usepackage{amsmath, amssymb}",
+    "\\usepackage[ngerman]{babel}",
+    "\\usepackage  {spaced}",
+    "\\RequirePackage{tikz}",
+    "\\usepackage{amsmath}",
+    "\\usepackage{bad name}",
+    "100\\% coverage with \\usepackage{afterpercent}"
+  ].join("\n");
+
+  eq("each name once, in first-seen order", texImports(source),
+     ["article", "amsmath", "amssymb", "babel", "spaced", "tikz", "afterpercent"]);
+  eq("a comment hides its import", texImports("% \\usepackage{hidden}"), []);
+  eq("an escaped percent does not start a comment",
+     texImports("50\\% \\usepackage{visible}"), ["visible"]);
+  eq("documentclass is an import too", texImports("\\documentclass{book}"), ["book"]);
+  eq("no imports is no names",
+     texImports("\\begin{document}Hello.\\end{document}"), []);
+}
+
+console.log("\na need resolves to the first package that can serve it");
+{
+  const map = parseOwnerMap([
+    "babel.sty texmf-dist-latex-base texmf-dist-langgerman",
+    "ngerman.ldf texmf-dist-langgerman",
+    "book.cls texmf-dist-latex-base",
+    "custom.cls papers-classes"
+  ].join("\n"));
+
+  const plan = planInstall({
+    map, imports: ["babel", "book", "unknownthing"],
+    missingFiles: ["ngerman.ldf", "mystery.sty"]
+  });
+
+  eq("imports and files resolve, deduplicated, in order",
+     plan.packages, ["texmf-dist-latex-base", "texmf-dist-langgerman"]);
+  eq("the reasons carry every need a package serves",
+     Object.fromEntries(plan.reasons),
+     { "texmf-dist-latex-base": ["babel", "book"], "texmf-dist-langgerman": ["ngerman.ldf"] });
+
+  check("a missing file the map cannot explain is unresolved",
+        plan.unresolved.includes("mystery.sty"), JSON.stringify(plan.unresolved));
+  check("an unknown import is not: imports name the document's own files too",
+        !plan.unresolved.includes("unknownthing"), JSON.stringify(plan.unresolved));
+
+  const aClass = planInstall({ map, imports: ["custom"] });
+  eq("a .cls is found when no .sty exists", aClass.packages, ["papers-classes"]);
+
+  const noMap = planInstall({ map: null, missingFiles: ["x.sty"] });
+  eq("with no map every missing file is unresolved", noMap.unresolved, ["x.sty"]);
+  eq("and nothing is planned", noMap.packages, []);
+}
+
+console.log("\na font a log names resolves through the files it could be");
+{
+  const map = parseOwnerMap([
+    "Lato-Regular.ttf texmf-dist-lato",
+    "Lato-Bold.ttf texmf-dist-lato",
+    "lato.sty texmf-dist-lato",
+    "lato.map texmf-dist-lato",
+    "FontAwesome5Free-Regular.otf texmf-dist-fontawesome5",
+    "LinLibertine_R.otf texmf-dist-libertine"
+  ].join("\n"));
+
+  const plan = planInstall({ map, missingFiles: ["Lato"] });
+  eq("a family resolves to the package shipping its files",
+     plan.packages, ["texmf-dist-lato"]);
+  eq("and the reason is the name the log recorded",
+     Object.fromEntries(plan.reasons), { "texmf-dist-lato": ["Lato"] });
+
+  eq("the engine's casing does not have to match the map's",
+     planInstall({ map, missingFiles: ["lato"] }).packages, ["texmf-dist-lato"]);
+  eq("a stem continuing with a dash matches",
+     planInstall({ map, missingFiles: ["FontAwesome5Free"] }).packages,
+     ["texmf-dist-fontawesome5"]);
+  eq("a stem continuing with an underscore does not",
+     planInstall({ map, missingFiles: ["LinLibertine"] }).unresolved, ["LinLibertine"]);
+
+  eq("an exact file name still wins over any stem",
+     planInstall({ map, missingFiles: ["lato.sty"] }).packages, ["texmf-dist-lato"]);
+  eq("a path-shaped miss is not treated as a family",
+     planInstall({ map, missingFiles: ["fonts/truetype/Lato"] }).unresolved,
+     ["fonts/truetype/Lato"]);
+
+  eq("the two lines one miss produces install once",
+     planInstall({ map, missingFiles: ["Lato", "Lato"] }).packages, ["texmf-dist-lato"]);
+}
+
+console.log("\nwhen only some owners are installable, the repository decides");
+{
+  const map = parseOwnerMap([
+    "babel.sty texmf-dist-latex texmf-dist-langgerman",
+    "ngerman.ldf texmf-dist-latex"
+  ].join("\n"));
+
+  const plan = planInstall({
+    map, imports: ["babel"], missingFiles: ["ngerman.ldf"],
+    installable: new Set(["texmf-dist-langgerman"])
+  });
+  eq("an earlier owner the repository does not carry is skipped",
+     plan.packages, ["texmf-dist-langgerman"]);
+  check("a file only an uncarried package could serve is unresolved rather than a doomed install",
+        plan.unresolved.includes("ngerman.ldf"), JSON.stringify(plan.unresolved));
+
+  const without = planInstall({
+    map, imports: ["babel"], missingFiles: ["ngerman.ldf"]
+  });
+  eq("with no installable set the map's own order stands",
+     without.packages, ["texmf-dist-latex"]);
+  eq("and nothing is unresolved", without.unresolved, []);
+}
+
+console.log("\nthe served index merges over the one on the disk");
+{
+  const disk = {
+    map: parseOwnerMap([
+      "lato.map texmf-dist-other",
+      "article.cls texmf-dist-latex-base"
+    ].join("\n")),
+    repo: new Map(Object.entries({
+      "texmf-dist-fontawesome5":
+        { file: "texmf-dist-fontawesome5-2024.0-r0.apk", deps: [], maps: true, mapFiles: ["m"] },
+      "texmf-dist-pstricks":
+        { file: "texmf-dist-pstricks-2024.0-r5.apk", deps: ["texmf-dist-plaingeneric"], maps: true, mapFiles: ["p"] },
+      "texmf-dist-plaingeneric":
+        { file: "texmf-dist-plaingeneric-2024.0-r5.apk", deps: [], maps: true, mapFiles: ["g"] }
+    }))
+  };
+  const served = {
+    map: parseOwnerMap([
+      "lato.sty texmf-dist-lato",
+      "lato.map texmf-dist-lato",
+      "article.cls texmf-dist-latex-base"
+    ].join("\n")),
+    repo: new Map(Object.entries({
+      "texmf-dist-lato":
+        { file: "texmf-dist-lato-2024.0-r0.apk", deps: [], maps: true, mapFiles: ["l"] },
+      "texmf-dist-pstricks":
+        { file: "texmf-dist-pstricks-2024.0-r9.apk", deps: ["texmf-dist-plaingeneric"], maps: true, mapFiles: ["p"] }
+    }))
+  };
+
+  const merged = mergeInstallIndex(disk, served);
+  eq("the served index adds the packages the image does not carry",
+     [...merged.repo.keys()].sort(),
+     ["texmf-dist-fontawesome5", "texmf-dist-lato", "texmf-dist-plaingeneric", "texmf-dist-pstricks"]);
+  eq("a package both indexes carry takes the served entry",
+     merged.repo.get("texmf-dist-pstricks").file, "texmf-dist-pstricks-2024.0-r9.apk");
+  eq("staged is what the disk carries",
+     [...merged.staged].sort(),
+     ["texmf-dist-fontawesome5", "texmf-dist-plaingeneric", "texmf-dist-pstricks"]);
+  eq("a shared basename keeps the disk's owner order",
+     merged.map.get("lato.map"), ["texmf-dist-other", "texmf-dist-lato"]);
+  eq("a basename only the served map names is added",
+     merged.map.get("lato.sty"), ["texmf-dist-lato"]);
+  eq("a line the served map repeats does not duplicate owners",
+     merged.map.get("article.cls"), ["texmf-dist-latex-base"]);
+
+  eq("only the un-staged package is fetched",
+     packagesToFetch(["texmf-dist-lato"], merged.repo, merged.staged), ["texmf-dist-lato"]);
+  eq("naming a package twice still fetches it once",
+     packagesToFetch(["texmf-dist-lato", "texmf-dist-lato"], merged.repo, merged.staged),
+     ["texmf-dist-lato"]);
+  eq("a dependency not on the disk comes along",
+     packagesToFetch(["texmf-dist-pstricks"], merged.repo, new Set(["texmf-dist-pstricks"])),
+     ["texmf-dist-plaingeneric"]);
+  eq("a staged package needs nothing fetched",
+     packagesToFetch(["texmf-dist-pstricks"], merged.repo, merged.staged), []);
+
+  const alone = mergeInstallIndex(disk, null);
+  eq("with no served index the disk's own is the whole story",
+     [...alone.repo.keys()].sort(),
+     ["texmf-dist-fontawesome5", "texmf-dist-plaingeneric", "texmf-dist-pstricks"]);
+  eq("and everything on it is staged", alone.staged.size, 3);
+
+  const servedOnly = mergeInstallIndex(null, served);
+  eq("a served index alone can still install",
+     [...servedOnly.repo.keys()].sort(), ["texmf-dist-lato", "texmf-dist-pstricks"]);
+  eq("with nothing staged", servedOnly.staged.size, 0);
+  eq("so nothing is ruled out of the fetch",
+     packagesToFetch(["texmf-dist-lato"], servedOnly.repo, servedOnly.staged), ["texmf-dist-lato"]);
+
+  const neither = mergeInstallIndex(null, null);
+  eq("no indexes at all is an empty merge",
+     [neither.map.size, neither.repo.size, neither.staged.size], [0, 0, 0]);
+}
+
+console.log("\nthe disk's origin is decided once and then remembered");
+{
+  const existing = { diskSize: 1879048192, base: PROFILE.base, baseIsBlank: true };
+
+  eq("an existing branch keeps its geometry even when an image appears",
+     baseGeometry({ existing, imageBytes: 2684354560 }),
+     { diskSize: 1879048192, base: PROFILE.base, baseIsBlank: true, baseId: null });
+  eq("a new branch takes the image's size and origin",
+     baseGeometry({ imageBytes: 2684354560 }),
+     { diskSize: 2684354560, base: IMAGE.url, baseIsBlank: false, baseId: null });
+  eq("with no image a new branch is zeros",
+     baseGeometry({}),
+     { diskSize: PROFILE.diskMb * 1024 * 1024, base: PROFILE.base, baseIsBlank: true, baseId: null });
+  eq("the image's base is recorded, not baked",
+     baseGeometry({ imageBytes: 4096 }).base, IMAGE.url);
+
+  // The URL is not the identity: a rebuild changes the bytes under the same
+  // path, and a branch keeps the identity of the image it was born from.
+  const born = { diskSize: 2684354560, base: IMAGE.url, baseIsBlank: false, baseId: "sha-a" };
+  eq("a branch remembers which build it came from",
+     baseGeometry({ existing: born, imageBytes: 2684354560, imageId: "sha-b" }).baseId, "sha-a");
+  eq("a new branch records the build it is being given",
+     baseGeometry({ imageBytes: 2684354560, imageId: "sha-b" }).baseId, "sha-b");
+  eq("an unreadable identity is unknown, not matching",
+     baseGeometry({ imageBytes: 2684354560 }).baseId, null);
+}
+
+console.log(`\n${passed} passed, ${failed} failed`);
+if (failed) {
+  console.log("failing: " + failures.join(", "));
+  process.exit(1);
+}

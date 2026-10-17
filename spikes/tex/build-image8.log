@@ -1,0 +1,20 @@
+building a 2560 MiB TeX image
+prepared set: 89 packages (351.5 MB compressed)
+repository:   26 packages (611.5 MB compressed, 1331.2 MB installed)
+fetching the repository set into spikes/tex/extras
+  20/24 packages (0 fetched)  24/24 packages (0 fetched)
+  0 fetched, 24 already present
+building the owner map from the archives' file lists
+  15956 files, 0.6 MB, 27 packages with font maps
+  repository index: 26 packages, 4 in-repository dependencies
+
+booting the guest
+  format ... ok
+  stage rootfs, 89 prepared, 26 repository packages, owner map ... ok
+  unpack Alpine ... ok
+  silence apk's repository line ... ok
+  apk install (the prepared set; this is the long part)
+    apk: 20 s  5-r0.apk 2>&1; echo rc=$?
+    apk: 40 s  z/texmf-dist-bibtexextra-2024.0-r5.apk 2>&1; echo rc=$?
+    apk: 60 s  /texmf-dist-latexextra-2024.0-r5.apk 2>&1; echo rc=$?
+    apk: 80 s  ~% 

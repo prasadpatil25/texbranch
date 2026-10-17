@@ -86,6 +86,19 @@ eq("dedup ratio is written over distinct", Number(st.dedupRatio.toFixed(2)), 1.5
 eq("tree entries include the manifest", st.treeEntries, 4);
 const round = manifest.parse(manifest.serialize(m));
 eq("serialize and parse round trip", round.chunks["32"], "aa");
+eq("a base without a recorded identity is unknown, not matching", m.baseId, null);
+const withBase = manifest.create({
+  diskSize: 16 * 1024 * K, chunkSize: 256 * K,
+  base: "images/base.img", baseIsBlank: false, baseId: "sha-of-the-base"
+});
+eq("the base's identity is carried",
+   manifest.parse(manifest.serialize(withBase)).baseId, "sha-of-the-base");
+// An older client's manifest has no baseId at all; parse must distinguish that
+// from a digest rather than pretending it matches.
+eq("a manifest from before identity tracking reads as unknown",
+   manifest.parse(enc.encode(JSON.stringify({
+     version: 4, diskSize: 1, chunkSize: 1, base: "x", chunks: {}
+   }))).baseId, null);
 check("a newer manifest version is refused", (() => {
   try {
     manifest.parse(enc.encode(JSON.stringify({

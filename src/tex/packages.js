@@ -1,0 +1,231 @@
+// Turning a document's imports, and the files the log says are missing, into
+// package names the machine can install.
+//
+// The prebuilt image carries the rest of the TeX distribution as a local apk
+// repository and, beside it, an owner map: one line per TeX resource file, its
+// basename and the packages that ship it. spikes/tex/build-image.mjs writes it
+// from the archives' own file lists, so it is a fact about the set rather than
+// a table someone maintains. Two inputs feed the plan. The names a document
+// imports directly -- \usepackage, \RequirePackage, \documentclass -- can be
+// installed before the first pass. The files the log reports missing --
+// `File `foo.sty' not found`, and the font families a XeTeX or LuaLaTeX run
+// names -- cover everything an import pulls in
+// transitively, which is why they are the authority and the imports are only
+// a head start.
+//
+// The map baked beside the image is not the only one. The page also fetches
+// the repository index served beside the app -- spikes/tex/repo/, written by
+// refresh-repo.mjs -- and merges it over the baked one, so packages added to
+// the repository after the image was built are installable without rebuilding
+// it. mergeInstallIndex and packagesToFetch below are that half: the merge,
+// and the list of packages whose bytes an install must fetch from the same
+// origin before apk can run.
+
+/** Extensions an import is looked up by: \usepackage and \documentclass are one lookup, two conventions. */
+const IMPORT_EXTENSIONS = [".sty", ".cls"];
+
+/**
+ * Font extensions a name-only miss can resolve to. pdflatex misses name
+ * files, but XeTeX and LuaLaTeX miss fonts by the family a document named --
+ * `Lato`, not `Lato-Regular.ttf` -- and the owner map holds the file names,
+ * so a family is matched against the stems of the font files it could be.
+ */
+const FONT_EXTENSIONS = [".ttf", ".otf", ".ttc", ".tfm", ".pfb", ".vf"];
+
+/**
+ * The owners of the font family `name`, as the map's font files spell it:
+ * a stem equal to the name, or continuing past it with `-` or `.` --
+ * Lato has Lato-Regular.ttf and Lato-Bold.ttf, and the stem is Lato-Regular.
+ * First match in map order, which is alphabetical, so the choice is
+ * deterministic.
+ */
+function fontOwners(map, name) {
+  const needle = name.toLowerCase();
+  for (const [base, owners] of map) {
+    const dot = base.lastIndexOf(".");
+    if (dot <= 0 || !FONT_EXTENSIONS.includes(base.slice(dot).toLowerCase())) continue;
+    const stem = base.slice(0, dot).toLowerCase();
+    if (stem === needle || stem.startsWith(`${needle}-`) || stem.startsWith(`${needle}.`)) {
+      return owners;
+    }
+  }
+  return null;
+}
+
+/**
+ * Parse the owner map: `basename package [package...]` per line, `#` comments.
+ *
+ * @param {string} text
+ * @returns {Map<string, string[]>} file basename -> package names, first listed first
+ */
+export function parseOwnerMap(text) {
+  const map = new Map();
+  for (const line of (text || "").split(/\r?\n/)) {
+    const trimmed = line.trim();
+    if (!trimmed || trimmed.startsWith("#")) continue;
+    const [file, ...owners] = trimmed.split(/\s+/);
+    if (!file || !owners.length) continue;
+    map.set(file, owners);
+  }
+  return map;
+}
+
+/**
+ * The names a .tex source imports: \usepackage{...} and \RequirePackage{...}
+ * with an optional [options] argument, and \documentclass{...}, in the order
+ * they appear on the page.
+ *
+ * Commented-out lines are stripped before the scan, so a commented import does
+ * not install what it mentions. Names are returned in first-seen order,
+ * deduplicated; anything that is not a plain package-name shape is skipped
+ * rather than guessed at.
+ *
+ * @returns {string[]}
+ */
+export function texImports(text) {
+  const stripped = (text || "").replace(/(^|[^\\])%.*$/gm, "$1");
+  const names = [];
+  const seen = new Set();
+  const add = (raw) => {
+    for (const part of raw.split(",")) {
+      const name = part.trim();
+      if (!/^[A-Za-z0-9][A-Za-z0-9._-]*$/.test(name)) continue;
+      if (seen.has(name)) continue;
+      seen.add(name);
+      names.push(name);
+    }
+  };
+  for (const m of stripped.matchAll(
+    /\\(?:usepackage|RequirePackage|documentclass)\s*(?:\[[^\]]*\]\s*)?\{([^}]*)\}/g
+  )) {
+    add(m[1]);
+  }
+  return names;
+}
+
+/**
+ * Which packages a set of needs resolves to, and which the map cannot explain.
+ *
+ * An import is looked up as foo.sty then foo.cls; a missing file is looked up
+ * by the exact name the log recorded, and a missing entry that is not a path
+ * -- a font family a XeTeX or LuaLaTeX log named -- against the font files'
+ * stems. One package can serve many files and one
+ * line can name several packages -- the first listed is installed, and the rest
+ * stay in the map as the record of where the file could also have come from.
+ * With an installable set, an earlier owner the repository does not carry is
+ * skipped for a later one it does: installed packages cannot be installed
+ * again, so preferring one is only choosing a failure. A missing file the map
+ * cannot explain -- or can only explain with packages the repository does not
+ * carry -- is reported unresolved rather than guessed at; that is left to the
+ * compile's own error output. An import the map does not know is not reported
+ * at all: imports name the document's own classes and files alongside
+ * packages, and most of them are already on the disk.
+ *
+ * @param {Object} options
+ * @param {Map<string, string[]>} options.map from parseOwnerMap
+ * @param {string[]} [options.imports] from texImports
+ * @param {string[]} [options.missingFiles] from the parsed log
+ * @param {Set<string>} [options.installable] package names the repository carries
+ * @returns {{packages: string[], reasons: Map<string, string[]>, unresolved: string[]}}
+ */
+export function planInstall({ map, imports = [], missingFiles = [], installable = null } = {}) {
+  const packages = [];
+  const reasons = new Map();
+  const add = (pkg, why) => {
+    if (!reasons.has(pkg)) {
+      reasons.set(pkg, []);
+      packages.push(pkg);
+    }
+    const list = reasons.get(pkg);
+    if (!list.includes(why)) list.push(why);
+  };
+  const pick = (owners) =>
+    installable ? (owners.find((pkg) => installable.has(pkg)) || null) : owners[0];
+
+  const unresolved = [];
+  if (map) {
+    for (const name of imports) {
+      const owners = IMPORT_EXTENSIONS
+        .map((ext) => map.get(`${name}${ext}`))
+        .find(Boolean);
+      const owner = owners && pick(owners);
+      if (owner) add(owner, name);
+    }
+    for (const file of missingFiles) {
+      const owners = map.get(file) ||
+        (file.includes("/") ? null : fontOwners(map, file));
+      if (!owners) { unresolved.push(file); continue; }
+      const owner = pick(owners);
+      if (!owner) { unresolved.push(file); continue; }
+      add(owner, file);
+    }
+  } else {
+    unresolved.push(...missingFiles);
+  }
+
+  return { packages, reasons, unresolved };
+}
+
+/**
+ * Merge the repository index served beside the app over the one baked into
+ * the machine's disk.
+ *
+ * Per package the served entry wins -- it is the fresher one, and it covers
+ * what a later make-apk.mjs added to extras/. The owner map merges by
+ * basename instead: the disk's owners keep their order and the served copy
+ * only adds owners a line did not already name, because a new package can
+ * share a basename with an old one without displacing it, and planInstall's
+ * own order is the one it has been resolving against. staged is the set of
+ * package names whose bytes the machine already carries, so an install knows
+ * what still has to be fetched. Either input may be null: a machine with no
+ * baked repository, or a deployment where the served index 404s.
+ *
+ * @param {{map: Map, repo: Map}|null} disk from the disk's owner.map and repo.json
+ * @param {{map: Map, repo: Map}|null} served from spikes/tex/repo/
+ * @returns {{map: Map<string, string[]>, repo: Map, staged: Set<string>}}
+ */
+export function mergeInstallIndex(disk, served) {
+  const staged = new Set(disk ? disk.repo.keys() : []);
+  const repo = new Map(disk ? disk.repo : []);
+  if (served) for (const [name, entry] of served.repo) repo.set(name, entry);
+
+  const map = new Map();
+  const mergeOwners = (entries) => {
+    for (const [base, owners] of entries) {
+      const existing = map.get(base);
+      if (!existing) { map.set(base, [...owners]); continue; }
+      for (const owner of owners) if (!existing.includes(owner)) existing.push(owner);
+    }
+  };
+  if (disk) mergeOwners(disk.map);
+  if (served) mergeOwners(served.map);
+
+  return { map, repo, staged };
+}
+
+/**
+ * Which repository packages an install must fetch first: the names asked for,
+ * closed over their in-repository dependencies the same way installFromRepo
+ * closes them, minus whatever the machine already carries. Dependencies come
+ * out before the packages that need them; a package that is staged has its
+ * dependencies staged too, so only the genuinely missing bytes are listed.
+ *
+ * @param {string[]} names package names to install
+ * @param {Map<string, {deps?: string[]}>} repo the merged repository index
+ * @param {Set<string>} staged names whose bytes are already on the disk
+ * @returns {string[]}
+ */
+export function packagesToFetch(names, repo, staged) {
+  const pending = [];
+  const seen = new Set();
+  const visit = (name) => {
+    if (seen.has(name)) return;
+    seen.add(name);
+    const entry = repo && repo.get(name);
+    if (!entry) return;
+    for (const dep of entry.deps || []) visit(dep);
+    if (!staged.has(name)) pending.push(name);
+  };
+  for (const name of names || []) visit(name);
+  return pending;
+}

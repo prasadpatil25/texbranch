@@ -309,5 +309,54 @@ console.log("\nthe output from the session that prompted this");
   check("the trailing prompt is matchable", /[#$%>]\s*$/.test(term.tail), JSON.stringify(term.tail));
 }
 
+// ------------------------------------------------------------ the line reader
+
+console.log("\ncompleted lines reported to a second reader");
+{
+  const { term } = makeTerm();
+  const lines = [];
+  term.onLine = (line) => lines.push(line);
+
+  term.write("one\r\ntwo\r\n");
+  eq("each completed line arrives once", lines, ["one", "two"]);
+
+  term.write("three");
+  eq("an unfinished line is not reported yet", lines, ["one", "two"]);
+  term.write("\n");
+  eq("and arrives when the newline does", lines, ["one", "two", "three"]);
+}
+{
+  const { term } = makeTerm();
+  const lines = [];
+  term.onLine = (line) => lines.push(line);
+
+  // Colours resolve before the reader ever sees the line, which is the point:
+  // a boot log must not carry escape bytes.
+  term.write(ESC + "[32mBooting" + ESC + "[0m\r\n");
+  term.write("   spaced   \r\n");
+  term.write("\r\n");
+  eq("escapes are gone and trailing padding is trimmed, indentation kept",
+     lines, ["Booting", "   spaced", ""]);
+}
+{
+  const { term } = makeTerm();
+  const lines = [];
+  term.onLine = (line) => lines.push(line);
+
+  // A shell rewriting its line with CR is one line, rewritten -- not several.
+  term.write("abc\rX\r\n");
+  eq("a carriage-return rewrite reports the final text", lines, ["Xbc"]);
+}
+{
+  const { term } = makeTerm();
+  const lines = [];
+  term.onLine = (line) => lines.push(line);
+
+  // Dropping the reader must stop the calls, not throw from inside _newline.
+  term.onLine = null;
+  term.write("after\n");
+  eq("a cleared reader hears nothing and nothing breaks", lines, []);
+}
+
 console.log(`\n${passed} passed, ${failed} failed`);
 if (failed) { console.log("failures: " + failures.join("; ")); process.exit(1); }

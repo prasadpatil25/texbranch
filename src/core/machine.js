@@ -54,7 +54,7 @@ export class Machine {
    * Attach to an existing machine, or start a new one.
    * @returns {Promise<{existing: boolean}>}
    */
-  async load({ diskSize, chunkSize, base, baseIsBlank, machineId } = {}) {
+  async load({ diskSize, chunkSize, base, baseIsBlank, baseId = null, machineId } = {}) {
     const ref = await this.host.resolveRef(this.branch);
     if (!ref) {
       if (!diskSize || !chunkSize || !base) {
@@ -63,7 +63,7 @@ export class Machine {
         );
       }
       this.manifest = manifestModule.create({
-        diskSize, chunkSize, base, baseIsBlank,
+        diskSize, chunkSize, base, baseIsBlank, baseId,
         encryption: this.cipher.saltHex ? { salt: this.cipher.saltHex } : null,
         machine: machineId || null
       });

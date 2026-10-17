@@ -1,0 +1,316 @@
+// Tests for moving a project's files between the browser and the disk.
+//
+// The shape under test is the 9p detour: bytes never travel over the serial
+// console, which has a 400-character tail window, but through the share the
+// guest copies to and from with short commands. The scripted guest records
+// every command, so what is asserted is not only the bytes arriving but the
+// console never being asked to carry them.
+//
+// Run with: node src/test-tex-files.mjs
+
+import { write, read, maybeRead, readDiskFile, list, remove, safePath, PROJECT_DIR } from "./tex/files.js";
+import { MountError, MISSING, UNKNOWN } from "./guest/fs.js";
+import { PROFILE, checkJob } from "./tex/profile.js";
+import { readFileSync } from "node:fs";
+
+let passed = 0, failed = 0;
+const failures = [];
+function check(name, ok, detail = "") {
+  if (ok) { passed++; console.log("  PASS  " + name); }
+  else { failed++; failures.push(name); console.log("  FAIL  " + name + (detail ? "   [" + detail + "]" : "")); }
+}
+function eq(name, actual, expected) {
+  check(name, JSON.stringify(actual) === JSON.stringify(expected),
+        `got ${JSON.stringify(actual)}, want ${JSON.stringify(expected)}`);
+}
+
+/** The 9p side: a flat namespace in memory, like the emulator's share. */
+function fakeEmulator() {
+  const files = new Map();
+  return {
+    files,
+    create_file: async (name, bytes) => { files.set(name, bytes); },
+    read_file: async (name) => {
+      if (!files.has(name)) throw new Error(`not in the share: ${name}`);
+      const bytes = files.get(name);
+      // What v86 does to a file that was created but never written: the inode
+      // is there, but with no data behind it, and the emulator's wrapper cannot
+      // tell that apart from absence -- it answers "File not found" either way.
+      if (bytes.length === 0) throw new Error("File not found");
+      return bytes;
+    }
+  };
+}
+
+/**
+ * A guest that answers from a table of patterns. The same shape as the one in
+ * test-fs.mjs, plus the ability for a reply to hand bytes to the emulator's
+ * share -- which is what the guest's own `cp` does when it copies a file out
+ * to /mnt for the browser to read.
+ */
+function scriptedGuest(replies, emulator) {
+  const seen = [];
+  const run = async (command) => {
+    const bare = command.replace(/; echo rc=\$\?$/, "");
+    seen.push(bare);
+
+    let reply = "";
+    let code = 0;
+    for (const [pattern, value] of replies) {
+      if (!pattern.test(bare)) continue;
+      const resolved = typeof value === "function" ? value(bare, seen) : value;
+      if (Array.isArray(resolved)) [reply, code] = resolved;
+      else reply = resolved;
+      break;
+    }
+
+    const echoed = bare.match(/.{1,80}/g).join("\n");
+    const body = [echoed, reply].filter(Boolean).join("\n");
+    return `${body}\nrc=${code}`;
+  };
+  run.seen = seen;
+  return run;
+}
+
+// ------------------------------------------------------------ writing a file
+
+console.log("\nputting a file on the disk");
+{
+  const emulator = fakeEmulator();
+  const guest = scriptedGuest([[/^mkdir .* && cp /, ""]], emulator);
+  const bytes = new TextEncoder().encode("\\documentclass{article}\n");
+
+  const result = await write(guest, emulator, { path: "main.tex", bytes });
+  eq("reports what landed", result, { path: "main.tex", bytes: bytes.length });
+
+  // The share held the bytes while the guest copied them...
+  check("bytes went through the share first",
+        [...emulator.files.values()].some((v) => v === bytes));
+  // ...and the console only ever saw a short command.
+  const cp = guest.seen.find((c) => c.includes("cp /mnt/"));
+  check("the copy command is short", cp && cp.length < 200, cp);
+  check("the copy lands in the project", cp && cp.includes(`/${PROJECT_DIR}/main.tex`), cp);
+  check("mkdir -p makes room for the project", guest.seen.some((c) => c.startsWith("mkdir -p")));
+
+  // The share copy is cleaned up once the guest has it.
+  const rm = guest.seen.find((c) => c.startsWith("rm -f /mnt/"));
+  check("the share file is deleted after the copy", !!rm);
+}
+
+console.log("\na subdirectory the disk has not seen");
+{
+  const emulator = fakeEmulator();
+  const guest = scriptedGuest([[/^mkdir .* && cp /, ""]], emulator);
+  await write(guest, emulator, { path: "chapters/intro.tex", bytes: new Uint8Array([1]) });
+  check("mkdir creates the subdirectory",
+        guest.seen.some((c) => c.includes(`/${PROJECT_DIR}/chapters`)));
+  check("the file lands inside it",
+        guest.seen.some((c) => c.includes(`/${PROJECT_DIR}/chapters/intro.tex`)));
+}
+
+// ------------------------------------------------------------- path refusal
+
+console.log("\nrefusing a name that would leave the project");
+{
+  const emulator = fakeEmulator();
+  const guest = scriptedGuest([], emulator);
+  for (const bad of ["/etc/passwd", "../../etc/passwd", "a/../../b", "C:/windows/system32", ""]) {
+    let threw = null;
+    try {
+      await write(guest, emulator, { path: bad, bytes: new Uint8Array([1]) });
+    } catch (err) { threw = err; }
+    check(`refused ${JSON.stringify(bad) || "(empty)"}`, threw instanceof Error);
+  }
+  eq("and no command was sent for any of them", guest.seen, []);
+  eq("and nothing entered the share", emulator.files.size, 0);
+}
+
+// -------------------------------------------------------------- reading back
+
+console.log("\nreading a file back");
+{
+  const payload = new TextEncoder().encode("Output written on main.pdf (12 pages, 270123 bytes).\n");
+  const emulator = fakeEmulator();
+  const guest = scriptedGuest([
+    [/^test -f /, ""],
+    [/^cp \/disk\/project\/main\.log/, (cmd) => {
+      // The guest's cp lands the bytes in the share under the name it used,
+      // which stops before the 2>&1 the shell eats.
+      emulator.files.set(cmd.split("/mnt/")[1].trim().split(/\s+/)[0], payload);
+      return "";
+    }]
+  ], emulator);
+
+  const bytes = await read(guest, emulator, { path: "main.log" });
+  eq("bytes round-trip", new TextDecoder().decode(bytes), new TextDecoder().decode(payload));
+  check("the console only saw short commands", guest.seen.every((c) => c.length < 200));
+  check("the share copy is cleaned up after reading",
+        guest.seen.some((c) => c.startsWith("rm -f /mnt/")));
+}
+
+console.log("\na file that is not there");
+{
+  const emulator = fakeEmulator();
+  const guest = scriptedGuest([[/^test -f /, ["", 1]]], emulator);
+  let threw = null;
+  try { await read(guest, emulator, { path: "missing.tex" }); }
+  catch (err) { threw = err; }
+  check("read says so plainly", threw instanceof MountError && threw.reason === MISSING, threw && threw.message);
+  eq("and never reached for the share", guest.seen.filter((c) => c.startsWith("cp ")), []);
+
+  const absent = await maybeRead(guest, emulator, { path: "missing.tex" });
+  eq("maybeRead reports absence as null", absent, null);
+}
+
+console.log("\nreading a file the machine owns outside the project");
+{
+  // The owner map names a disk path, not a project one: it is where the image
+  // builder put it, beside the package repository apk already reads.
+  const payload = new TextEncoder().encode("babel.sty texmf-dist-latex-base texmf-dist-langgerman\n");
+  const emulator = fakeEmulator();
+  const guest = scriptedGuest([
+    [/^test -f /, ""],
+    [/^cp \/disk\/var\/cache\/packages\/owner\.map/, (cmd) => {
+      emulator.files.set(cmd.split("/mnt/")[1].trim().split(/\s+/)[0], payload);
+      return "";
+    }]
+  ], emulator);
+
+  const bytes = await readDiskFile(guest, emulator, { path: "var/cache/packages/owner.map" });
+  eq("the owner map round-trips", new TextDecoder().decode(bytes), new TextDecoder().decode(payload));
+  check("it is read from the disk, not from the project",
+        guest.seen.some((c) => c.startsWith("cp /disk/var/cache/packages/owner.map")),
+        JSON.stringify(guest.seen));
+  check("the share copy is cleaned up after reading",
+        guest.seen.some((c) => c.startsWith("rm -f /mnt/")));
+}
+
+console.log("\na disk path cannot leave the disk");
+{
+  const guest = scriptedGuest([], fakeEmulator());
+  for (const bad of ["/etc/passwd", "../outside", "a/../../b", ""]) {
+    let threw = null;
+    try { await readDiskFile(guest, fakeEmulator(), { path: bad }); } catch (err) { threw = err; }
+    check(`refused ${JSON.stringify(bad) || "(empty)"}`, threw instanceof Error);
+  }
+  eq("and no command was sent for any of them", guest.seen, []);
+}
+
+console.log("\nand a disk file that is absent is still absent");
+{
+  const guest = scriptedGuest([[/^test -f /, ["", 1]]], fakeEmulator());
+  let threw = null;
+  try { await readDiskFile(guest, fakeEmulator(), { path: "var/cache/packages/owner.map" }); }
+  catch (err) { threw = err; }
+  check("reported as MISSING, like any other absent file",
+        threw instanceof MountError && threw.reason === MISSING, threw && threw.message);
+}
+
+console.log("\na file the guest created but never wrote");
+{
+  // A shell redirect of an empty listing and the copy of a zero-byte project
+  // file both reach read_file with the guest having confirmed the write and no
+  // bytes behind it. v86 answers "File not found"; only the guest's own status
+  // can tell that apart from genuine absence, which is settled earlier.
+  const emulator = fakeEmulator();
+  const guest = scriptedGuest([
+    [/^find /, (cmd) => {
+      emulator.files.set(cmd.split("/mnt/")[1].trim().split(/\s+/)[0], new Uint8Array(0));
+      return "";
+    }]
+  ], emulator);
+  eq("an empty listing is an empty project, not an error", await list(guest, emulator), []);
+
+  const guest2 = scriptedGuest([
+    [/^test -f /, ""],
+    [/^cp /, (cmd) => {
+      emulator.files.set(cmd.split("/mnt/")[1].trim().split(/\s+/)[0], new Uint8Array(0));
+      return "";
+    }]
+  ], emulator);
+  const empty = await read(guest2, emulator, { path: "empty.txt" });
+  eq("an empty project file reads back as zero bytes", empty.length, 0);
+
+  const guest3 = scriptedGuest([[/^test -f /, ""], [/^cp /, ["", 1]]], emulator);
+  let threw = null;
+  try { await read(guest3, emulator, { path: "main.tex" }); }
+  catch (err) { threw = err; }
+  check("a copy that fails fails loudly, not silently empty",
+        threw instanceof MountError && threw.reason === UNKNOWN, threw && threw.message);
+
+  const guest4 = scriptedGuest([[/^test -f /, ""], [/^cp /, ""]], emulator);
+  threw = null;
+  try { await read(guest4, emulator, { path: "main.tex" }); }
+  catch (err) { threw = err; }
+  check("a share read failing for any other reason still surfaces",
+        threw && /not in the share/.test(threw.message), threw && threw.message);
+}
+
+// ----------------------------------------------------------------- listing
+
+console.log("\nlisting the project");
+{
+  const listing = new TextEncoder().encode(
+    "/disk/project/main.tex\n/disk/project/refs.bib\n/disk/project/chapters/intro.tex\n"
+  );
+  const emulator = fakeEmulator();
+  const guest = scriptedGuest([
+    [/^find /, (cmd) => {
+      emulator.files.set(cmd.split("/mnt/")[1].trim().split(/\s+/)[0], listing);
+      return "";
+    }]
+  ], emulator);
+
+  const files = await list(guest, emulator);
+  eq("paths come back relative and sorted",
+    files, ["chapters/intro.tex", "main.tex", "refs.bib"]);
+  check("the listing travelled through the share, not the console",
+        guest.seen.some((c) => c.includes("> /mnt/")));
+}
+
+console.log("\ndeleting");
+{
+  const emulator = fakeEmulator();
+  const guest = scriptedGuest([], emulator);
+  await remove(guest, { path: "old.tex" });
+  check("rm -f the project file",
+        guest.seen.some((c) => c.startsWith(`rm -f /disk/${PROJECT_DIR}/old.tex`)));
+  let threw = null;
+  try { await remove(guest, { path: "../escape" }); } catch (err) { threw = err; }
+  check("and the same path rules apply", threw instanceof Error);
+}
+
+// --------------------------------------------------------------- the profile
+
+console.log("\nthe editor writes files as UTF-8 bytes");
+{
+  // textToBytes() is the terminal's encoder: it answers with a number[] and it
+  // turns newlines into carriage returns, which is what pressing Enter sends
+  // and poison in a .tex file. File bytes must come from TextEncoder instead.
+  const source = readFileSync(new URL("../app/tex.js", import.meta.url), "utf8");
+  check("app/tex.js does not route file contents through the terminal encoder",
+        !/textToBytes/.test(source));
+}
+
+console.log("\nthe machine profile");
+{
+  eq("disk fits the measured install with room", PROFILE.diskMb >= 1024, true);
+  eq("disk keeps margin under Chrome's ArrayBuffer ceiling (measured: 2046 ok, 2047 fails)",
+        PROFILE.diskMb <= 1920, true);
+  eq("chunk size is a power of two",
+        (PROFILE.chunkSize & (PROFILE.chunkSize - 1)) === 0, true);
+  eq("memory holds a warm pdflatex pass", PROFILE.ramMb >= 1024, true);
+  eq("job names take the ordinary ones", checkJob("main"), "main");
+  eq("job names take dashes", checkJob("paper-1"), "paper-1");
+  for (const bad of ["a b", "a;rm -rf /", "main.tex", "../x", ""]) {
+    let threw = null;
+    try { checkJob(bad); } catch (err) { threw = err; }
+    check(`job name refused: ${JSON.stringify(bad)}`, threw instanceof Error);
+  }
+}
+
+console.log(`\n${passed} passed, ${failed} failed`);
+if (failed) {
+  console.log("failing: " + failures.join(", "));
+  process.exit(1);
+}

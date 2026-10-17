@@ -1,0 +1,78 @@
+\documentclass[10pt,a4paper,twocolumn]{article}
+\usepackage[margin=0.8in]{geometry}
+\usepackage{parskip}
+\usepackage{titlesec}
+% pdflatex cannot load fontspec (it needs XeLaTeX or LuaLaTeX); mathptmx is
+% the Times text+math look it was reaching for.
+\usepackage{mathptmx}
+\usepackage{tabularx}
+
+\titleformat{\section}{\bfseries\normalsize}{}{0em}{}
+\renewcommand{\baselinestretch}{1.05}
+\setlength{\columnsep}{0.6cm}
+
+\begin{document}
+
+\begin{center}
+    {\Large \textbf{Biodata}}\\
+    \textbf{|| Shri Ram ||}
+\end{center}
+
+\vspace{0.5em}
+
+\section*{Personal Information}
+\begin{tabularx}{\linewidth}{lX}
+\textbf{Name} & Prasad Prakash Patil \\
+\textbf{Date of Birth} & 14th November 1988 \\
+\textbf{Birth Time} & 02:10 AM (Midnight), Monday \\
+\textbf{Birth Place} & Nagpur, Maharashtra \\
+\textbf{Caste} & Brahmin (Deshastha) \\
+\textbf{Blood Group} & B+ \\
+\textbf{Complexion} & Fair \\
+\textbf{Height} & 5'7'' (171 cm) \\
+\end{tabularx}
+
+\section*{Astrological Details}
+\begin{tabularx}{\linewidth}{lX}
+\textbf{Gan} & Manushya \\
+\textbf{Naadi} & Madhya \\
+\textbf{Nakshatra} & Purvashada \\
+\textbf{Charan} & Dwitiya \\
+\textbf{Rashi} & Dhanu (Sagittarius) \\
+\end{tabularx}
+
+\section*{Education and Occupation}
+\begin{tabularx}{\linewidth}{lX}
+\textbf{Qualification} & B.E. (Computer Science and Engineering) \\
+\textbf{Occupation} & Service at TCS \\
+\textbf{Designation} & Solution Architect (Associate Consultant) \\
+\textbf{Experience} & 13 Years \\
+\textbf{Annual Package} & Rs. 20 Lakhs per annum \\
+\textbf{Office Address} & MIHAN, Nagpur, Telhara, Maharashtra - 441108 \\
+\end{tabularx}
+
+\section*{Hobbies and Expectations}
+\begin{tabularx}{\linewidth}{lX}
+\textbf{Hobbies} & Sketching, Playing computer games \\
+\textbf{Partner's Qualification} & BE, MBA, CA, Post Graduate, Graduate \\
+\end{tabularx}
+
+\section*{Family Details}
+\begin{tabularx}{\linewidth}{lX}
+\textbf{Father's Name} & Prakash T. Patil \\
+\textbf{Occupation} & Retired (Self-employed) \\
+\textbf{Mother's Name} & Suvarna Prakash Patil \\
+\textbf{Occupation} & Service at Matru Seva Sangh \\
+\textbf{Younger Brother} & MBA (Finance), Married \\
+\textbf{Occupation} & Service at Equitas Finance Bank \\
+\end{tabularx}
+
+\section*{Contact Details}
+\begin{tabularx}{\linewidth}{lX}
+\textbf{Mobile Numbers} & +91 95952 58800, +91 81491 74718 \\
+\textbf{Residential Address} &
+Plot No. 157, Shri Sai Dham Residency, Flat No. 402, 4\textsuperscript{th} Floor,\\
+& Ayodhya Nagar, Sai Mandir Road, Ladekar Layout, Nagpur - 440024 \\
+\end{tabularx}
+
+\end{document}

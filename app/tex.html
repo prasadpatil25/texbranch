@@ -1,0 +1,405 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>LaTeX — Repo as Root Disk</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Archivo:wght@600;700&family=IBM+Plex+Mono:wght@400;500;600&display=swap">
+<!--
+  CodeMirror 6 arrives as ESM whose modules import each other by bare specifier.
+  A bundler is the usual answer; an import map is the one this repository uses,
+  because there is no build step and what is committed is what runs. The table
+  is printed by tools/vendor-editor.mjs and kept in step with it.
+-->
+<script type="importmap">
+{
+  "imports": {
+    "@codemirror/state": "../vendor/codemirror/@codemirror/state/dist/index.js",
+    "@codemirror/view": "../vendor/codemirror/@codemirror/view/dist/index.js",
+    "@codemirror/commands": "../vendor/codemirror/@codemirror/commands/dist/index.js",
+    "@codemirror/language": "../vendor/codemirror/@codemirror/language/dist/index.js",
+    "@codemirror/search": "../vendor/codemirror/@codemirror/search/dist/index.js",
+    "@codemirror/autocomplete": "../vendor/codemirror/@codemirror/autocomplete/dist/index.js",
+    "@codemirror/lint": "../vendor/codemirror/@codemirror/lint/dist/index.js",
+    "@codemirror/legacy-modes/mode/stex": "../vendor/codemirror/@codemirror/legacy-modes/mode/stex.js",
+    "@lezer/highlight": "../vendor/codemirror/@lezer/highlight/dist/index.js",
+    "@lezer/common": "../vendor/codemirror/@lezer/common/dist/index.js",
+    "@lezer/lr": "../vendor/codemirror/@lezer/lr/dist/index.js",
+    "@codemirror/streamparser": "../vendor/codemirror/@codemirror/streamparser/dist/index.js",
+    "@marijn/find-cluster-break": "../vendor/codemirror/@marijn/find-cluster-break/src/index.js",
+    "style-mod": "../vendor/codemirror/style-mod/src/style-mod.js",
+    "w3c-keyname": "../vendor/codemirror/w3c-keyname/index.js",
+    "crelt": "../vendor/codemirror/crelt/index.js"
+  }
+}
+</script>
+<script>
+  // A module that fails to load takes every listener in it down with it, and
+  // the symptom is buttons that look fine and do nothing. Surface the failure
+  // in the status bar instead of dying silently.
+  addEventListener("error", (e) => {
+    const el = document.getElementById("status");
+    if (!el) return;
+    // Capture-phase errors arrive for any failed resource. A font or a
+    // stylesheet failing is not worth alarming about; a script is, and a
+    // thrown exception has no target at all.
+    const target = e.target;
+    if (target && target !== window && target.tagName !== "SCRIPT") return;
+    el.className = "status bad";
+    const src = target && target.src;
+    if (e.message) {
+      el.textContent = "Script error: " + e.message;
+      return;
+    }
+    if (!src) {
+      el.textContent = "Failed to load a script.";
+      return;
+    }
+    // A resource error carries no reason. Ask the server directly what it
+    // made of the URL -- fetch() does not care about MIME type the way a
+    // module loader does, so this works even when the loader rejected one.
+    el.textContent = "Failed to load " + src + " — asking the server why…";
+    fetch(src, { cache: "no-store" }).then(async (r) => {
+      const type = r.headers.get("content-type") || "(no Content-Type header)";
+      let advice = "Reload the page.";
+      if (r.status === 404) {
+        advice = "The server has no such file. Serve the repository root, not a subfolder: run python serve.py from the project directory.";
+      } else if (!/javascript|ecmascript/i.test(type)) {
+        advice = "Module scripts must be served with a JavaScript MIME type. Run python serve.py, which sets one; other servers may not.";
+      } else if (r.ok) {
+        advice = "The server answers it correctly now — reload the page.";
+      }
+      el.textContent = "Failed to load " + src + ": the server answered " +
+        r.status + " with Content-Type " + type + ". " + advice;
+    }).catch((err) => {
+      el.textContent = "Failed to load " + src + ": " + err.message;
+    });
+  }, true);
+  addEventListener("unhandledrejection", (e) => {
+    const el = document.getElementById("status");
+    if (!el) return;
+    el.className = "status bad";
+    el.textContent = "Error: " + ((e.reason && e.reason.message) || e.reason);
+  });
+  if (location.protocol === "file:") {
+    addEventListener("DOMContentLoaded", () => {
+      const el = document.getElementById("status");
+      if (!el) return;
+      el.className = "status bad";
+      el.textContent = "This page must be served over http, not opened as a file — " +
+        "modules and imports do not load from file://. Run: python serve.py";
+    });
+  }
+</script>
+<style>
+:root {
+  --bg: #EFF2F1; --surface: #FBFCFC; --surface-2: #E6EBE9;
+  --ink: #131C1A; --ink-2: #4A5754; --ink-3: #6E7C78;
+  --rule: #D1D9D6; --rule-soft: #E1E7E5;
+  --accent: #14685A; --accent-soft: #DBEAE5;
+  --warn: #8A6318; --warn-soft: #F0E6CE;
+  --crit: #8E4230; --crit-soft: #F2DDD7;
+  --code-bg: #E8EDEB;
+}
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) {
+    --bg: #0D1412; --surface: #141D1A; --surface-2: #1A2521;
+    --ink: #E1E9E6; --ink-2: #A2B0AC; --ink-3: #7E8C88;
+    --rule: #263330; --rule-soft: #1E2A27;
+    --accent: #55C4A6; --accent-soft: #16322B;
+    --warn: #D6A751; --warn-soft: #2C2617;
+    --crit: #DD8A72; --crit-soft: #32201B;
+    --code-bg: #18231F;
+  }
+}
+* { box-sizing: border-box; }
+html { height: 100%; }
+body {
+  margin: 0; padding: 0 16px 24px; background: var(--bg); color: var(--ink);
+  font-family: "IBM Plex Mono", ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 13px; line-height: 1.5; -webkit-font-smoothing: antialiased;
+  /* The page itself does not scroll: the editor and the PDF each get the
+     leftover height and carry their own scrollbar, the way a document should
+     not push the rest of the page around as it grows. */
+  height: 100%; display: flex; flex-direction: column;
+}
+header {
+  display: flex; align-items: baseline; gap: 14px; padding: 14px 0 10px;
+  border-bottom: 1px solid var(--rule); margin-bottom: 12px; flex-shrink: 0;
+}
+header h1 {
+  margin: 0; font-family: Archivo, "Helvetica Neue", Arial, sans-serif;
+  font-size: 19px; font-weight: 700;
+}
+header a { color: var(--accent); text-decoration: none; font-size: 12px; }
+header a:hover { text-decoration: underline; }
+.bar {
+  display: flex; flex-wrap: wrap; gap: 8px; align-items: end;
+  padding: 10px 12px; background: var(--surface); border: 1px solid var(--rule);
+  border-radius: 6px; margin-bottom: 12px; flex-shrink: 0;
+}
+.bar .f { display: flex; flex-direction: column; gap: 3px; }
+.bar label { font-size: 10.5px; color: var(--ink-3); text-transform: uppercase; letter-spacing: .04em; }
+input, select, button, textarea {
+  font-family: inherit; font-size: 12.5px; color: var(--ink);
+  background: var(--bg); border: 1px solid var(--rule); border-radius: 4px;
+  padding: 5px 8px;
+}
+input:focus, select:focus, textarea:focus { outline: none; border-color: var(--accent); }
+button {
+  cursor: pointer; font-weight: 500; background: var(--surface-2);
+  border-color: var(--rule); color: var(--ink);
+}
+button.primary { background: var(--accent); border-color: var(--accent); color: var(--bg); }
+button:disabled { opacity: .45; cursor: default; }
+.status {
+  /* The bar bottom-aligns its children, and the labelled fields make it
+     taller than one control; the label has to end with the buttons, not
+     float in the middle of the bar. The transparent border keeps its box
+     the same height as a button's, so the two texts sit on one line. */
+  font-size: 12px; padding: 5px 10px; border: 1px solid transparent;
+  border-radius: 4px; background: var(--surface-2);
+  color: var(--ink-2); align-self: end; max-width: 520px;
+}
+.status.ok { background: var(--accent-soft); color: var(--accent); }
+.status.bad { background: var(--crit-soft); color: var(--crit); }
+.status.warn { background: var(--warn-soft); color: var(--warn); }
+main {
+  display: grid; grid-template-columns: var(--sidebar-w, 210px) minmax(0, 1fr) minmax(0, 1fr); gap: 12px;
+  /* The working area takes the leftover height and never shrinks below a
+     usable editor: the inner scrollers absorb whatever the window gives. */
+  flex: 1 1 auto; min-height: 260px;
+}
+.pane {
+  background: var(--surface); border: 1px solid var(--rule); border-radius: 6px;
+  display: flex; flex-direction: column; min-height: 220px; overflow: hidden;
+}
+.pane>.head {
+  display: flex; align-items: center; gap: 8px; padding: 7px 10px;
+  border-bottom: 1px solid var(--rule-soft); font-size: 12px; color: var(--ink-2);
+}
+.pane>.head .spacer { flex: 1; }
+/* The file tree, on the left the way editors keep it: folders the import
+   preserved, one row per file. It scrolls on its own, so a project of any
+   size costs the same height, and the edge drags like the panel's grip. */
+#sidebar { position: relative; }
+#sidebar .head button.rail {
+  background: none; border: none; color: var(--ink-3);
+  padding: 2px 4px; font-size: 11px;
+}
+#sidebar .head button.rail:hover { color: var(--ink); }
+#sidebar #sidebarTitle { font-size: 12px; color: var(--ink-2); }
+#filetree { flex: 1; min-height: 0; overflow: auto; padding: 4px 0 8px; }
+#filetree .empty { padding: 6px 12px; color: var(--ink-3); font-size: 12px; }
+#filetree .tree-head {
+  display: flex; align-items: center; gap: 5px; width: 100%; text-align: left;
+  background: none; border: none; border-radius: 0; padding: 3px 8px;
+  font-size: 12px; color: var(--ink-2); cursor: pointer;
+  padding-left: calc(8px + var(--depth, 0) * 13px);
+}
+#filetree .tree-head:hover { background: var(--surface-2); }
+#filetree .tree-head .chev { color: var(--ink-3); font-size: 10px; width: 10px; }
+#filetree .tree-file {
+  display: block; width: 100%; text-align: left; background: none; border: none;
+  border-radius: 0; padding: 3px 8px; font-size: 12px; color: var(--ink);
+  cursor: pointer; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+  padding-left: calc(8px + var(--depth, 0) * 13px);
+}
+#filetree .tree-file:hover { background: var(--surface-2); }
+#filetree .tree-file.on { background: var(--accent-soft); color: var(--accent); }
+#sidebarGrip {
+  position: absolute; top: 0; right: 0; bottom: 0; width: 5px;
+  cursor: ew-resize; z-index: 4;
+}
+#sidebarGrip:hover { background: var(--accent-soft); }
+#sidebar.collapsed .head { padding: 7px 4px; }
+#sidebar.collapsed #sidebarTitle,
+#sidebar.collapsed #addFiles,
+#sidebar.collapsed .head .spacer,
+#sidebar.collapsed #filetree,
+#sidebar.collapsed #sidebarGrip { display: none; }
+#editor { flex: 1; min-height: 0; overflow: hidden; }
+#editor .cm-editor { height: 100%; font-size: 13px; }
+#editor .cm-scroller { font-family: inherit; }
+#diagnostics { max-height: 140px; overflow: auto; border-top: 1px solid var(--rule-soft); }
+#diagnostics .d {
+  padding: 4px 10px; font-size: 12px; cursor: pointer;
+  border-bottom: 1px solid var(--rule-soft); display: flex; gap: 8px;
+}
+#diagnostics .d:hover { background: var(--surface-2); }
+#diagnostics .d.error { color: var(--crit); }
+#diagnostics .d.warning { color: var(--warn); }
+#diagnostics .d .where { color: var(--ink-3); flex-shrink: 0; }
+/* align-items: flex-start keeps the canvas at its natural height -- a stretched
+   flex item is squashed to the wrap, which renders the page shorter than it is. */
+#pdfwrap { flex: 1; overflow: auto; padding: 10px; display: flex; justify-content: center; align-items: flex-start; background: var(--surface-2); }
+#pdfwrap canvas { max-width: 100%; height: auto; box-shadow: 0 1px 6px rgba(0,0,0,.25); }
+#synctexHighlight {
+  position: absolute; border: 2px solid var(--accent); background: var(--accent-soft);
+  opacity: .45; pointer-events: none; display: none; border-radius: 2px;
+}
+#pdfpane { position: relative; }
+#passes { font-size: 11.5px; color: var(--ink-2); padding: 6px 10px; border-top: 1px solid var(--rule-soft); }
+#passes .p { display: flex; gap: 8px; }
+#passes .p b { color: var(--accent); font-weight: 600; }
+
+/* The bottom panel, modelled on the one editors put under the work area: a
+   tab bar, a body that belongs to the active tab, a drag handle on the top
+   edge and a chevron that folds it away. The panel never grows with its
+   content -- each tab carries its own scrollbar. */
+#panel {
+  flex-shrink: 0; display: flex; flex-direction: column;
+  background: var(--surface); border: 1px solid var(--rule); border-radius: 6px;
+  margin-top: 12px; height: 250px; min-height: 0;
+}
+#panel .grip { height: 6px; flex-shrink: 0; cursor: ns-resize; border-radius: 6px 6px 0 0; }
+#panel .grip:hover { background: var(--accent-soft); }
+#panel .tabs {
+  display: flex; gap: 2px; align-items: center; padding: 0 8px;
+  border-bottom: 1px solid var(--rule-soft); flex-shrink: 0;
+}
+#panel .tabs .spacer { flex: 1; }
+.tab {
+  background: none; border: none; border-bottom: 2px solid transparent;
+  border-radius: 0; padding: 6px 10px; font-size: 12px; color: var(--ink-3);
+}
+.tab:hover { color: var(--ink-2); }
+.tab.active { color: var(--accent); border-bottom-color: var(--accent); background: none; }
+#panel .tabs button.ghost {
+  background: none; border: none; color: var(--ink-3); padding: 4px 8px; font-size: 12px;
+}
+#panel .tabs button.ghost:hover { color: var(--ink); }
+#panel.collapsed { height: auto; }
+#panel.collapsed .grip { display: none; }
+#panel .body { flex: 1; min-height: 0; display: flex; }
+#panel.collapsed .body { display: none; }
+.tabpane { flex: 1; min-height: 0; display: none; }
+.tabpane.active { display: flex; flex-direction: column; }
+pre.term {
+  margin: 0; padding: 8px 10px; background: transparent; border: none; border-radius: 0;
+  flex: 1; min-height: 0; overflow: auto; font-size: 12px; line-height: 1.4;
+  white-space: pre-wrap; word-break: break-all;
+}
+pre.term .cur { background: var(--accent); color: var(--bg); }
+#bootlog {
+  margin: 0; padding: 8px 10px; flex: 1; min-height: 0; overflow: auto;
+  font-size: 12px; line-height: 1.4; white-space: pre-wrap; word-break: break-all;
+}
+#termrow {
+  display: flex; gap: 6px; align-items: center; flex-shrink: 0;
+  border-top: 1px solid var(--rule-soft); padding: 5px 10px;
+}
+#termprompt { color: var(--accent); font-size: 12px; white-space: nowrap; }
+#termInput { flex: 1; border: none; background: transparent; padding: 2px 0; font-size: 12.5px; }
+#termInput:focus { border: none; }
+#log { flex: 1; min-height: 0; overflow: auto; padding: 8px 10px; font-size: 12px; }
+#log .ok { color: var(--accent); }
+#log .warn { color: var(--warn); }
+#log .bad { color: var(--crit); }
+</style>
+</head>
+<body>
+<header>
+  <h1>LaTeX</h1>
+  <span style="color:var(--ink-3);font-size:12px">a paper compiled on a machine whose disk is a git branch</span>
+  <span style="flex:1"></span>
+  <a href="./index.html">the machine app &rarr;</a>
+</header>
+
+<div class="bar">
+  <div class="f"><label for="hostKind">Host</label>
+    <select id="hostKind">
+      <option value="github" selected>GitHub</option>
+      <option value="forgejo">Forgejo / Codeberg</option>
+      <option value="gitlab">GitLab</option>
+    </select>
+  </div>
+  <div class="f"><label for="token">Token</label><input type="password" id="token" autocomplete="off" spellcheck="false" placeholder="github_pat_..."></div>
+  <div class="f"><label for="repo">Owner / repo</label><input type="text" id="repo" spellcheck="false" placeholder="you/papers"></div>
+  <button id="connect">Connect</button>
+  <div class="f"><label for="branch">Branch</label><input type="text" id="branch" spellcheck="false" placeholder="tex-..."></div>
+  <button id="boot">Boot</button>
+  <button id="provision" disabled title="Puts Alpine and the TeX distribution on the disk. Once per machine; every later session restores it from the branch.">Install TeX</button>
+  <button id="sync" disabled>Sync</button>
+  <div id="status" class="status">Connect to a repository, then boot a machine.</div>
+</div>
+
+<main>
+  <aside class="pane" id="sidebar">
+    <div class="head">
+      <button class="rail" id="sidebarToggle" title="Collapse the file list"></button>
+      <span id="sidebarTitle">files</span>
+      <span class="spacer"></span>
+      <button id="addFiles" disabled title="Add a folder of sources to the project: the tree is kept, so a paper's includes and figures arrive with their paths.">Add files</button>
+      <input type="file" id="addFilesInput" webkitdirectory multiple hidden>
+    </div>
+    <div id="filetree"></div>
+    <div id="sidebarGrip" title="Drag to resize the file list"></div>
+  </aside>
+
+  <section class="pane">
+    <div class="head">
+      <span>editor</span>
+      <span class="spacer"></span>
+      <span id="savestate" style="color:var(--ink-3)"></span>
+    </div>
+    <div id="editor"></div>
+    <div id="diagnostics"></div>
+  </section>
+
+  <section class="pane" id="pdfpane">
+    <div class="head">
+      <button id="compile" class="primary" disabled title="Ctrl+Enter in the editor">Compile</button>
+      <label for="compiler" style="color:var(--ink-3);font-size:11px">compiler</label>
+      <select id="compiler" disabled title="The engine the compile runs, under the names Overleaf offers. LaTeX writes a DVI (turned into a PDF when the machine can); XeLaTeX and LuaLaTeX are greyed out when this machine does not carry them.">
+        <option value="pdflatex" selected>pdfLaTeX</option>
+        <option value="latex">LaTeX (DVI)</option>
+        <option value="xelatex">XeLaTeX</option>
+        <option value="lualatex">LuaLaTeX</option>
+      </select>
+      <span id="compilestate" style="color:var(--ink-3)"></span>
+      <span class="spacer"></span>
+      <button id="prevPage" disabled>&larr;</button>
+      <span id="pageLabel" style="min-width:60px;text-align:center"></span>
+      <button id="nextPage" disabled>&rarr;</button>
+      <button id="showInPdf" disabled title="Jump to this line's place in the PDF">In PDF</button>
+      <button id="downloadPdf" disabled title="Save the compiled PDF to this machine — or the DVI, when the LaTeX compiler ran without a converter">Download PDF</button>
+      <button id="publish" disabled>Publish</button>
+    </div>
+    <div id="pdfwrap"><canvas id="pdfcanvas"></canvas><div id="synctexHighlight"></div></div>
+    <div id="passes"></div>
+  </section>
+</main>
+
+<section id="panel">
+  <div class="grip" id="panelGrip" title="Drag to resize the panel"></div>
+  <div class="tabs">
+    <button class="tab active" data-pane="term" title="A shell inside the machine's TeX chroot at the project directory: ls lists the paper, pdflatex the-file.tex runs it.">Terminal</button>
+    <button class="tab" data-pane="console" title="What the app is doing with the guest: boot progress, compile passes, syncs.">Console</button>
+    <button class="tab" data-pane="boot" title="Kernel and init messages, captured from power-on to the shell prompt.">Boot log</button>
+    <span class="spacer"></span>
+    <button class="ghost" id="panelClear" title="Clear the active tab">Clear</button>
+    <button class="ghost" id="panelToggle" title="Collapse the panel"></button>
+  </div>
+  <div class="body">
+    <div class="tabpane active" id="pane-term">
+      <pre class="term" id="term"></pre>
+      <div id="termrow">
+        <span id="termprompt">/project&nbsp;$</span>
+        <input id="termInput" spellcheck="false" autocomplete="off" disabled
+               placeholder="command — runs in the machine's TeX chroot at /project">
+      </div>
+    </div>
+    <div class="tabpane" id="pane-console"><div id="log"></div></div>
+    <div class="tabpane" id="pane-boot"><pre id="bootlog"></pre></div>
+  </div>
+</section>
+
+<!-- V86 is a classic script that defines the global V86 constructor; tex.js
+     calls new V86(...) when Boot is pressed. Same arrangement as index.html. -->
+<script src="../vendor/v86/libv86.js"></script>
+<script type="module" src="./tex.js"></script>
+</body>
+</html>

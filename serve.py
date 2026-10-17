@@ -78,6 +78,16 @@ PORTS = [int(a) for a in ARGS] or [8000, 8001]
 class RangeHandler(http.server.SimpleHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
 
+    def guess_type(self, path):
+        # Python's mimetypes does not know .mjs on every platform -- on Windows
+        # it answers text/plain -- and a browser will not execute a module
+        # served that way. pdf.js ships as .mjs, so the whole editor page dies
+        # with a load error that names the entry script rather than the
+        # dependency that was actually refused.
+        if path.endswith(".mjs"):
+            return "text/javascript"
+        return super().guess_type(path)
+
     def end_headers(self):
         self.send_header("Accept-Ranges", "bytes")
         self.send_header("Cache-Control", "no-store")

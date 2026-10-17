@@ -56,6 +56,21 @@ export async function unpack(run, {
 } = {}) {
   const archive = `${transfer}/${name}`;
 
+  // Refuse to unpack over an existing installation. Overlaying one distribution
+  // on another leaves a mixture that neither package manager can reason about.
+  // This check comes before the share is even consulted: the disk's state is
+  // the fact that decides, and reporting a staging problem first -- on a disk
+  // that already has an installation -- would send the caller to fix the wrong
+  // thing.
+  if (await isInstalled(run, { mountpoint })) {
+    const existing = await release(run, { mountpoint });
+    throw new MountError(
+      UNKNOWN,
+      `the disk already carries a distribution (${existing}). Unpacking over it ` +
+      `would leave a mixture of two. Format the disk first if that is what you want.`
+    );
+  }
+
   const present = await rc(run, `test -f ${archive}`);
   if (!present.ok) {
     throw new MountError(
@@ -66,17 +81,6 @@ export async function unpack(run, {
     );
   }
 
-  // Refuse to unpack over an existing installation. Overlaying one distribution
-  // on another leaves a mixture that neither package manager can reason about.
-  if (await isInstalled(run, { mountpoint })) {
-    const existing = await release(run, { mountpoint });
-    throw new MountError(
-      UNKNOWN,
-      `the disk already carries a distribution (${existing}). Unpacking over it ` +
-      `would leave a mixture of two. Format the disk first if that is what you want.`
-    );
-  }
-
   onStep({ type: "unpacking", archive, mountpoint });
 
   // Decompress through gzip rather than asking tar to do it. This image's
@@ -84,11 +88,32 @@ export async function unpack(run, {
   // option it has; piping works either way. Redirecting stderr for the group
   // rather than per command matters: putting 2>&1 on gzip alone would fold its
   // error text into the archive stream that tar is reading.
-  const extracted = await rc(
-    run, `{ gzip -dc ${archive} | tar -x -C ${mountpoint} ; } 2>&1`, timeoutMs
-  );
+  const extract = `{ gzip -dc ${archive} | tar -x -C ${mountpoint} ; } 2>&1`;
+  let extracted = await rc(run, extract, timeoutMs);
   if (!extracted.ok) {
-    throw new MountError(UNKNOWN, `unpacking ${name} onto the disk failed.`, extracted.output);
+    // One retry. The archive reaches the guest over the 9p share, and a
+    // transient short read there aborts tar mid-extract; a second pass reads
+    // from the beginning and rewrites every member, so it either completes
+    // the tree or fails the same way the first one did. A failure that is
+    // worth reporting twice is like that, not a race this hides.
+    onStep({ type: "retrying", archive, mountpoint });
+    const first = extracted;
+    extracted = await rc(run, extract, timeoutMs);
+    if (!extracted.ok) {
+      // Everything under the mountpoint is a partial extraction: the disk was
+      // empty when this ran, the guard above saw to that. Clearing it matters
+      // because a truncated archive can leave a distribution marker behind,
+      // and the same guard would then refuse the next attempt with nothing
+      // partial about it. `rm -rf` on a glob that matches nothing is silent.
+      await rc(run, `rm -rf ${mountpoint}/* ${mountpoint}/.[!.]* 2>/dev/null`, timeoutMs);
+      const last = String(extracted.output).trim().split(/\r?\n/).pop() || "(no output)";
+      throw new MountError(
+        UNKNOWN,
+        `unpacking ${name} onto the disk failed twice; the second attempt ` +
+        `said: ${last}`,
+        `--- first attempt ---\n${first.output}\n--- second attempt ---\n${extracted.output}`
+      );
+    }
   }
 
   const version = await release(run, { mountpoint });
@@ -230,6 +255,13 @@ export async function stage(run, {
  * dependencies fails on its own but succeeds when its dependencies are named
  * alongside it, because apk resolves the set it is given. Installing them one at
  * a time would fail on whichever happened to come first.
+ *
+ * The file names themselves never go on the console. Naming a large selection
+ * spelled out is kilobytes of command line, and the guest's console drops the
+ * end of a line past ~900 bytes -- the shell then waits forever for a command
+ * that was never fully received. So the packages land in a fresh batch
+ * directory and a glob hands apk the whole directory; the expansion happens
+ * inside the guest, where there is no line to overflow.
  */
 export async function installPackages(run, {
   names, mountpoint = MOUNTPOINT, transfer = TRANSFER, dir = CACHE,
@@ -237,18 +269,25 @@ export async function installPackages(run, {
 } = {}) {
   if (!names || !names.length) throw new Error("no packages given");
 
+  // A fresh subdirectory per install. The glob has to see exactly this
+  // selection -- a second install must not pick up the first one's leftovers
+  // -- and a failed install keeps its staged files for a retry.
+  const batch = `${dir}/${Date.now().toString(36)}`;
   const staged = [];
   for (const name of names) {
-    staged.push(await stage(run, { name, mountpoint, transfer, dir }));
+    staged.push(await stage(run, { name, mountpoint, transfer, dir: batch }));
     onStep({ type: "staged", name });
   }
 
-  const before = await installed(run, { mountpoint });
-  const paths = staged.map((s) => s.path).join(" ");
+  // apk's database records packages, not file names: the package name is the
+  // file name without its version. No such file gets installed and drops out
+  // of the answer on its own.
+  const wanted = names.map((name) => name.replace(/-\d[\w.-]*\.apk$/, ""));
+  const before = await installed(run, { names: wanted, mountpoint });
   onStep({ type: "installing", count: staged.length });
 
   const result = await inside(
-    run, `apk add --allow-untrusted --no-network ${paths}`, { mountpoint, timeoutMs }
+    run, `apk add --allow-untrusted --no-network ${batch}/*.apk`, { mountpoint, timeoutMs }
   );
   if (!result.ok) {
     throw new MountError(
@@ -262,10 +301,205 @@ export async function installPackages(run, {
     );
   }
 
-  const after = await installed(run, { mountpoint });
+  const after = await installed(run, { names: wanted, mountpoint });
   const added = after.filter((p) => !before.includes(p));
   onStep({ type: "installed", added });
+
+  // The staged copies are overhead once the packages are unpacked: on a disk
+  // that syncs, hundreds of megabytes of cache would ride along in every
+  // snapshot. Gone on success; kept on failure so a retry need not restage.
+  await rc(run, `rm -rf ${mountpoint}${batch}`);
+
   return { staged: staged.map((s) => s.name), added, output: result.output };
+}
+
+/**
+ * Install packages from the machine's on-disk repository, by name.
+ *
+ * The repository is a directory of .apk files the image builder filled, and
+ * beside them a repo.json: each package's file name and the packages in the
+ * same repository it depends on. There is no APKINDEX -- apk index refuses to
+ * index a partial set (most of these packages depend on the installed
+ * database, not on each other) -- so the files are handed to apk by path,
+ * with each requested package's in-repository dependencies closed over first.
+ * What remains is resolved against the installed database, which on this
+ * machine holds the rest of the distribution.
+ *
+ * One invocation per small batch, like installPackages: a split batch can fail
+ * on whichever name comes first, and ten spellings of a
+ * texmf-dist-something-2024.0-r5.apk name approach the console's line limit.
+ * apk's own scripts are suppressed (--no-scripts) and the one that matters is
+ * run by hand: the installed database's trigger regenerates the whole font map
+ * database on any change under the TeX tree, an hour of guest time even when
+ * nothing shipped a map. mktexlsr always follows an install; updmap-sys only
+ * when a map fragment arrived, which repo.json records as `maps`.
+ *
+ * @param {Map<string, {file: string, deps?: string[], maps?: boolean, mapFiles?: string[]}>} options.repo repo.json, as a Map
+ * @returns {Promise<{added: string[], output: string}>} what was not installed before
+ */
+export async function installFromRepo(run, {
+  names, repo, mountpoint = MOUNTPOINT, timeoutMs = 1800000, maxPerCall = 10
+} = {}) {
+  if (!names || !names.length) throw new Error("no packages given");
+  if (!(repo instanceof Map) || !repo.size) throw new Error("no repository index given");
+
+  // The closure: an entry's deps name packages in the same repository, and
+  // asking for one package means asking for what it needs to install at all.
+  const wanted = [];
+  const seen = new Set();
+  const queue = [...names];
+  while (queue.length) {
+    const name = queue.shift();
+    if (seen.has(name)) continue;
+    if (!/^[a-z0-9][a-z0-9+._-]*$/.test(name)) {
+      throw new Error(`${JSON.stringify(name)} is not a package name`);
+    }
+    const entry = repo.get(name);
+    if (!entry) throw new Error(`${name} is not in this machine's repository`);
+    seen.add(name);
+    wanted.push(name);
+    for (const dep of entry.deps || []) queue.push(dep);
+  }
+
+  const before = await installed(run, { names: wanted, mountpoint });
+  let output = "";
+  for (let at = 0; at < wanted.length; at += maxPerCall) {
+    const batch = wanted.slice(at, at + maxPerCall);
+    const files = batch.map((name) => `${CACHE}/${repo.get(name).file}`).join(" ");
+    const result = await inside(
+      run, `apk add --allow-untrusted --no-network --no-scripts ${files}`,
+      { mountpoint, timeoutMs }
+    );
+    output += result.output;
+    if (!result.ok) {
+      throw new MountError(UNKNOWN, `apk could not install ${batch.join(", ")}.`, result.output);
+    }
+  }
+
+  // What apk's own trigger would have done, done by hand and only as needed:
+  // mktexlsr is what new .sty and .ldf files need; the map database gets a
+  // fast path when the package's fragments are known.
+  const refresh = await inside(run, "mktexlsr", { mountpoint, timeoutMs: 900000 });
+  output += refresh.output;
+  if (!refresh.ok) {
+    throw new MountError(UNKNOWN, "mktexlsr after the install failed.", refresh.output);
+  }
+
+  // The installed texmf database's trigger regenerates the entire font map
+  // database unconditionally, an hour of guest time even when the package has
+  // no maps to contribute. Installing fontsextra is what the fallback below
+  // is for; a package like fontawesome5 ships one small fragment, and
+  // regenerating every map on the disk to register it is an hour spent to
+  // reproduce, byte for byte, maps that are already there. The fast path
+  // appends the fragment to the live pdftex.map (after a marker, so a second
+  // install is a no-op) and records its Map line in updmap.cfg if absent --
+  // so a later updmap-sys run, whose output is what the append decorates,
+  // regenerates it correctly all the same. It is deliberately narrow:
+  // pdftex.map is the map file the PDF and Type 1 paths read from, which is
+  // every engine's path except the OpenType ones -- XeTeX resolves those
+  // fonts through fontconfig, which needs no map entry, and a package that
+  // ships one (like lato) can carry both a .ttf set and a now-unnecessary
+  // .map fragment without harm. When any lookup the script needs fails, it
+  // says so and the full rebuild runs instead.
+  const withMaps = wanted.filter((name) => repo.get(name).maps);
+  if (withMaps.length) {
+    const fragments = [];
+    for (const name of withMaps) {
+      for (const path of repo.get(name).mapFiles || []) {
+        fragments.push({ path, base: path.slice(path.lastIndexOf("/") + 1) });
+      }
+    }
+    const registered = fragments.length
+      ? await inside(run, registerMaps(fragments), { mountpoint, timeoutMs: 300000 })
+      : { ok: false, output: "" };
+    output += registered.output;
+    if (!registered.ok) {
+      const maps = await inside(
+        run, "updmap-sys --syncwithtrees && updmap-sys", { mountpoint, timeoutMs: 5400000 }
+      );
+      output += maps.output;
+      if (!maps.ok) {
+        throw new MountError(UNKNOWN, "updmap-sys after the install failed.", maps.output);
+      }
+    }
+  }
+
+  const after = await installed(run, { names: wanted, mountpoint });
+  const added = after.filter((p) => !before.includes(p));
+  return { added, output };
+}
+
+/**
+ * Register the TeX tree's fonts with fontconfig.
+ *
+ * XeTeX resolves a font a document names -- \setmainfont{Lato} -- through
+ * fontconfig, and fontconfig does not look inside a TeX tree on its own.
+ * Alpine's texlive package ships nothing that says it should: Debian's ships
+ * /etc/fonts/conf.d/09-texlive.conf, Alpine's trigger only runs mktexlsr,
+ * updmap and fmtutil. So a machine can have a font package installed and the
+ * engine still report the document asked for a font it does not have -- the
+ * run that prompted this file, a xelatex compile of a document setting Lato,
+ * ended in mktextfm trying to build Lato.tfm from METAFONT sources that do
+ * not exist. This writes Debian's configuration: the two directories a TeX
+ * Live font tree keeps fonts in. Written before the first OpenType compile,
+ * idempotently; fontconfig scans a directory it has no cache for on the
+ * lookup that needs it and rescans one whose cache predates the directory,
+ * so a font package installed after this needs no fc-cache.
+ */
+export async function ensureTexmfFontconfig(run, { mountpoint = MOUNTPOINT } = {}) {
+  const lines = [
+    '<?xml version="1.0"?>',
+    '<!DOCTYPE fontconfig SYSTEM "fonts.dtd">',
+    "<fontconfig>",
+    "<dir>/usr/share/texmf-dist/fonts/opentype</dir>",
+    "<dir>/usr/share/texmf-dist/fonts/truetype</dir>",
+    "</fontconfig>"
+  ];
+  const result = await inside(
+    run,
+    "mkdir -p /etc/fonts/conf.d && printf '%s\\n' " +
+    lines.map((line) => `'${line}'`).join(" ") +
+    " > /etc/fonts/conf.d/09-texlive.conf",
+    { mountpoint }
+  );
+  if (!result.ok) {
+    throw new MountError(
+      UNKNOWN, "registering the TeX font tree with fontconfig failed.", result.output
+    );
+  }
+  return { conf: "/etc/fonts/conf.d/09-texlive.conf" };
+}
+
+/** What the map-registering script prints when it wants the full rebuild. */
+const NEEDS_UPDMAP = "needs-updmap";
+
+/**
+ * The script that registers map fragments without regenerating the database:
+ * resolve the live pdftex.map and updmap.cfg, then for each fragment -- given
+ * as its path inside the guest, verified to exist -- record its Map line in
+ * the config if it is not there, and append the fragment to pdftex.map once,
+ * behind a marker line. Any lookup that fails prints the marker and stops
+ * with exit 9, which is what the caller tests instead of the output: the
+ * console echoes the command itself, marker text included, whenever the
+ * output is long enough that the echo cannot be told apart from it. One shell
+ * line, so the whole registration is one round trip.
+ *
+ * @param {{path: string, base: string}[]} fragments guest path and basename,
+ *   as repo.json records them
+ */
+function registerMaps(fragments) {
+  const stop = `{ echo ${NEEDS_UPDMAP}; exit 9; }`;
+  const steps = [
+    `pd=$(kpsewhich pdftex.map) || ${stop}`,
+    `cfg=$(kpsewhich updmap.cfg) || ${stop}`
+  ];
+  for (const fragment of fragments) {
+    steps.push(`frag="/${fragment.path}"; test -r "$frag" || ${stop}`);
+    steps.push(`grep -qxF "Map ${fragment.base}" "$cfg" || echo "Map ${fragment.base}" >> "$cfg"`);
+    steps.push(`if ! grep -qF "% tex-repo: ${fragment.path}" "$pd"; then ` +
+      `{ echo "% tex-repo: ${fragment.path}"; cat "$frag"; } >> "$pd"; fi`);
+  }
+  return steps.join("; ");
 }
 
 /** The dependency apk complained about, if that is what went wrong. */
@@ -277,11 +511,33 @@ function unmetDependency(output) {
   return missing || null;
 }
 
-/** What apk thinks is installed. A cheap way to prove the chroot works. */
-export async function installed(run, { mountpoint = MOUNTPOINT } = {}) {
-  const result = await inside(run, "apk info", { mountpoint });
-  if (!result.ok) throw new MountError(UNKNOWN, "apk did not run.", result.output);
-  return result.output.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
+/**
+ * Which of the given packages apk's installed database holds.
+ *
+ * The database file is grepped rather than `apk info` read: the console keeps
+ * only the last 400 characters of what a command printed, and the full
+ * package list outgrows that long before TeX is on the disk. Asking about the
+ * names in question keeps the answer short however large the database grows;
+ * they go in chunks so the pattern stays under the console's line limit.
+ *
+ * @returns {Promise<string[]>} the names that are installed, in the
+ *   database's order
+ */
+export async function installed(run, { names, mountpoint = MOUNTPOINT } = {}) {
+  if (!names || !names.length) throw new Error("no package names given");
+  const asked = new Set(names);
+  const found = [];
+  for (let at = 0; at < names.length; at += 30) {
+    const pattern = names.slice(at, at + 30).join("|");
+    const result = await inside(
+      run, `grep -E "^P:(${pattern})$" /lib/apk/db/installed || true`, { mountpoint }
+    );
+    for (const line of result.output.split(/\r?\n/)) {
+      const match = line.trim().match(/^P:([a-z0-9][a-z0-9+._-]*)$/);
+      if (match && asked.has(match[1]) && !found.includes(match[1])) found.push(match[1]);
+    }
+  }
+  return found;
 }
 
 /**

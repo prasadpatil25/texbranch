@@ -1,0 +1,733 @@
+{
+  "release": "v3.20",
+  "arch": "x86",
+  "seeds": [
+    "texlive",
+    "texlive-xetex",
+    "texlive-luatex",
+    "texlive-dvi",
+    "texmf-dist",
+    "texmf-dist-latex",
+    "texmf-dist-latexrecommended",
+    "texmf-dist-latexextra",
+    "texmf-dist-pictures",
+    "texmf-dist-publishers",
+    "texmf-dist-fontsrecommended",
+    "texmf-dist-mathscience",
+    "texmf-dist-xetex",
+    "texmf-dist-luatex"
+  ],
+  "packages": [
+    {
+      "name": "aom-libs",
+      "version": "3.9.1-r0",
+      "repo": "main",
+      "file": "aom-libs-3.9.1-r0.apk",
+      "size": 1974451,
+      "installedSize": 4993024
+    },
+    {
+      "name": "avahi-libs",
+      "version": "0.8-r17",
+      "repo": "main",
+      "file": "avahi-libs-0.8-r17.apk",
+      "size": 43852,
+      "installedSize": 126976
+    },
+    {
+      "name": "bash",
+      "version": "5.2.26-r0",
+      "repo": "main",
+      "file": "bash-5.2.26-r0.apk",
+      "size": 459098,
+      "installedSize": 1417216
+    },
+    {
+      "name": "brotli-libs",
+      "version": "1.1.0-r2",
+      "repo": "main",
+      "file": "brotli-libs-1.1.0-r2.apk",
+      "size": 416497,
+      "installedSize": 958464
+    },
+    {
+      "name": "cairo",
+      "version": "1.18.4-r0",
+      "repo": "main",
+      "file": "cairo-1.18.4-r0.apk",
+      "size": 529199,
+      "installedSize": 1114112
+    },
+    {
+      "name": "cups-libs",
+      "version": "2.4.18-r0",
+      "repo": "main",
+      "file": "cups-libs-2.4.18-r0.apk",
+      "size": 238554,
+      "installedSize": 548864
+    },
+    {
+      "name": "dbus-libs",
+      "version": "1.14.10-r1",
+      "repo": "main",
+      "file": "dbus-libs-1.14.10-r1.apk",
+      "size": 127968,
+      "installedSize": 294912
+    },
+    {
+      "name": "fontconfig",
+      "version": "2.15.0-r1",
+      "repo": "main",
+      "file": "fontconfig-2.15.0-r1.apk",
+      "size": 168814,
+      "installedSize": 765952
+    },
+    {
+      "name": "freetype",
+      "version": "2.13.2-r0",
+      "repo": "main",
+      "file": "freetype-2.13.2-r0.apk",
+      "size": 351967,
+      "installedSize": 655360
+    },
+    {
+      "name": "ghostscript",
+      "version": "10.05.1-r0",
+      "repo": "main",
+      "file": "ghostscript-10.05.1-r0.apk",
+      "size": 16895563,
+      "installedSize": 63483904
+    },
+    {
+      "name": "glib",
+      "version": "2.80.5-r0",
+      "repo": "main",
+      "file": "glib-2.80.5-r0.apk",
+      "size": 2162161,
+      "installedSize": 5926912
+    },
+    {
+      "name": "gmp",
+      "version": "6.3.0-r1",
+      "repo": "main",
+      "file": "gmp-6.3.0-r1.apk",
+      "size": 203577,
+      "installedSize": 389120
+    },
+    {
+      "name": "gnutls",
+      "version": "3.8.13-r0",
+      "repo": "main",
+      "file": "gnutls-3.8.13-r0.apk",
+      "size": 902489,
+      "installedSize": 1970176
+    },
+    {
+      "name": "graphite2",
+      "version": "1.3.14-r6",
+      "repo": "main",
+      "file": "graphite2-1.3.14-r6.apk",
+      "size": 64544,
+      "installedSize": 139264
+    },
+    {
+      "name": "harfbuzz",
+      "version": "8.5.0-r0",
+      "repo": "main",
+      "file": "harfbuzz-8.5.0-r0.apk",
+      "size": 603703,
+      "installedSize": 1363968
+    },
+    {
+      "name": "icu-data-full",
+      "version": "74.2-r1",
+      "repo": "main",
+      "file": "icu-data-full-74.2-r1.apk",
+      "size": 12086391,
+      "installedSize": 30806016
+    },
+    {
+      "name": "icu-libs",
+      "version": "74.2-r1",
+      "repo": "main",
+      "file": "icu-libs-74.2-r1.apk",
+      "size": 1946341,
+      "installedSize": 4706304
+    },
+    {
+      "name": "jbig2dec",
+      "version": "0.20-r0",
+      "repo": "main",
+      "file": "jbig2dec-0.20-r0.apk",
+      "size": 55264,
+      "installedSize": 147456
+    },
+    {
+      "name": "lcms2",
+      "version": "2.19-r0",
+      "repo": "main",
+      "file": "lcms2-2.19-r0.apk",
+      "size": 161313,
+      "installedSize": 364544
+    },
+    {
+      "name": "libavif",
+      "version": "1.0.4-r0",
+      "repo": "main",
+      "file": "libavif-1.0.4-r0.apk",
+      "size": 85220,
+      "installedSize": 184320
+    },
+    {
+      "name": "libblkid",
+      "version": "2.40.1-r1",
+      "repo": "main",
+      "file": "libblkid-2.40.1-r1.apk",
+      "size": 99127,
+      "installedSize": 208896
+    },
+    {
+      "name": "libbsd",
+      "version": "0.12.2-r0",
+      "repo": "main",
+      "file": "libbsd-0.12.2-r0.apk",
+      "size": 33168,
+      "installedSize": 77824
+    },
+    {
+      "name": "libbz2",
+      "version": "1.0.8-r6",
+      "repo": "main",
+      "file": "libbz2-1.0.8-r6.apk",
+      "size": 33981,
+      "installedSize": 90112
+    },
+    {
+      "name": "libdav1d",
+      "version": "1.4.2-r0",
+      "repo": "main",
+      "file": "libdav1d-1.4.2-r0.apk",
+      "size": 421830,
+      "installedSize": 1093632
+    },
+    {
+      "name": "libeconf",
+      "version": "0.6.3-r0",
+      "repo": "main",
+      "file": "libeconf-0.6.3-r0.apk",
+      "size": 25937,
+      "installedSize": 90112
+    },
+    {
+      "name": "libexpat",
+      "version": "2.8.1-r0",
+      "repo": "main",
+      "file": "libexpat-2.8.1-r0.apk",
+      "size": 62544,
+      "installedSize": 151552
+    },
+    {
+      "name": "libffi",
+      "version": "3.4.6-r0",
+      "repo": "main",
+      "file": "libffi-3.4.6-r0.apk",
+      "size": 15881,
+      "installedSize": 45056
+    },
+    {
+      "name": "libgcc",
+      "version": "13.2.1_git20240309-r1",
+      "repo": "main",
+      "file": "libgcc-13.2.1_git20240309-r1.apk",
+      "size": 73973,
+      "installedSize": 176128
+    },
+    {
+      "name": "libgd",
+      "version": "2.3.3-r9",
+      "repo": "main",
+      "file": "libgd-2.3.3-r9.apk",
+      "size": 115594,
+      "installedSize": 356352
+    },
+    {
+      "name": "libice",
+      "version": "1.1.1-r6",
+      "repo": "main",
+      "file": "libice-1.1.1-r6.apk",
+      "size": 40620,
+      "installedSize": 98304
+    },
+    {
+      "name": "libidn2",
+      "version": "2.3.7-r0",
+      "repo": "main",
+      "file": "libidn2-2.3.7-r0.apk",
+      "size": 104827,
+      "installedSize": 212992
+    },
+    {
+      "name": "libintl",
+      "version": "0.22.5-r0",
+      "repo": "main",
+      "file": "libintl-0.22.5-r0.apk",
+      "size": 31872,
+      "installedSize": 81920
+    },
+    {
+      "name": "libjpeg-turbo",
+      "version": "3.0.3-r0",
+      "repo": "main",
+      "file": "libjpeg-turbo-3.0.3-r0.apk",
+      "size": 254587,
+      "installedSize": 712704
+    },
+    {
+      "name": "libmd",
+      "version": "1.1.0-r0",
+      "repo": "main",
+      "file": "libmd-1.1.0-r0.apk",
+      "size": 26245,
+      "installedSize": 77824
+    },
+    {
+      "name": "libmount",
+      "version": "2.40.1-r1",
+      "repo": "main",
+      "file": "libmount-2.40.1-r1.apk",
+      "size": 118803,
+      "installedSize": 278528
+    },
+    {
+      "name": "libncursesw",
+      "version": "6.4_p20240420-r2",
+      "repo": "main",
+      "file": "libncursesw-6.4_p20240420-r2.apk",
+      "size": 161847,
+      "installedSize": 348160
+    },
+    {
+      "name": "libpaper",
+      "version": "2.2.5-r0",
+      "repo": "main",
+      "file": "libpaper-2.2.5-r0.apk",
+      "size": 23577,
+      "installedSize": 94208
+    },
+    {
+      "name": "libpng",
+      "version": "1.6.57-r0",
+      "repo": "main",
+      "file": "libpng-1.6.57-r0.apk",
+      "size": 98847,
+      "installedSize": 204800
+    },
+    {
+      "name": "libsharpyuv",
+      "version": "1.3.2-r0",
+      "repo": "main",
+      "file": "libsharpyuv-1.3.2-r0.apk",
+      "size": 10816,
+      "installedSize": 36864
+    },
+    {
+      "name": "libsm",
+      "version": "1.2.4-r4",
+      "repo": "main",
+      "file": "libsm-1.2.4-r4.apk",
+      "size": 14209,
+      "installedSize": 49152
+    },
+    {
+      "name": "libstdc++",
+      "version": "13.2.1_git20240309-r1",
+      "repo": "main",
+      "file": "libstdc++-13.2.1_git20240309-r1.apk",
+      "size": 999381,
+      "installedSize": 2760704
+    },
+    {
+      "name": "libsynctex",
+      "version": "20240210.69778-r4",
+      "repo": "community",
+      "file": "libsynctex-20240210.69778-r4.apk",
+      "size": 37735,
+      "installedSize": 102400
+    },
+    {
+      "name": "libtasn1",
+      "version": "4.21.0-r0",
+      "repo": "main",
+      "file": "libtasn1-4.21.0-r0.apk",
+      "size": 35289,
+      "installedSize": 86016
+    },
+    {
+      "name": "libunistring",
+      "version": "1.2-r0",
+      "repo": "main",
+      "file": "libunistring-1.2-r0.apk",
+      "size": 666366,
+      "installedSize": 1732608
+    },
+    {
+      "name": "libuuid",
+      "version": "2.40.1-r1",
+      "repo": "main",
+      "file": "libuuid-2.40.1-r1.apk",
+      "size": 15632,
+      "installedSize": 40960
+    },
+    {
+      "name": "libwebp",
+      "version": "1.3.2-r0",
+      "repo": "main",
+      "file": "libwebp-1.3.2-r0.apk",
+      "size": 248665,
+      "installedSize": 512000
+    },
+    {
+      "name": "libx11",
+      "version": "1.8.9-r1",
+      "repo": "main",
+      "file": "libx11-1.8.9-r1.apk",
+      "size": 877378,
+      "installedSize": 3149824
+    },
+    {
+      "name": "libxau",
+      "version": "1.0.11-r4",
+      "repo": "main",
+      "file": "libxau-1.0.11-r4.apk",
+      "size": 5863,
+      "installedSize": 28672
+    },
+    {
+      "name": "libxcb",
+      "version": "1.16.1-r0",
+      "repo": "main",
+      "file": "libxcb-1.16.1-r0.apk",
+      "size": 255770,
+      "installedSize": 1064960
+    },
+    {
+      "name": "libxdmcp",
+      "version": "1.1.5-r1",
+      "repo": "main",
+      "file": "libxdmcp-1.1.5-r1.apk",
+      "size": 9892,
+      "installedSize": 36864
+    },
+    {
+      "name": "libxext",
+      "version": "1.3.6-r2",
+      "repo": "main",
+      "file": "libxext-1.3.6-r2.apk",
+      "size": 26738,
+      "installedSize": 81920
+    },
+    {
+      "name": "libxpm",
+      "version": "3.5.19-r0",
+      "repo": "main",
+      "file": "libxpm-3.5.19-r0.apk",
+      "size": 43571,
+      "installedSize": 122880
+    },
+    {
+      "name": "libxrender",
+      "version": "0.9.11-r5",
+      "repo": "main",
+      "file": "libxrender-0.9.11-r5.apk",
+      "size": 16905,
+      "installedSize": 53248
+    },
+    {
+      "name": "libxt",
+      "version": "1.3.0-r5",
+      "repo": "main",
+      "file": "libxt-1.3.0-r5.apk",
+      "size": 151787,
+      "installedSize": 335872
+    },
+    {
+      "name": "mpfr4",
+      "version": "4.2.1-r0",
+      "repo": "main",
+      "file": "mpfr4-4.2.1-r0.apk",
+      "size": 338418,
+      "installedSize": 733184
+    },
+    {
+      "name": "ncurses-terminfo-base",
+      "version": "6.4_p20240420-r2",
+      "repo": "main",
+      "file": "ncurses-terminfo-base-6.4_p20240420-r2.apk",
+      "size": 22315,
+      "installedSize": 217088
+    },
+    {
+      "name": "nettle",
+      "version": "3.10.2-r0",
+      "repo": "main",
+      "file": "nettle-3.10.2-r0.apk",
+      "size": 349635,
+      "installedSize": 593920
+    },
+    {
+      "name": "openjpeg",
+      "version": "2.5.2-r0",
+      "repo": "main",
+      "file": "openjpeg-2.5.2-r0.apk",
+      "size": 142029,
+      "installedSize": 331776
+    },
+    {
+      "name": "p11-kit",
+      "version": "0.25.3-r0",
+      "repo": "main",
+      "file": "p11-kit-0.25.3-r0.apk",
+      "size": 337632,
+      "installedSize": 1413120
+    },
+    {
+      "name": "pcre2",
+      "version": "10.43-r0",
+      "repo": "main",
+      "file": "pcre2-10.43-r0.apk",
+      "size": 285854,
+      "installedSize": 761856
+    },
+    {
+      "name": "perl",
+      "version": "5.38.5-r0",
+      "repo": "main",
+      "file": "perl-5.38.5-r0.apk",
+      "size": 8919097,
+      "installedSize": 35422208
+    },
+    {
+      "name": "perl-file-homedir",
+      "version": "1.006-r2",
+      "repo": "community",
+      "file": "perl-file-homedir-1.006-r2.apk",
+      "size": 16117,
+      "installedSize": 135168
+    },
+    {
+      "name": "perl-file-which",
+      "version": "1.27-r1",
+      "repo": "main",
+      "file": "perl-file-which-1.27-r1.apk",
+      "size": 7075,
+      "installedSize": 69632
+    },
+    {
+      "name": "perl-mime-charset",
+      "version": "1.013.1-r1",
+      "repo": "community",
+      "file": "perl-mime-charset-1.013.1-r1.apk",
+      "size": 19525,
+      "installedSize": 143360
+    },
+    {
+      "name": "perl-unicode-linebreak",
+      "version": "2019.001-r7",
+      "repo": "community",
+      "file": "perl-unicode-linebreak-2019.001-r7.apk",
+      "size": 90310,
+      "installedSize": 372736
+    },
+    {
+      "name": "perl-yaml-tiny",
+      "version": "1.74-r1",
+      "repo": "main",
+      "file": "perl-yaml-tiny-1.74-r1.apk",
+      "size": 15211,
+      "installedSize": 98304
+    },
+    {
+      "name": "pixman",
+      "version": "0.43.2-r0",
+      "repo": "main",
+      "file": "pixman-0.43.2-r0.apk",
+      "size": 251711,
+      "installedSize": 618496
+    },
+    {
+      "name": "potrace",
+      "version": "1.16-r2",
+      "repo": "community",
+      "file": "potrace-1.16-r2.apk",
+      "size": 73313,
+      "installedSize": 176128
+    },
+    {
+      "name": "readline",
+      "version": "8.2.10-r0",
+      "repo": "main",
+      "file": "readline-8.2.10-r0.apk",
+      "size": 121378,
+      "installedSize": 274432
+    },
+    {
+      "name": "texlive",
+      "version": "20240210.69778-r4",
+      "repo": "community",
+      "file": "texlive-20240210.69778-r4.apk",
+      "size": 5171569,
+      "installedSize": 13266944
+    },
+    {
+      "name": "texlive-dvi",
+      "version": "20240210.69778-r4",
+      "repo": "community",
+      "file": "texlive-dvi-20240210.69778-r4.apk",
+      "size": 871730,
+      "installedSize": 2035712
+    },
+    {
+      "name": "texlive-luatex",
+      "version": "20240210.69778-r4",
+      "repo": "community",
+      "file": "texlive-luatex-20240210.69778-r4.apk",
+      "size": 9527791,
+      "installedSize": 24379392
+    },
+    {
+      "name": "texlive-xetex",
+      "version": "20240210.69778-r4",
+      "repo": "community",
+      "file": "texlive-xetex-20240210.69778-r4.apk",
+      "size": 355457,
+      "installedSize": 864256
+    },
+    {
+      "name": "texmf-dist",
+      "version": "2024.0-r5",
+      "repo": "community",
+      "file": "texmf-dist-2024.0-r5.apk",
+      "size": 7272402,
+      "installedSize": 25169920
+    },
+    {
+      "name": "texmf-dist-bibtexextra",
+      "version": "2024.0-r5",
+      "repo": "community",
+      "file": "texmf-dist-bibtexextra-2024.0-r5.apk",
+      "size": 17157208,
+      "installedSize": 68706304
+    },
+    {
+      "name": "texmf-dist-fontsrecommended",
+      "version": "2024.0-r5",
+      "repo": "community",
+      "file": "texmf-dist-fontsrecommended-2024.0-r5.apk",
+      "size": 109462285,
+      "installedSize": 185868288
+    },
+    {
+      "name": "texmf-dist-fontutils",
+      "version": "2024.0-r5",
+      "repo": "community",
+      "file": "texmf-dist-fontutils-2024.0-r5.apk",
+      "size": 6508934,
+      "installedSize": 10809344
+    },
+    {
+      "name": "texmf-dist-latex",
+      "version": "2024.0-r5",
+      "repo": "community",
+      "file": "texmf-dist-latex-2024.0-r5.apk",
+      "size": 7327025,
+      "installedSize": 37240832
+    },
+    {
+      "name": "texmf-dist-latexextra",
+      "version": "2024.0-r5",
+      "repo": "community",
+      "file": "texmf-dist-latexextra-2024.0-r5.apk",
+      "size": 55721517,
+      "installedSize": 192380928
+    },
+    {
+      "name": "texmf-dist-latexrecommended",
+      "version": "2024.0-r5",
+      "repo": "community",
+      "file": "texmf-dist-latexrecommended-2024.0-r5.apk",
+      "size": 15528593,
+      "installedSize": 48087040
+    },
+    {
+      "name": "texmf-dist-luatex",
+      "version": "2024.0-r5",
+      "repo": "community",
+      "file": "texmf-dist-luatex-2024.0-r5.apk",
+      "size": 5014852,
+      "installedSize": 22523904
+    },
+    {
+      "name": "texmf-dist-mathscience",
+      "version": "2024.0-r5",
+      "repo": "community",
+      "file": "texmf-dist-mathscience-2024.0-r5.apk",
+      "size": 7489758,
+      "installedSize": 35926016
+    },
+    {
+      "name": "texmf-dist-pictures",
+      "version": "2024.0-r5",
+      "repo": "community",
+      "file": "texmf-dist-pictures-2024.0-r5.apk",
+      "size": 24948473,
+      "installedSize": 100933632
+    },
+    {
+      "name": "texmf-dist-publishers",
+      "version": "2024.0-r5",
+      "repo": "community",
+      "file": "texmf-dist-publishers-2024.0-r5.apk",
+      "size": 38066530,
+      "installedSize": 91258880
+    },
+    {
+      "name": "texmf-dist-xetex",
+      "version": "2024.0-r5",
+      "repo": "community",
+      "file": "texmf-dist-xetex-2024.0-r5.apk",
+      "size": 965232,
+      "installedSize": 4476928
+    },
+    {
+      "name": "tiff",
+      "version": "4.6.0t-r0",
+      "repo": "main",
+      "file": "tiff-4.6.0t-r0.apk",
+      "size": 166773,
+      "installedSize": 462848
+    },
+    {
+      "name": "zstd-libs",
+      "version": "1.5.6-r0",
+      "repo": "main",
+      "file": "zstd-libs-1.5.6-r0.apk",
+      "size": 362193,
+      "installedSize": 724992
+    },
+    {
+      "name": "zziplib",
+      "version": "0.13.74-r0",
+      "repo": "community",
+      "file": "zziplib-0.13.74-r0.apk",
+      "size": 27946,
+      "installedSize": 110592
+    }
+  ],
+  "compressedBytes": 367572111,
+  "installedBytes": 1041539072,
+  "coverage": {
+    "needed": 199,
+    "found": 198,
+    "missing": []
+  }
+}

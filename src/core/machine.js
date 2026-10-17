@@ -52,10 +52,16 @@ export class Machine {
 
   /**
    * Attach to an existing machine, or start a new one.
+   *
+   * @param {{ref: Object, entries: Array, manifest: Object}} [attached] the
+   *   branch's ref, tree entries and parsed manifest, already read -- what
+   *   boot reads to learn the geometry before the device exists. Attaching
+   *   again would fetch the same three things a second time.
    * @returns {Promise<{existing: boolean}>}
    */
-  async load({ diskSize, chunkSize, base, baseIsBlank, baseId = null, machineId } = {}) {
-    const ref = await this.host.resolveRef(this.branch);
+  async load({ diskSize, chunkSize, base, baseIsBlank, baseId = null, machineId,
+               attached = null } = {}) {
+    const ref = attached ? attached.ref : await this.host.resolveRef(this.branch);
     if (!ref) {
       if (!diskSize || !chunkSize || !base) {
         throw new Error(
@@ -72,11 +78,13 @@ export class Machine {
     }
 
     this.head = ref.commit;
-    const entries = await this.host.readTree(ref.tree);
+    const entries = attached ? attached.entries : await this.host.readTree(ref.tree);
     const manifestEntry = entries.find((e) => e.path === manifestModule.MANIFEST_PATH);
     if (!manifestEntry) throw new Error(`commit ${ref.commit} has no manifest`);
     this._manifestObjectId = manifestEntry.id;
-    this.manifest = manifestModule.parse(await this.host.readObject(manifestEntry.id));
+    this.manifest = attached
+      ? attached.manifest
+      : manifestModule.parse(await this.host.readObject(manifestEntry.id));
 
     // Attaching to an existing machine takes its geometry from the manifest and
     // ignores whatever the caller asked for, so a device built to a different
@@ -111,10 +119,15 @@ export class Machine {
    * comes from the base image the device reads through, so a machine that has
    * written 1 MB costs 1 MB to put back, not the size of the disk.
    *
+   * A chunk is one round trip, and the round trips are independent, so a
+   * window of them is fetched, verified and decrypted at once. The device
+   * writes stay in order because they land on one disk; they are memory work
+   * and cost nothing next to the latency of a request.
+   *
    * Must run before capture is armed. It writes through writeRaw for that
    * reason: hydration is not the guest's work and must never be re-uploaded.
    */
-  async hydrate({ onProgress = () => {} } = {}) {
+  async hydrate({ onProgress = () => {}, concurrency = 8 } = {}) {
     if (!this.manifest) throw new Error("load() before hydrate()");
     if (typeof this.device.writeRaw !== "function") {
       throw new Error(
@@ -124,16 +137,22 @@ export class Machine {
     }
 
     const indices = manifestModule.indices(this.manifest);
+    const width = Math.max(1, Math.min(concurrency, indices.length));
     let applied = 0;
-    for (const index of indices) {
-      const id = this.manifest.chunks[String(index)];
-      const stored = await this.host.readObject(id);
-      await verifyChunk(stored, this.manifest, index, id);
-      const plaintext = await this.cipher.decrypt(stored);
-      const { offset, length } = chunkExtent(index, this.chunkSize, this.manifest.diskSize);
-      await this.device.writeRaw(offset, plaintext.subarray(0, length));
-      applied++;
-      onProgress({ applied, total: indices.length });
+    for (let at = 0; at < indices.length; at += width) {
+      const batch = indices.slice(at, at + width);
+      const plaintexts = await Promise.all(batch.map(async (index) => {
+        const id = this.manifest.chunks[String(index)];
+        const stored = await this.host.readObject(id);
+        await verifyChunk(stored, this.manifest, index, id);
+        return this.cipher.decrypt(stored);
+      }));
+      for (let i = 0; i < batch.length; i++) {
+        const { offset, length } = chunkExtent(batch[i], this.chunkSize, this.manifest.diskSize);
+        await this.device.writeRaw(offset, plaintexts[i].subarray(0, length));
+        applied++;
+        onProgress({ applied, total: indices.length });
+      }
     }
 
     this._hydrated = true;
@@ -463,10 +482,11 @@ export class Machine {
  * @param {Object} [options.cipher]
  * @param {(url: string) => Promise<Uint8Array>} [options.fetchBase] how to load the base image
  * @param {(id: string) => Promise<Uint8Array|null>} [options.cdn] optional fast path for objects
+ * @param {number} [options.concurrency] how many chunk fetches to keep in flight
  */
 export async function restore({
   host, branch, commit, tree, cipher = plaintextCipher, fetchBase, cdn,
-  manifestDigest = null, onEvent = () => {}
+  manifestDigest = null, onEvent = () => {}, concurrency = 8
 }) {
   // A branch names the newest state; a commit names any of them. Bisect needs
   // the second, and it is the same work once the tree is known.
@@ -502,20 +522,30 @@ export async function restore({
 
   let fromCdn = 0, fromApi = 0;
   const indices = manifestModule.indices(manifest);
-  for (const index of indices) {
-    const id = manifest.chunks[String(index)];
-    let stored = null;
-    if (cdn) {
-      // Read-your-writes: the CDN can lag a commit it has not seen, so a miss
-      // falls back to the object API rather than failing the boot.
-      try { stored = await cdn(id); } catch { stored = null; }
-      if (stored) fromCdn++;
+  // Fetch a window at a time and write in order, the same shape as hydrate().
+  // The chunks do not depend on each other and a boot from the repository alone
+  // is the slow path this app is judged by, so a serial loop spends its time
+  // waiting on round trips to the host.
+  const width = Math.max(1, Math.min(concurrency, indices.length));
+  for (let at = 0; at < indices.length; at += width) {
+    const batch = indices.slice(at, at + width);
+    const plaintexts = await Promise.all(batch.map(async (index) => {
+      const id = manifest.chunks[String(index)];
+      let stored = null;
+      if (cdn) {
+        // Read-your-writes: the CDN can lag a commit it has not seen, so a miss
+        // falls back to the object API rather than failing the boot.
+        try { stored = await cdn(id); } catch { stored = null; }
+        if (stored) fromCdn++;
+      }
+      if (!stored) { stored = await host.readObject(id); fromApi++; }
+      await verifyChunk(stored, manifest, index, id);
+      return cipher.decrypt(stored);
+    }));
+    for (let i = 0; i < batch.length; i++) {
+      const { offset } = chunkExtent(batch[i], manifest.chunkSize, manifest.diskSize);
+      disk.set(plaintexts[i], offset);
     }
-    if (!stored) { stored = await host.readObject(id); fromApi++; }
-    await verifyChunk(stored, manifest, index, id);
-    const plaintext = await cipher.decrypt(stored);
-    const { offset } = chunkExtent(index, manifest.chunkSize, manifest.diskSize);
-    disk.set(plaintext, offset);
   }
 
   return {

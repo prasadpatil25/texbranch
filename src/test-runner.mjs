@@ -6,7 +6,7 @@
 //
 // Run with: node src/test-runner.mjs
 
-import { makeRunner, MAX_LINE_BYTES } from "./guest/runner.js";
+import { makeRunner, serialize, MAX_LINE_BYTES } from "./guest/runner.js";
 import { rc, atPrompt } from "./guest/fs.js";
 
 let passed = 0, failed = 0;
@@ -154,6 +154,51 @@ console.log("\nrunning a command");
   let threw = false;
   try { makeRunner({ tail: () => "" }); } catch { threw = true; }
   check("a runner with no way to send is refused", threw);
+}
+
+// ------------------------------------------------------ one command at a time
+
+console.log("\ncommands go out one at a time");
+const tick = () => new Promise((resolve) => setTimeout(resolve, 0));
+{
+  // Completion is read from a shared tail, so two callers whose commands are in
+  // flight together can each match the other's marker -- a debounced save
+  // racing a compile that is reading the same console. The queue removes the
+  // overlap: the second command starts only once the first waiter returned.
+  const events = [];
+  const gates = [];
+  const run = serialize(async (command) => {
+    events.push(`start ${command}`);
+    await new Promise((resolve) => gates.push(resolve));
+    events.push(`end ${command}`);
+    return `out ${command}`;
+  });
+
+  const first = run("read aux");
+  const second = run("write log");
+  await tick();
+  eq("the second command does not start while the first is in flight",
+     events, ["start read aux"]);
+
+  gates.shift()();
+  await tick();
+  eq("it starts only after the first returned",
+     events, ["start read aux", "end read aux", "start write log"]);
+
+  gates.shift()();
+  const [a, b] = await Promise.all([first, second]);
+  eq("each caller gets its own result", [a, b], ["out read aux", "out write log"]);
+}
+{
+  // One failure is not the next caller's failure.
+  const run = serialize(async (command) => {
+    if (command === "bad") throw new Error("boom");
+    return command;
+  });
+  let message = "";
+  try { await run("bad"); } catch (err) { message = err.message; }
+  const ok = await run("good");
+  eq("a failed command rejects its own caller only", [message, ok], ["boom", "good"]);
 }
 
 // ------------------------------------------------------- the line the console will carry

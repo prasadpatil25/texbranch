@@ -15,7 +15,7 @@ import * as manifestModule from "../src/core/manifest.js";
 import { Terminal } from "../src/ui/terminal.js";
 import * as fsModule from "../src/guest/fs.js";
 import * as alpineModule from "../src/guest/alpine.js";
-import { makeRunner } from "../src/guest/runner.js";
+import { makeRunner, serialize } from "../src/guest/runner.js";
 import { serveMachine, stageFiles } from "./serve-machine.js";
 import { bootOptions } from "./guest-image.js";
 import * as dynamicSite from "./dynamic-site.js";
@@ -62,7 +62,7 @@ const $ = (id) => document.getElementById(id);
 const state = {
   host: null, device: null, machine: null, emulator: null,
   governor: null, cipher: null, booted: false, mounted: false, alpine: null,
-  lease: null, renewing: null
+  lease: null, renewing: null, bootFailed: false
 };
 
 // --- output ------------------------------------------------------------------
@@ -353,7 +353,8 @@ $("boot").addEventListener("click", async () => {
     // load() ignores what it is passed. Building the emulator from the dropdowns
     // first and discovering the mismatch afterwards would leave a device of the
     // wrong size wired to the machine.
-    const existingManifest = await peekManifest(branch);
+    const peeked = await peekManifest(branch);
+    const existingManifest = peeked ? peeked.manifest : null;
 
     let diskSize, chunkSize, base, baseIsBlank;
     if (existingManifest) {
@@ -425,44 +426,46 @@ $("boot").addEventListener("click", async () => {
       }
     });
     const { existing } = await state.machine.load({
-      diskSize, chunkSize, base, baseIsBlank: true
+      diskSize, chunkSize, base, baseIsBlank: true,
+      // The peek already read the ref, the tree and the manifest to decide the
+      // geometry; attaching reads them again for nothing unless it is handed
+      // what boot already has.
+      attached: peeked
     });
 
     // Taken once the branch is known, and kept alive while this tab is. A lease
     // held by a tab that has gone away expires on its own, which is why it is a
-    // lease: a lock nobody can release is worse than no lock.
-    try {
-      const taken = await state.lease.acquire();
-      log(`lease on ${branch} held by ${taken.holder}` +
-          (taken.enforced ? "" : ", advisory only: this host has no compare-and-swap"),
-          taken.enforced ? "ok" : "warn");
-      state.renewing = setInterval(
-        () => state.lease.renew().catch((err) => log(`lease: ${err.message}`, "warn")),
-        4 * 60 * 1000
-      );
-      addEventListener("pagehide", () => {
-        if (state.lease) state.lease.release().catch(() => {});
-      }, { once: true });
-    } catch (err) {
-      // Somebody else has it. Booting is still fine -- looking at a machine is
-      // not writing to it -- but syncing will refuse until they let go.
-      log(err.message, "bad");
-      log("this tab can run the machine, but cannot sync it while somebody else holds it", "warn");
-    }
+    // lease: a lock nobody can release is worse than no lock. The lease is one
+    // write on the branch; the restore is many reads of it, so neither waits on
+    // the other -- running them in sequence added the lease's round trips to
+    // the restore, which is the long one.
+    state.bootFailed = false;
+    const leasing = (async () => {
+      if (!await takeLease(branch)) return;
+      // The boot may have given up while this was in flight. A lease on a
+      // machine that did not come up is not kept and not renewed; the next
+      // attempt, here or elsewhere, is not met with a lock on nothing.
+      if (state.bootFailed) {
+        if (state.renewing) { clearInterval(state.renewing); state.renewing = null; }
+        await state.lease.release().catch(() => {});
+      }
+    })();
 
+    const restoring = [];
     if (existing) {
       // The device was built from the base image, so it is blank. Without this
       // the guest boots an empty disk no matter what the branch holds.
       log(`attached to ${branch} at sync ${state.machine.manifest.sync}; ` +
           `putting its state back onto the disk`);
-      const put = await state.machine.hydrate({
+      restoring.push(state.machine.hydrate({
         onProgress: ({ applied, total }) => {
           if (applied === total || applied % 25 === 0) {
             status(`Restoring ${applied} of ${total} chunks onto the disk.`, "idle");
           }
         }
-      });
-      log(`${put.chunks} chunks written back; the guest will see the files it left`, "ok");
+      }).then((put) => {
+        log(`${put.chunks} chunks written back; the guest will see the files it left`, "ok");
+      }));
     } else {
       // Boot writes nothing to the repository. A git branch cannot exist without
       // a commit, and there is nothing to commit until the first sync, so saying
@@ -471,6 +474,8 @@ $("boot").addEventListener("click", async () => {
       log(`new machine; ${branch} does not exist in the repository yet and is ` +
           `created by the first sync`);
     }
+
+    await Promise.all([leasing, ...restoring]);
 
     state.device.start();
     log("capture armed; boot itself writes nothing to the disk");
@@ -496,23 +501,73 @@ $("boot").addEventListener("click", async () => {
     log("ERROR: " + err.message, "bad");
     status(err.message, "bad");
     enable(["boot", "connect"], true);
+    // A boot that failed is not a machine, so it must not keep renewing the
+    // lease as if it were. Left alone, a failed tab holds the branch for as
+    // long as it stays open, and the next attempt -- here, after a reload, or
+    // in another tab -- is refused by a lock on a machine nobody is running.
+    state.bootFailed = true;
+    if (state.renewing) { clearInterval(state.renewing); state.renewing = null; }
+    if (state.lease) state.lease.release().catch(() => {});
   }
 });
 
 /**
  * Read an existing machine's manifest without attaching to it. Boot needs the
  * geometry and the salt before it can build anything, and both live here.
- * Returns null for a branch that does not exist yet.
+ * Returns null for a branch that does not exist yet. A branch that exists but
+ * carries no manifest is not a machine, and attaching to it would mean writing
+ * machine chunks into whatever it holds, so that throws rather than join the
+ * null return and let boot build an emulator for a branch it cannot use.
+ *
+ * The ref, the tree entries and the manifest all travel together into
+ * Machine.load, so attaching does not read the same three things again.
  */
 async function peekManifest(branch) {
+  const ref = await state.host.resolveRef(branch);
+  if (!ref) return null;
+  const entries = await state.host.readTree(ref.tree);
+  const entry = entries.find((e) => e.path === manifestModule.MANIFEST_PATH);
+  if (!entry) {
+    throw new Error(
+      `branch ${branch} already exists, but its head commit ${ref.commit.slice(0, 8)} ` +
+      `is not a machine: there is no ${manifestModule.MANIFEST_PATH} in it. Boot a new ` +
+      `branch name -- a name that is new builds a clean machine -- or delete ` +
+      `${branch} on the host and boot it again.`
+    );
+  }
+  return { ref, entries, manifest: manifestModule.parse(await state.host.readObject(entry.id)) };
+}
+
+/**
+ * Take the machine's lease and keep it alive for as long as this tab is.
+ *
+ * A refusal is a warning, not a failure: the machine still runs, but syncing
+ * from here would commit a disk that never saw the holder's writes. Returns
+ * whether the lease was taken. Renewal runs from a timer; the release on
+ * pagehide is best-effort, and a reload that loses that race is met by a
+ * stable holder name rather than a lockout.
+ */
+async function takeLease(branch) {
   try {
-    const ref = await state.host.resolveRef(branch);
-    if (!ref) return null;
-    const entries = await state.host.readTree(ref.tree);
-    const entry = entries.find((e) => e.path === manifestModule.MANIFEST_PATH);
-    if (!entry) return null;
-    return manifestModule.parse(await state.host.readObject(entry.id));
-  } catch { return null; }
+    const taken = await state.lease.acquire();
+    log(`lease on ${branch} held by ${taken.holder}` +
+        (taken.enforced ? "" : ", advisory only: this host has no compare-and-swap"),
+        taken.enforced ? "ok" : "warn");
+    state.renewing = setInterval(
+      () => state.lease.renew().catch((err) => log(`lease: ${err.message}`, "warn")),
+      4 * 60 * 1000
+    );
+    addEventListener("pagehide", () => {
+      if (state.lease) state.lease.release().catch(() => {});
+    }, { once: true });
+    return true;
+  } catch (err) {
+    // Somebody else has it. Running the machine is still fine -- looking at a
+    // machine is not writing to it -- but syncing will refuse until they let go.
+    log(err.message, "bad");
+    log("this tab can run the machine, but cannot sync it while somebody else holds it", "warn");
+    return false;
+  }
 }
 
 // --- guest console ---------------------------------------------------------------
@@ -548,16 +603,17 @@ function waitForPrompt(timeoutMs) {
 /**
  * Send a command to the guest and wait for it to finish. The runner is shared
  * with the library so there is one implementation of "is it done yet", which is
- * the part that is easy to get subtly wrong.
+ * the part that is easy to get subtly wrong. It is queued because two callers
+ * in flight at once would each match the other's completion marker.
  */
-const guestRun = makeRunner({
+const guestRun = serialize(makeRunner({
   send: (text) => {
     if (!state.emulator || !terminal) throw new Error("no guest is running");
     state.emulator.serial0_send(text);
   },
   tail: () => (terminal ? terminal.tail : ""),
   reset: () => { if (terminal) terminal.resetTail(); }
-});
+}));
 
 function setMounted(on) {
   state.mounted = on;
@@ -1004,9 +1060,16 @@ $("restoreBtn").addEventListener("click", async () => {
       host: state.host, device: state.device, branch,
       cipher: state.cipher, governor: state.governor, lease: state.lease
     });
+    // The log below says syncing from here continues the history, and a sync
+    // is refused unless this tab holds the lease -- without it the line was a
+    // promise every later sync broke. Taken in the same terms as boot: a rival
+    // holder is a warning, not a failure. Overlapped with the load because
+    // neither touches what the other reads.
+    const leasing = takeLease(branch);
     await state.machine.load();
     // The disk was built from this very state, so it is already put back.
     state.machine.markHydrated();
+    await leasing;
     state.device.start();
 
     await waitForPrompt(180000);

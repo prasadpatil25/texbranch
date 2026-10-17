@@ -53,14 +53,34 @@ export async function parseBytes(bytes) {
  * @param {string} text the decompressed contents
  * @returns {{
  *   files: Record<string, string>,
- *   anchors: Array<{page: number, line: number, x: number, y: number}>,
- *   marks: Array<{page: number, line: number, x: number, y: number, kind: string}>
+ *   anchors: Array<{page: number, line: number, x: number, y: number, tag: number|null}>,
+ *   marks: Array<{page: number|null, line: number, x: number, y: number, tag: number|null, kind: string}>
  * }}
  */
 export function parse(text) {
   const files = {};
   const anchors = [];
   const marks = [];
+
+  // The content is a tree drawn with bracket pairs: `{tag` a vertical box,
+  // `[tag,line:` a horizontal box record, `(page,line:` an anchored record,
+  // each closed by its own bracket character. The innermost open box names
+  // the input file a record came from -- that is what lets a click in the PDF
+  // open the chapter it landed in instead of the file already on screen.
+  const stack = [];
+  let page = null;
+
+  const topTag = () => {
+    for (let i = stack.length - 1; i >= 0; i--) {
+      if (stack[i].tag !== null) return stack[i].tag;
+    }
+    return null;
+  };
+  const close = (bracket) => {
+    for (let i = stack.length - 1; i >= 0; i--) {
+      if (stack[i].bracket === bracket) { stack.length = i; return; }
+    }
+  };
 
   for (const raw of (text || "").split(/\r?\n/)) {
     const line = raw.trimEnd();
@@ -72,31 +92,55 @@ export function parse(text) {
       continue;
     }
 
-    // An anchor is where a line of text begins: (page,line:x,y:tagx,tagy,horiz
-    const anchor = line.match(/^\((\d+),(\d+):(-?\d+),(-?\d+):/);
-    if (anchor) {
-      const record = {
-        page: Number(anchor[1]),
-        line: Number(anchor[2]),
-        x: Number(anchor[3]),
-        y: Number(anchor[4])
-      };
-      anchors.push(record);
-      marks.push({ ...record, kind: "anchor" });
+    const first = line[0];
+    if (first === "}") { close("{"); continue; }
+    if (first === "]") { close("["); continue; }
+    if (first === ")") { close("("); continue; }
+    if (first === "{") {
+      const tag = line.slice(1).match(/^(\d+)/);
+      stack.push({ bracket: "{", tag: tag ? Number(tag[1]) : null });
       continue;
     }
 
-    // Glyphs, kerns and the rest of the nodes: g1,3:8799518,8865054. They
-    // carry the same page and line as the material around them, and being
-    // denser than anchors they are what a click in the PDF lands on.
+    // A horizontal box: `[tag,line:x,y:...`. It names the file it belongs to.
+    const hbox = line.match(/^\[(\d+),/);
+    if (hbox) {
+      stack.push({ bracket: "[", tag: Number(hbox[1]) });
+      continue;
+    }
+
+    // An anchored record: `(page,line:x,y:...`. This is where a source line
+    // begins on a page, and the page every record after it belongs to.
+    const anchor = line.match(/^\((\d+),(\d+):(-?\d+),(-?\d+):/);
+    if (anchor) {
+      page = Number(anchor[1]);
+      const record = {
+        page,
+        line: Number(anchor[2]),
+        x: Number(anchor[3]),
+        y: Number(anchor[4]),
+        tag: topTag()
+      };
+      anchors.push(record);
+      marks.push({ ...record, kind: "anchor" });
+      stack.push({ bracket: "(", tag: record.tag });
+      continue;
+    }
+
+    // Glyphs, kerns and the rest: `g1,3:8799518,8865054`. The two leading
+    // numbers are the file tag and the source line -- not the page, which
+    // comes from the anchored record the material sits under. Reading the tag
+    // as the page is how a click on page seven's text used to match a mark
+    // filed under page one.
     const node = line.match(/^([a-z])(\d+),(\d+):(-?\d+),(-?\d+)/);
     if (node) {
       marks.push({
         kind: node[1],
-        page: Number(node[2]),
+        page,
         line: Number(node[3]),
         x: Number(node[4]),
-        y: Number(node[5])
+        y: Number(node[5]),
+        tag: Number(node[2])
       });
     }
   }
@@ -109,15 +153,20 @@ export function parse(text) {
  *
  * A line with nothing typeset on it -- a blank line, a comment -- has no
  * anchor of its own, and pointing at the nearest line above is what every
- * editor does rather than refusing to jump.
+ * editor does rather than refusing to jump. When the caller knows which
+ * input file the line is in, `tag` restricts the search to that file's
+ * anchors: line numbers are per-file, and a chapter's line 300 is not the
+ * document's line 300.
  *
  * @param {{anchors: Array}} doc
  * @param {number} line 1-based source line
+ * @param {number|null} [tag] restrict to anchors from this input file
  * @returns {{page: number, line: number, x: number, y: number}|null}
  */
-export function toPdfPoint(doc, line) {
+export function toPdfPoint(doc, line, tag = null) {
   let best = null;
   for (const anchor of doc.anchors) {
+    if (tag !== null && anchor.tag !== tag) continue;
     if (anchor.line > line) continue;
     // Nearest preceding; ties go to the earlier page, which keeps a jump
     // inside the page the line was typeset on.
@@ -127,6 +176,27 @@ export function toPdfPoint(doc, line) {
     }
   }
   return best;
+}
+
+/**
+ * The input tag whose file is `name` -- the project-relative name the
+ * editor has open. Inputs are recorded the way the compiler opened them,
+ * `main.tex` or `./chapters/intro.tex` or an absolute path for a file
+ * fetched from texmf, so the match is by path suffix and the first match
+ * in input order wins.
+ *
+ * @param {{files: Record<string, string>}} doc
+ * @param {string|null} name
+ * @returns {number|null}
+ */
+export function tagForFile(doc, name) {
+  if (!doc || !name) return null;
+  const wanted = name.replace(/\\/g, "/").replace(/^(\.\/)+/, "");
+  for (const [tag, path] of Object.entries(doc.files || {})) {
+    const normalized = path.replace(/\\/g, "/");
+    if (normalized === wanted || normalized.endsWith(`/${wanted}`)) return Number(tag);
+  }
+  return null;
 }
 
 /**
@@ -141,7 +211,7 @@ export function toPdfPoint(doc, line) {
  * @param {number} page 1-based page number
  * @param {number} x in synctex units, from the page's left, bottom origin
  * @param {number} y in synctex units, from the page's bottom
- * @returns {{page: number, line: number, x: number, y: number, kind: string}|null}
+ * @returns {{page: number, line: number, x: number, y: number, tag: number|null, kind: string}|null}
  */
 export function fromPdfPoint(doc, page, x, y) {
   let best = null;

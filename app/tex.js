@@ -21,7 +21,7 @@ import { Governor } from "../src/core/governor.js";
 import { Terminal } from "../src/ui/terminal.js";
 import * as fsModule from "../src/guest/fs.js";
 import * as alpineModule from "../src/guest/alpine.js";
-import { makeRunner, MAX_LINE_BYTES } from "../src/guest/runner.js";
+import { makeRunner, serialize, MAX_LINE_BYTES } from "../src/guest/runner.js";
 import { bootOptions } from "./guest-image.js";
 import { publish } from "../src/core/publish.js";
 import { PROFILE, ROOTFS_URL, ROOTFS_NAME, IMAGE, baseGeometry, COMPILERS, DEFAULT_COMPILER } from "../src/tex/profile.js";
@@ -29,7 +29,7 @@ import * as texFiles from "../src/tex/files.js";
 import { compile } from "../src/tex/compile.js";
 import { parseOwnerMap, mergeInstallIndex, packagesToFetch } from "../src/tex/packages.js";
 import * as manifestModule from "../src/core/manifest.js";
-import { toPdfPoint, fromPdfPoint, toPoints, SP_PER_POINT } from "../src/tex/synctex.js";
+import { toPdfPoint, fromPdfPoint, toPoints, SP_PER_POINT, tagForFile } from "../src/tex/synctex.js";
 
 import { EditorState } from "@codemirror/state";
 import {
@@ -61,7 +61,7 @@ const $ = (id) => document.getElementById(id);
 const toBytes = (text) => new TextEncoder().encode(text);
 const state = {
   host: null, device: null, machine: null, emulator: null, terminal: null,
-  governor: null, lease: null, renewing: null,
+  governor: null, lease: null, renewing: null, bootFailed: false,
   booted: false, chrootReady: false, provisioned: false,
   files: [], currentFile: null, dirty: false, compiling: false,
   saveTimer: null, syncTimer: null,
@@ -165,7 +165,8 @@ $("boot").addEventListener("click", async () => {
     // Either way the disk's origin is settled before the emulator is built:
     // a machine cannot change its base later without its chunks hydrating
     // onto the wrong disk.
-    const existingManifest = await peekManifest(branch);
+    const peeked = await peekManifest(branch);
+    const existingManifest = peeked ? peeked.manifest : null;
     let imageBytes = null;
     let imageId = null;
     if (existingManifest) {
@@ -248,7 +249,11 @@ $("boot").addEventListener("click", async () => {
     const { existing } = await state.machine.load({
       diskSize, chunkSize: PROFILE.chunkSize,
       base: geometry.base, baseIsBlank: geometry.baseIsBlank,
-      baseId: geometry.baseId
+      baseId: geometry.baseId,
+      // The peek already read the ref, the tree and the manifest to decide the
+      // geometry; attaching reads them again for nothing unless it is handed
+      // what boot already has.
+      attached: peeked
     });
 
     // A branch's chunks are bytes at offsets; they mean whatever the base at
@@ -272,26 +277,42 @@ $("boot").addEventListener("click", async () => {
       }
     }
 
-    try {
-      await state.lease.acquire();
-      state.renewing = setInterval(() => state.lease.renew().catch(() => {}), 4 * 60 * 1000);
-      addEventListener("pagehide", () => {
-        if (state.lease) state.lease.release().catch(() => {});
-      }, { once: true });
-    } catch (err) {
-      log(err.message + " — this tab can run the machine but cannot sync it", "warn");
-    }
+    // The lease is one write on the branch; the restore is many reads of it.
+    // Neither waits on the other, so both start now. The restore is the long
+    // one, and running them in sequence added the lease's round trips to it.
+    state.bootFailed = false;
+    const leasing = (async () => {
+      try {
+        await state.lease.acquire();
+        // The boot may have given up while this was in flight. A lease on a
+        // machine that did not come up is not kept and not renewed; the next
+        // attempt, here or elsewhere, is not met with a lock on nothing.
+        if (state.bootFailed) {
+          await state.lease.release().catch(() => {});
+          return;
+        }
+        state.renewing = setInterval(() => state.lease.renew().catch(() => {}), 4 * 60 * 1000);
+        addEventListener("pagehide", () => {
+          if (state.lease) state.lease.release().catch(() => {});
+        }, { once: true });
+      } catch (err) {
+        log(err.message + " — this tab can run the machine but cannot sync it", "warn");
+      }
+    })();
 
+    const restoring = [];
     if (existing) {
       log(`restoring ${branch} onto the disk`);
-      await state.machine.hydrate({
+      restoring.push(state.machine.hydrate({
         onProgress: ({ applied, total }) => {
           if (applied === total || applied % 25 === 0) {
             status(`Restoring ${applied} of ${total} chunks.`, "idle");
           }
         }
-      });
+      }));
     }
+
+    await Promise.all([leasing, ...restoring]);
 
     state.device.start();
     await waitForPrompt(180000);
@@ -304,7 +325,7 @@ $("boot").addEventListener("click", async () => {
     log("disk mounted");
 
     state.booted = true;
-    enable(["sync", "compile", "addFiles", "compiler"], true);
+    enable(["sync", "compile", "addFiles", "compiler", "switch"], true);
     $("termInput").disabled = false;
     termPlaceholder();
 
@@ -331,23 +352,87 @@ $("boot").addEventListener("click", async () => {
     log("ERROR: " + err.message, "bad");
     status(err.message, "bad");
     enable(["boot", "connect"], true);
+    // A boot that failed is not a machine, so it must not keep renewing the
+    // lease as if it were. Left alone, a failed tab holds the branch for as
+    // long as it stays open, and the next attempt -- here, after a reload, or
+    // in another tab -- is refused by a lock on a machine nobody is running.
+    state.bootFailed = true;
+    if (state.renewing) { clearInterval(state.renewing); state.renewing = null; }
+    if (state.lease) state.lease.release().catch(() => {});
   }
+});
+
+// --- switching machines ---------------------------------------------------------
+
+/**
+ * Close this machine and return to the boot form, so another branch can be
+ * entered. The reset is a reload: the emulator, the terminal and every timer
+ * die with the page, and the pagehide release of the lease is best-effort in
+ * exactly the way every other close relies on -- the stable holder name is
+ * what makes an interrupted release recoverable, so a switch cannot lock the
+ * tab out of the branch it is leaving.
+ *
+ * What a reload must not do is silently discard work. Unsynced state is pushed
+ * to the branch first; when that cannot happen, the switch is confirmed again
+ * rather than assumed, because after the reload the disk is the branch.
+ */
+$("switch").addEventListener("click", async () => {
+  $("switch").disabled = true;
+  const stay = () => { $("switch").disabled = false; };
+
+  if (state.compiling) {
+    // Syncing behind a running compile would unmount the chroot out from under
+    // pdflatex, and waiting out a compile is not what switching means. Say what
+    // is at stake and let the user pick: cancel and wait, or go.
+    if (!confirm("A compile is still running. Switching cancels it, and edits " +
+                 "that reached the disk but not the branch are lost. " +
+                 "Switch anyway?")) return stay();
+  } else {
+    try {
+      const result = await doSync({});
+      if (result === null && !confirm("Another writer moved the branch first, so " +
+                                      "the latest changes could not be committed. " +
+                                      "Switching now loses them. Switch anyway?")) {
+        return stay();
+      }
+    } catch (err) {
+      log("ERROR: " + err.message, "bad");
+      if (!confirm(`The machine's latest changes could not be synced ` +
+                   `(${err.message}). Switching now loses them. Switch anyway?`)) {
+        return stay();
+      }
+    }
+  }
+
+  await state.lease?.release().catch(() => {});
+  location.reload();
 });
 
 /**
  * Read an existing machine's manifest without attaching to it. Boot needs the
  * geometry and the base before it can build anything, and both live here.
- * Returns null for a branch that does not exist yet.
+ * Returns null for a branch that does not exist yet. A branch that exists but
+ * carries no manifest is not a machine, and attaching to it would mean writing
+ * machine chunks into whatever it holds, so that throws rather than join the
+ * null return and let boot build an emulator for a branch it cannot use.
+ *
+ * The ref, the tree entries and the manifest all travel together into
+ * Machine.load, so attaching does not read the same three things again.
  */
 async function peekManifest(branch) {
-  try {
-    const ref = await state.host.resolveRef(branch);
-    if (!ref) return null;
-    const entries = await state.host.readTree(ref.tree);
-    const entry = entries.find((e) => e.path === manifestModule.MANIFEST_PATH);
-    if (!entry) return null;
-    return manifestModule.parse(await state.host.readObject(entry.id));
-  } catch { return null; }
+  const ref = await state.host.resolveRef(branch);
+  if (!ref) return null;
+  const entries = await state.host.readTree(ref.tree);
+  const entry = entries.find((e) => e.path === manifestModule.MANIFEST_PATH);
+  if (!entry) {
+    throw new Error(
+      `branch ${branch} already exists, but its head commit ${ref.commit.slice(0, 8)} ` +
+      `is not a machine: there is no ${manifestModule.MANIFEST_PATH} in it. Boot a new ` +
+      `branch name -- a name that is new builds a clean machine from the image -- or ` +
+      `delete ${branch} on the host and boot it again.`
+    );
+  }
+  return { ref, entries, manifest: manifestModule.parse(await state.host.readObject(entry.id)) };
 }
 
 /**
@@ -403,14 +488,17 @@ function waitForPrompt(timeoutMs) {
   });
 }
 
-const guestRun = makeRunner({
+// One command at a time: a debounced save and a compile both wait on markers
+// from the same console, and two runs in flight would each be satisfied by the
+// other's marker.
+const guestRun = serialize(makeRunner({
   send: (text) => {
     if (!state.emulator || !state.terminal) throw new Error("no guest is running");
     state.emulator.serial0_send(text);
   },
   tail: () => (state.terminal ? state.terminal.tail : ""),
   reset: () => { if (state.terminal) state.terminal.resetTail(); }
-});
+}));
 
 /**
  * The chroot mounts (proc, sys, dev) are kernel state, not disk state. Sync
@@ -781,6 +869,11 @@ $("addFilesInput").addEventListener("change", async (event) => {
         status(`Added ${done} of ${files.length} files.`, "idle");
       }
     }
+    // The bytes are on the disk now; putting them on the branch takes a sync
+    // of its own. Nothing later in this handler schedules one, so a session
+    // that only added files and closed the tab would lose them at the next
+    // boot, which puts the branch's state back onto the disk.
+    scheduleSync();
     log(`${done} files added to the project`, "ok");
     await refreshFiles();
     // The editor may hold the previous session's text for the file that was
@@ -1175,11 +1268,19 @@ function clampLine(line) {
   return Math.min(line, view.state.doc.lines);
 }
 
+/**
+ * Put the editor on a line, scrolled into view. The line is selected, not
+ * just pointed at: SyncTeX knows lines, not words, and a collapsed caret at
+ * the line start made a click in the PDF look like nothing happened.
+ */
 function gotoLine(line) {
   const clamped = clampLine(line);
   if (!clamped) return;
   const target = view.state.doc.line(clamped);
-  view.dispatch({ selection: { anchor: target.from }, scrollIntoView: true });
+  view.dispatch({
+    selection: { anchor: target.from, head: target.to },
+    scrollIntoView: true
+  });
   view.focus();
 }
 
@@ -1226,13 +1327,29 @@ $("nextPage").addEventListener("click", () => {
 });
 
 /**
+ * The project file a synctex input path names. The compiler records inputs
+ * the way it opened them -- `main.tex`, `./chapters/intro.tex`, or an
+ * absolute path for a file fetched from texmf -- so the comparison is by
+ * path suffix, and only project files can match: a click into typeset class
+ * boilerplate has no source file to open.
+ */
+function projectFileFor(inputPath) {
+  const norm = inputPath.replace(/\\/g, "/").replace(/^(\.\/)+/, "");
+  return state.files.find((f) => norm === f || norm.endsWith(`/${f}`)) ||
+         state.files.find((f) => f.endsWith(`/${norm}`)) || null;
+}
+
+/**
  * Click in the PDF, land in the source. The click arrives in CSS pixels over
  * a canvas the stylesheet may have shrunk, so it is scaled back to the
  * canvas's own coordinate system, the viewport turns that into PDF points,
  * the two unit systems are bridged (PDF big points to TeX points to synctex
- * units), and the nearest mark on that page names the line.
+ * units), and the nearest mark on that page names the line. The mark also
+ * names the file it came from, so text typeset from an \input chapter opens
+ * that chapter before the line is highlighted -- otherwise the jump would
+ * highlight the same line number of whatever file happened to be open.
  */
-$("pdfcanvas").addEventListener("click", (event) => {
+$("pdfcanvas").addEventListener("click", async (event) => {
   if (!state.synctexDoc || !pdfViewport) return;
   const canvas = $("pdfcanvas");
   const rect = canvas.getBoundingClientRect();
@@ -1243,14 +1360,23 @@ $("pdfcanvas").addEventListener("click", (event) => {
   const synctexX = pdfX * TEX_PT_PER_BP * SP_PER_POINT;
   const synctexY = pdfY * TEX_PT_PER_BP * SP_PER_POINT;
   const mark = fromPdfPoint(state.synctexDoc, state.pageNumber, synctexX, synctexY);
-  if (mark) gotoLine(mark.line);
+  if (!mark) return;
+
+  const inputPath = mark.tag != null ? state.synctexDoc.files[String(mark.tag)] : null;
+  const file = inputPath ? projectFileFor(inputPath) : null;
+  if (file && file !== state.currentFile) {
+    try { await openFile(file); } catch (err) { report(err); return; }
+  }
+  gotoLine(mark.line);
 });
 
 /** The other direction: this line's place in the PDF, highlighted. */
 $("showInPdf").addEventListener("click", async () => {
   if (!state.synctexDoc || !state.pdfDoc) return;
   const line = view.state.doc.lineAt(view.state.selection.main.from).number;
-  const point = toPdfPoint(state.synctexDoc, line);
+  // Pinned to the open file: line numbers are per-file, and the nearest
+  // anchor above is only this line's neighbor within its own document.
+  const point = toPdfPoint(state.synctexDoc, line, tagForFile(state.synctexDoc, state.currentFile));
   if (!point) { status("Synctex has nothing for that line.", "warn"); return; }
   if (point.page !== state.pageNumber) await renderPage(point.page);
 
@@ -1283,10 +1409,11 @@ async function doSync({ autosave = false } = {}) {
   if (state.dirty) await saveNow();
   clearTimeout(state.syncTimer);
   if (!autosave) $("sync").disabled = true;
+  let result;
   try {
     await releaseChrootMounts();
     state.chrootReady = false;
-    const result = await state.machine.sync({
+    result = await state.machine.sync({
       message: autosave ? "autosave" : undefined
     });
     if (result.skipped) {
@@ -1301,12 +1428,17 @@ async function doSync({ autosave = false } = {}) {
     if (err instanceof ConflictError) {
       log("another writer moved the branch first; reload and reapply your edits", "bad");
       status("Conflicting writers.", "bad");
+      // The caller asked whether the latest state reached the branch, and the
+      // answer has to be a value of its own: nothing was committed, which is
+      // not the same as an error about the winner's writes.
+      return null;
     } else {
       throw err;
     }
   } finally {
     if (!autosave) $("sync").disabled = false;
   }
+  return result;
 }
 
 // --- publish ---------------------------------------------------------------------

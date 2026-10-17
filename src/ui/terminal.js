@@ -7,10 +7,16 @@
 // growing string is re-laid-out on every byte.
 //
 // This handles what a serial console actually needs: UTF-8 decoding, SGR colour
-// and bold, cursor motion within the current line, line and screen erase, and
-// bounded scrollback. Unrecognised escape sequences are consumed rather than
-// printed, which is the important part: an escape must never leak into the
-// output as text.
+// and bold, cursor motion within the current line, cursor save and restore,
+// line and screen erase, and bounded scrollback. Unrecognised escape sequences
+// are consumed rather than printed, which is the important part: an escape must
+// never leak into the output as text.
+//
+// The transcript a runner matches on and treats as a command's output -- the
+// tail -- is derived from the rendered lines rather than from an append-only
+// copy of the bytes. A progress meter rewinds and redraws in place -- with a
+// carriage return, or with the saved cursor that apk's meter uses; the screen
+// shows one updating line, and now so does the tail.
 //
 // One DOM node per line. Only the line being written is re-rendered, so a boot
 // that prints thousands of lines costs one small innerHTML per frame rather than
@@ -41,9 +47,18 @@ export class Terminal {
     this.cursor = 0;
     this.colour = "";
     this.bold = false;
+    // What ESC 7 saves and ESC 8 restores. Restoring before anything was
+    // saved goes home with default attributes, as DEC prescribes.
+    this._saved = { cursor: 0, colour: "", bold: false };
     this.state = "text";    // text, esc, csi, osc
     this.params = "";
-    this.plain = "";        // escape-free recent text, for prompt matching
+    // The tail is derived from what the lines hold, not from an append-only
+    // copy of the bytes. A progress meter rewinds to column zero and redraws
+    // itself; a reader of the bytes would see every state it passed through,
+    // which is what the runner used to get as a command's output.
+    this._tailLines = [];   // completed lines, trimmed
+    this._tailChars = 0;    // their total length, to bound the memory
+    this._tailFrom = 0;     // cells before this index predate resetTail()
     this.lineCount = 0;
 
     this._dirty = false;
@@ -82,6 +97,21 @@ export class Terminal {
     if (this.state === "esc") {
       if (ch === "[") { this.state = "csi"; this.params = ""; return; }
       if (ch === "]") { this.state = "osc"; this.params = ""; return; }
+      // Save and restore the cursor. apk's progress meter draws every frame
+      // this way -- save, draw, restore, erase from there -- so each frame
+      // replaces the one before instead of being appended to it.
+      if (ch === "7") {
+        this._saved = { cursor: this.cursor, colour: this.colour, bold: this.bold };
+        this.state = "text";
+        return;
+      }
+      if (ch === "8") {
+        this.cursor = this._saved.cursor;
+        this.colour = this._saved.colour;
+        this.bold = this._saved.bold;
+        this.state = "text";
+        return;
+      }
       // An intermediate byte means more of the sequence is still to come, as in
       // the charset designators ESC ( B and ESC % G. Ending here would print
       // their final byte as text.
@@ -126,7 +156,6 @@ export class Terminal {
     if (code < 0x20 || (code >= 0x7f && code <= 0x9f) || code === 0xfffd) return;
 
     this._put(ch);
-    this._remember(ch);
   }
 
   _put(ch) {
@@ -145,22 +174,28 @@ export class Terminal {
     return (this.bold ? "bold " : "") + this.colour;
   }
 
-  _remember(ch) {
-    this.plain = (this.plain + ch).slice(-400);
+  _rememberLine(line) {
+    this._tailLines.push(line);
+    this._tailChars += line.length + 1;
+    // The tail is read as its last 400 characters; a little more is kept so a
+    // long session's memory stays flat without the tail going short.
+    while (this._tailChars > 800 && this._tailLines.length > 1) {
+      this._tailChars -= this._tailLines.shift().length + 1;
+    }
   }
 
   _newline() {
-    if (this.onLine) {
-      // The plain text of the line, with the padding spaces a cursor move
-      // leaves behind trimmed: a boot log does not need trailing blanks.
-      this.onLine(this.current.map((c) => c.ch).join("").replace(/\s+$/, ""));
-    }
+    const line = this.current.map((c) => c.ch).join("").replace(/\s+$/, "");
+    // The reader gets the whole line, prompt and all; the tail gets only what
+    // was written after the last reset, where the reader is not looking.
+    if (this.onLine) this.onLine(line);
+    this._rememberLine(line.slice(this._tailFrom));
+    this._tailFrom = 0;
     // No cursor on a line that is finished; it belongs on the one being written.
     this._node.innerHTML = renderLine(this.current, -1);
     this.current = [];
     this.cursor = 0;
     this._node = this._appendLine();
-    this._remember("\n");
     if (++this.lineCount > this.maxLines) this._trim();
   }
 
@@ -239,18 +274,37 @@ export class Terminal {
     if (atBottom) this.el.scrollTop = this.el.scrollHeight;
   }
 
-  /** Escape-free recent output. Prompt matching must use this, not the markup. */
-  get tail() { return this.plain; }
+  /**
+   * Escape-free recent output, as the screen shows it. Prompt matching and a
+   * command's captured output must read this, not the markup: a line rewritten
+   * in place reads as its final state once, however often it was redrawn.
+   */
+  get tail() {
+    const done = this._tailLines.length ? this._tailLines.join("\n") + "\n" : "";
+    const writing = this.current.map((c) => c.ch).join("").slice(this._tailFrom);
+    return (done + writing).slice(-400);
+  }
 
-  /** Forget the recent text without clearing the screen, before sending a command. */
-  resetTail() { this.plain = ""; }
+  /**
+   * Forget the recent text without clearing the screen, before sending a
+   * command. The line's already-visible content is excluded too: the echo of
+   * the command about to be sent appends after it, and a tail that still ended
+   * in the old prompt would answer atPrompt() before the command arrived.
+   */
+  resetTail() {
+    this._tailLines = [];
+    this._tailChars = 0;
+    this._tailFrom = this.cursor;
+  }
 
   clear() {
     while (this.el.firstChild) this.el.removeChild(this.el.firstChild);
     this.current = [];
     this.cursor = 0;
     this.lineCount = 0;
-    this.plain = "";
+    this._tailLines = [];
+    this._tailChars = 0;
+    this._tailFrom = 0;
     this._node = this._appendLine();
   }
 }

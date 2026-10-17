@@ -292,6 +292,18 @@ console.log("\nthe editor writes files as UTF-8 bytes");
         !/textToBytes/.test(source));
 }
 
+console.log("\nuploads reach the branch on their own");
+{
+  // An upload writes the files to the disk, but only a sync puts them on the
+  // branch. Nothing else in the upload path schedules one, so the handler
+  // must; a session that only added files and closed the tab would otherwise
+  // lose them at the next boot, which rewrites the disk from the branch.
+  const source = readFileSync(new URL("../app/tex.js", import.meta.url), "utf8");
+  const handler = /addEventListener\("change", async \(event\) => \{([\s\S]*?)\n\}\);/.exec(source);
+  check("the upload handler schedules the sync that saves the files",
+        !!handler && handler[1].includes("scheduleSync();"));
+}
+
 console.log("\nthe machine profile");
 {
   eq("disk fits the measured install with room", PROFILE.diskMb >= 1024, true);

@@ -8,7 +8,7 @@
 //
 // Run with: node src/test-tex-packages.mjs
 
-import { parseOwnerMap, texImports, planInstall, mergeInstallIndex, packagesToFetch } from "./tex/packages.js";
+import { parseOwnerMap, texImports, texFonts, planInstall, mergeInstallIndex, packagesToFetch } from "./tex/packages.js";
 import { baseGeometry, IMAGE, PROFILE } from "./tex/profile.js";
 
 let passed = 0, failed = 0;
@@ -135,6 +135,55 @@ console.log("\na font a log names resolves through the files it could be");
 
   eq("the two lines one miss produces install once",
      planInstall({ map, missingFiles: ["Lato", "Lato"] }).packages, ["texmf-dist-lato"]);
+}
+
+console.log("\nthe fonts a document names are read from it, before the pass");
+{
+  const source = [
+    "\\usepackage{fontspec}",
+    "% \\setmainfont{Commented}",
+    "  % \\newfontfamily\\commentedfont{AlsoCommented}",
+    "\\setmainfont[Ligatures=TeX]{Lato}",
+    "\\setsansfont{Fira Sans}",
+    "\\setmonofont{Inconsolata}",
+    "\\newfontfamily\\headingfont{Lato}",
+    "\\newfontface\\fa{AFont}",
+    "\\fontspec{EB Garamond}",
+    "\\setmathfont{Latin Modern Math}",
+    "100\\% \\fontspec{afterpercent}"
+  ].join("\n");
+
+  eq("each family once, in first-seen order", texFonts(source),
+     ["Lato", "Fira Sans", "Inconsolata", "AFont", "EB Garamond", "Latin Modern Math", "afterpercent"]);
+  eq("an options argument sits between the command and the name",
+     texFonts("\\setmainfont[UprightFont=*-Regular]{Lato}"), ["Lato"]);
+  eq("a comment hides its font", texFonts("% \\setmainfont{Hidden}"), []);
+  eq("an escaped percent does not start a comment",
+     texFonts("50\\% \\setmainfont{Visible}"), ["Visible"]);
+  eq("no fonts is no names",
+     texFonts("\\begin{document}Hello.\\end{document}"), []);
+}
+{
+  const map = parseOwnerMap([
+    "Lato-Regular.ttf texmf-dist-lato",
+    "Lato-Bold.ttf texmf-dist-lato",
+    "lato.sty texmf-dist-lato",
+    "FontAwesome5Free-Regular.otf texmf-dist-fontawesome5"
+  ].join("\n"));
+
+  const plan = planInstall({ map, fonts: ["Lato", "FontAwesome5Free", "Unknown Family"] });
+  eq("a family resolves like a font the log would name",
+     plan.packages, ["texmf-dist-lato", "texmf-dist-fontawesome5"]);
+  eq("and the reason is the family the document asked for",
+     Object.fromEntries(plan.reasons),
+     { "texmf-dist-lato": ["Lato"], "texmf-dist-fontawesome5": ["FontAwesome5Free"] });
+  eq("an unknown family stays quiet", plan.unresolved, []);
+
+  const both = planInstall({ map, imports: ["lato"], fonts: ["Lato"] });
+  eq("an import and a font naming the same package install once",
+     both.packages, ["texmf-dist-lato"]);
+  eq("with both reasons recorded", Object.fromEntries(both.reasons),
+     { "texmf-dist-lato": ["lato", "Lato"] });
 }
 
 console.log("\nwhen only some owners are installable, the repository decides");

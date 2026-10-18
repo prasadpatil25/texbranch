@@ -370,3 +370,30 @@ function stripEscapes(text) {
 function sleep(ms) {
   return new Promise((resolve_) => setTimeout(resolve_, ms));
 }
+
+/**
+ * A flush that waits its turn in the guest runner's queue.
+ *
+ * serialFlush types its command straight onto the console, which is right
+ * when nothing else talks to the guest and wrong in a page that does: the
+ * sync's `sync` arrived between a compile's commands, outside the queue that
+ * keeps two commands from matching each other's completion marker. Given the
+ * page's serialized runner, the flush is one more queued command, with the
+ * same status check -- a flush that cannot report success refuses the sync.
+ *
+ * @param {Function} run a serialized guest runner (src/guest/runner.js)
+ */
+export function runnerFlush(run, { command = "sync", timeoutMs = 60000 } = {}) {
+  return async function flush() {
+    const output = await run(`${command}; echo flushed=$?`, {
+      timeoutMs, until: (tail) => /flushed=\d/.test(tail)
+    });
+    const status = output.match(/flushed=(\d+)/);
+    if (!status || status[1] !== "0") {
+      throw new Error(
+        `"${command}" failed in the guest with status ${status ? status[1] : "unknown"}. ` +
+        `Syncing now would commit a machine whose most recent writes are still in page cache.`
+      );
+    }
+  };
+}

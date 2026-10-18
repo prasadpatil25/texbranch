@@ -6,7 +6,8 @@
 //
 // Run with: node src/test-runner.mjs
 
-import { makeRunner, serialize, MAX_LINE_BYTES } from "./guest/runner.js";
+import { makeRunner, serialize, exclusive, cancellable, CancelledError, MAX_LINE_BYTES } from "./guest/runner.js";
+import { runnerFlush } from "./device/v86.js";
 import { rc, atPrompt } from "./guest/fs.js";
 
 let passed = 0, failed = 0;
@@ -230,6 +231,147 @@ console.log("\ncommands too long for the console");
   try { await rc(run, "x".repeat(MAX_LINE_BYTES - 4)); } catch (err) { message = err.message; }
   check("the marker rc appends counts towards the limit",
         /900/.test(message), message);
+}
+
+// --------------------------------------------------------------- exclusive
+
+console.log("\nholding the guest for a whole operation");
+{
+  // The interleaving the lock exists for: a compile of several commands and a
+  // sync that unmounts the chroot, both on one serialized runner. serialize()
+  // keeps commands whole but lets the sync's land between the compile's.
+  const sent = [];
+  const run = serialize(async (command) => {
+    sent.push(command);
+    await new Promise((resolve) => setTimeout(resolve, 2));
+    return "";
+  });
+  const compileOp = async () => { for (const c of ["pass1", "pass2", "pass3"]) await run(c); };
+  const syncOp = async () => { for (const c of ["umount", "flush"]) await run(c); };
+
+  await Promise.all([compileOp(), (async () => { await run("x"); await syncOp(); })()]);
+  const unlocked = sent.join(",");
+  check("without a lock, the sync's commands land between the compile's passes",
+        /pass\d.*umount.*pass\d/.test(unlocked), unlocked);
+
+  sent.length = 0;
+  const lock = exclusive();
+  await Promise.all([
+    lock.run(compileOp),
+    (async () => { await new Promise((r) => setTimeout(r, 1)); await lock.run(syncOp); })()
+  ]);
+  eq("with the lock, the compile finishes before the sync starts",
+     sent, ["pass1", "pass2", "pass3", "umount", "flush"]);
+}
+{
+  const lock = exclusive();
+  check("an idle lock is not busy", !lock.busy);
+  const order = [];
+  const releaseA = await lock.acquire();
+  check("a held lock is busy", lock.busy);
+  const b = lock.acquire().then((release) => { order.push("b"); release(); });
+  await new Promise((r) => setTimeout(r, 5));
+  eq("a second holder waits while the first holds", order, []);
+  releaseA();
+  releaseA(); // a second release must not hand out a turn nobody asked for
+  await b;
+  eq("and runs once the first releases", order, ["b"]);
+  check("released and drained, it is idle again", !lock.busy);
+}
+{
+  const lock = exclusive();
+  let message = "";
+  try { await lock.run(async () => { throw new Error("pass failed"); }); }
+  catch (err) { message = err.message; }
+  eq("a failing holder's error reaches its caller", message, "pass failed");
+  const after = await lock.run(async () => "next");
+  eq("and does not wedge the next holder", after, "next");
+  check("nor leave the lock busy", !lock.busy);
+}
+
+// --------------------------------------------------------------- runnerFlush
+
+console.log("\nflushing through the runner's queue");
+{
+  const sent = [];
+  const run = serialize(async (command, options) => {
+    sent.push(command);
+    const tail = command.startsWith("sync") ? "flushed=0\n~% " : "rc=0\n~% ";
+    if (options && options.until) check(`marker seen for ${command.split(";")[0]}`, options.until(tail));
+    return tail;
+  });
+  const flush = runnerFlush(run);
+  await Promise.all([run("cp a b; echo rc=$?"), flush(), run("rm a; echo rc=$?")]);
+  eq("the flush is one queued command, in order", sent,
+     ["cp a b; echo rc=$?", "sync; echo flushed=$?", "rm a; echo rc=$?"]);
+}
+{
+  const run = async () => "flushed=1\n~% ";
+  let message = "";
+  try { await runnerFlush(run)(); } catch (err) { message = err.message; }
+  check("a failed flush refuses the sync", /status 1/.test(message), message);
+}
+
+// --------------------------------------------------------------- cancellation
+
+console.log("\nstopping a command on request");
+{
+  // A long pass: its marker never comes by itself. Ctrl+C makes the shell
+  // print ^C and a fresh prompt, the way the guest's ash does.
+  let out = "";
+  const sent = [];
+  const run = serialize(makeRunner({
+    send: (text) => {
+      sent.push(text);
+      if (text === "\x03") setTimeout(() => { out += "^C\n~% "; }, 5);
+      else out = text.replace(/\n$/, "") + "\r\n";
+    },
+    tail: () => out,
+    reset: () => { out = ""; },
+    pollMs: 1
+  }));
+  const token = { requested: false };
+  const stoppable = cancellable(run, token);
+
+  const pass = stoppable("chroot /disk pdflatex main.tex; echo rc=$?", { until: (t) => /rc=\d/.test(t) });
+  setTimeout(() => { token.requested = true; }, 10);
+  let error = null;
+  try { await pass; } catch (err) { error = err; }
+  check("the running command ends as cancelled", error instanceof CancelledError, error && error.message);
+  check("after Ctrl+C went down the console", sent.includes("\x03"));
+
+  sent.length = 0;
+  let refused = null;
+  try { await stoppable("cp main.log /mnt/x; echo rc=$?", 1000); } catch (err) { refused = err; }
+  check("the operation's next command is refused", refused instanceof CancelledError);
+  eq("without anything being sent", sent, []);
+
+  const other = await run("echo hi; echo rc=$?", { until: () => true });
+  check("the shared runner is not stopped for anyone else", typeof other === "string");
+}
+{
+  // The command finishes on its own just as the stop lands: still cancelled,
+  // so the caller does not act on half an operation.
+  let out = "";
+  const run = makeRunner({
+    send: (text) => { if (text !== "\x03") out = "done\nrc=0\n"; },
+    tail: () => out, pollMs: 1
+  });
+  const token = { requested: true };
+  let error = null;
+  try { await run("x; echo rc=$?", { until: (t) => /rc=\d/.test(t), cancel: token }); } catch (err) { error = err; }
+  check("a token already set refuses before sending", error instanceof CancelledError);
+}
+{
+  // A shell that never comes back is an error with a reason, not a hang.
+  const run = makeRunner({ send: () => {}, tail: () => "busy", pollMs: 1 });
+  const token = { requested: false };
+  setTimeout(() => { token.requested = true; }, 5);
+  let message = "";
+  const started = Date.now();
+  try { await run("x", { timeoutMs: 50, cancel: token }); } catch (err) { message = err.message; }
+  check("a deadline still ends a wait the interrupt did not",
+        /did not finish|did not return/.test(message) && Date.now() - started < 5000, message);
 }
 
 console.log(`\n${passed} passed, ${failed} failed`);

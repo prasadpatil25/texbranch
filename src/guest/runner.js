@@ -63,18 +63,74 @@ export function makeRunner({ send, tail, reset, prompt, pollMs = 120 }) {
       );
     }
 
+    const cancel = typeof options === "object" && options ? options.cancel : null;
+    if (cancel && cancel.requested) throw new CancelledError(command);
+
     if (reset) reset();
     send(command + "\n");
 
     const deadline = Date.now() + timeoutMs;
+    let interruptedAt = 0;
     for (;;) {
-      if (until ? until(tail()) : atPrompt(tail(), prompt ? { prompt } : undefined)) break;
+      if (until ? until(tail()) : atPrompt(tail(), prompt ? { prompt } : undefined)) {
+        if (interruptedAt) throw new CancelledError(command);
+        break;
+      }
+      if (cancel && cancel.requested && !interruptedAt) {
+        // The guest's own interrupt, as the terminal sends it. The shell
+        // abandons the line, so the command's marker may never come; a prompt
+        // is the other way it is over. Then the call fails as cancelled, and
+        // the console is free for whoever is next.
+        send("\x03");
+        interruptedAt = Date.now();
+      }
+      if (interruptedAt && atPrompt(tail(), prompt ? { prompt } : undefined)) {
+        throw new CancelledError(command);
+      }
+      if (interruptedAt && Date.now() - interruptedAt > INTERRUPT_GRACE_MS) {
+        throw new Error(`the guest did not return to a prompt after an interrupt: ${command}`);
+      }
       if (Date.now() > deadline) {
         throw new Error(`the guest did not finish within ${timeoutMs}ms: ${command}`);
       }
       await new Promise((resolve) => setTimeout(resolve, pollMs));
     }
     return tail();
+  };
+}
+
+/** How long a shell may take to come back after Ctrl+C. */
+const INTERRUPT_GRACE_MS = 15000;
+
+/** A command that was stopped on request, not one that failed. */
+export class CancelledError extends Error {
+  constructor(command) {
+    super("stopped");
+    this.name = "CancelledError";
+    this.cancelled = true;
+    this.command = command;
+  }
+}
+
+/**
+ * A runner whose commands a token can stop: the one in flight is interrupted
+ * with Ctrl+C, and every later one is refused before it is sent. Handed to an
+ * operation (a compile) in place of the shared runner, so a Stop reaches that
+ * operation's commands and nobody else's -- and not the work it delegates
+ * through the shared runner on purpose (an apk install interrupted halfway
+ * leaves a broken package database, so installs run to the end).
+ *
+ * The helpers build their own options ({timeoutMs, until}, or a bare
+ * timeout); the token rides along with whatever they pass.
+ *
+ * @param {Function} run a runner from makeRunner, or serialize() of one
+ * @param {{requested: boolean}} token
+ */
+export function cancellable(run, token) {
+  return (command, options) => {
+    if (token.requested) return Promise.reject(new CancelledError(command));
+    const base = typeof options === "number" ? { timeoutMs: options } : (options || {});
+    return run(command, { ...base, cancel: token });
   };
 }
 
@@ -100,5 +156,50 @@ export function serialize(run) {
     const result = chain.then(() => run(command, options));
     chain = result.catch(() => {});
     return result;
+  };
+}
+
+/**
+ * Hold the guest for a whole operation, not one command.
+ *
+ * serialize() orders commands, but a compile, a sync and a terminal command
+ * are each many commands, and their commands can interleave: the debounced
+ * autosave fires 15 s after an edit, inside a ~28 s compile, and the sync's
+ * unmount of /proc and /dev can land between two passes -- the next pass then
+ * runs a chroot with no /dev, its `> /dev/null` makes an ordinary file on the
+ * disk, and the sync commits a disk the compile is still writing. A lock
+ * taken around each operation makes them take turns. It does not nest: a
+ * holder that calls something which takes it again waits on itself forever,
+ * so locked operations call the unlocked inner functions.
+ *
+ * @returns {{acquire: () => Promise<() => void>, run: <T>(fn: () => Promise<T>) => Promise<T>, readonly busy: boolean}}
+ */
+export function exclusive() {
+  let chain = Promise.resolve();
+  let pending = 0;
+  return {
+    /** Wait for the turn; the function it resolves to ends it (once). */
+    acquire() {
+      pending++;
+      let release;
+      const turn = new Promise((resolve) => { release = resolve; });
+      const previous = chain;
+      chain = turn;
+      return previous.then(() => {
+        let done = false;
+        return () => {
+          if (done) return;
+          done = true;
+          pending--;
+          release();
+        };
+      });
+    },
+    async run(fn) {
+      const release = await this.acquire();
+      try { return await fn(); } finally { release(); }
+    },
+    /** Whether anyone holds the lock or is waiting for it. */
+    get busy() { return pending > 0; }
   };
 }

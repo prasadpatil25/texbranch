@@ -36,6 +36,9 @@ export async function blobId(bytes) {
   return toHex(await subtle.digest("SHA-1", framed));
 }
 
+/** The directory object blobs live under, one level of sharding below it. */
+export const OBJECT_PREFIX = "objects/";
+
 /**
  * Content-addressed path for an object.
  *
@@ -49,7 +52,7 @@ export async function blobId(bytes) {
  * @returns {string} e.g. "objects/ab/cdef01..."
  */
 export function objectPath(id) {
-  return `objects/${id.slice(0, 2)}/${id.slice(2)}`;
+  return `${OBJECT_PREFIX}${id.slice(0, 2)}/${id.slice(2)}`;
 }
 
 /** SHA-256 over arbitrary bytes, hex encoded. Used for key derivation checks. */

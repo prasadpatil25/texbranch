@@ -13,17 +13,23 @@
 // Layout: project files live under `project/` in the user's branch, one blob
 // per file, paths relative to that prefix. The machine's own chunk objects
 // live elsewhere in the same branch (objects/, manifest.json), so the two
-// layers coexist on a branch that has both, and this module does not care
-// whether the machine layer stays.
+// layers coexist on a branch that has both -- and a commit in either lane has
+// to carry the other's entries. GitHub builds a tree from exactly the files
+// given, so a project commit that listed only project files dropped the
+// manifest and left a branch that could not boot; the tree is read first and
+// the other lane's paths travel as `skipUpload` references, which names them
+// without moving bytes.
 //
-// Cost: on GitHub a commit's file list is the whole project, because its tree
-// API replaces the tree rather than merging into it (host/github.js builds
-// one tree from the files given). Unchanged paths are therefore listed with
-// `skipUpload` and their existing blob id -- no bytes travel for them, and
-// the only blob a save creates is the file that changed. The batch hosts
-// inherit the previous tree and are sent only the changed files; `replaces`
-// is what tells them update from create. So a save costs N+3 requests on
-// GitHub regardless of project size, where N is the files that changed.
+// Cost: on GitHub a commit's file list is the whole tree, because its tree
+// API replaces rather than merges (host/github.js builds one tree from the
+// files given). Unchanged paths are listed with `skipUpload` and their
+// existing blob id -- no bytes travel for them, and the only blob a save
+// creates is the file that changed. The batch hosts inherit the previous
+// tree and are sent only the changed files; `replaces` is what tells them
+// update from create. So a save on GitHub costs N+6 requests regardless of
+// project size -- two to resolve the branch, one to read its tree for the
+// foreign entries, then N blobs, a tree, a commit and a reference update --
+// where N is the files that changed.
 //
 // Deletion: GitHub expresses it by leaving the path out of the tree, which
 // this module's file list does naturally. The batch hosts cannot through the
@@ -64,10 +70,20 @@ const BUILD_OUTPUT_EXTENSIONS = new Set([
   ".idx", ".ind", ".ilg", ".bcf", ".run.xml", ".dvi", ".xdv"
 ]);
 
-/** Whether a workspace path is a compile's output rather than a source. */
+/**
+ * Whether a workspace path is a compile's output rather than a source.
+ *
+ * Matched by suffix, not by whatever follows the last dot: the interesting
+ * entries are compound. main.synctex.gz ends in .gz, main.run.xml in .xml, and
+ * a last-dot read of either names a fragment that is not in the set, so both
+ * slipped through the filter and into the history they exist to keep clean.
+ */
 export function isBuildOutput(path) {
-  const dot = path.lastIndexOf(".");
-  return dot >= 0 && BUILD_OUTPUT_EXTENSIONS.has(path.slice(dot).toLowerCase());
+  const lower = path.toLowerCase();
+  for (const extension of BUILD_OUTPUT_EXTENSIONS) {
+    if (lower.endsWith(extension)) return true;
+  }
+  return false;
 }
 
 /**
@@ -82,6 +98,28 @@ async function treeIndex(host, ref, prefix) {
     index.set(entry.path.slice(prefix.length), entry.id);
   }
   return index;
+}
+
+/**
+ * Whether this host's commits replace the branch tree rather than merge.
+ *
+ * A host that replaces drops every path a commit does not name, which is fine
+ * for a lane alone on its branch and wrong for this one: the machine's
+ * manifest and objects share the branch, and a commit that did not carry them
+ * cost a branch its boot.
+ */
+function replacesTree(host) {
+  const capabilities = host.constructor && host.constructor.capabilities;
+  return !!(capabilities && capabilities.replaceTree);
+}
+
+/**
+ * The branch's entries outside the project prefix: the machine lane's manifest
+ * and objects, as references a tree-replacing commit must name to keep them.
+ */
+async function foreignEntries(host, ref, prefix) {
+  const entries = await host.readTree(ref.tree);
+  return entries.filter((entry) => !entry.path.startsWith(prefix));
 }
 
 /**
@@ -134,10 +172,16 @@ export async function pull(run, emulator, host, {
   return { head: ref ? ref.commit : null, index, applied, removed };
 }
 
-/** The file list one commit carries: everything indexed, changed files with bytes. */
-function fileList(upload, entries, prefix) {
+/**
+ * The file list one commit carries: everything indexed, changed files with
+ * bytes, and the branch's foreign entries by reference.
+ */
+function fileList(upload, entries, prefix, foreign = []) {
   const changed = new Set(upload.map((write) => write.path));
   const list = [];
+  for (const entry of foreign) {
+    list.push({ path: entry.path, bytes: EMPTY, id: entry.id, skipUpload: true });
+  }
   for (const [path, id] of entries) {
     if (changed.has(path)) continue;
     list.push({ path: prefix + path, bytes: EMPTY, id, skipUpload: true });
@@ -190,11 +234,15 @@ export async function commit(host, {
 
   for (let attempt = 0; ; attempt++) {
     const ref = await host.resolveRef(branch);
+    // Read the tree even though the list below is mostly the caller's index:
+    // the machine's entries on this branch are named only here, and a commit
+    // that does not name them deletes them on a replacing host.
+    const foreign = ref && replacesTree(host) ? await foreignEntries(host, ref, prefix) : [];
     try {
       const committed = await host.commit({
         branch, parent: ref ? ref.commit : null, branchExists: !!ref,
         message: message || `project: ${changed} file${changed === 1 ? "" : "s"} changed`,
-        files: fileList(upload, entries, prefix)
+        files: fileList(upload, entries, prefix, foreign)
       });
       return {
         commit: committed.commit, index: entries, files: changed,

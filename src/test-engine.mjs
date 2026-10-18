@@ -43,6 +43,8 @@ class FakeHost {
     this.requestCount = 0;
     this.governor = null;
     this.uploads = [];
+    this.previousHeads = new Map();
+    this.staleReads = 0;
     this._counter = 0;
   }
 
@@ -51,8 +53,15 @@ class FakeHost {
   async validate() { return { login: "tester", private: false, canWrite: true }; }
 
   async resolveRef(branch) {
+    // GitHub's ref reads are eventually consistent: after a push, a read can
+    // still answer the head the push replaced. A test opts in by preloading
+    // staleReads, and each such read consumes one.
+    let head = this.branches.get(branch);
+    if (head && this.staleReads > 0 && this.previousHeads.has(branch)) {
+      this.staleReads--;
+      head = this.previousHeads.get(branch);
+    }
     this.requestCount++;
-    const head = this.branches.get(branch);
     return head ? { commit: head, tree: this.commits.get(head).tree } : null;
   }
 
@@ -90,6 +99,7 @@ class FakeHost {
       err.status = 422;
       throw err;
     }
+    this.previousHeads.set(branch, current);
     this.branches.set(branch, commitId);
     return { commit: commitId, requests: this.requestCount - before };
   }
@@ -570,6 +580,42 @@ console.log("\nconcurrent writers");
   try { await machineA.sync({}); } catch (err) { conflict = err; }
   check("an overlapping write is refused", conflict instanceof ConflictError);
   eq("and it names the chunk that overlapped", conflict.overlappingChunks, [0]);
+}
+{
+  // The head moves under a foreign lane that carries the machine's own
+  // manifest -- a project commit does exactly this -- and every ref read the
+  // sync makes still answers the pre-move head: measured on a real branch,
+  // where the retry re-read the same stale value and the raw 422 surfaced.
+  // The retry must poll the read out instead of parenting into it again.
+  const host = new FakeHost();
+  const device = new MemoryDevice({ diskSize: DISK });
+  const machine = newMachine(host, device);
+  await machine.load({ diskSize: DISK, chunkSize: CHUNK, base: "base.img", baseIsBlank: true });
+  device.write(0, enc.encode("from the machine"));
+  await machine.sync({});
+
+  const head = await host.resolveRef("machine");
+  const entries = await host.readTree(head.tree);
+  const files = entries.map((entry) => ({
+    path: entry.path, bytes: new Uint8Array(0), id: entry.id, skipUpload: true
+  }));
+  const tex = enc.encode("\\documentclass{book}\n");
+  files.push({ path: "project/main.tex", bytes: tex, id: await blobId(tex) });
+  const foreign = await host.commit({
+    branch: "machine", message: "project: 1 file changed", parent: head.commit, files
+  });
+  host.staleReads = 3;
+
+  device.write(1 * 256 * K, enc.encode("an edit after the adopt"));
+  const result = await machine.sync({});
+
+  check("the sync still succeeded through the lag", !!result.commit);
+  eq("the poll consumed every stale answer", host.staleReads, 0);
+  eq("the retry parented on the head the reads settled on",
+     host.commits.get(result.commit).parents, [foreign.commit]);
+  const tree = await host.readTree(host.commits.get(result.commit).tree);
+  check("and the foreign file is still carried",
+        tree.some((entry) => entry.path === "project/main.tex"));
 }
 
 // ------------------------------------------------------------------ compaction

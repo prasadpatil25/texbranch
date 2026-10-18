@@ -44,7 +44,13 @@
 // A failed fast-forward re-reads the branch's tree, takes it as the new base,
 // replays this push's writes and removals onto it, and commits once more. A
 // path both writers changed is this writer's -- last writer wins is the
-// model the lease already imposes.
+// model the lease already imposes. And the loser is not always another
+// writer: GitHub's ref reads are eventually consistent, and a resolve
+// moments after a push can answer the head that push replaced -- which is
+// exactly what this lane does by design, because the machine lane commits
+// immediately before it in a sync. So the replay polls a read that still
+// names the parent the 422 disproved (settledRef) instead of trusting it
+// and burning its one retry on the same lag.
 
 import { blobId } from "../core/objectid.js";
 import * as files from "./files.js";
@@ -87,17 +93,25 @@ export function isBuildOutput(path) {
 }
 
 /**
- * The branch's tree as an index: project-relative path -> blob id, for the
- * paths under the prefix. `ref` is a resolveRef result.
+ * Tree entries as an index: project-relative path -> blob id, for the paths
+ * under the prefix.
  */
-async function treeIndex(host, ref, prefix) {
+function indexFromEntries(entries, prefix) {
   const index = new Map();
-  if (!ref) return index;
-  for (const entry of await host.readTree(ref.tree)) {
+  for (const entry of entries) {
     if (!entry.path.startsWith(prefix)) continue;
     index.set(entry.path.slice(prefix.length), entry.id);
   }
   return index;
+}
+
+/**
+ * The branch's tree as an index: project-relative path -> blob id, for the
+ * paths under the prefix. `ref` is a resolveRef result.
+ */
+async function treeIndex(host, ref, prefix) {
+  if (!ref) return new Map();
+  return indexFromEntries(await host.readTree(ref.tree), prefix);
 }
 
 /**
@@ -140,14 +154,22 @@ async function foreignEntries(host, ref, prefix) {
  * @param {string} options.branch
  * @param {string} [options.prefix]
  * @param {Map<string, string>} [options.have]
+ * @param {{ref: Object, entries: Array}} [options.attached] the ref and tree
+ *   entries a caller already read (boot's peek does, to find the manifest).
+ *   Given, the branch is not resolved and the tree is not read again; blob ids
+ *   are immutable, so an entry a few seconds stale names the version the branch
+ *   held when the disk was restored from it, which is what this pull mirrors.
  * @param {(event: Object) => void} [options.onStep]
  * @returns {Promise<{head: string|null, index: Map<string, string>, applied: string[], removed: string[]}>}
  */
 export async function pull(run, emulator, host, {
-  branch, prefix = PROJECT_PREFIX, have = new Map(), mountpoint, transfer, onStep = () => {}
+  branch, prefix = PROJECT_PREFIX, have = new Map(), attached = null,
+  mountpoint, transfer, onStep = () => {}
 } = {}) {
-  const ref = await host.resolveRef(branch);
-  const index = ref ? await treeIndex(host, ref, prefix) : new Map();
+  const ref = attached ? attached.ref : await host.resolveRef(branch);
+  const index = attached
+    ? indexFromEntries(attached.entries, prefix)
+    : await treeIndex(host, ref, prefix);
   const applied = [];
   const removed = [];
 
@@ -195,6 +217,26 @@ function fileList(upload, entries, prefix, foreign = []) {
 }
 
 /**
+ * The branch's ref, once the API admits what the failed update proved.
+ *
+ * The 422 said the head is not the commit this push parented on. A resolve
+ * that still names it is therefore the read lagging a write, not the truth:
+ * GitHub's ref reads are eventually consistent, and the write this lane
+ * reads right after is its own tab's machine sync moments earlier. Ask again
+ * until the answer changes; a real conflict changes on the first ask, so the
+ * waiting is only ever spent on the consistency window. Bounded, because a
+ * read that will not settle has to be handed back -- the replay's 422
+ * decides then.
+ */
+async function settledRef(host, branch, used, attempts = 10, waitMs = 300) {
+  for (let i = 0; ; i++) {
+    const ref = await host.resolveRef(branch);
+    if ((ref ? ref.commit : null) !== used || i >= attempts) return ref;
+    await new Promise((resolve) => setTimeout(resolve, waitMs));
+  }
+}
+
+/**
  * Commit workspace changes to the branch.
  *
  * `writes` is what changed on the workspace side ({path, bytes} relative to
@@ -232,8 +274,8 @@ export async function commit(host, {
   const changed = upload.length + removed.size;
   if (!changed) return { commit: null, index, files: 0, requests: 0 };
 
+  let ref = await host.resolveRef(branch);
   for (let attempt = 0; ; attempt++) {
-    const ref = await host.resolveRef(branch);
     // Read the tree even though the list below is mostly the caller's index:
     // the machine's entries on this branch are named only here, and a commit
     // that does not name them deletes them on a replacing host.
@@ -252,11 +294,18 @@ export async function commit(host, {
       const lost = err.status === 422 || /not a fast forward/i.test(err.message || "");
       if (!lost || !retryOnConflict || attempt > 0) throw err;
 
-      // Someone moved the branch first. Their tree is the new base; this
-      // push's writes and removals replay onto it, and paths neither side
-      // touched follow the base. Re-sending the same changes makes the diff
-      // of what actually differs from the new base, not from the stale one.
-      const theirs = await treeIndex(host, await host.resolveRef(branch), prefix);
+      // Someone moved the branch first, or our read of it had not caught up
+      // with a write of our own. Either way the ref the replay uses must be
+      // the one the retry parent is: the entries recomputed below describe
+      // its tree, so a second resolve at the top of the retry could base them
+      // on one commit and parent on another.
+      ref = await settledRef(host, branch, ref ? ref.commit : null);
+
+      // Their tree is the new base; this push's writes and removals replay
+      // onto it, and paths neither side touched follow the base. Re-sending
+      // the same changes makes the diff of what actually differs from the
+      // new base, not from the stale one.
+      const theirs = await treeIndex(host, ref, prefix);
       for (const path of removed) theirs.delete(path);
       for (const write of upload) {
         write.replaces = theirs.get(write.path);

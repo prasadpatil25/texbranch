@@ -25,7 +25,7 @@ const encoder = new TextEncoder();
 
 /** A host that counts what a real one would be asked to do. */
 class CountingHost {
-  static capabilities = { casRef: true, batchCommit: false, orphanCommit: true };
+  static capabilities = { casRef: true, batchCommit: false, orphanCommit: true, replaceTree: true };
   constructor({ empty = false } = {}) {
     this.requests = 0;
     this.bytes = 0;
@@ -54,18 +54,19 @@ class CountingHost {
       this.bytes += wire(files[0].bytes.length);
     }
     for (const file of files) {
-      this.requests++;                       // one blob apiece
+      if (file.skipUpload) continue;           // a reference: named in the tree, not sent
+      this.requests++;                         // one blob apiece
       this.bytes += wire(file.bytes.length);
       this.objects.set(file.id, file.bytes);
     }
-    this.requests += 2;                      // the tree, then the commit
+    this.requests += 2;                        // the tree, then the commit
     const tree = `t${++this._n}`;
     this.trees.set(tree, files.map((f) => ({ path: f.path, id: f.id, size: f.bytes.length })));
     const commit = `c${++this._n}`;
     this.commits.set(commit, { tree, parents: parent ? [parent] : [] });
-    this.requests++;                         // and the reference
+    this.requests++;                           // and the reference
     this.branches.set(branch, commit);
-    return { commit, requests: files.length + 3 };
+    return { commit, requests: files.filter((f) => !f.skipUpload).length + 3 };
   }
 }
 
@@ -97,9 +98,22 @@ for (const count of SIZES) {
   // A repository that already has a history: the ordinary case.
   const existing = new CountingHost();
   await publish({ host: existing, branch: "site", files, message: "first" });
-  const before = existing.requests;
+  const wireBytes = existing.bytes;
+
+  // Republishing the same site. Every path is unchanged, so every blob is a
+  // reference and there is nothing to commit -- the reads are the whole cost.
+  const beforeAgain = existing.requests;
   await publish({ host: existing, branch: "site", files, message: "again" });
-  const second = existing.requests - before;
+  const steadyRequests = existing.requests - beforeAgain;
+
+  // The publish after editing one page: the iteration a site owner actually
+  // makes. One changed blob; every other path travels by reference.
+  const edited = files.map((file, i) => (i === 0
+    ? { path: file.path, bytes: new Uint8Array([...file.bytes, 0x0a]) }
+    : file));
+  const beforeEdit = existing.requests;
+  await publish({ host: existing, branch: "site", files: edited, message: "edit" });
+  const editRequests = existing.requests - beforeEdit;
 
   // And one that has never had a commit, which is where every site starts.
   const fresh = new CountingHost({ empty: true });
@@ -109,44 +123,45 @@ for (const count of SIZES) {
     files: count,
     siteBytes: bytes,
     firstRequests: fresh.requests,
-    steadyRequests: second,
-    wireBytes: existing.bytes / 2,
-    inflation: (existing.bytes / 2) / bytes,
+    steadyRequests,
+    editRequests,
+    wireBytes,
+    inflation: wireBytes / bytes,
     seeded: fresh.seeded
   });
 }
 
 if (process.argv.includes("--latex")) {
   console.log("% cost of one publish, by site size; counted in process, no network");
-  console.log("\\begin{tabular}{@{}rrrrr@{}}");
+  console.log("\\begin{tabular}{@{}rrrrrr@{}}");
   console.log("\\toprule");
-  console.log("files & site KB & req (first) & req (steady) & wire KB \\\\");
+  console.log("files & site KB & req (first) & req (same) & req (1 edit) & wire KB \\\\");
   console.log("\\midrule");
   for (const r of rows) {
     console.log(`${r.files} & ${(r.siteBytes / 1024).toFixed(1)} & ${r.firstRequests} & ` +
-                `${r.steadyRequests} & ${(r.wireBytes / 1024).toFixed(1)} \\\\`);
+                `${r.steadyRequests} & ${r.editRequests} & ${(r.wireBytes / 1024).toFixed(1)} \\\\`);
   }
   console.log("\\bottomrule");
   console.log("\\end{tabular}");
 } else {
   console.log("\nOne publish, by site size. Counted in process; no network, no credentials.\n");
-  console.log("  files   site KB   req first   req steady   wire KB   inflation");
+  console.log("  files   site KB   req first   req same   req 1 edit   wire KB   inflation");
   for (const r of rows) {
     console.log(
       `  ${String(r.files).padStart(5)}   ${(r.siteBytes / 1024).toFixed(1).padStart(7)}   ` +
-      `${String(r.firstRequests).padStart(9)}   ${String(r.steadyRequests).padStart(10)}   ` +
+      `${String(r.firstRequests).padStart(9)}   ${String(r.steadyRequests).padStart(8)}   ` +
+      `${String(r.editRequests).padStart(10)}   ` +
       `${(r.wireBytes / 1024).toFixed(1).padStart(7)}   ${r.inflation.toFixed(2)}x`
     );
   }
 
-  const first = rows[0], last = rows[rows.length - 1];
-  const perFile = (last.steadyRequests - first.steadyRequests) / (last.files - first.files);
-  console.log(`\n  Steady state is ${perFile.toFixed(2)} requests per file plus ` +
-              `${(first.steadyRequests - perFile * first.files).toFixed(0)}: a blob each, then one ` +
-              `tree, one commit, one reference, and the read that found the parent.`);
-  console.log(`  A repository with no commits costs ${last.firstRequests - last.steadyRequests} ` +
-              `more on the first publish, because it has to be seeded before the git data API ` +
-              `will accept anything.`);
+  console.log(`\n  A publish that changes nothing costs the two reads that establish it -- the ` +
+              `ref, the tree -- and no commit, because there is nothing to write. Editing one ` +
+              `page and republishing costs six: the same two reads, one blob for the edited page, ` +
+              `then a tree, a commit and a reference. Every path whose blob id did not change is ` +
+              `named in the tree by that id, so the site's size is paid once, not once per publish.`);
+  console.log(`  A repository with no commits costs one request more on its first publish, ` +
+              `because it has to be seeded before the git data API will accept anything.`);
 
   console.log("\nThe same publish across hosts, from the adapters' own cost model:\n");
   console.log("  host      requests   largest body KB   over the limit");

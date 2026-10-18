@@ -72,7 +72,7 @@ Get-ChildItem src/test*.mjs | ForEach-Object { node $_.FullName }   # all of the
 Each prints `N passed, 0 failed` and exits non-zero on failure. There is no
 shared test library: each file defines its own `check(name, ok, detail)` /
 `eq` / `same` helpers and a header comment saying why the suite exists. Follow
-that shape when adding one. Current state: 25 suites, ~1412 assertions, no
+that shape when adding one. Current state: 25 suites, ~1438 assertions, no
 network, no tokens (`test-fake-github.mjs` self-skips with a reason when there
 is no POSIX shell).
 
@@ -119,6 +119,12 @@ Mechanics (`src/host/adapter.js` capabilities, `src/host/github.js:20`):
   (2 resolveRef + 1 tree read + N blobs + tree + commit + ref); a steady machine
   sync is also N+6 where N is dirty chunks + manifest; establishing costs N+4
   (the ref check is a single 404). On a batch host each is one request.
+- The publish lane (`src/core/publish.js`, ref `<branch>-site`) never shares a
+  ref with a machine. On a `replaceTree` host it reads the existing tree and
+  marks unchanged paths `skipUpload` (bytes not sent, id carried); a republish
+  that changes nothing reads the ref and the tree and makes no commit. On batch
+  hosts it does not read a tree at all. `src/analysis/publish-cost.mjs` models
+  the adapter (a fake that stores `skipUpload` bytes would hide re-uploads).
 - Do not "fix" this by passing `base_tree` to the GitHub API: the machine lane
   deliberately deletes objects by omission (GC), and `base_tree` would undo it.
 
@@ -141,6 +147,22 @@ whose `ReplacingHost` is shaped like the host that ate branch 19.
   renew every 4 minutes, expiry is 10. `sync()` refuses without a lease when
   one was given. Real branches (`18`, `19`, ...) may be held by a user's open
   tab; do not force-push or rewrite user branches casually.
+- GitHub's ref reads are eventually consistent: a resolve moments after a push
+  can still answer the head that push replaced. It bit both lanes separately
+  on real branches. The project lane: the machine lane had just pushed in the
+  same sync, the commit parented on the stale head, the update 422'd, and the
+  one replay resolved the same stale value and 422'd too, so no project commit
+  landed and the edit stayed dirty. The machine lane: at boot the project
+  adopt commits seconds after the machine establishes, the next sync's read
+  answered the pre-adopt head, and the 422 replay re-read it again and threw
+  the raw 422 at the user. Both replays therefore poll until the read differs
+  from the parent the 422 disproved (`settledRef()` in `src/tex/project.js`,
+  `_settledRef()` in `src/core/machine.js`, which load() and `_branchCarry()`
+  both read through once a conflict is in flight); `staleReads` on the test
+  hosts models the lag. One read that follows nothing settles instantly, so
+  the poll costs a single ordinary resolve outside a conflict. On a refusal
+  from a read that will not settle, the old behavior stands: throw, keep the
+  dirty set, retry next sync.
 
 ## The TeX app (the thing being built)
 
@@ -160,7 +182,10 @@ commits the project lane first, then the machine lane (`commitProject()` before
 `doSync`). `isBuildOutput()` in `src/tex/project.js` filters LaTeX build
 artifacts by suffix (compound extensions like `.synctex.gz`, `.run.xml`
 included). `pdfa.xmpi` is deliberately **not** filtered: it is generated once
-but is user-editable metadata and belongs in the history.
+but is user-editable metadata and belongs in the history. `doSync` runs one at
+a time (`state.syncQueue`): the debounced autosave and the Sync button would
+otherwise overlap two syncs on one branch. Note the order in `doSync` is
+machine-then-project despite the sentence above -- both are in the same call.
 
 The guest has `rrd` (a shell script over wget, baked onto the TeX disk) for
 `status`, `url`, `serve`, `unserve`, `sync`, `publish` -- `publish` writes the

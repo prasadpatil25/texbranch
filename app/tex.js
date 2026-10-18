@@ -65,7 +65,7 @@ const state = {
   governor: null, lease: null, renewing: null, bootFailed: false,
   booted: false, chrootReady: false, provisioned: false,
   files: [], currentFile: null, dirty: false, compiling: false,
-  saveTimer: null, syncTimer: null,
+  saveTimer: null, syncTimer: null, syncQueue: Promise.resolve(),
   lastResult: null, synctexDoc: null,
   pdfDoc: null, pdfPage: null, pdfScale: 1.6, pageNumber: 1,
   imagePackages: undefined, engines: null, fontconfigReady: false,
@@ -357,7 +357,11 @@ $("boot").addEventListener("click", async () => {
     if (existing) {
       try {
         const pulled = await projectModule.pull(guestRun, state.emulator, state.host, {
-          branch
+          branch,
+          // Boot's peek read this branch's ref and tree to find the manifest.
+          // Handing them over is the difference between one read of the tree
+          // and two on every boot of an existing machine.
+          attached: peeked
         });
         state.project.index = pulled.index;
         if (pulled.applied.length || pulled.removed.length) {
@@ -1503,10 +1507,23 @@ async function commitProject({ message } = {}) {
 $("sync").addEventListener("click", () => doSync({}).catch(report));
 
 async function doSync({ autosave = false } = {}) {
+  // One sync at a time: the debounced autosave can be in flight when the Sync
+  // button is pressed, and two syncs racing on one branch spend their conflict
+  // replays on each other. Every caller joins the same queue, and the button
+  // answers for the whole wait, not just for its own turn.
+  if (!autosave) $("sync").disabled = true;
+  const run = state.syncQueue.then(
+    () => doSyncOnce({ autosave }),
+    () => doSyncOnce({ autosave })
+  );
+  state.syncQueue = run.catch(() => {});
+  return run.finally(() => { if (!autosave) $("sync").disabled = false; });
+}
+
+async function doSyncOnce({ autosave = false } = {}) {
   if (!state.machine) return;
   if (state.dirty) await saveNow();
   clearTimeout(state.syncTimer);
-  if (!autosave) $("sync").disabled = true;
   let result;
   try {
     await releaseChrootMounts();
@@ -1535,8 +1552,6 @@ async function doSync({ autosave = false } = {}) {
     } else {
       throw err;
     }
-  } finally {
-    if (!autosave) $("sync").disabled = false;
   }
   return result;
 }

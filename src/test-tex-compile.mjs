@@ -42,6 +42,28 @@ function fakeEmulator(assets) {
 }
 
 /**
+ * The words of a command, the way the guest's shell would split them: single
+ * quotes group what is inside, everything else splits on whitespace. The file
+ * helpers quote every path, so a path with spaces comes out of this whole.
+ * No fixture name contains a literal quote, so the escaped-quote dance does
+ * not appear here (the commands that go through alpine's `inside` carry it,
+ * but those are never parsed, only prefix-matched).
+ */
+function words(command) {
+  const out = [];
+  const re = /'([^']*)'|(\S+)/g;
+  let match;
+  while ((match = re.exec(command))) out.push(match[1] !== undefined ? match[1] : match[2]);
+  return out;
+}
+
+/** The project file a `test -f` names, as the assets map keys it. */
+function tested(command) {
+  const match = command.match(/^test -f '\/disk\/project\/(.+)'$/);
+  return match ? match[1] : null;
+}
+
+/**
  * A guest whose replies route by the file being copied. The compile chain
  * pulls artifacts the same way for every one of them: test -f, cp to the
  * share, rm. Whichever file the cp names decides which bytes the share
@@ -58,20 +80,21 @@ function scriptedGuest(replies, emulator) {
     // the assets map: `find` lists what is on it (the redirect onto the share
     // is the shell's doing, as on the real guest), a cp to the share hands
     // over the asset its path names, and a cp from the share lands in the
-    // assets under its project path. The share name stops at whitespace: the
-    // commands carry a 2>&1 the shell eats.
-    const ls = bare.match(/^find \/disk\/project -type f > \/mnt\/(\S+) 2>&1$/);
-    if (ls) {
-      emulator.files.set(ls[1], new TextEncoder().encode(Object.keys(emulator.assets).join("\n")));
+    // assets under its project path.
+    const argv = words(bare);
+    if (argv[0] === "find" && argv[1] === "/disk/project" && argv.includes(">")) {
+      const share = argv[argv.indexOf(">") + 1].slice("/mnt/".length);
+      emulator.files.set(share, new TextEncoder().encode(Object.keys(emulator.assets).join("\n")));
       return `${echoed}\nrc=0`;
     }
-    const cp = bare.match(/^cp \/disk\/project\/(\S+) \/mnt\/(\S+?)(?:\s+2>&1)?$/);
-    if (cp && emulator.assets[cp[1]]) {
-      emulator.files.set(cp[2], emulator.assets[cp[1]]);
+    if (argv[0] === "cp" && argv[1].startsWith("/disk/project/") && argv[2].startsWith("/mnt/")) {
+      const name = argv[1].slice("/disk/project/".length);
+      if (emulator.assets[name]) emulator.files.set(argv[2].slice("/mnt/".length), emulator.assets[name]);
     }
-    const save = bare.match(/^mkdir -p \/disk\/project(?:\/\S+)? && cp \/mnt\/(\S+?) \/disk\/project\/(\S+) 2>&1$/);
-    if (save) {
-      emulator.assets[save[2]] = emulator.files.get(save[1]);
+    if (argv[0] === "mkdir" && argv.includes("&&")) {
+      const at = argv.indexOf("cp");
+      const target = argv[at + 2].slice("/disk/project/".length);
+      emulator.assets[target] = emulator.files.get(argv[at + 1].split("/").pop());
     }
 
     let reply = "";
@@ -121,10 +144,7 @@ console.log("\na document with citations settles in two passes and a bibtex");
     // fixture swaps at exactly that moment -- which is also when a real run's
     // citations clear.
     [/bibtex/, () => { emulator.assets["main.log"] = cleanLog; return ["", 0]; }],
-    [/^test -f /, (bare) => {
-      const m = bare.match(/main\.(log|pdf|synctex\.gz)$/);
-      return ["", m && emulator.assets[`main.${m[1]}`] ? 0 : 1];
-    }]
+    [/^test -f /, (cmd) => { const p = tested(cmd); return ["", p && emulator.assets[p] ? 0 : 1]; }]
   ], emulator);
 
   const steps = [];
@@ -189,10 +209,7 @@ console.log("\na cross-referencing pair: compiling one document builds the other
     [/pdflatex/, ["", 0]],
     [/^grep -q .*citation/, ["", 1]],
     [/-newer/, () => emulator.assets["xref-supplement.tex"] ? ["xref-supplement.tex", 0] : ["", 1]],
-    [/^test -f /, (bare) => {
-      const m = bare.match(/\/disk\/project\/(\S+)$/);
-      return ["", m && emulator.assets[m[1]] !== undefined ? 0 : 1];
-    }]
+    [/^test -f /, (cmd) => { const p = tested(cmd); return ["", p && emulator.assets[p] ? 0 : 1]; }]
   ], emulator);
 
   const steps = [];
@@ -238,10 +255,7 @@ console.log("\nan xref file newer than the document it comes from is not rebuilt
     [/pdflatex/, ["", 0]],
     [/^grep -q .*citation/, ["", 1]],
     [/-newer/, ["xref-supplement.tex", 0]],
-    [/^test -f /, (bare) => {
-      const m = bare.match(/\/disk\/project\/(\S+)$/);
-      return ["", m && emulator.assets[m[1]] !== undefined ? 0 : 1];
-    }]
+    [/^test -f /, (cmd) => { const p = tested(cmd); return ["", p && emulator.assets[p] ? 0 : 1]; }]
   ], emulator);
 
   const steps = [];
@@ -276,10 +290,7 @@ console.log("\na dependency that will not build does not stop the document");
     [/pdflatex/, (bare) => ["", bare.includes("supplement.tex") ? 127 : 0]],
     [/^grep -q .*citation/, ["", 1]],
     [/-newer/, ["", 1]],
-    [/^test -f /, (bare) => {
-      const m = bare.match(/\/disk\/project\/(\S+)$/);
-      return ["", m && emulator.assets[m[1]] !== undefined ? 0 : 1];
-    }]
+    [/^test -f /, (cmd) => { const p = tested(cmd); return ["", p && emulator.assets[p] ? 0 : 1]; }]
   ], emulator);
 
   const steps = [];
@@ -305,10 +316,7 @@ console.log("\na document with no bibliography needs no bibtex");
   const guest = scriptedGuest([
     [/pdflatex/, ["", 0]],
     [/^grep -q .*citation/, ["", 1]],     // aux records nothing
-    [/^test -f /, (bare) => {
-      const m = bare.match(/main\.(log|pdf|synctex\.gz)$/);
-      return ["", m && emulator.assets[`main.${m[1]}`] ? 0 : 1];
-    }]
+    [/^test -f /, (cmd) => { const p = tested(cmd); return ["", p && emulator.assets[p] ? 0 : 1]; }]
   ], emulator);
 
   const result = await compile(guest, emulator, {});
@@ -326,10 +334,7 @@ console.log("\na hard error stops after the pass that found it");
   const guest = scriptedGuest([
     [/pdflatex/, ["", 1]],
     [/^grep -q .*citation/, ["", 1]],
-    [/^test -f /, (bare) => {
-      const m = bare.match(/main\.(log|pdf|synctex\.gz)$/);
-      return ["", m && emulator.assets[`main.${m[1]}`] ? 0 : 1];
-    }]
+    [/^test -f /, (cmd) => { const p = tested(cmd); return ["", p && emulator.assets[p] ? 0 : 1]; }]
   ], emulator);
 
   const result = await compile(guest, emulator, {});
@@ -357,10 +362,7 @@ console.log("\nthe compiler setting decides which engine runs");
   const guest = scriptedGuest([
     [/lualatex/, ["", 0]],
     [/^grep -q .*citation/, ["", 1]],
-    [/^test -f /, (bare) => {
-      const m = bare.match(/main\.(log|pdf|synctex\.gz)$/);
-      return ["", m && emulator.assets[`main.${m[1]}`] ? 0 : 1];
-    }]
+    [/^test -f /, (cmd) => { const p = tested(cmd); return ["", p && emulator.assets[p] ? 0 : 1]; }]
   ], emulator);
 
   const result = await compile(guest, emulator, { compiler: "lualatex" });
@@ -381,10 +383,7 @@ console.log("\nlatex writes a DVI, and dvipdfmx turns it into the PDF Overleaf p
       emulator.assets["main.pdf"] = new TextEncoder().encode("%PDF-1.5\n");
       return ["", 0];
     }],
-    [/^test -f /, (bare) => {
-      const m = bare.match(/main\.(log|pdf|dvi|synctex\.gz)$/);
-      return ["", m && emulator.assets[`main.${m[1]}`] ? 0 : 1];
-    }]
+    [/^test -f /, (cmd) => { const p = tested(cmd); return ["", p && emulator.assets[p] ? 0 : 1]; }]
   ], emulator);
 
   const steps = [];
@@ -415,10 +414,7 @@ console.log("\nwithout dvipdfmx the DVI is the artifact, and a stale PDF is not 
     [/&& latex /, ["", 0]],
     [/^grep -q .*citation/, ["", 1]],
     [/dvipdfmx/, ["", 127]],
-    [/^test -f /, (bare) => {
-      const m = bare.match(/main\.(log|pdf|dvi|synctex\.gz)$/);
-      return ["", m && emulator.assets[`main.${m[1]}`] ? 0 : 1];
-    }]
+    [/^test -f /, (cmd) => { const p = tested(cmd); return ["", p && emulator.assets[p] ? 0 : 1]; }]
   ], emulator);
 
   const steps = [];
@@ -465,10 +461,7 @@ console.log("\nsynctex comes back parsed when it exists");
   const guest = scriptedGuest([
     [/pdflatex/, ["", 0]],
     [/^grep -q .*citation/, ["", 1]],
-    [/^test -f /, (bare) => {
-      const m = bare.match(/main\.(log|pdf|synctex\.gz)$/);
-      return ["", m && emulator.assets[`main.${m[1]}`] ? 0 : 1];
-    }]
+    [/^test -f /, (cmd) => { const p = tested(cmd); return ["", p && emulator.assets[p] ? 0 : 1]; }]
   ], emulator);
 
   const result = await compile(guest, emulator, {});
@@ -486,6 +479,46 @@ console.log("\nthe job name cannot reach the shell");
   eq("nothing reached the console", guest.seen, []);
 }
 
+console.log("\na job name with spaces and dots compiles as itself");
+{
+  // The old rule took letters, digits, dashes and underscores, and the app
+  // compiled main.tex instead of "Resume v0.2.tex". It predated the command
+  // quoting; a measured guest run compiled the name with pdflatex, xelatex
+  // and bibtex from the shell, artifacts under the same name, so the chain
+  // now carries it as one quoted word everywhere it builds a command.
+  const emulator = fakeEmulator({
+    "Resume v0.2.tex": new TextEncoder().encode("\\documentclass{article}\n"),
+    "Resume v0.2.log": cleanLog,
+    "Resume v0.2.pdf": new TextEncoder().encode("%PDF-1.5\n")
+  });
+  const guest = scriptedGuest([
+    [/pdflatex/, ["", 0]],
+    [/^grep -q .*citation/, ["", 1]],
+    [/^test -f /, (cmd) => { const p = tested(cmd); return ["", p && emulator.assets[p] ? 0 : 1]; }]
+  ], emulator);
+
+  const result = await compile(guest, emulator, { job: "Resume v0.2" });
+  const pass = guest.seen.find((c) => c.includes("pdflatex"));
+  // Inside `inside` the command is single-quoted for sh -c, so the helper's
+  // quotes arrive escaped: a whole word is `'\''Resume v0.2.tex'\''`. An
+  // unquoted name would arrive as two words and fail this.
+  check("the engine gets the name as one quoted word",
+        pass && pass.includes("'\\''Resume v0.2.tex'\\''"), pass);
+  eq("the PDF comes back under the user's own name",
+     new TextDecoder().decode(result.pdf), "%PDF-1.5\n");
+  eq("the result names the job", result.job, "Resume v0.2");
+  eq("one pass settled it", result.passes.length, 1);
+  check("the xref scan reads a source the old alphabet skipped",
+        guest.seen.some((c) => c.includes("cp '/disk/project/Resume v0.2.tex'")),
+        JSON.stringify(guest.seen));
+
+  for (const bad of ["a/b", "-dash", "main.tex", "a\nb"]) {
+    let threw = null;
+    try { await compile(guest, emulator, { job: bad }); } catch (err) { threw = err; }
+    check(`still refused before any command: ${JSON.stringify(bad)}`, threw instanceof Error);
+  }
+}
+
 // ------------------------------------------------ installing what is missing
 
 console.log("\nimports the document declares are installed before the first pass");
@@ -498,10 +531,7 @@ console.log("\nimports the document declares are installed before the first pass
   const guest = scriptedGuest([
     [/pdflatex/, ["", 0]],
     [/^grep -q .*citation/, ["", 1]],
-    [/^test -f /, (bare) => {
-      const m = bare.match(/main\.(log|pdf|synctex\.gz|tex)$/);
-      return ["", m && emulator.assets[`main.${m[1]}`] ? 0 : 1];
-    }]
+    [/^test -f /, (cmd) => { const p = tested(cmd); return ["", p && emulator.assets[p] ? 0 : 1]; }]
   ], emulator);
 
   const calls = [];
@@ -533,10 +563,7 @@ console.log("\na file the log reports missing is installed and the pass is run a
   const guest = scriptedGuest([
     [/pdflatex/, ["", 0]],
     [/^grep -q .*citation/, ["", 1]],
-    [/^test -f /, (bare) => {
-      const m = bare.match(/main\.(log|pdf|synctex\.gz|tex)$/);
-      return ["", m && emulator.assets[`main.${m[1]}`] ? 0 : 1];
-    }]
+    [/^test -f /, (cmd) => { const p = tested(cmd); return ["", p && emulator.assets[p] ? 0 : 1]; }]
   ], emulator);
 
   const calls = [];
@@ -576,10 +603,7 @@ console.log("\ninstalling nothing is not worth another pass");
   const guest = scriptedGuest([
     [/pdflatex/, ["", 1]],
     [/^grep -q .*citation/, ["", 1]],
-    [/^test -f /, (bare) => {
-      const m = bare.match(/main\.(log|pdf|synctex\.gz|tex)$/);
-      return ["", m && emulator.assets[`main.${m[1]}`] ? 0 : 1];
-    }]
+    [/^test -f /, (cmd) => { const p = tested(cmd); return ["", p && emulator.assets[p] ? 0 : 1]; }]
   ], emulator);
 
   const result = await compile(guest, emulator, {
@@ -604,10 +628,7 @@ console.log("\nan installer that fails leaves the compile where the log left it"
   const guest = scriptedGuest([
     [/pdflatex/, ["", 1]],
     [/^grep -q .*citation/, ["", 1]],
-    [/^test -f /, (bare) => {
-      const m = bare.match(/main\.(log|pdf|synctex\.gz|tex)$/);
-      return ["", m && emulator.assets[`main.${m[1]}`] ? 0 : 1];
-    }]
+    [/^test -f /, (cmd) => { const p = tested(cmd); return ["", p && emulator.assets[p] ? 0 : 1]; }]
   ], emulator);
 
   const steps = [];
@@ -636,10 +657,7 @@ console.log("\na missing file the map cannot explain is reported, not guessed");
   const guest = scriptedGuest([
     [/pdflatex/, ["", 1]],
     [/^grep -q .*citation/, ["", 1]],
-    [/^test -f /, (bare) => {
-      const m = bare.match(/main\.(log|pdf|synctex\.gz|tex)$/);
-      return ["", m && emulator.assets[`main.${m[1]}`] ? 0 : 1];
-    }]
+    [/^test -f /, (cmd) => { const p = tested(cmd); return ["", p && emulator.assets[p] ? 0 : 1]; }]
   ], emulator);
 
   const steps = [];
@@ -665,10 +683,7 @@ console.log("\nwithout an installer the old behaviour is untouched");
   const guest = scriptedGuest([
     [/pdflatex/, ["", 1]],
     [/^grep -q .*citation/, ["", 1]],
-    [/^test -f /, (bare) => {
-      const m = bare.match(/main\.(log|pdf|synctex\.gz|tex)$/);
-      return ["", m && emulator.assets[`main.${m[1]}`] ? 0 : 1];
-    }]
+    [/^test -f /, (cmd) => { const p = tested(cmd); return ["", p && emulator.assets[p] ? 0 : 1]; }]
   ], emulator);
 
   const result = await compile(guest, emulator, {});

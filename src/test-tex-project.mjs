@@ -238,14 +238,19 @@ function guestOnDisk(emulator) {
   const removed = [];
   const run = async (command) => {
     const bare = command.replace(/; echo rc=\$\?$/, "");
-    const cp = bare.match(/^mkdir -p .+ && cp (\S+) (\S+) 2>&1$/);
+    // The file helpers quote every path -- project file names carry spaces --
+    // and the guest's shell strips those quotes before cp or rm sees a word.
+    // No name in these fixtures contains a literal quote, so removing them is
+    // exactly what the real shell does.
+    const plain = bare.replace(/'/g, "");
+    const cp = plain.match(/^mkdir -p .+ && cp (\S+) (\S+) 2>&1$/);
     if (cp) {
       const share = cp[1].slice(cp[1].lastIndexOf("/") + 1);
       disk.set(cp[2], emulator.files.get(share));
       emulator.files.delete(share);
       return "rc=0";
     }
-    const rm = bare.match(/^rm -f (\S+)( 2>&1)?$/);
+    const rm = plain.match(/^rm -f (\S+)( 2>&1)?$/);
     if (rm) {
       if (rm[1].includes("/project/")) {
         removed.push(rm[1]);

@@ -24,7 +24,7 @@ import * as alpineModule from "../src/guest/alpine.js";
 import { makeRunner, serialize, MAX_LINE_BYTES } from "../src/guest/runner.js";
 import { bootOptions } from "./guest-image.js";
 import { publish } from "../src/core/publish.js";
-import { PROFILE, ROOTFS_URL, ROOTFS_NAME, IMAGE, baseGeometry, COMPILERS, DEFAULT_COMPILER } from "../src/tex/profile.js";
+import { PROFILE, ROOTFS_URL, ROOTFS_NAME, IMAGE, baseGeometry, COMPILERS, DEFAULT_COMPILER, checkJob } from "../src/tex/profile.js";
 import * as texFiles from "../src/tex/files.js";
 import * as projectModule from "../src/tex/project.js";
 import { compile } from "../src/tex/compile.js";
@@ -1094,8 +1094,8 @@ async function runCompile() {
       ? state.currentFile.replace(/\.tex$/i, "")
       : null;
     if (stem && stem !== job) {
-      log(`${state.currentFile} is not a usable job name -- TeX takes letters, ` +
-          `digits, dashes and underscores -- so main.tex compiles instead`, "warn");
+      log(`${state.currentFile} cannot be the compiled job -- only .tex files ` +
+          `at the project root compile as themselves -- so main.tex compiles instead`, "warn");
     } else if (job !== "main") {
       log(`compiling ${job}.tex`, "ok");
     }
@@ -1338,16 +1338,21 @@ async function servedIndex() {
 }
 
 /**
- * The file the chain compiles: the one open in the editor, when its name can
- * be a job name, and main.tex otherwise. A job name is a TeX and shell thing,
- * not a path -- TeX takes letters, digits, dashes and underscores -- so a name
- * outside that alphabet is refused here and the root main.tex compiles instead.
+ * The file the chain compiles: the one open in the editor, when it is a .tex
+ * file at the project root, and main.tex otherwise.
+ *
+ * The name is the user's, spaces and dots included -- a measured guest run
+ * compiled "Resume v0.2.tex" with pdflatex, xelatex and bibtex, artifacts
+ * under the same name -- and what checkJob still refuses is what quoting
+ * cannot carry, never the character set. A document in a subdirectory is not
+ * compiled as itself yet: its artifacts would land beside it, and the chain
+ * reads them from the project root.
  */
 function jobName() {
   const file = state.currentFile;
   if (file && /\.tex$/i.test(file)) {
     const stem = file.replace(/\.tex$/i, "");
-    if (/^[A-Za-z0-9_-]+$/.test(stem)) return stem;
+    try { return checkJob(stem); } catch { return "main"; }
   }
   return "main";
 }

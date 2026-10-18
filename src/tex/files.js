@@ -26,7 +26,11 @@ export const PROJECT_IN_CHROOT = "/project";
  *
  * Absolute paths and `..` segments are the whole of the attack surface a file
  * named by a browser can present to a shell on the disk; both are refused
- * before anything is interpolated into a command.
+ * before anything is interpolated into a command. Control characters are
+ * refused for a different reason: a command reaches the guest as one console
+ * line, so a newline inside a name would end the command early and start a
+ * second one. Spaces and quotes are ordinary -- file names come from the
+ * user's disk and `Resume v0.11.tex` is one -- and `quote` below carries them.
  */
 export function safePath(path) {
   if (!path || typeof path !== "string") throw new Error("a file name is required");
@@ -36,7 +40,25 @@ export function safePath(path) {
   if (path.split("/").includes("..")) {
     throw new Error(`${JSON.stringify(path)} climbs out of the project`);
   }
+  if (/[\u0000-\u001f\u007f]/.test(path)) {
+    throw new Error(`${JSON.stringify(path)} contains a control character; a guest command is one console line and cannot carry one`);
+  }
   return path;
+}
+
+/**
+ * A value as one word in a guest shell command, paths and job names alike.
+ *
+ * The interpolation points that build /bin/sh command lines carry the user's
+ * own names. An uploaded "Resume v0.11.tex" reached `cp` as two words and the
+ * upload failed with nothing to read; single quotes make the shell take the
+ * name literally, and a literal quote inside has to leave and re-enter them,
+ * which is the only way single-quoted sh has to carry one. The mountpoints and
+ * generated share names need none of this, but quoting every value keeps one
+ * rule to follow at the next interpolation point.
+ */
+export function quote(value) {
+  return `'${String(value).replace(/'/g, `'\\''`)}'`;
 }
 
 /**
@@ -99,7 +121,7 @@ export async function write(run, emulator, {
     // mkdir first: a project file can sit in a subdirectory the disk has not
     // seen yet, and cp does not make one.
     const { ok, output } = await rc(
-      run, `mkdir -p ${dir} && cp ${transfer}/${share} ${target} 2>&1`
+      run, `mkdir -p ${quote(dir)} && cp ${quote(`${transfer}/${share}`)} ${quote(target)} 2>&1`
     );
     if (!ok) {
       throw new MountError(UNKNOWN, `writing ${path} onto the disk failed.`, output);
@@ -107,7 +129,7 @@ export async function write(run, emulator, {
   } finally {
     // The share is memory; leaving a copy there would outlive its usefulness
     // and confuse the next operation that lists it.
-    await rc(run, `rm -f ${transfer}/${share}`);
+    await rc(run, `rm -f ${quote(`${transfer}/${share}`)}`);
   }
   return { path, bytes: bytes.length };
 }
@@ -125,19 +147,19 @@ export async function read(run, emulator, {
   const source = `${mountpoint}/${PROJECT_DIR}/${path}`;
   const share = shareName("out");
 
-  const present = await rc(run, `test -f ${source}`);
+  const present = await rc(run, `test -f ${quote(source)}`);
   if (!present.ok) {
     throw new MountError(MISSING, `${path} is not in the project.`, present.output);
   }
 
-  const copied = await rc(run, `cp ${source} ${transfer}/${share} 2>&1`);
+  const copied = await rc(run, `cp ${quote(source)} ${quote(`${transfer}/${share}`)} 2>&1`);
   if (!copied.ok) {
     throw new MountError(UNKNOWN, `copying ${path} onto the share failed.`, copied.output);
   }
   try {
     return await readBack(emulator, share);
   } finally {
-    await rc(run, `rm -f ${transfer}/${share}`);
+    await rc(run, `rm -f ${quote(`${transfer}/${share}`)}`);
   }
 }
 
@@ -158,22 +180,25 @@ export async function readDiskFile(run, emulator, {
   if (path.startsWith("/") || path.split("/").includes("..")) {
     throw new Error(`${JSON.stringify(path)} is absolute or climbs out of the disk`);
   }
+  if (/[\u0000-\u001f\u007f]/.test(path)) {
+    throw new Error(`${JSON.stringify(path)} contains a control character; a guest command is one console line and cannot carry one`);
+  }
   const source = `${mountpoint}/${path}`;
   const share = shareName("out");
 
-  const present = await rc(run, `test -f ${source}`);
+  const present = await rc(run, `test -f ${quote(source)}`);
   if (!present.ok) {
     throw new MountError(MISSING, `${path} is not on the disk.`, present.output);
   }
 
-  const copied = await rc(run, `cp ${source} ${transfer}/${share} 2>&1`);
+  const copied = await rc(run, `cp ${quote(source)} ${quote(`${transfer}/${share}`)} 2>&1`);
   if (!copied.ok) {
     throw new MountError(UNKNOWN, `copying ${path} onto the share failed.`, copied.output);
   }
   try {
     return await readBack(emulator, share);
   } finally {
-    await rc(run, `rm -f ${transfer}/${share}`);
+    await rc(run, `rm -f ${quote(`${transfer}/${share}`)}`);
   }
 }
 
@@ -202,10 +227,10 @@ export async function list(run, emulator, {
   const root = `${mountpoint}/${PROJECT_DIR}`;
   const share = shareName("ls");
 
-  await rc(run, `mkdir -p ${root}`);
-  const { ok, output } = await rc(run, `find ${root} -type f > ${transfer}/${share} 2>&1`);
+  await rc(run, `mkdir -p ${quote(root)}`);
+  const { ok, output } = await rc(run, `find ${quote(root)} -type f > ${quote(`${transfer}/${share}`)} 2>&1`);
   if (!ok) {
-    await rc(run, `rm -f ${transfer}/${share}`);
+    await rc(run, `rm -f ${quote(`${transfer}/${share}`)}`);
     throw new MountError(UNKNOWN, `listing the project failed.`, output);
   }
 
@@ -218,14 +243,14 @@ export async function list(run, emulator, {
       .map((line) => line.startsWith(`${root}/`) ? line.slice(root.length + 1) : line)
       .sort();
   } finally {
-    await rc(run, `rm -f ${transfer}/${share}`);
+    await rc(run, `rm -f ${quote(`${transfer}/${share}`)}`);
   }
 }
 
 /** Delete a project file. */
 export async function remove(run, { path, mountpoint = MOUNTPOINT } = {}) {
   safePath(path);
-  const { ok, output } = await rc(run, `rm -f ${mountpoint}/${PROJECT_DIR}/${path} 2>&1`);
+  const { ok, output } = await rc(run, `rm -f ${quote(`${mountpoint}/${PROJECT_DIR}/${path}`)} 2>&1`);
   if (!ok) throw new MountError(UNKNOWN, `deleting ${path} failed.`, output);
   return { path };
 }

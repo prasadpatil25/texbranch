@@ -4,7 +4,8 @@
 // as testdata/tex/warn.log, so the format here is the one MiKTeX produces:
 // the anchor's second field is the source line (checked against the document,
 // whose section sits on line 3 and its paragraph on line 4), and the numbers
-// are scaled points with the origin at the page's bottom left.
+// are scaled points whose origin is the page's top left, with y increasing
+// downward -- the DVI orientation, which is why the paragraph's y is larger.
 //
 // Run with: node src/test-tex-synctex.mjs
 
@@ -44,12 +45,18 @@ console.log("\nanchors are where the source lines landed");
   const paragraph = doc.anchors.find((a) => a.page === 1 && a.line === 4);
   check("the paragraph has an anchor on line 4", !!paragraph);
   // x and y are sp: 8799518/65536 is about 134pt, a plausible left margin,
-  // and y rises through the page from the bottom.
+  // and y counts down from the top, where a first heading's baseline sits
+  // (about an inch plus a line).
   const points = toPoints(section);
   check("x is a plausible left margin (about 134pt)",
         points.x > 120 && points.x < 150, `got ${points.x}`);
-  check("y is measured from the bottom (about 135pt)",
+  check("y is measured from the top (about 135pt)",
         points.y > 100 && points.y < 160, `got ${points.y}`);
+  // The orientation, pinned by the document's own layout: the paragraph is
+  // typeset below its heading, so it must sit at the larger y. A parser or
+  // conversion that mirrors y fails here.
+  check("y grows downward: the paragraph sits below its heading",
+        paragraph.y > section.y);
 }
 
 console.log("\nmarks are denser than anchors");

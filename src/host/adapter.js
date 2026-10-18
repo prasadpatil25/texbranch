@@ -27,6 +27,10 @@ import { RateLimited } from "../core/governor.js";
  * @property {boolean} orphanCommit  can commit with no parent, for compaction
  * @property {boolean} casRef        fast-forward-only reference updates
  * @property {boolean} batchCommit   one request per commit regardless of file count
+ * @property {boolean} replaceTree   a commit's tree is exactly its file list, so
+ *                                   paths not listed are dropped (GitHub); absent
+ *                                   or false means the commit merges into the
+ *                                   branch's existing tree (the batch hosts)
  * @property {number}  maxBodyBytes  practical ceiling on a single request body
  */
 
@@ -75,6 +79,12 @@ export class Host {
 
   /**
    * Create one commit containing these files and move `branch` to it.
+   *
+   * On a `replaceTree` host `files` is the complete content of the commit's
+   * tree, so a caller that shares the branch with another lane must list that
+   * lane's paths too (as `skipUpload` references); the others merge into the
+   * existing tree and ignore them.
+   *
    * @param {Object} options
    * @param {string} options.branch
    * @param {string} options.message

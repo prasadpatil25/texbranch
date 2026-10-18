@@ -5,7 +5,7 @@
 // the flush in P1, reading chunks through the device in P3, and restoring onto
 // the base image rather than onto zeros.
 
-import { blobId, objectPath, sha256Hex } from "./objectid.js";
+import { blobId, objectPath, sha256Hex, OBJECT_PREFIX } from "./objectid.js";
 import { dirtyChunks, chunkExtent, chunkCount } from "./chunker.js";
 import * as manifestModule from "./manifest.js";
 import { plaintextCipher } from "./crypto.js";
@@ -300,6 +300,51 @@ export class Machine {
     };
   }
 
+  /**
+   * The branch as it stands: the parent to commit on, and the entries that are
+   * not this machine's, as skipUpload references.
+   *
+   * On a host whose commit replaces the tree with exactly the files given,
+   * both come from reading the branch. The entries: the machine's own files
+   * are the manifest and the objects directory, and everything else belongs to
+   * another lane -- the project layer's readable sources -- which a commit
+   * that did not name them would delete, the same way the project lane once
+   * deleted this machine's manifest. The parent: the project lane commits to
+   * this branch too, so the head it moved is where this commit belongs, and
+   * standing on the remembered head instead made every sync after a save race
+   * the fast-forward check and replay through the conflict path.
+   *
+   * Following the current head is safe exactly while its manifest is the one
+   * this machine last wrote. Any other change to the machine layer is another
+   * writer's work, and then the commit is left standing on the remembered
+   * parent so the host's fast-forward check rejects it and the conflict path
+   * can decide whether the two histories combine. Costs two requests for the
+   * ref and one for the tree on GitHub; the batch hosts inherit the tree, so
+   * they are asked for nothing and keep committing onto the remembered head.
+   */
+  async _branchCarry() {
+    const capabilities = this.host.constructor && this.host.constructor.capabilities;
+    if (!(capabilities && capabilities.replaceTree)) {
+      return { parent: this.head, foreign: [] };
+    }
+    const ref = await this.host.resolveRef(this.branch);
+    if (!ref) return { parent: this.head, foreign: [] };
+
+    const foreign = [];
+    let manifestId = null;
+    for (const entry of await this.host.readTree(ref.tree)) {
+      if (entry.path === manifestModule.MANIFEST_PATH) {
+        manifestId = entry.id;
+      } else if (!entry.path.startsWith(OBJECT_PREFIX)) {
+        foreign.push({
+          path: entry.path, bytes: new Uint8Array(0), id: entry.id, skipUpload: true
+        });
+      }
+    }
+    const movedByOtherLane = manifestId !== null && manifestId === this._manifestObjectId;
+    return { parent: movedByOtherLane ? ref.commit : this.head, foreign };
+  }
+
   async _commit({ fresh, prepared, message, retryOnConflict }) {
     // The manifest is cumulative: every chunk the disk needs, not only this
     // epoch's. That is what keeps restore cost constant in machine age.
@@ -326,6 +371,10 @@ export class Machine {
         files.push({ path: objectPath(id), bytes: new Uint8Array(0), id, skipUpload: true });
       }
     }
+    // Another lane's entries live on this branch too, and a replacing tree
+    // keeps only what the list names.
+    const { parent, foreign } = await this._branchCarry();
+    files.push(...foreign);
     files.push({
       path: manifestModule.MANIFEST_PATH,
       bytes: manifestBytes,
@@ -338,7 +387,7 @@ export class Machine {
       // is the one thing that differs between hosts.
       const committed = await this.host.commit({
         branch: this.branch, message, files,
-        parent: this.head, branchExists: this.head !== null
+        parent, branchExists: parent !== null
       });
 
       // P8 Prune.
@@ -430,6 +479,11 @@ export class Machine {
     const files = [...byId.entries()].map(([id, bytes]) => ({
       path: objectPath(id), bytes, id, skipUpload: this.known.has(id)
     }));
+    // An orphan commit still lives on the same branch, so the other lane's
+    // entries have to be carried exactly as in an ordinary commit -- read from
+    // the branch as it stands, not from the remembered head.
+    const { foreign } = await this._branchCarry();
+    files.push(...foreign);
     files.push({
       path: manifestModule.MANIFEST_PATH,
       bytes: manifestBytes,
@@ -439,8 +493,11 @@ export class Machine {
     // What compaction actually reclaims is objects the old history referenced
     // and the new commit does not: superseded chunk versions and every manifest
     // written along the way. A size difference would undercount, because the
-    // snapshot also introduces objects that were never separately known.
-    const nowUnreachable = [...this.known].filter((id) => !byId.has(id));
+    // snapshot also introduces objects that were never separately known. The
+    // other lane's entries ride along in the file list above and stay
+    // reachable, so they do not count.
+    const carried = new Set(foreign.map((file) => file.id));
+    const nowUnreachable = [...this.known].filter((id) => !byId.has(id) && !carried.has(id));
     const committed = await this.host.commit({
       branch: this.branch, message: message || `compaction: ${total} chunks, history dropped`,
       files, parent: null, orphan: true, branchExists: this.head !== null

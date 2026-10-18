@@ -26,6 +26,7 @@ import { bootOptions } from "./guest-image.js";
 import { publish } from "../src/core/publish.js";
 import { PROFILE, ROOTFS_URL, ROOTFS_NAME, IMAGE, baseGeometry, COMPILERS, DEFAULT_COMPILER } from "../src/tex/profile.js";
 import * as texFiles from "../src/tex/files.js";
+import * as projectModule from "../src/tex/project.js";
 import { compile } from "../src/tex/compile.js";
 import { parseOwnerMap, mergeInstallIndex, packagesToFetch } from "../src/tex/packages.js";
 import * as manifestModule from "../src/core/manifest.js";
@@ -67,7 +68,8 @@ const state = {
   saveTimer: null, syncTimer: null,
   lastResult: null, synctexDoc: null,
   pdfDoc: null, pdfPage: null, pdfScale: 1.6, pageNumber: 1,
-  imagePackages: undefined, engines: null, fontconfigReady: false
+  imagePackages: undefined, engines: null, fontconfigReady: false,
+  project: null, syncable: false
 };
 
 // --- small comforts -----------------------------------------------------------
@@ -159,6 +161,11 @@ $("boot").addEventListener("click", async () => {
 
   try {
     state.imagePackages = undefined;
+    // The branch's readable copy of the sources: `index` is what the branch's
+    // project/ tree held at the last pull or commit, `dirty` the workspace
+    // paths this session has saved and not yet pushed.
+    state.project = { index: new Map(), dirty: new Set() };
+    state.syncable = false;
 
     // The branch's manifest decides the geometry when the branch exists; for
     // a branch that does not, the prebuilt image does, if one is served.
@@ -292,6 +299,7 @@ $("boot").addEventListener("click", async () => {
           return;
         }
         state.renewing = setInterval(() => state.lease.renew().catch(() => {}), 4 * 60 * 1000);
+        state.syncable = true;
         addEventListener("pagehide", () => {
           if (state.lease) state.lease.release().catch(() => {});
         }, { once: true });
@@ -342,7 +350,37 @@ $("boot").addEventListener("click", async () => {
       enable(["provision"], true);
     }
 
+    // The branch's readable copy of the sources comes down before the first
+    // listing: after a restore it is what makes the workspace exactly the
+    // branch's, and for a branch whose files so far only lived in disk chunks
+    // it finds nothing and changes nothing.
+    if (existing) {
+      try {
+        const pulled = await projectModule.pull(guestRun, state.emulator, state.host, {
+          branch
+        });
+        state.project.index = pulled.index;
+        if (pulled.applied.length || pulled.removed.length) {
+          log(`project: ${pulled.applied.length} file${pulled.applied.length === 1 ? "" : "s"} ` +
+              `pulled from the branch` +
+              (pulled.removed.length ? `, ${pulled.removed.length} removed` : ""), "ok");
+        }
+      } catch (err) {
+        log("project: pull failed — " + err.message, "warn");
+      }
+    }
+
     await refreshFiles();
+    // A branch that exists but whose files have only ever lived in disk chunks
+    // becomes readable on its next boot: with no project/ tree there is no
+    // index, the first commit sends the whole workspace, and the user does not
+    // have to know a migration was owed. Only an existing branch, though: on a
+    // fresh name the machine has not committed yet, and a project commit here
+    // would create the branch without a manifest, which the machine's first
+    // sync cannot then establish on. A new branch adopts on its first sync.
+    if (existing && state.syncable && !state.project.index.size && state.files.length) {
+      await commitProject({ message: "project: initial import from the machine" });
+    }
     if (!state.files.length) await starterDocument();
     await openFile(state.files.includes("main.tex") ? "main.tex" : state.files[0]);
     status(existing
@@ -684,6 +722,7 @@ async function saveNow() {
   if (!state.currentFile || !state.dirty) return;
   const bytes = toBytes(view.state.doc.toString());
   await texFiles.write(guestRun, state.emulator, { path: state.currentFile, bytes });
+  if (state.project) state.project.dirty.add(state.currentFile);
   state.dirty = false;
   $("savestate").textContent = "saved";
   scheduleSync();
@@ -861,10 +900,12 @@ $("addFilesInput").addEventListener("change", async (event) => {
       // The picker prefixes the chosen folder's own name; the project is the
       // folder's contents, not the folder.
       const relative = (file.webkitRelativePath || file.name).split("/").slice(1).join("/");
+      const path = relative || file.name;
       await texFiles.write(guestRun, state.emulator, {
-        path: relative || file.name,
+        path,
         bytes: new Uint8Array(await file.arrayBuffer())
       });
+      if (state.project) state.project.dirty.add(path);
       if (++done % 5 === 0 || done === files.length) {
         status(`Added ${done} of ${files.length} files.`, "idle");
       }
@@ -1402,6 +1443,63 @@ $("showInPdf").addEventListener("click", async () => {
 
 // --- sync ------------------------------------------------------------------------
 
+/**
+ * Put the workspace's changed sources on the branch as ordinary files.
+ *
+ * The disk sync commits the machine -- chunks that only restore as a whole.
+ * This commits the document itself, under project/ on the same branch: .tex
+ * and .bib as plain blobs a diff can show. Build outputs are left out on
+ * purpose (they regenerate), and the PDF stays a publish decision.
+ *
+ * With no index yet the whole workspace is the change, not just what this
+ * session touched: that is what makes a machine whose files have only ever
+ * lived in disk chunks readable on its first sync under this code. After
+ * that, only paths this session saved are read back and sent, so a save
+ * costs the requests for one file and not for the project.
+ *
+ * A failure is not fatal: the dirty set survives it, the next sync retries,
+ * and it must never break the machine sync that ran before it.
+ */
+async function commitProject({ message } = {}) {
+  if (!state.project || !state.host || !state.machine) return;
+  // No lease means another tab owns the branch; this one runs the machine
+  // but does not write it, and that includes the project lane.
+  if (!state.syncable) return;
+
+  const index = state.project.index;
+  const dirty = state.project.dirty;
+  const adopting = index.size === 0;
+  const paths = new Set(dirty);
+  if (adopting) {
+    for (const path of state.files) paths.add(path);
+  }
+  if (!paths.size) return;
+
+  const writes = [];
+  const removes = [];
+  for (const path of paths) {
+    if (projectModule.isBuildOutput(path)) continue;
+    // An artifact, not a source: publishing is the lane that carries PDFs.
+    if (adopting && path.toLowerCase().endsWith(".pdf")) continue;
+    const bytes = await texFiles.maybeRead(guestRun, state.emulator, { path });
+    if (bytes === null) removes.push(path);
+    else writes.push({ path, bytes });
+  }
+  try {
+    const result = await projectModule.commit(state.host, {
+      branch: state.machine.branch, writes, removes, index, message
+    });
+    state.project.index = result.index;
+    dirty.clear();
+    if (result.commit) {
+      log(`project: ${result.files} file${result.files === 1 ? "" : "s"} ` +
+          `-> ${result.commit.slice(0, 8)}`, "ok");
+    }
+  } catch (err) {
+    log("project: push failed — " + err.message + "; the next sync retries it", "warn");
+  }
+}
+
 $("sync").addEventListener("click", () => doSync({}).catch(report));
 
 async function doSync({ autosave = false } = {}) {
@@ -1424,6 +1522,8 @@ async function doSync({ autosave = false } = {}) {
           `-> ${result.commit.slice(0, 8)}`, "ok");
       if (!autosave) status(`Synced to ${result.commit.slice(0, 8)}.`, "ok");
     }
+    // The machine is on the branch; put its document there too, as files.
+    await commitProject();
   } catch (err) {
     if (err instanceof ConflictError) {
       log("another writer moved the branch first; reload and reapply your edits", "bad");
@@ -1639,8 +1739,15 @@ function appendBootLog(text) {
 // --- the terminal input -------------------------------------------------------------
 
 let termBusy = false;
+let termInterrupted = false;
 let termIndex = 0;
 const termHistory = [];
+
+/** Send Ctrl+C down the console: the guest's foreground job is interrupted. */
+function interruptGuest() {
+  if (!state.emulator) return;
+  try { state.emulator.serial0_send("\x03"); } catch { /* machine may be gone */ }
+}
 
 /** The prompt line names the directory commands run in and the open file. */
 function termPlaceholder() {
@@ -1650,7 +1757,12 @@ function termPlaceholder() {
 }
 
 async function runTerminalCommand(line) {
-  if (!line.trim() || termBusy) return;
+  if (!line.trim()) return;
+  if (termBusy) {
+    // Not silently: the line stays in the box, and the way out is named.
+    status("A command is still running — Ctrl+C interrupts it.", "warn");
+    return;
+  }
   if (!state.booted) { status("Boot a machine first.", "bad"); return; }
 
   // The command runs inside the machine's TeX chroot, in /project: that is
@@ -1660,8 +1772,11 @@ async function runTerminalCommand(line) {
   const command = `cd /project && ${line.trim()}`;
   // The line the console will actually carry, wrapper and all: a command that
   // would cross the guest's limit has to be refused here, not wedge the shell.
-  const wire = `chroot ${alpineModule.MOUNTPOINT} /bin/sh -c '` +
-    `${command.replace(/'/g, "'\\''")}' 2>&1; echo rc=$?`;
+  // `</dev/null` is what alpine.inside() sends, and it matters most here: a
+  // program left reading the console (a bare `latex`) would otherwise take
+  // every line typed after it as its own input.
+  const wire = `chroot ${fsModule.MOUNTPOINT} /bin/sh -c '` +
+    `${command.replace(/'/g, "'\\''")}' </dev/null 2>&1; echo rc=$?`;
   if (wire.length > MAX_LINE_BYTES) {
     log(`terminal: that command travels as ${wire.length} bytes and the guest's ` +
         `console drops a line past ${MAX_LINE_BYTES}`, "bad");
@@ -1672,25 +1787,51 @@ async function runTerminalCommand(line) {
   termHistory.push(line.trim());
   termIndex = termHistory.length;
   termBusy = true;
+  termInterrupted = false;
   $("termInput").value = "";
-  $("termInput").disabled = true;
-  $("termInput").placeholder = "running…";
+  // The box stays enabled on purpose: a disabled input cannot hear the one
+  // keystroke that helps, Ctrl+C. Enter while busy gets the hint above.
+  $("termInput").placeholder = "running… — Ctrl+C interrupts";
   try {
     // Sync unmounts the chroot's kernel mounts; put them back before using it.
     if (!state.chrootReady) await ensureChroot();
-    const result = await alpineModule.inside(guestRun, command, { timeoutMs: 10 * 60 * 1000 });
-    if (!result.ok) log(`terminal: "${line.trim()}" exited ${result.code}`, "warn");
+    // Sent on the console rather than through alpine.inside(): a run the user
+    // can interrupt has to end when the interrupt lands, and the `rc=` marker
+    // never comes once Ctrl+C has killed the line that would have printed it.
+    // So completion is the marker or, only after an interrupt, the prompt.
+    const output = await guestRun(wire, {
+      timeoutMs: 10 * 60 * 1000,
+      until: (tail) => /rc=\d/.test(tail) || (termInterrupted && fsModule.atPrompt(tail))
+    });
+    const exits = output.match(/rc=(\d+)/g);
+    const code = exits ? Number(exits[exits.length - 1].slice(3)) : null;
+    if (code === null) log("terminal: interrupted", "warn");
+    else if (code !== 0) log(`terminal: "${line.trim()}" exited ${code}`, "warn");
   } catch (err) {
+    // A run can fail while its command still owns the console: the timeout
+    // leaves the program waiting, not the shell. One Ctrl+C hands it back;
+    // without it the next line would be typed into that program.
+    interruptGuest();
     log("terminal: " + err.message, "bad");
   } finally {
     termBusy = false;
-    $("termInput").disabled = false;
+    termInterrupted = false;
     termPlaceholder();
     $("termInput").focus();
   }
 }
 
 $("termInput").addEventListener("keydown", (event) => {
+  // While a command runs, Ctrl+C is the way to call it off: it goes down the
+  // console as the guest's own interrupt, the shell returns to a prompt, and
+  // the run above concludes with the interrupt as its outcome. When nothing
+  // runs, the browser's own Ctrl+C (copy) is left alone.
+  if (termBusy && event.ctrlKey && (event.key === "c" || event.key === "C")) {
+    event.preventDefault();
+    termInterrupted = true;
+    interruptGuest();
+    return;
+  }
   if (event.key === "Enter") {
     event.preventDefault();
     runTerminalCommand($("termInput").value);

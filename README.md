@@ -515,16 +515,19 @@ tests and none. Measured on one machine, Chrome on Windows, v86 in a tab.
 
 **A publish.** Counted in process, so no network and no credentials:
 
-    files   site KB   req first   req steady   wire KB   inflation
-        1       0.5           6            5       0.7   1.46x
-       10       7.1          15           14      10.1   1.42x
-      100      73.4         105          104     104.1   1.42x
-      250     184.1         255          254     261.2   1.42x
+    files   site KB   req first   req same   req 1 edit   wire KB   inflation
+        1       0.5           6          2            6       0.7   1.46x
+       10       7.1          15          2            6      10.1   1.42x
+      100      73.4         105          2            6     104.1   1.42x
+      250     184.1         255          2            6     261.2   1.42x
 
-Steady state is one request per file plus four: a blob each, then the tree, the
-commit, the reference, and the read that found the parent. A repository with no
-commits costs one more the first time, because it has to be seeded before the git
-data API will accept anything. Base64 inflates the wire by 1.42x. On a
+A publish that changes nothing costs the two reads that establish it -- the ref,
+the tree -- and no commit, because there is nothing to write. Editing one page
+and republishing costs six: the same two reads, one blob, then the tree, the
+commit and the reference. Every path whose blob id did not change is named in the
+tree by that id, so a site's size is paid once, not once per publish. A repository
+with no commits costs one more the first time, because it has to be seeded before
+the git data API will accept anything. Base64 inflates the wire by 1.42x. On a
 batch-commit host the same publish is **one** request and meets a body limit
 instead -- the trade the disk lane already reports.
 

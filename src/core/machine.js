@@ -46,6 +46,8 @@ export class Machine {
     this._hydrated = false;
     /** Object ids the repository is known to hold, so P4 costs nothing. */
     this.known = new Set();
+    /** The parent a 422 disproved while a conflict replay is in flight. */
+    this._staleParent = null;
   }
 
   get chunkSize() { return this.manifest.chunkSize; }
@@ -61,7 +63,7 @@ export class Machine {
    */
   async load({ diskSize, chunkSize, base, baseIsBlank, baseId = null, machineId,
                attached = null } = {}) {
-    const ref = attached ? attached.ref : await this.host.resolveRef(this.branch);
+    const ref = attached ? attached.ref : await this._settledRef();
     if (!ref) {
       if (!diskSize || !chunkSize || !base) {
         throw new Error(
@@ -301,6 +303,30 @@ export class Machine {
   }
 
   /**
+   * The branch's ref, once the API admits what a failed update proved.
+   *
+   * A 422 from the fast-forward check means the head is not the parent that
+   * commit used. A resolve that still names it is therefore the read lagging
+   * a write -- GitHub's ref reads are eventually consistent, and this lane's
+   * reads follow writes of its own: the project lane commits moments after a
+   * machine commit at boot, and the retry after a conflict re-reads seconds
+   * after the 422. Ask again until the answer changes; a real conflict
+   * changes on the first ask, so waiting is only ever spent on the lag. The
+   * fast path costs exactly the old resolve -- with no disproved parent
+   * there is nothing to settle against.
+   */
+  async _settledRef(attempts = 10, waitMs = 300) {
+    for (let i = 0; ; i++) {
+      const ref = await this.host.resolveRef(this.branch);
+      if (this._staleParent === null ||
+          (ref ? ref.commit : null) !== this._staleParent || i >= attempts) {
+        return ref;
+      }
+      await new Promise((resolve) => setTimeout(resolve, waitMs));
+    }
+  }
+
+  /**
    * The branch as it stands: the parent to commit on, and the entries that are
    * not this machine's, as skipUpload references.
    *
@@ -327,7 +353,7 @@ export class Machine {
     if (!(capabilities && capabilities.replaceTree)) {
       return { parent: this.head, foreign: [] };
     }
-    const ref = await this.host.resolveRef(this.branch);
+    const ref = await this._settledRef();
     if (!ref) return { parent: this.head, foreign: [] };
 
     const foreign = [];
@@ -365,9 +391,11 @@ export class Machine {
       path: objectPath(chunk.id), bytes: chunk.bytes, id: chunk.id
     }));
     // Objects already in the repository still belong in the tree, referenced
-    // rather than re-uploaded.
+    // rather than re-uploaded. The fresh set as a Set: `some` against the
+    // array is quadratic, and the manifest is all of history.
+    const freshIds = new Set(fresh.map((chunk) => chunk.id));
     for (const id of new Set(Object.values(next.chunks))) {
-      if (!fresh.some((c) => c.id === id)) {
+      if (!freshIds.has(id)) {
         files.push({ path: objectPath(id), bytes: new Uint8Array(0), id, skipUpload: true });
       }
     }
@@ -403,7 +431,14 @@ export class Machine {
     } catch (err) {
       const lost = err.status === 422 || /not a fast forward/i.test(err.message || "");
       if (!lost || !retryOnConflict) throw err;
-      return this._resolveConflict({ fresh, prepared, message });
+      // The 422 proved the head is not `parent`; the replay's reads must not
+      // answer `parent` again. That is what _settledRef is for.
+      this._staleParent = parent;
+      try {
+        return await this._resolveConflict({ fresh, prepared, message });
+      } finally {
+        this._staleParent = null;
+      }
     }
   }
 

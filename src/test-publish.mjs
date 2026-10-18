@@ -28,6 +28,9 @@ const file = (path, text) => ({ path, bytes: enc.encode(text) });
 
 /** The same shape the engine's own tests use: git objects in a Map. */
 class Host {
+  static get capabilities() {
+    return { orphanCommit: true, casRef: true, batchCommit: false, replaceTree: true, maxBodyBytes: 1 << 30 };
+  }
   constructor() {
     this.objects = new Map();
     this.trees = new Map();
@@ -43,14 +46,21 @@ class Host {
   async readTree(tree) { return this.trees.get(tree) || []; }
   async readObject(id) { return this.objects.get(id); }
   async commit({ branch, message, files, parent = null, orphan = false }) {
-    this.calls.push({ branch, message, parent, orphan, paths: files.map((f) => f.path) });
+    this.calls.push({
+      branch, message, parent, orphan,
+      paths: files.map((f) => f.path),
+      uploaded: files.filter((f) => !f.skipUpload).map((f) => f.path)
+    });
     // Stored by the id the caller computed, exactly as the in-memory host the
     // engine's tests use does -- and as the batch-commit adapters do. A double
     // that invents its own ids would pass a caller that supplies none, and hide
     // the one bug that matters here: every file published as the same blob.
+    // A skipUpload entry is a reference: it is in the tree, and its bytes are
+    // not sent -- a double that stored them anyway would hide a caller that
+    // re-uploaded a file it meant to carry.
     const entries = files.map((f) => {
       if (!f.id) throw new Error(`${f.path} was handed over with no object id`);
-      this.objects.set(f.id, f.bytes);
+      if (!f.skipUpload) this.objects.set(f.id, f.bytes);
       return { path: f.path, id: f.id, size: f.bytes.length };
     });
     const tree = `t${++this._n}`;
@@ -58,7 +68,7 @@ class Host {
     const commit = `c${++this._n}`;
     this.commits.set(commit, { tree, parents: orphan || !parent ? [] : [parent] });
     this.branches.set(branch, commit);
-    return { commit, requests: files.length + 3 };
+    return { commit, requests: files.filter((f) => !f.skipUpload).length + 3 };
   }
 }
 
@@ -158,6 +168,43 @@ console.log("\npublishing");
   eq("publishing as an orphan drops what came before",
      host.commits.get(orphaned.commit).parents.length, 0);
   eq("and still serves", (await siteAt(host, "site"))["index.html"], "three");
+}
+{
+  // Republishing. A replacing host's tree is what the branch holds, so reading
+  // it says which paths are unchanged; those travel as references, and a
+  // publish that changes nothing at all should cost the reads and no commit.
+  const host = new Host();
+  const original = [file("index.html", "one"), file("style.css", "body{}")];
+  await publish({ host, branch: "site", files: original });
+  const head = (await host.resolveRef("site")).commit;
+  const commits = host.calls.length;
+
+  const again = await publish({ host, branch: "site", files: original });
+  eq("an identical republish is not a commit", host.calls.length, commits);
+  eq("and says so", again.unchanged, true);
+  eq("still naming the branch's state", again.commit, head);
+  eq("with the site reported as it stands", [again.files, again.bytes],
+     [2, "one".length + "body{}".length]);
+
+  const edited = await publish({
+    host, branch: "site", files: [file("index.html", "one"), file("style.css", "body{color:red}")]
+  });
+  eq("an edit commits again", host.calls.length, commits + 1);
+  eq("with only the changed file uploaded", host.calls[commits].uploaded, ["style.css"]);
+  eq("the unchanged file travelling by reference",
+     [...host.calls[commits].paths].sort(), ["index.html", "style.css"]);
+  eq("so a one-file edit costs one blob plus the commit's three", edited.requests, 4);
+  const site = await siteAt(host, "site");
+  eq("and the site keeps what did not change", site["index.html"], "one");
+  eq("while serving the edit", site["style.css"], "body{color:red}");
+
+  // A request for a new history is not a request for no history.
+  const orphaned = await publish({
+    host, branch: "site", files: [file("index.html", "one"), file("style.css", "body{color:red}")],
+    orphan: true
+  });
+  eq("an orphan publish commits even when nothing changed", host.calls.length, commits + 2);
+  eq("and is an orphan around the same bytes", host.commits.get(orphaned.commit).parents, []);
 }
 {
   const host = new Host();

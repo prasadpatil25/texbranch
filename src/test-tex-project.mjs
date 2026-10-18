@@ -10,6 +10,15 @@
 // a host shaped like GitHub -- replacement, not merge -- because that is the
 // host where forgetting costs the branch.
 //
+// The second real-host lesson, modelled below: GitHub's ref reads are
+// eventually consistent, so a resolve moments after a push can answer with
+// the head that push replaced. This lane reads right after its own tab's
+// machine sync by design, so a project push parented on the stale head,
+// failed the fast-forward check, and its single replay read the same stale
+// value and failed too -- no project commit landed. The replay now polls
+// (`settledRef`), and `staleReads` on the host makes resolveRef answer the
+// pre-write head so the test would fail without the poll.
+//
 // Run with: node src/test-tex-project.mjs
 
 import { commit, pull, isBuildOutput } from "./tex/project.js";
@@ -57,6 +66,8 @@ class ReplacingHost {
     this.treeReads = 0;
     this.uploads = [];
     this.onRefUpdate = null;
+    this.previousHeads = new Map();
+    this.staleReads = 0;
     this._counter = 0;
   }
 
@@ -65,7 +76,14 @@ class ReplacingHost {
   async resolveRef(branch) {
     // As GitHub spends: the ref, then the commit for its tree -- but a 404 on
     // the first ends it, which is the state a branch that is not there is in.
-    const head = this.branches.get(branch);
+    let head = this.branches.get(branch);
+    // GitHub's ref reads are eventually consistent: after a push, a read can
+    // still answer the head the push replaced. A test opts in by preloading
+    // staleReads, and each such read consumes one.
+    if (head && this.staleReads > 0 && this.previousHeads.has(branch)) {
+      this.staleReads--;
+      head = this.previousHeads.get(branch);
+    }
     this.requestCount += head ? 2 : 1;
     return head ? { commit: head, tree: this.commits.get(head).tree } : null;
   }
@@ -120,6 +138,7 @@ class ReplacingHost {
       err.status = 422;
       throw err;
     }
+    this.previousHeads.set(branch, current);
     this.branches.set(branch, commitId);
     return { commit: commitId, requests: this.requestCount - before };
   }
@@ -377,6 +396,44 @@ console.log("\na losing writer replays onto the winner's tree");
   eq("with our change recorded too", result.index.get("main.tex"), await blobId(v2));
 }
 
+// --------------------------------------------- a read that lags a write
+
+console.log("\na ref read that lags a write is polled out, not replayed into");
+{
+  const host = new ReplacingHost();
+  const { objectId } = await seedMachine(host, "19");
+  const v1 = enc.encode("first version\n");
+  const first = await commit(host, {
+    branch: "19", writes: [{ path: "main.tex", bytes: v1 }], index: new Map()
+  });
+
+  // A push lands -- in the incident this was the machine lane in the same
+  // sync -- and then the next push's reads lag it: every resolve still
+  // answers the pre-write head, for longer than the old replay's reads (the
+  // attempt's, the replay's, and the retry's). The poll is what walks
+  // through the lag instead of parenting into it.
+  const bib = enc.encode("@article{someone}\n");
+  const second = await commit(host, {
+    branch: "19", writes: [{ path: "refs.bib", bytes: bib }], index: first.index
+  });
+  host.staleReads = 3;
+
+  const commitsBefore = host.commits.size;
+  const v2 = enc.encode("second version\n");
+  const result = await commit(host, {
+    branch: "19", writes: [{ path: "main.tex", bytes: v2 }], index: second.index
+  });
+
+  eq("the stale attempt and the retry", host.commits.size - commitsBefore, 2);
+  eq("the poll consumed every stale answer", host.staleReads, 0);
+  eq("the retry parented on the head the poll settled on",
+     host.commits.get(result.commit).parents, [second.commit]);
+  same("the write that moved the head survives", host.bytesAt("19", "project/refs.bib"), bib);
+  same("and ours landed on top of it", host.bytesAt("19", "project/main.tex"), v2);
+  eq("the machine's files are still carried",
+     host.paths("19").includes(MANIFEST) && host.paths("19").includes(objectPath(objectId)), true);
+}
+
 // ---------------------------------------------------- the batch-commit hosts
 
 console.log("\na batch host merges, and needs no tree read");
@@ -424,6 +481,20 @@ console.log("\npull: the branch is the source of truth");
   const second = await pull(guest, emulator, host, { branch: "19", have: updated.index });
   eq("a file whose id is already known is not fetched", second.applied, []);
   eq("nothing was deleted", second.removed, []);
+
+  // Boot reads a branch's ref and tree to find the machine's manifest; handing
+  // those same reads to the pull is the difference between one tree read and
+  // two on every boot of an existing machine.
+  const peekedRef = await host.resolveRef("19");
+  const peekedEntries = await host.readTree(peekedRef.tree);
+  const before = host.requestCount;
+  const attached = await pull(guest, emulator, host, {
+    branch: "19", have: updated.index, attached: { ref: peekedRef, entries: peekedEntries }
+  });
+  eq("an attached pull spends no requests of its own", host.requestCount - before, 0);
+  eq("and names the head it was handed", attached.head, peekedRef.commit);
+  eq("indexing what it was handed", [...attached.index.keys()].sort(), ["a.tex", "b.tex"]);
+  eq("with nothing left to apply", attached.applied, []);
 
   const withStale = new Map(updated.index);
   withStale.set("c.tex", await blobId(enc.encode("gone\n")));

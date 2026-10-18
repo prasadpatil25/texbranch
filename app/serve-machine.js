@@ -239,14 +239,28 @@ export async function serveMachine({
       paths = new TextDecoder().decode(manifest.body).split(/\r?\n/).map((l) => l.trim());
     }
 
-    const files = [];
-    for (const path of paths.filter((p) => p && p !== MANIFEST)) {
-      const response = await healing.request({ port: running.port, path: `/${path}` });
-      if (response.status !== 200) {
-        throw new Error(`the machine answered ${response.status} for ${path}, which it is serving`);
+    // The fetches are independent, so a few run at once instead of one after
+    // another: through the tab's own TCP stack each is a connection the guest
+    // accepts and forks a process for, around a fifth of a second, and a
+    // hundred-page site collected serially spent twenty seconds forking
+    // before the first request to the host went out. The window stays small
+    // for the same reason -- every connection is a fork in a 512 MB machine.
+    const wanted = paths.filter((p) => p && p !== MANIFEST);
+    const files = new Array(wanted.length);
+    let next = 0;
+    const worker = async () => {
+      for (;;) {
+        const at = next++;
+        if (at >= wanted.length) return;
+        const path = wanted[at];
+        const response = await healing.request({ port: running.port, path: `/${path}` });
+        if (response.status !== 200) {
+          throw new Error(`the machine answered ${response.status} for ${path}, which it is serving`);
+        }
+        files[at] = { path, bytes: response.body };
       }
-      files.push({ path, bytes: response.body });
-    }
+    };
+    await Promise.all(Array.from({ length: Math.min(4, wanted.length) }, worker));
     return files;
   }
 

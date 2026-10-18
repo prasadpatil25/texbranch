@@ -172,10 +172,17 @@ export async function release_(run, { mountpoint = MOUNTPOINT } = {}) {
  * Single quotes in the command are re-quoted for the shell, so a caller can pass
  * an ordinary command line without thinking about the two levels of shell it
  * passes through.
+ *
+ * stdin comes from /dev/null, not the console. The console is the channel the
+ * command itself arrives on, and a program that reads it -- a bare `latex`,
+ * which waits for a filename -- would otherwise hold the console until the
+ * caller times out, with everything the caller sends next read as that
+ * program's input. Every command here is a one-shot, non-interactive
+ * invocation; a read of stdin can only be a mistake, and EOF ends it.
  */
 export async function inside(run, command, { mountpoint = MOUNTPOINT, timeoutMs } = {}) {
   const quoted = command.replace(/'/g, `'\\''`);
-  return rc(run, `chroot ${mountpoint} /bin/sh -c '${quoted}' 2>&1`, timeoutMs);
+  return rc(run, `chroot ${mountpoint} /bin/sh -c '${quoted}' </dev/null 2>&1`, timeoutMs);
 }
 
 /**

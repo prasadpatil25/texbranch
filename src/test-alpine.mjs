@@ -234,8 +234,10 @@ console.log("\npreparing a chroot");
 {
   const guest = livingGuest({ hasRelease: true });
   const result = await inside(guest, "apk info");
-  check("a command runs through chroot",
-        guest.seen.some((c) => /^chroot \/disk \/bin\/sh -c 'apk info'/.test(c)),
+  // The exact wire matters: stdin from /dev/null is what keeps a command that
+  // reads it (a bare `latex`) from seizing the console the commands arrive on.
+  check("a command runs through chroot with stdin from /dev/null",
+        guest.seen.some((c) => /^chroot \/disk \/bin\/sh -c 'apk info' <\/dev\/null 2>&1$/.test(c)),
         JSON.stringify(guest.seen));
   check("and its output comes back", result.output.includes("musl"), result.output);
 }

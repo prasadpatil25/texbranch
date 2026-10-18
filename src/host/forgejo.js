@@ -27,6 +27,7 @@ export class ForgejoHost extends Host {
       orphanCommit: false,
       casRef: false,
       batchCommit: true,
+      replaceTree: false,
       maxBodyBytes: 32 * 1024 * 1024
     };
   }

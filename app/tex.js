@@ -16,12 +16,12 @@
 import { createHost } from "../src/host/index.js";
 import { Machine, ConflictError } from "../src/core/machine.js";
 import { Lease, holderName } from "../src/core/lease.js";
-import { V86Device, serialFlush } from "../src/device/v86.js";
+import { V86Device, runnerFlush } from "../src/device/v86.js";
 import { Governor } from "../src/core/governor.js";
 import { Terminal } from "../src/ui/terminal.js";
 import * as fsModule from "../src/guest/fs.js";
 import * as alpineModule from "../src/guest/alpine.js";
-import { makeRunner, serialize, MAX_LINE_BYTES } from "../src/guest/runner.js";
+import { makeRunner, serialize, exclusive, cancellable, CancelledError, MAX_LINE_BYTES } from "../src/guest/runner.js";
 import { bootOptions } from "./guest-image.js";
 import { publish } from "../src/core/publish.js";
 import { PROFILE, ROOTFS_URL, ROOTFS_NAME, IMAGE, baseGeometry, COMPILERS, DEFAULT_COMPILER, checkJob } from "../src/tex/profile.js";
@@ -31,14 +31,32 @@ import { compile } from "../src/tex/compile.js";
 import { parseOwnerMap, mergeInstallIndex, packagesToFetch } from "../src/tex/packages.js";
 import * as manifestModule from "../src/core/manifest.js";
 import { toPdfPoint, fromPdfPoint, toPoints, SP_PER_POINT, tagForFile } from "../src/tex/synctex.js";
-
-import { Compartment } from "@codemirror/state";
 import {
-  EditorView, keymap, lineNumbers, highlightActiveLine, drawSelection, placeholder
+  completionContext, labelsIn, bibEntries, definitionsIn, outline, sectionAt, includesOf,
+  countWords, nonProse, COMMANDS, ENVIRONMENTS
+} from "../src/tex/assist.js";
+import { labelsFromAux } from "../src/tex/xref.js";
+import {
+  isProjectVersion, versionChanges, lineDiff, hunks, diffStat
+} from "../src/tex/history.js";
+import {
+  clampZoom, stepZoom, fitWidth, layout, currentPage, anchorAt, scrollFor, pagesNear,
+  searchPages, COLUMN_PADDING
+} from "../src/tex/viewer.js";
+import {
+  SaveGate, DirtyPaths, Buffers, isBinary, projectFile, placeDiagnostics,
+  previewKind, guestChanges, renames, filesUnder, checkNewPath
+} from "../src/tex/editing.js";
+import { candidates as mainCandidates, chooseMain, needsSources, isDocument, jobOf } from "../src/tex/maindoc.js";
+
+import { Compartment, EditorState, RangeSetBuilder } from "@codemirror/state";
+import {
+  EditorView, keymap, lineNumbers, highlightActiveLine, drawSelection, placeholder,
+  ViewPlugin, Decoration
 } from "@codemirror/view";
 import { defaultKeymap, history, historyKeymap, indentWithTab } from "@codemirror/commands";
 import { searchKeymap, highlightSelectionMatches } from "@codemirror/search";
-import { closeBrackets, closeBracketsKeymap } from "@codemirror/autocomplete";
+import { closeBrackets, closeBracketsKeymap, autocompletion, completionKeymap } from "@codemirror/autocomplete";
 import { lintGutter, setDiagnostics } from "@codemirror/lint";
 import { StreamLanguage, syntaxHighlighting, HighlightStyle } from "@codemirror/language";
 import { stex } from "@codemirror/legacy-modes/mode/stex";
@@ -68,9 +86,14 @@ const state = {
   files: [], currentFile: null, dirty: false, compiling: false,
   saveTimer: null, syncTimer: null, syncQueue: Promise.resolve(),
   lastResult: null, synctexDoc: null,
-  pdfDoc: null, pdfPage: null, pdfScale: 1.6, pageNumber: 1,
   imagePackages: undefined, engines: null, fontconfigReady: false,
-  project: null, syncable: false
+  project: null, syncable: false,
+  // The last workspace scan (path -> size and mtime), the main document, and
+  // whether the editor pane is showing a binary file's preview.
+  scan: null, mainDoc: null, previewing: false,
+  // The running compile's stop token, a compile asked for while one ran, and
+  // the last compile that wrote a PDF (shown when a later one writes none).
+  compileToken: null, compileAgain: false, lastGood: null
 };
 
 // --- small comforts -----------------------------------------------------------
@@ -160,12 +183,14 @@ $("boot").addEventListener("click", async () => {
   $("branch").value = branch;
   try { localStorage.setItem("tex.branch", branch); } catch { /* ignore */ }
 
+  let bootHold = null;
   try {
     state.imagePackages = undefined;
     // The branch's readable copy of the sources: `index` is what the branch's
     // project/ tree held at the last pull or commit, `dirty` the workspace
     // paths this session has saved and not yet pushed.
-    state.project = { index: new Map(), dirty: new Set() };
+    // `note` labels the next project commit (a restore says it is one).
+    state.project = { index: new Map(), dirty: new DirtyPaths(), note: null };
     state.syncable = false;
 
     // The branch's manifest decides the geometry when the branch exists; for
@@ -244,7 +269,9 @@ $("boot").addEventListener("click", async () => {
     state.device = new V86Device({
       emulator: state.emulator,
       diskSize,
-      flush: serialFlush(state.emulator, { prompt: /[#$%>]\s*$/ }),
+      // Through the runner's queue: typed straight onto the console, the
+      // flush could land between another operation's commands.
+      flush: runnerFlush(guestRun),
       onEvent: (e) => log(`device ${e.type}: ${e.path}`)
     });
     await state.device.waitForDevice(30000);
@@ -333,8 +360,12 @@ $("boot").addEventListener("click", async () => {
     await fsModule.open(guestRun, { allowFormat: empty, binds: [] });
     log("disk mounted");
 
+    // The buttons come on here, but the pull, the adoption and the first open
+    // below are still talking to the guest: a compile or a sync pressed now
+    // waits for them rather than running between their commands.
+    bootHold = await guestLock.acquire();
     state.booted = true;
-    enable(["sync", "compile", "addFiles", "compiler", "switch"], true);
+    enable(["sync", "compile", "addFiles", "newFile", "mainDoc", "compiler", "autoCompile", "wordCount", "history", "switch"], true);
     $("termInput").disabled = false;
     termPlaceholder();
 
@@ -387,11 +418,15 @@ $("boot").addEventListener("click", async () => {
       await commitProject({ message: "project: initial import from the machine" });
     }
     if (!state.files.length) await starterDocument();
-    await openFile(state.files.includes("main.tex") ? "main.tex" : state.files[0]);
+    // The main document first; the first file in sorted order can be a figure.
+    await openFile(state.mainDoc ?? state.files.find((f) => /\.tex$/i.test(f)) ?? state.files[0]);
+    bootHold();
+    bootHold = null;
     status(existing
       ? `Running, attached to ${branch}.`
       : `Running. ${branch} is created by the first sync.`, "ok");
   } catch (err) {
+    bootHold?.();
     log("ERROR: " + err.message, "bad");
     status(err.message, "bad");
     enable(["boot", "connect"], true);
@@ -542,6 +577,12 @@ const guestRun = serialize(makeRunner({
   tail: () => (state.terminal ? state.terminal.tail : ""),
   reset: () => { if (state.terminal) state.terminal.resetTail(); }
 }));
+
+// One operation at a time, over and above one command at a time: a compile,
+// a sync, a terminal command, an upload and a debounced save each take the
+// guest for all of their commands. Inside a held section only the unlocked
+// helpers are called (saveNow, commitProject) -- the lock does not nest.
+const guestLock = exclusive();
 
 /**
  * The chroot mounts (proc, sys, dev) are kernel state, not disk state. Sync
@@ -740,35 +781,112 @@ const editorThemeSpec = {
   "&.cm-editor.cm-focused > .cm-scroller > .cm-selectionLayer .cm-selectionBackground":
     { backgroundColor: "var(--accent-soft)" },
   ".cm-panels": { backgroundColor: "var(--surface-2)", color: "var(--ink)", border: "none" },
-  ".cm-searchMatch": { backgroundColor: "var(--warn-soft)" }
+  ".cm-searchMatch": { backgroundColor: "var(--warn-soft)" },
+  // The completion popup, in the page's palette. The base theme marks the
+  // selected option with "&light .cm-tooltip-autocomplete ul li[aria-selected]"
+  // (a saturated blue); one class more is what lets --accent-soft win, the
+  // same move as the selection rule above.
+  ".cm-tooltip": { backgroundColor: "var(--surface)", color: "var(--ink)", border: "1px solid var(--rule)" },
+  "&.cm-editor .cm-tooltip-autocomplete ul li[aria-selected]":
+    { backgroundColor: "var(--accent-soft)", color: "var(--ink)" },
+  ".cm-tooltip-autocomplete ul li": { padding: "1px 8px" },
+  ".cm-completionDetail": { color: "var(--ink-3)", marginLeft: "10px", fontStyle: "normal" },
+  ".cm-completionInfo": { maxWidth: "360px", padding: "4px 8px", color: "var(--ink-2)" }
 };
 const editorThemeDark = EditorView.theme(editorThemeSpec, { dark: true });
 const editorThemeLight = EditorView.theme(editorThemeSpec, { dark: false });
 const themeCompartment = new Compartment();
 
+const editorTheme = () => (themeMode() === "dark" ? editorThemeDark : editorThemeLight);
+
+/** Every edit bumps it; a save may only call the buffer clean at its own revision. */
+const saveGate = new SaveGate();
+
+/**
+ * One editor state per open file. The view is shared, but a state carries the
+ * file's undo history, selection and diagnostics, so swapping states rather
+ * than swapping text keeps Ctrl+Z inside the file it was typed in.
+ */
+const buffers = new Buffers({ textOf: (s) => s.doc.toString() });
+
+/**
+ * Spellchecking is the browser's: there is no dictionary on the disk or in
+ * the page. What the page adds is the part a browser cannot know -- which
+ * text is not prose. Command names, label and citation keys, environment
+ * names, math and comments get spellcheck="false" spans (src/tex/assist.js
+ * nonProse), drawn only over the visible lines, so \documentclass and
+ * knuth84 are not underlined while a misspelt word in a caption is.
+ */
+const spellCompartment = new Compartment();
+const notProse = Decoration.mark({ attributes: { spellcheck: "false" } });
+const nonProsePlugin = ViewPlugin.fromClass(class {
+  constructor(view) { this.decorations = this.build(view); }
+  update(update) {
+    if (update.docChanged || update.viewportChanged) this.decorations = this.build(update.view);
+  }
+  build(view) {
+    const builder = new RangeSetBuilder();
+    let last = 0;
+    for (const { from, to } of view.visibleRanges) {
+      // Whole lines, so a command or a formula is never cut at the edge.
+      const start = Math.max(view.state.doc.lineAt(from).from, last);
+      const end = view.state.doc.lineAt(to).to;
+      if (end <= start) continue;
+      for (const [a, b] of nonProse(view.state.sliceDoc(start, end))) builder.add(start + a, start + b, notProse);
+      last = end;
+    }
+    return builder.finish();
+  }
+}, { decorations: (plugin) => plugin.decorations });
+
+let spellOn = false;
+try { spellOn = localStorage.getItem("tex.spellcheck") === "1"; } catch { /* ignore */ }
+const spellExtension = () => spellOn
+  ? [EditorView.contentAttributes.of({ spellcheck: "true", autocorrect: "off", autocapitalize: "off" }), nonProsePlugin]
+  : [EditorView.contentAttributes.of({ spellcheck: "false" })];
+
+const editorExtensions = [
+  lineNumbers(), drawSelection(), history(), highlightActiveLine(),
+  highlightSelectionMatches(), closeBrackets(),
+  autocompletion({ override: [texCompletions], icons: false }),
+  keymap.of([
+    { key: "Mod-Enter", run: () => { runCompile(); return true; } },
+    { key: "Mod-s", run: () => { guestLock.run(saveNow).catch(report); return true; } },
+    ...closeBracketsKeymap, ...completionKeymap, ...defaultKeymap, ...historyKeymap, ...searchKeymap, indentWithTab
+  ]),
+  texLanguage, syntaxHighlighting(texHighlight),
+  lintGutter(),
+  themeCompartment.of(editorTheme()),
+  spellCompartment.of(spellExtension()),
+  placeholder("Connect, boot, and the project appears here."),
+  EditorView.updateListener.of((update) => {
+    if (update.docChanged) {
+      saveGate.edit();
+      state.dirty = true;
+      $("savestate").textContent = "editing…";
+      scheduleSave();
+      scheduleOutline();
+    } else if (update.selectionSet) {
+      markCurrentSection();
+    }
+  })
+];
+
+/**
+ * Bring a kept or fresh editor state up to the page's settings. A state
+ * remembers the theme and the spellcheck choice it was made under, and the
+ * reader may have changed either since.
+ */
+function reconfigureEditor() {
+  view.dispatch({ effects: [
+    themeCompartment.reconfigure(editorTheme()),
+    spellCompartment.reconfigure(spellExtension())
+  ] });
+}
+
 const view = new EditorView({
   parent: $("editor"),
-  doc: "",
-  extensions: [
-    lineNumbers(), drawSelection(), history(), highlightActiveLine(),
-    highlightSelectionMatches(), closeBrackets(),
-    keymap.of([
-      { key: "Mod-Enter", run: () => { runCompile(); return true; } },
-      { key: "Mod-s", run: () => { saveNow(); return true; } },
-      ...closeBracketsKeymap, ...defaultKeymap, ...historyKeymap, ...searchKeymap, indentWithTab
-    ]),
-    texLanguage, syntaxHighlighting(texHighlight),
-    lintGutter(),
-    themeCompartment.of(themeMode() === "dark" ? editorThemeDark : editorThemeLight),
-    placeholder("Connect, boot, and the project appears here."),
-    EditorView.updateListener.of((update) => {
-      if (update.docChanged) {
-        state.dirty = true;
-        $("savestate").textContent = "editing…";
-        scheduleSave();
-      }
-    })
-  ]
+  state: EditorState.create({ doc: "", extensions: editorExtensions })
 });
 
 function applyTheme() {
@@ -780,9 +898,7 @@ function applyTheme() {
   button.title = theme.choice
     ? `The ${mode} theme, chosen here. Click to switch back.`
     : `Following the system, currently ${mode}. Clicking chooses explicitly.`;
-  view.dispatch({
-    effects: themeCompartment.reconfigure(mode === "dark" ? editorThemeDark : editorThemeLight)
-  });
+  view.dispatch({ effects: themeCompartment.reconfigure(editorTheme()) });
 }
 
 $("theme").addEventListener("click", () => {
@@ -797,17 +913,35 @@ applyTheme();
 
 function scheduleSave() {
   clearTimeout(state.saveTimer);
-  state.saveTimer = setTimeout(() => { saveNow().catch(report); }, SAVE_DEBOUNCE_MS);
+  state.saveTimer = setTimeout(() => {
+    guestLock.run(saveNow).then((wrote) => { if (wrote) autoCompileAfterSave(); }).catch(report);
+  }, SAVE_DEBOUNCE_MS);
 }
 
+/**
+ * Write the open buffer to the disk. Unlocked: callers that hold the guest
+ * call it directly, everyone else through guestLock.
+ *
+ * The write takes a few console round trips, and typing does not stop for
+ * it. The buffer is clean afterwards only if nothing was typed since the text
+ * was read; otherwise those keystrokes are not on the disk and another save
+ * is owed -- marking them saved is how they used to be lost.
+ */
 async function saveNow() {
-  if (!state.currentFile || !state.dirty) return;
+  if (!state.currentFile || !state.dirty || state.previewing) return;
+  const file = state.currentFile;
+  const token = saveGate.begin();
   const bytes = toBytes(view.state.doc.toString());
-  await texFiles.write(guestRun, state.emulator, { path: state.currentFile, bytes });
-  if (state.project) state.project.dirty.add(state.currentFile);
-  state.dirty = false;
-  $("savestate").textContent = "saved";
+  await texFiles.write(guestRun, state.emulator, { path: file, bytes });
+  if (state.project) state.project.dirty.mark(file);
+  if (state.currentFile === file && saveGate.clean(token)) {
+    state.dirty = false;
+    $("savestate").textContent = "saved";
+  } else if (state.currentFile === file) {
+    scheduleSave();
+  }
   scheduleSync();
+  return true;
 }
 
 function scheduleSync() {
@@ -817,10 +951,212 @@ function scheduleSync() {
 
 function report(err) { log("ERROR: " + err.message, "bad"); status(err.message, "bad"); }
 
+/**
+ * Re-read the project's file list, and with it what changed since the last
+ * look. The editor's saves were the only writes the project lane used to
+ * hear about; a compile (xref-*.tex, pdfa.xmpi) or a terminal command (mv,
+ * sed -i, a script) changed files behind it, and those never reached the
+ * branch. The scan names them, and they join the dirty set like a save.
+ * The first scan of a session is the baseline: it marks nothing.
+ *
+ * @returns {Promise<{changed: string[], removed: string[]}>}
+ */
 async function refreshFiles() {
-  state.files = await texFiles.list(guestRun, state.emulator);
+  const now = await texFiles.scan(guestRun, state.emulator);
+  let changes = { changed: [], removed: [] };
+  if (state.scan && state.project) {
+    changes = guestChanges(state.scan, now, { index: state.project.index });
+    for (const path of [...changes.changed, ...changes.removed]) state.project.dirty.mark(path);
+  }
+  state.scan = now;
+  state.files = [...now.keys()].sort();
+  await resolveMain();
   renderTree();
+  // Completion's index catches up in the background; nothing waits for it.
+  refreshAssist();
+  return changes;
 }
+
+/**
+ * After an operation that may have rewritten files behind the editor, bring
+ * the open file back in line. A clean buffer is reloaded (its undo survives
+ * when the text is unchanged -- the kept state still matches). A dirty one is
+ * left alone and the clash is said out loud: the next save would put the
+ * editor's text over whatever the guest wrote.
+ */
+async function reconcileOpenFile({ changed, removed }) {
+  const open = state.currentFile;
+  if (!open) return;
+  if (removed.includes(open)) {
+    log(`${open} was removed on the machine`, "warn");
+    await closeEditor();
+    return;
+  }
+  if (!changed.includes(open)) return;
+  if (state.dirty) {
+    log(`${open} changed on the machine while it had unsaved edits here; ` +
+        `saving will replace the machine's version`, "warn");
+    return;
+  }
+  // The editor's own save shows up as a change too; one read tells the two
+  // apart, and an unchanged text needs no reload (and no second scan).
+  if (!state.previewing) {
+    const bytes = await texFiles.maybeRead(guestRun, state.emulator, { path: open });
+    if (bytes && !isBinary(open, bytes) && new TextDecoder().decode(bytes) === view.state.doc.toString()) return;
+  }
+  await openFile(open);
+}
+
+// --- the main document ------------------------------------------------------------
+
+/** Per repository and branch: the setting is the project's, not the browser's. */
+function mainKey() {
+  return `tex.main:${$("repo").value.trim()}:${state.machine ? state.machine.branch : ""}`;
+}
+
+/**
+ * Settle the main document for the current file list. Sources are read only
+ * when the choice would otherwise be a guess -- no saved choice, no main.tex,
+ * several root .tex files -- and once settled the choice is kept for the
+ * session, so a refresh does not read them again.
+ */
+async function resolveMain() {
+  let saved = state.mainDoc;
+  if (!saved) { try { saved = localStorage.getItem(mainKey()); } catch { /* ignore */ } }
+  let documents = null;
+  if (needsSources({ files: state.files, saved })) {
+    documents = new Set();
+    for (const file of mainCandidates(state.files)) {
+      const bytes = await texFiles.maybeRead(guestRun, state.emulator, { path: file });
+      if (bytes && isDocument(new TextDecoder().decode(bytes))) documents.add(file);
+    }
+  }
+  state.mainDoc = chooseMain({ files: state.files, saved, documents });
+  renderMainSelect();
+}
+
+function renderMainSelect() {
+  const select = $("mainDoc");
+  select.innerHTML = "";
+  const options = mainCandidates(state.files);
+  if (!options.length) {
+    const none = document.createElement("option");
+    none.textContent = "no .tex at the root";
+    none.disabled = true;
+    select.appendChild(none);
+    return;
+  }
+  for (const file of options) {
+    const option = document.createElement("option");
+    option.value = file;
+    option.textContent = file;
+    option.selected = file === state.mainDoc;
+    select.appendChild(option);
+  }
+}
+
+/** Choose the main document; an explicit choice is remembered for the branch. */
+function setMain(file, { remember = true } = {}) {
+  state.mainDoc = file;
+  if (remember) { try { localStorage.setItem(mainKey(), file); } catch { /* ignore */ } }
+  renderMainSelect();
+}
+
+$("mainDoc").addEventListener("change", () => {
+  setMain($("mainDoc").value);
+  log(`main document set to ${state.mainDoc}; Compile builds it whichever file is open`);
+  status(`Main document: ${state.mainDoc}.`, "idle");
+});
+
+// --- file operations ----------------------------------------------------------------
+
+/** A file operation holds the guest, like every other multi-command operation. */
+async function fileOp(fn) {
+  const release = await guestLock.acquire();
+  try { await fn(); } catch (err) { report(err); } finally { release(); }
+}
+
+/** An empty editor: what is shown when the open file is deleted. */
+async function closeEditor() {
+  state.currentFile = null;
+  state.dirty = false;
+  hidePreview();
+  view.setState(EditorState.create({ doc: "", extensions: editorExtensions }));
+  reconfigureEditor();
+  renderOutline();
+  $("savestate").textContent = "";
+  termPlaceholder();
+  renderTree();
+  const next = state.mainDoc ?? state.files.find((f) => /\.tex$/i.test(f));
+  if (next) await openFile(next);
+}
+
+async function newFile(folder = "") {
+  const input = prompt("New file — a path in the project (folders are created as needed):",
+                       folder ? `${folder}/` : "");
+  if (input === null) return;
+  await fileOp(async () => {
+    const path = checkNewPath(input, state.files);
+    await texFiles.create(guestRun, { path });
+    if (state.project) state.project.dirty.mark(path);
+    await refreshFiles();
+    scheduleSync();
+    log(`created ${path}`, "ok");
+    await openFile(path);
+  });
+}
+
+async function renamePath(path, { folder = false } = {}) {
+  const input = prompt(`Rename ${path}${folder ? "/" : ""} to:`, path);
+  if (input === null || input.trim() === path) return;
+  await fileOp(async () => {
+    const to = checkNewPath(input, state.files);
+    if (folder && to.startsWith(`${path}/`)) throw new Error("a folder cannot move inside itself");
+    const moves = renames(state.files, path, to);
+    if (!moves.length) throw new Error(`${path} is not in the project`);
+    // The open file's unsaved text goes to the disk under its old name first;
+    // the mv then carries it.
+    if (state.dirty && moves.some(([from]) => from === state.currentFile)) await saveNow();
+    await texFiles.rename(guestRun, { from: path, to });
+    let remembered = null;
+    try { remembered = localStorage.getItem(mainKey()); } catch { /* ignore */ }
+    for (const [from, next] of moves) {
+      buffers.move(from, next);
+      if (state.project) { state.project.dirty.mark(from); state.project.dirty.mark(next); }
+      if (state.currentFile === from) state.currentFile = next;
+      if (state.mainDoc === from) setMain(next, { remember: remembered === from });
+    }
+    if (state.currentFile && moves.some(([, next]) => next === state.currentFile)) {
+      $("savestate").textContent = state.currentFile;
+      termPlaceholder();
+    }
+    await refreshFiles();
+    scheduleSync();
+    log(`renamed ${path}${folder ? "/" : ""} to ${to}${folder ? `/ (${moves.length} files)` : ""}`, "ok");
+  });
+}
+
+async function deletePath(path, { folder = false } = {}) {
+  const affected = folder ? filesUnder(state.files, path) : [path];
+  const what = folder ? `${path}/ and the ${affected.length} file${affected.length === 1 ? "" : "s"} in it` : path;
+  if (!confirm(`Delete ${what}? The branch keeps its history; the next sync removes ` +
+               `${affected.length === 1 ? "it" : "them"} from the project.`)) return;
+  await fileOp(async () => {
+    if (folder) await texFiles.removeDir(guestRun, { path });
+    else await texFiles.remove(guestRun, { path });
+    for (const file of affected) {
+      buffers.drop(file);
+      if (state.project) state.project.dirty.mark(file);
+    }
+    const closing = affected.includes(state.currentFile);
+    await refreshFiles();
+    scheduleSync();
+    log(`deleted ${what}`, "ok");
+    if (closing) await closeEditor();
+  });
+}
+
+$("newFile").addEventListener("click", () => newFile());
 
 /**
  * The file list is a tree, the way an editor shows a project: the folders the
@@ -890,7 +1226,11 @@ function renderLevel(node, prefix, depth, box) {
       applySidebar();
       renderTree();
     });
-    box.appendChild(head);
+    box.appendChild(treeRow(head, [
+      ["+", `New file in ${path}/`, () => newFile(path)],
+      ["✎", `Rename ${path}/`, () => renamePath(path, { folder: true })],
+      ["✕", `Delete ${path}/ and everything in it`, () => deletePath(path, { folder: true }), "del"]
+    ]));
     if (open) renderLevel(node.dirs.get(name), path, depth + 1, box);
   }
   for (const name of [...node.files].sort()) {
@@ -902,8 +1242,34 @@ function renderLevel(node, prefix, depth, box) {
     file.title = path;
     file.textContent = name;
     file.addEventListener("click", () => openFile(path).catch(report));
-    box.appendChild(file);
+    box.appendChild(treeRow(file, [
+      ["✎", `Rename ${path}`, () => renamePath(path)],
+      ["✕", `Delete ${path}`, () => deletePath(path), "del"]
+    ]));
   }
+}
+
+/**
+ * A tree row: the row's own button and its actions beside it (a button cannot
+ * hold buttons). The actions show on hover and on keyboard focus.
+ */
+function treeRow(button, actions) {
+  const row = document.createElement("div");
+  row.className = "tree-row";
+  const acts = document.createElement("span");
+  acts.className = "acts";
+  for (const [label, title, run, kind] of actions) {
+    const act = document.createElement("button");
+    act.textContent = label;
+    act.title = title;
+    act.setAttribute("aria-label", title);
+    if (kind) act.className = kind;
+    act.disabled = !state.booted;
+    act.addEventListener("click", (event) => { event.stopPropagation(); run(); });
+    acts.appendChild(act);
+  }
+  row.append(button, acts);
+  return row;
 }
 
 $("sidebarToggle").addEventListener("click", () => {
@@ -998,18 +1364,605 @@ async function starterDocument() {
   await refreshFiles();
 }
 
+/**
+ * Show a project file in the editor pane. A file that is not text is shown
+ * as a preview instead -- an image as itself, a PDF figure as its first page
+ * -- and never reaches the editor: decoded, an image becomes replacement
+ * characters, and the next keystroke would save them over it.
+ */
 async function openFile(name) {
   if (state.currentFile && state.dirty) await saveNow();
   const bytes = await texFiles.read(guestRun, state.emulator, { path: name });
-  const text = new TextDecoder().decode(bytes);
-  view.dispatch({ changes: { from: 0, to: view.state.doc.length, insert: text } });
-  state.currentFile = name;
-  state.dirty = false;
-  $("savestate").textContent = name;
+  // Typing can continue while the read is in flight; what was typed belongs
+  // to the file being left, so it is written before that file's state is put
+  // away.
+  if (state.currentFile && state.dirty) await saveNow();
+  if (state.currentFile && !state.previewing) buffers.put(state.currentFile, view.state);
+
+  if (isBinary(name, bytes)) {
+    state.currentFile = name;
+    state.dirty = false;
+    await showPreview(name, bytes);
+    state.previewing = true;
+    $("savestate").textContent = `${name} — preview`;
+  } else {
+    const text = new TextDecoder().decode(bytes);
+    hidePreview();
+    // setState does not run update listeners, so the swap is not an edit.
+    view.setState(buffers.take(name, text) ?? EditorState.create({ doc: text, extensions: editorExtensions }));
+    // A kept state remembers the theme and spellcheck it was made under.
+    reconfigureEditor();
+    state.currentFile = name;
+    state.dirty = false;
+    $("savestate").textContent = name;
+    applyDiagnostics();
+  }
+  renderOutline();
   termPlaceholder();
-  clearDiagnostics();
   await refreshFiles();
+  return true;
 }
+
+// --- previews ------------------------------------------------------------------------
+
+const preview = { url: null, pdf: null };
+
+/** Put a binary file in the editor pane's place. Read-only by construction. */
+async function showPreview(name, bytes) {
+  hidePreview();
+  const box = $("preview");
+  $("editor").hidden = true;
+  box.hidden = false;
+  const caption = document.createElement("div");
+  caption.textContent = `${name} · ${(bytes.length / 1024).toFixed(0)} KB · binary, not editable here`;
+  const kind = previewKind(name);
+  try {
+    if (kind && kind.kind === "image") {
+      preview.url = URL.createObjectURL(new Blob([bytes], { type: kind.type }));
+      const img = document.createElement("img");
+      img.alt = name;
+      img.src = preview.url;
+      box.append(img, caption);
+    } else if (kind && kind.kind === "pdf") {
+      // Its own document, not the viewer's: the compiled PDF stays where it is.
+      preview.pdf = await pdfjs.getDocument({ data: bytes.slice() }).promise;
+      const page = await preview.pdf.getPage(1);
+      const base = page.getViewport({ scale: 1 });
+      const width = Math.max(200, box.clientWidth - 24);
+      const viewport = page.getViewport({ scale: Math.min(2, width / base.width) * (devicePixelRatio || 1) });
+      const canvas = document.createElement("canvas");
+      canvas.width = viewport.width;
+      canvas.height = viewport.height;
+      canvas.style.width = `${viewport.width / (devicePixelRatio || 1)}px`;
+      box.append(canvas, caption);
+      await page.render({ canvasContext: canvas.getContext("2d"), viewport }).promise;
+      if (preview.pdf.numPages > 1) caption.textContent += ` · page 1 of ${preview.pdf.numPages}`;
+    } else {
+      box.append(caption);
+    }
+  } catch (err) {
+    caption.textContent += ` · could not be shown (${err.message})`;
+    if (!caption.isConnected) box.append(caption);
+  }
+}
+
+function hidePreview() {
+  if (preview.url) { URL.revokeObjectURL(preview.url); preview.url = null; }
+  if (preview.pdf) { destroyPdf(preview.pdf); preview.pdf = null; }
+  $("preview").innerHTML = "";
+  $("preview").hidden = true;
+  $("editor").hidden = false;
+  state.previewing = false;
+}
+
+// --- editor help: completion, outline, word count, spelling ------------------------
+
+/**
+ * What completion offers, read from the project: labels from every .tex
+ * source, citation keys from every .bib, the commands and environments the
+ * sources define, and the printed numbers the main document's .aux gave its
+ * labels. Kept per file with the scan signature it was read at, so a refresh
+ * re-reads only what changed. The reads go one at a time through the shared
+ * runner -- a user's save waits behind at most one of them, not the lot --
+ * and only one refresh runs at once; a request during one runs once after.
+ */
+const assist = { files: new Map(), numbers: new Map(), auxSig: null, running: null, again: false };
+
+/** A source larger than this is not read for completion (it is not a source). */
+const ASSIST_MAX_BYTES = 2 * 1024 * 1024;
+
+function refreshAssist() {
+  if (assist.running) { assist.again = true; return assist.running; }
+  assist.running = (async () => {
+    try {
+      do {
+        assist.again = false;
+        await refreshAssistOnce();
+      } while (assist.again);
+    } catch { /* a convenience: a failed read leaves the old index */ }
+    finally { assist.running = null; }
+  })();
+  return assist.running;
+}
+
+async function refreshAssistOnce() {
+  const scan = state.scan;
+  if (!scan || !state.emulator) return;
+  for (const path of [...assist.files.keys()]) if (!scan.has(path)) assist.files.delete(path);
+  for (const [path, signature] of scan) {
+    const kind = /\.tex$/i.test(path) && !path.startsWith("xref-") ? "tex" : /\.bib$/i.test(path) ? "bib" : null;
+    if (!kind) continue;
+    const cached = assist.files.get(path);
+    if (cached && cached.signature === signature) continue;
+    if (Number(signature.split(" ")[0]) > ASSIST_MAX_BYTES) continue;
+    const bytes = await texFiles.maybeRead(guestRun, state.emulator, { path });
+    if (!bytes) continue;
+    const text = new TextDecoder().decode(bytes);
+    assist.files.set(path, kind === "tex"
+      ? { signature, kind, labels: labelsIn(text), ...definitionsIn(text) }
+      : { signature, kind, entries: bibEntries(text) });
+  }
+  // The printed numbers: \ref{sec:x} offered as "sec:x  3.2".
+  const aux = state.mainDoc ? state.mainDoc.replace(/\.tex$/i, ".aux") : null;
+  const auxSig = aux && scan.get(aux);
+  if (auxSig && auxSig !== assist.auxSig) {
+    const bytes = await texFiles.maybeRead(guestRun, state.emulator, { path: aux });
+    if (bytes) assist.numbers = labelsFromAux(new TextDecoder().decode(bytes));
+    assist.auxSig = auxSig;
+  }
+}
+
+/**
+ * The completion source. The open buffer is read live -- a label typed a
+ * second ago is offered before any save -- and everything else comes from
+ * the index above.
+ */
+function texCompletions(context) {
+  if (state.previewing) return null;
+  const line = context.state.doc.lineAt(context.pos);
+  const asked = completionContext(line.text.slice(0, context.pos - line.from));
+  if (!asked) return null;
+  // A bare backslash is a lot of noise mid-sentence; ask for at least a letter.
+  if (asked.kind === "command" && !asked.prefix && !context.explicit) return null;
+  const from = line.from + asked.from;
+  const open = state.currentFile;
+  const others = [...assist.files].filter(([path]) => path !== open).map(([, f]) => f);
+  const live = asked.kind === "cite" ? null : context.state.doc.toString();
+
+  let options = [];
+  if (asked.kind === "ref") {
+    const keys = new Set([...labelsIn(live), ...others.flatMap((f) => f.labels || []), ...assist.numbers.keys()]);
+    options = [...keys].filter((k) => !k.startsWith("xr@")).map((key) => ({
+      label: key, type: "variable", detail: assist.numbers.get(key) || "", apply: applyKey(key)
+    }));
+  } else if (asked.kind === "cite") {
+    const seen = new Set();
+    for (const file of others) {
+      for (const entry of file.entries || []) {
+        if (seen.has(entry.key)) continue;
+        seen.add(entry.key);
+        options.push({
+          label: entry.key, type: "constant", detail: entry.year, apply: applyKey(entry.key),
+          info: [entry.author, entry.title].filter(Boolean).join(" — ") || undefined
+        });
+      }
+    }
+  } else if (asked.kind === "env") {
+    const defined = [...definitionsIn(live).environments, ...others.flatMap((f) => f.environments || [])];
+    const begin = /\\begin\{[A-Za-z*]*$/.test(line.text.slice(0, context.pos - line.from));
+    options = [...new Set([...ENVIRONMENTS, ...defined])].map((name) => ({
+      label: name, type: "type", apply: begin ? applyBegin(name) : undefined
+    }));
+  } else {
+    const defined = [...definitionsIn(live).commands, ...others.flatMap((f) => f.commands || [])];
+    options = [...new Set([...COMMANDS, ...defined])].map((name) => ({ label: `\\${name}`, type: "function" }));
+  }
+  return { from, options, validFor: asked.kind === "command" ? /^\\[A-Za-z@]*$/ : /^[^{},\s]*$/ };
+}
+
+/**
+ * A key completed inside \ref{ or \cite{: the key, and the closing brace
+ * when nothing closes the group yet (closeBrackets adds one as the brace is
+ * typed, but not for pasted or older text). A key list goes on with a comma.
+ */
+function applyKey(key) {
+  return (editor, completion, from, to) => {
+    const next = editor.state.sliceDoc(to, to + 1);
+    const insert = next === "}" || next === "," ? key : `${key}}`;
+    editor.dispatch({ changes: { from, to, insert }, selection: { anchor: from + insert.length } });
+  };
+}
+
+/**
+ * \begin{name} completed: the name, the closing brace if it is missing, and
+ * the \end{name} below it with the cursor on the line between -- unless the
+ * line goes on after the brace, in which case only the name goes in.
+ */
+function applyBegin(name) {
+  return (editor, completion, from, to) => {
+    const line = editor.state.doc.lineAt(to);
+    const closed = editor.state.sliceDoc(to, to + 1) === "}";
+    const rest = editor.state.sliceDoc(to + (closed ? 1 : 0), line.to);
+    if (rest.trim()) {
+      editor.dispatch({ changes: { from, to, insert: name }, selection: { anchor: from + name.length } });
+      return;
+    }
+    const indent = line.text.match(/^\s*/)[0];
+    const head = `${name}}`;
+    const insert = `${head}\n${indent}  \n${indent}\\end{${name}}`;
+    editor.dispatch({
+      changes: { from, to: to + (closed ? 1 : 0), insert },
+      selection: { anchor: from + head.length + 1 + indent.length + 2 }
+    });
+  };
+}
+
+/** The outline of the open file, in the sidebar; refreshed after typing stops. */
+let outlineTimer = null;
+let outlineEntries = [];
+
+function scheduleOutline() {
+  clearTimeout(outlineTimer);
+  outlineTimer = setTimeout(renderOutline, 400);
+}
+
+function renderOutline() {
+  const box = $("outline");
+  box.innerHTML = "";
+  outlineEntries = state.currentFile && !state.previewing ? outline(view.state.doc.toString()) : [];
+  if (!outlineEntries.length) {
+    const empty = document.createElement("div");
+    empty.className = "empty";
+    empty.textContent = state.currentFile ? "No sections in this file." : "Sections of the open file appear here.";
+    box.appendChild(empty);
+    return;
+  }
+  const top = Math.min(...outlineEntries.map((e) => e.level));
+  outlineEntries.forEach((entry) => {
+    const button = document.createElement("button");
+    button.style.setProperty("--depth", entry.level - top);
+    button.textContent = entry.title || `(${entry.kind})`;
+    button.title = `${entry.kind}${entry.starred ? "*" : ""}, line ${entry.line}`;
+    button.addEventListener("click", () => gotoLine(entry.line));
+    box.appendChild(button);
+  });
+  markCurrentSection();
+}
+
+function markCurrentSection() {
+  if (!outlineEntries.length) return;
+  const line = view.state.doc.lineAt(view.state.selection.main.head).number;
+  const current = sectionAt(outlineEntries, line);
+  [...$("outline").children].forEach((el, i) => el.classList.toggle("on", i === current));
+}
+
+/**
+ * The main document's words, and those of every file it \input s, the way
+ * texcount reports a project: running text, headings, captions, formulas.
+ * Each file is read once (the open one from the editor, unsaved edits
+ * included); a cycle or a missing file stops that branch, not the count.
+ */
+async function countProjectWords() {
+  if (!state.mainDoc) { status("There is no main document to count.", "warn"); return; }
+  $("wordCount").disabled = true;
+  try {
+    const totals = { words: 0, headers: 0, captions: 0, inlineMath: 0, displayMath: 0 };
+    const counted = [];
+    const missing = [];
+    const seen = new Set();
+    const visit = async (path, depth) => {
+      if (seen.has(path) || depth > 12) return;
+      seen.add(path);
+      let text;
+      if (path === state.currentFile && !state.previewing) text = view.state.doc.toString();
+      else {
+        const bytes = state.files.includes(path) ? await texFiles.maybeRead(guestRun, state.emulator, { path }) : null;
+        if (!bytes) { missing.push(path); return; }
+        text = new TextDecoder().decode(bytes);
+      }
+      const count = countWords(text);
+      for (const key of Object.keys(totals)) totals[key] += count[key];
+      counted.push({ path, words: count.words });
+      for (const child of includesOf(text)) await visit(child, depth + 1);
+    };
+    await visit(state.mainDoc, 0);
+    showWordCount(totals, counted, missing);
+  } catch (err) {
+    report(err);
+  } finally {
+    $("wordCount").disabled = !state.booted;
+  }
+}
+
+function showWordCount(totals, counted, missing) {
+  const body = $("wordBody");
+  body.innerHTML = "";
+  const table = document.createElement("table");
+  const rows = [
+    ["Words in text", totals.words], ["Words in headers", totals.headers],
+    ["Words in captions", totals.captions], ["Inline math", totals.inlineMath],
+    ["Displayed math", totals.displayMath]
+  ];
+  for (const [label, value] of rows) {
+    const tr = document.createElement("tr");
+    const name = document.createElement("td");
+    name.textContent = label;
+    const n = document.createElement("td");
+    n.className = "n";
+    n.textContent = value.toLocaleString();
+    tr.append(name, n);
+    table.appendChild(tr);
+  }
+  const files = document.createElement("div");
+  files.className = "files";
+  files.textContent = `${counted.length} file${counted.length === 1 ? "" : "s"}: ` +
+    counted.map((c) => `${c.path} (${c.words})`).join(", ") +
+    (missing.length ? `. Not found: ${missing.join(", ")}.` : ".");
+  body.append(table, files);
+  $("wordDialog").showModal();
+}
+
+$("wordCount").addEventListener("click", () => { countProjectWords(); });
+
+$("spellcheck").checked = spellOn;
+$("spellcheck").addEventListener("change", () => {
+  spellOn = $("spellcheck").checked;
+  try { localStorage.setItem("tex.spellcheck", spellOn ? "1" : ""); } catch { /* ignore */ }
+  reconfigureEditor();
+});
+
+// --- history ----------------------------------------------------------------------
+
+/**
+ * The document's versions, read off the branch (src/tex/history.js): each
+ * project commit, what it changed, and each changed file as a diff against
+ * the version before. Restoring writes the old bytes into the workspace and
+ * lets the next sync commit them, labelled as a restore -- the branch only
+ * ever moves forward, which the lease, the CAS and the machine lane all
+ * depend on. Commits, trees and blobs are immutable, so everything read is
+ * cached for the session by id; only the list itself is re-read on open.
+ */
+const historyView = { entries: [], cache: new Map(), blobs: new Map(), version: null, file: null };
+/** How far back the list goes: two pages on GitHub and GitLab, four on Forgejo. */
+const HISTORY_LIMIT = 200;
+
+function histStatus(text) { $("histStatus").textContent = text || ""; }
+
+async function openHistory() {
+  if (!state.host || !state.machine) return;
+  $("histBranch").textContent = state.machine.branch;
+  $("historyDialog").showModal();
+  $("histVersions").innerHTML = "";
+  $("histFiles").innerHTML = "";
+  $("histDiff").innerHTML = `<div class="empty">Choose a version, then a file.</div>`;
+  histStatus("reading the branch's commits…");
+  try {
+    historyView.entries = await state.host.history(state.machine.branch, { limit: HISTORY_LIMIT });
+  } catch (err) {
+    // A branch the first sync has not created yet has no history to read.
+    historyView.entries = [];
+    if (![404, 409, 422].includes(err.status)) { histStatus(err.message); return; }
+  }
+  renderVersions();
+}
+
+function renderVersions() {
+  const box = $("histVersions");
+  box.innerHTML = "";
+  const all = $("histAll").checked;
+  const list = historyView.entries.filter((e) => all || isProjectVersion(e));
+  const owed = state.project
+    ? [...state.project.dirty].filter((p) => !projectModule.isBuildOutput(p)).length
+    : 0;
+  histStatus(`${list.length} version${list.length === 1 ? "" : "s"}` +
+             (historyView.entries.length >= HISTORY_LIMIT ? ` (the latest ${HISTORY_LIMIT} commits)` : "") +
+             (owed ? ` · ${owed} change${owed === 1 ? "" : "s"} not synced yet, so not here` : ""));
+  if (!list.length) {
+    box.innerHTML = `<div class="empty">No versions yet: the first sync of an edit makes one.</div>`;
+    return;
+  }
+  for (const entry of list) {
+    const button = document.createElement("button");
+    button.className = "hist-version" + (isProjectVersion(entry) ? "" : " machine");
+    button.dataset.commit = entry.commit;
+    const msg = document.createElement("span");
+    msg.className = "msg";
+    msg.textContent = String(entry.message || "").split("\n")[0].replace(/^project:\s*/, "") || "(no message)";
+    const meta = document.createElement("span");
+    meta.className = "meta";
+    const when = entry.when ? new Date(entry.when) : null;
+    meta.textContent = `${when && !isNaN(when) ? when.toLocaleString() : "?"} · ${entry.commit.slice(0, 8)}`;
+    button.append(msg, meta);
+    button.addEventListener("click", () => selectVersion(entry).catch((err) => histStatus(err.message)));
+    box.appendChild(button);
+  }
+  const first = list[0];
+  if (first) selectVersion(first).catch((err) => histStatus(err.message));
+}
+
+async function selectVersion(entry) {
+  for (const el of $("histVersions").children) el.classList.toggle("on", el.dataset.commit === entry.commit);
+  const files = $("histFiles");
+  files.innerHTML = `<div class="empty">reading this version…</div>`;
+  $("histDiff").innerHTML = "";
+  const changes = await versionChanges(state.host, entry.commit, historyView.cache);
+  historyView.version = { entry, ...changes };
+  files.innerHTML = "";
+
+  const actions = document.createElement("div");
+  actions.className = "hist-actions";
+  const restoreAll = document.createElement("button");
+  restoreAll.textContent = "Restore the project to this version";
+  restoreAll.disabled = !state.syncable || !changes.index.size;
+  restoreAll.title = state.syncable
+    ? "Every project file as it was here. The change is synced like an edit; history keeps the current version."
+    : "This tab does not hold the branch's lease, so it cannot write to it.";
+  restoreAll.addEventListener("click", () => restoreProject(historyView.version));
+  const note = document.createElement("span");
+  note.className = "note";
+  note.textContent = `${changes.index.size} file${changes.index.size === 1 ? "" : "s"} in this version`;
+  actions.append(restoreAll, note);
+  files.appendChild(actions);
+
+  if (!changes.changes.length) {
+    files.insertAdjacentHTML("beforeend", `<div class="empty">This commit changed no project files.</div>`);
+    return;
+  }
+  for (const change of changes.changes) {
+    const button = document.createElement("button");
+    button.className = "hist-file";
+    button.dataset.path = change.path;
+    const kind = document.createElement("span");
+    kind.className = `kind ${change.change}`;
+    kind.textContent = { added: "A", modified: "M", removed: "D" }[change.change];
+    kind.title = change.change;
+    const path = document.createElement("span");
+    path.className = "path";
+    path.textContent = change.path;
+    path.title = change.path;
+    const stat = document.createElement("span");
+    stat.className = "stat";
+    button.append(kind, path, stat);
+    button.addEventListener("click", () => showChange(change, button).catch((err) => histStatus(err.message)));
+    files.appendChild(button);
+  }
+  const first = files.querySelector(".hist-file");
+  if (first) first.click();
+}
+
+async function blob(id) {
+  if (!historyView.blobs.has(id)) historyView.blobs.set(id, await state.host.readObject(id));
+  return historyView.blobs.get(id);
+}
+
+/** One changed file: its diff against the version before, and a way back. */
+async function showChange(change, button) {
+  for (const el of $("histFiles").querySelectorAll(".hist-file")) el.classList.toggle("on", el === button);
+  const box = $("histDiff");
+  box.innerHTML = `<div class="empty">reading ${change.path}…</div>`;
+  const before = change.before ? await blob(change.before) : new Uint8Array(0);
+  const after = change.after ? await blob(change.after) : new Uint8Array(0);
+  box.innerHTML = "";
+
+  const version = historyView.version;
+  const sha = version.entry.commit.slice(0, 8);
+  const actions = document.createElement("div");
+  actions.className = "hist-actions";
+  const restore = document.createElement("button");
+  // A file this version deleted comes back as it was just before.
+  const target = change.after
+    ? { id: change.after, label: `Restore ${change.path} as of ${sha}` }
+    : { id: change.before, label: `Bring back ${change.path} (deleted in ${sha})` };
+  restore.textContent = target.label;
+  restore.disabled = !state.syncable;
+  restore.addEventListener("click", () => restoreFile(change.path, target.id, sha));
+  actions.appendChild(restore);
+  box.appendChild(actions);
+
+  if (isBinary(change.path, before) || isBinary(change.path, after)) {
+    box.insertAdjacentHTML("beforeend", `<div class="empty"></div>`);
+    box.lastChild.textContent = `Binary file: ${(before.length / 1024).toFixed(0)} KB → ${(after.length / 1024).toFixed(0)} KB.`;
+    return;
+  }
+  const ops = lineDiff(new TextDecoder().decode(before), new TextDecoder().decode(after));
+  if (!ops) {
+    box.insertAdjacentHTML("beforeend", `<div class="empty">Too many changed lines to draw; restore it to see it.</div>`);
+    return;
+  }
+  const { added, removed } = diffStat(ops);
+  button.querySelector(".stat").textContent = `+${added} −${removed}`;
+  const diff = document.createElement("div");
+  diff.className = "hist-diff";
+  for (const group of hunks(ops, 3)) {
+    const hunk = document.createElement("div");
+    hunk.className = "hunk";
+    const head = document.createElement("div");
+    head.className = "hunk-head";
+    const first = group.find((o) => o.aLine) || {};
+    const firstB = group.find((o) => o.bLine) || {};
+    head.textContent = `@@ line ${first.aLine ?? 0} → ${firstB.bLine ?? 0}`;
+    hunk.appendChild(head);
+    for (const op of group) {
+      const row = document.createElement("div");
+      row.className = `row ${op.op}`;
+      const a = document.createElement("span");
+      a.className = "n";
+      a.textContent = op.aLine ?? "";
+      const b = document.createElement("span");
+      b.className = "n";
+      b.textContent = op.bLine ?? "";
+      const sign = document.createElement("span");
+      sign.textContent = op.op === "add" ? "+" : op.op === "del" ? "−" : "";
+      const text = document.createElement("span");
+      text.textContent = op.text;
+      row.append(a, b, sign, text);
+      hunk.appendChild(row);
+    }
+    diff.appendChild(hunk);
+  }
+  if (!diff.children.length) diff.innerHTML = `<div class="empty">No line changes (whitespace at the end only).</div>`;
+  box.appendChild(diff);
+}
+
+/** One file back to a version's bytes, as a new change. */
+async function restoreFile(path, id, sha) {
+  const unsaved = state.currentFile === path && state.dirty;
+  if (!confirm(`Restore ${path} as of ${sha}?` +
+               (unsaved ? " Its unsaved edits here are replaced." : "") +
+               " The current version stays in the history.")) return;
+  await fileOp(async () => {
+    const bytes = await blob(id);
+    if (state.currentFile === path) state.dirty = false;
+    await texFiles.write(guestRun, state.emulator, { path, bytes });
+    if (state.project) { state.project.dirty.mark(path); state.project.note = `restore ${path} from ${sha}`; }
+    await refreshFiles();
+    scheduleSync();
+    log(`restored ${path} as of ${sha}; the next sync commits it`, "ok");
+    if (state.currentFile === path) await openFile(path);
+  });
+  histStatus(`${path} restored — it is synced with the next sync`);
+}
+
+/**
+ * The whole project back to a version: its files written, and the files the
+ * branch has now that it did not have then removed. Workspace files the
+ * branch never had (new, unsynced work; build outputs) are left alone --
+ * a restore is not a reason to lose work that is in no version at all.
+ */
+async function restoreProject(version) {
+  const sha = version.entry.commit.slice(0, 8);
+  const current = state.project ? state.project.index : new Map();
+  const writes = [...version.index].filter(([path, id]) => current.get(path) !== id || state.project.dirty.has(path));
+  const removes = [...current.keys()].filter((path) => !version.index.has(path) && state.files.includes(path));
+  if (!writes.length && !removes.length) { histStatus("The project already matches this version."); return; }
+  if (!confirm(`Restore the project to ${sha}? ${writes.length} file${writes.length === 1 ? "" : "s"} rewritten, ` +
+               `${removes.length} removed. Unsaved edits to them are replaced; the current version stays in the history.`)) return;
+  await fileOp(async () => {
+    histStatus(`restoring ${writes.length + removes.length} files…`);
+    for (const [path, id] of writes) {
+      await texFiles.write(guestRun, state.emulator, { path, bytes: await blob(id) });
+      state.project.dirty.mark(path);
+    }
+    for (const path of removes) {
+      await texFiles.remove(guestRun, { path });
+      state.project.dirty.mark(path);
+      buffers.drop(path);
+    }
+    state.project.note = `restore project to ${sha}`;
+    const open = state.currentFile;
+    if (open && (writes.some(([p]) => p === open) || removes.includes(open))) state.dirty = false;
+    await refreshFiles();
+    scheduleSync();
+    log(`restored the project to ${sha}: ${writes.length} written, ${removes.length} removed; the next sync commits it`, "ok");
+    if (open && removes.includes(open)) await closeEditor();
+    else if (open && writes.some(([p]) => p === open)) await openFile(open);
+  });
+  histStatus(`restored to ${sha} — it is synced with the next sync`);
+}
+
+$("history").addEventListener("click", () => { openHistory().catch((err) => histStatus(err.message)); });
+$("histClose").addEventListener("click", () => $("historyDialog").close());
+$("histAll").addEventListener("change", renderVersions);
 
 // --- bringing a document in -------------------------------------------------------
 
@@ -1029,8 +1982,12 @@ $("addFilesInput").addEventListener("change", async (event) => {
   if (!files.length) return;
   if (!state.booted) { status("Boot a machine first.", "bad"); return; }
   enable(["addFiles"], false);
+  let release = null;
   try {
+    // An upload is many writes; a sync landing among them would commit half.
+    release = await guestLock.acquire();
     let done = 0;
+    const uploaded = new Set();
     for (const file of files) {
       // The picker prefixes the chosen folder's own name; the project is the
       // folder's contents, not the folder.
@@ -1040,7 +1997,8 @@ $("addFilesInput").addEventListener("change", async (event) => {
         path,
         bytes: new Uint8Array(await file.arrayBuffer())
       });
-      if (state.project) state.project.dirty.add(path);
+      if (state.project) state.project.dirty.mark(path);
+      uploaded.add(path);
       if (++done % 5 === 0 || done === files.length) {
         status(`Added ${done} of ${files.length} files.`, "idle");
       }
@@ -1056,27 +2014,89 @@ $("addFilesInput").addEventListener("change", async (event) => {
     // just replaced; reload whatever it was showing so nothing stale can be
     // saved over the new bytes.
     if (state.currentFile && state.files.includes(state.currentFile)) {
+      // openFile saves a dirty buffer before it reads; for a file the upload
+      // just replaced, that save would be the stale text over the new bytes.
+      if (uploaded.has(state.currentFile)) state.dirty = false;
       await openFile(state.currentFile);
     }
     status(`Added ${done} files. Compile when ready.`, "ok");
   } catch (err) {
     report(err);
   } finally {
+    release?.();
     enable(["addFiles"], true);
   }
 });
 
 // --- compiling --------------------------------------------------------------------
 
-$("compile").addEventListener("click", runCompile);
+// While a compile runs, the Compile button is its Stop: Overleaf keeps the two
+// in one place, and a second compile cannot start anyway.
+$("compile").addEventListener("click", () => {
+  if (state.compiling) stopCompile();
+  else runCompile();
+});
+
+/**
+ * Stop the running compile. The token reaches only the compile's own
+ * commands (cancellable() in src/guest/runner.js): the pass in flight gets
+ * Ctrl+C, the rest are refused. A package install the compile started runs
+ * to its end -- apk interrupted halfway leaves a broken database -- and the
+ * compile stops at its next command after it.
+ */
+function stopCompile() {
+  const token = state.compileToken;
+  if (!token || token.requested) return;
+  token.requested = true;
+  state.compileAgain = false;
+  $("compile").disabled = true;
+  $("compile").textContent = "Stopping…";
+  $("compilestate").textContent = "stopping…";
+}
+
+function compileButton(running) {
+  const button = $("compile");
+  button.textContent = running ? "Stop" : "Compile";
+  button.classList.toggle("primary", !running);
+  button.title = running ? "Stop this compile" : "Ctrl+Enter in the editor";
+  button.disabled = false;
+}
+
+// --- auto-compile ---------------------------------------------------------------
+
+/**
+ * Compile after each pause in typing, once the edit is on the disk. Opt-in
+ * and per browser: a compile here is tens of seconds of the machine, which
+ * Overleaf's servers can spend freely and a tab cannot. Edits that land
+ * while a compile runs ask for one more compile, not one per save.
+ */
+try { $("autoCompile").checked = localStorage.getItem("tex.autoCompile") === "1"; } catch { /* ignore */ }
+$("autoCompile").addEventListener("change", () => {
+  try { localStorage.setItem("tex.autoCompile", $("autoCompile").checked ? "1" : ""); } catch { /* ignore */ }
+  log(`auto-compile ${$("autoCompile").checked ? "on: each saved edit compiles" : "off"}`);
+});
+
+function autoCompileAfterSave() {
+  if (!$("autoCompile").checked || !state.booted || !state.mainDoc) return;
+  if (state.compiling) { state.compileAgain = true; return; }
+  runCompile();
+}
 
 async function runCompile() {
   if (!state.booted) { status("Boot a machine first.", "bad"); return; }
   if (state.compiling) return;
   state.compiling = true;
-  $("compile").disabled = true;
-  $("compilestate").textContent = "compiling…";
+  const token = { requested: false };
+  state.compileToken = token;
+  compileButton(true);
+  let release = null;
   try {
+    // A sync or a terminal command may hold the guest; the compile waits its
+    // turn rather than running passes between their commands.
+    if (guestLock.busy) $("compilestate").textContent = "waiting for the machine…";
+    release = await guestLock.acquire();
+    if (token.requested) throw new CancelledError("compile");
+    $("compilestate").textContent = "compiling…";
     if (state.dirty) await saveNow();
     if (!state.chrootReady) await ensureChroot();
     if (!state.provisioned) {
@@ -1090,15 +2110,7 @@ async function runCompile() {
 
     const compiler = $("compiler").value;
     const job = jobName();
-    const stem = state.currentFile && /\.tex$/i.test(state.currentFile)
-      ? state.currentFile.replace(/\.tex$/i, "")
-      : null;
-    if (stem && stem !== job) {
-      log(`${state.currentFile} cannot be the compiled job -- only .tex files ` +
-          `at the project root compile as themselves -- so main.tex compiles instead`, "warn");
-    } else if (job !== "main") {
-      log(`compiling ${job}.tex`, "ok");
-    }
+    if (job !== "main") log(`compiling ${job}.tex, the main document`, "ok");
     if (compiler !== DEFAULT_COMPILER) {
       log(`the compiler menu selects ${compiler}; it runs instead of pdflatex`);
     }
@@ -1117,7 +2129,8 @@ async function runCompile() {
       }
     }
 
-    const result = await compile(guestRun, state.emulator, {
+    // The compile's own runner: a Stop reaches its commands and nobody else's.
+    const result = await compile(cancellable(guestRun, token), state.emulator, {
       job,
       compiler,
       autoInstall: await autoInstaller(),
@@ -1160,12 +2173,22 @@ async function runCompile() {
         if (e.type === "install-failed") {
           log(`installing ${e.packages.join(", ")} failed: ${e.message}`, "bad");
         }
+        if (e.type === "tool") {
+          log(`${dep}${e.tool}: ${e.ms} ms, exit ${e.code}`, e.code === 0 ? "" : "warn");
+        }
+        if (e.type === "tool-missing" && e.tool === "biber") {
+          log(`${dep}this document uses biblatex with biber, and this machine has no biber, ` +
+              "so its citations stay undefined. bibtex is here: " +
+              "\\usepackage[backend=bibtex]{biblatex} compiles with it.", "warn");
+        }
+        if (e.type === "stale") {
+          log(`${dep}${e.file} was not rewritten by this compile, so it is not shown as this compile's`, "warn");
+        }
       }
     });
 
     state.lastResult = result;
-    state.synctexDoc = result.synctex;
-    showDiagnostics(result.log);
+    showDiagnostics(result.log, result.job);
     showPasses(result);
 
     // Some failures are not about the machine. fontspec cannot run under
@@ -1186,7 +2209,24 @@ async function runCompile() {
           "dvipdfmx is not installed; Download saves the DVI", "warn");
     }
 
-    await showPdf(result.pdf);
+    // A compile that wrote no PDF leaves the last good one on screen, said to
+    // be the last good one, with the synctex that belongs to it -- the way
+    // Overleaf keeps the previous preview beside a failed compile. Download
+    // and Publish follow this compile only: a stale PDF is never handed on.
+    if (result.pdf) {
+      state.lastGood = { pdf: result.pdf, synctex: result.synctex, job: result.job, at: new Date() };
+      state.synctexDoc = result.synctex;
+      pdfNotice(null);
+      await showPdf(result.pdf);
+    } else if (state.lastGood && state.lastGood.job === result.job) {
+      state.synctexDoc = state.lastGood.synctex;
+      pdfNotice(`This compile wrote no PDF. Showing the last one, from ` +
+                `${state.lastGood.at.toLocaleTimeString()}.`);
+    } else {
+      state.synctexDoc = null;
+      pdfNotice("This compile wrote no PDF.");
+      await showPdf(null);
+    }
 
     const pages = result.log.pages === null ? "no pages" : `${result.log.pages} pages`;
     const errors = result.log.errors.length;
@@ -1201,17 +2241,44 @@ async function runCompile() {
       errors ? "bad" : cites ? "warn" : "ok");
     enable(["publish"], !!result.pdf);
     enable(["downloadPdf"], !!result.pdf || !!result.dvi);
-    enable(["showInPdf"], !!result.synctex);
+    enable(["showInPdf"], !!state.synctexDoc);
+
+    // What the compile wrote besides its build outputs -- xref-*.tex,
+    // pdfa.xmpi -- joins the project lane, and the tree shows it.
+    await reconcileOpenFile(await refreshFiles());
 
     // The disk just changed under the compile's feet; put the result on the branch.
     scheduleSync();
   } catch (err) {
-    report(err);
-    $("compilestate").textContent = "failed";
+    if (err.cancelled) {
+      log("compile stopped", "warn");
+      status("Compile stopped.", "warn");
+      $("compilestate").textContent = "stopped";
+      // A stopped pass may still have written files; the tree and the lane
+      // hear about them now rather than at the next refresh.
+      if (release) await refreshFiles().catch(() => {});
+    } else {
+      report(err);
+      $("compilestate").textContent = "failed";
+    }
   } finally {
+    release?.();
     state.compiling = false;
-    $("compile").disabled = false;
+    state.compileToken = null;
+    compileButton(false);
+    // Edits saved while this compile ran asked for one more.
+    if (state.compileAgain) {
+      state.compileAgain = false;
+      if ($("autoCompile").checked) setTimeout(() => runCompile(), 0);
+    }
   }
+}
+
+/** A line above the PDF saying what it is, or nothing. */
+function pdfNotice(text) {
+  const el = $("pdfnotice");
+  el.textContent = text || "";
+  el.hidden = !text;
 }
 
 /**
@@ -1338,23 +2405,23 @@ async function servedIndex() {
 }
 
 /**
- * The file the chain compiles: the one open in the editor, when it is a .tex
- * file at the project root, and main.tex otherwise.
+ * The job the chain compiles: the main document's, whichever file is open.
+ * It used to be the open file when that was a root .tex, which made an
+ * \input fragment at the root (abstract.tex) a failing job of its own the
+ * moment it was opened; the main document is a setting instead, as on
+ * Overleaf (src/tex/maindoc.js).
  *
  * The name is the user's, spaces and dots included -- a measured guest run
  * compiled "Resume v0.2.tex" with pdflatex, xelatex and bibtex, artifacts
  * under the same name -- and what checkJob still refuses is what quoting
- * cannot carry, never the character set. A document in a subdirectory is not
- * compiled as itself yet: its artifacts would land beside it, and the chain
- * reads them from the project root.
+ * cannot carry, never the character set; its refusal is now reported rather
+ * than silently swapped for main.tex. A document in a subdirectory cannot be
+ * the main one: its artifacts would land beside it, and the chain reads them
+ * from the project root.
  */
 function jobName() {
-  const file = state.currentFile;
-  if (file && /\.tex$/i.test(file)) {
-    const stem = file.replace(/\.tex$/i, "");
-    try { return checkJob(stem); } catch { return "main"; }
-  }
-  return "main";
+  if (!state.mainDoc) throw new Error("the project has no .tex file at its root to compile");
+  return checkJob(jobOf(state.mainDoc));
 }
 
 async function releaseChrootMounts() {
@@ -1382,6 +2449,18 @@ function showPasses(result) {
                     `<span>exit ${result.bibtex.code}</span>`;
     el.appendChild(row);
   }
+  for (const tool of result.tools || []) {
+    const row = document.createElement("div");
+    row.className = "p";
+    const name = document.createElement("span");
+    name.textContent = tool.tool;
+    const took = document.createElement("b");
+    took.textContent = tool.ran ? `${(tool.ms / 1000).toFixed(1)} s` : "not run";
+    const exit = document.createElement("span");
+    exit.textContent = tool.ran ? `exit ${tool.code}` : (tool.missing ? "not installed" : "");
+    row.append(name, took, exit);
+    el.appendChild(row);
+  }
   if (result.convert && result.convert.ran) {
     const row = document.createElement("div");
     row.className = "p";
@@ -1407,15 +2486,19 @@ function showPasses(result) {
 
 // --- diagnostics --------------------------------------------------------------------
 
-function clearDiagnostics() {
-  view.dispatch(setDiagnostics(view.state, []));
-  $("diagnostics").innerHTML = "";
-}
+/** The last compile's messages, kept so each file can be shown its own. */
+const diagnosticsState = { items: [], main: null };
 
-function showDiagnostics(logResult) {
-  const diagnostics = [];
-  const items = [];
-
+/**
+ * Put the open file's share of the last compile's messages in its gutter.
+ * Which messages are its share is placeDiagnostics' decision: an error in an
+ * included chapter is drawn in that chapter, not at the same line number of
+ * whatever file happens to be open.
+ */
+function applyDiagnostics() {
+  // The hidden editor still holds the last text file's state; a preview has
+  // no gutter of its own.
+  if (state.previewing) return;
   // A diagnostic needs a range the gutter can hang off. A message with no line
   // of its own -- a package complaint, a warning about the run rather than the
   // source -- hangs off the first line rather than nowhere.
@@ -1428,18 +2511,28 @@ function showDiagnostics(logResult) {
     }
     return { from: 0, to: Math.min(1, doc.length) };
   };
+  const placed = diagnosticsState.main
+    ? placeDiagnostics(diagnosticsState.items, {
+        open: state.currentFile, main: diagnosticsState.main, files: state.files
+      })
+    : [];
+  view.dispatch(setDiagnostics(view.state, placed.map((d) => ({
+    ...rangeFor(d.line), severity: d.severity, message: d.message
+  }))));
+}
 
+function showDiagnostics(logResult, job) {
+  const items = [];
   for (const error of logResult.errors) {
-    diagnostics.push({ ...rangeFor(error.line), severity: "error", message: error.message });
     items.push({ severity: "error", line: error.line, file: error.file, message: error.message });
   }
   for (const warning of logResult.warnings) {
     if (warning.kind === "rerun") continue;
-    diagnostics.push({ ...rangeFor(warning.line), severity: "warning", message: warning.message });
     items.push({ severity: "warning", line: warning.line, file: warning.file, message: warning.message });
   }
-
-  view.dispatch(setDiagnostics(view.state, diagnostics));
+  diagnosticsState.items = items;
+  diagnosticsState.main = `${job}.tex`;
+  applyDiagnostics();
 
   const el = $("diagnostics");
   el.innerHTML = "";
@@ -1456,18 +2549,24 @@ function showDiagnostics(logResult) {
     const where = document.createElement("span");
     where.className = "where";
     // The log's file stack names the innermost file being read, which may be a
-    // class or a package. Only a line in a file the editor can open is worth
-    // putting a click on.
+    // class or a package. The list outlives a file switch, so it names the
+    // file whenever the log did.
     where.textContent = (item.line ? `line ${item.line}` : "—") +
-                        (item.file && item.file !== state.currentFile ? ` · ${item.file}` : "");
+                        (item.file ? ` · ${item.file}` : "");
     const message = document.createElement("span");
     message.textContent = item.message;
     row.append(where, message);
     row.addEventListener("click", async () => {
-      if (item.file && item.file !== state.currentFile && state.files.includes(item.file)) {
-        await openFile(item.file);
+      // Same placement as the gutter: a project file opens at its line, a
+      // message without a file belongs to the compiled document, and one about
+      // a package lands on the compiled document without its line, which
+      // counts lines of the package.
+      const own = projectFile(item.file, state.files);
+      const target = own ?? diagnosticsState.main;
+      if (target && target !== state.currentFile && state.files.includes(target)) {
+        if (!await openFile(target).catch((err) => { report(err); return false; })) return;
       }
-      gotoLine(item.line);
+      if (own || !item.file) gotoLine(item.line);
     });
     el.appendChild(row);
   }
@@ -1496,45 +2595,325 @@ function gotoLine(line) {
 
 // --- the PDF ------------------------------------------------------------------------
 
-let pdfViewport = null;
+/**
+ * The viewer: every page of the document in one scrolling column, the way
+ * Overleaf shows a PDF. Pages are laid out at once (sizes are cheap: one
+ * viewport per page) and drawn only near the viewport, at the device's pixel
+ * density, each into a fresh canvas swapped in when it is done -- so a zoom
+ * shows the old drawing stretched until the sharp one lands, and a render
+ * superseded by another is cancelled rather than fought over. The arithmetic
+ * (layout, zoom steps, where the reader is, search) is src/tex/viewer.js.
+ */
+const viewer = {
+  doc: null, pdfPages: [], sizes: [], geometry: null, gen: 0,
+  scale: 1, fit: true, pages: [], frame: 0,
+  text: null, query: "", matches: [], matchIndex: -1,
+  mark: null
+};
+try {
+  const saved = localStorage.getItem("tex.pdfZoom");
+  if (saved && saved !== "fit" && Number(saved) > 0) { viewer.fit = false; viewer.scale = clampZoom(Number(saved)); }
+} catch { /* storage may be unavailable */ }
 
+const pdfWrap = $("pdfwrap");
+
+/**
+ * Free a pdf.js document. In the vendored 6.x a document has no destroy();
+ * its loading task does. The old viewer called the missing method inside a
+ * try that swallowed the TypeError, so every recompile kept the previous
+ * document -- and its worker-side copy -- alive.
+ */
+function destroyPdf(doc) {
+  try { doc.loadingTask.destroy().catch(() => {}); } catch { /* already gone */ }
+}
+const VIEWER_CONTROLS = ["prevPage", "nextPage", "zoomOut", "zoomIn", "zoomFit", "pdfSearch", "searchPrev", "searchNext"];
+
+/**
+ * Show a compiled PDF, or nothing. A new document goes where the reader was
+ * in the old one -- same page, same fraction down it -- not to page 1.
+ */
 async function showPdf(bytes) {
+  const anchor = viewer.geometry ? anchorAt(pdfWrap.scrollTop, viewer.geometry) : { page: 0, fraction: 0 };
+  const gen = ++viewer.gen;
+  const old = viewer.doc;
   if (!bytes) {
-    $("pageLabel").textContent = "";
-    enable(["prevPage", "nextPage"], false);
+    clearViewer();
+    if (old) destroyPdf(old);
     return;
   }
-  if (state.pdfDoc) { try { await state.pdfDoc.destroy(); } catch { /* ignore */ } }
   // pdf.js takes ownership of the buffer it is given, so hand it a copy: the
   // bytes also belong to the compile result, which the publish button reuses.
-  state.pdfDoc = await pdfjs.getDocument({ data: bytes.slice() }).promise;
-  $("pageLabel").textContent = `1 / ${state.pdfDoc.numPages}`;
-  enable(["prevPage", "nextPage"], true);
-  await renderPage(1);
+  const doc = await pdfjs.getDocument({ data: bytes.slice() }).promise;
+  const pdfPages = [];
+  const sizes = [];
+  for (let i = 1; i <= doc.numPages; i++) {
+    const page = await doc.getPage(i);
+    const vp = page.getViewport({ scale: 1 });
+    pdfPages.push(page);
+    sizes.push({ width: vp.width, height: vp.height });
+  }
+  if (gen !== viewer.gen) { destroyPdf(doc); return; }
+
+  for (const p of viewer.pages) if (p.task) p.task.cancel();
+  Object.assign(viewer, { doc, pdfPages, sizes, text: null, matches: [], matchIndex: -1, mark: null });
+  buildPages();
+  if (viewer.fit) viewer.scale = fitWidth(sizes.map((s) => s.width), pdfWrap.clientWidth);
+  placePages();
+  pdfWrap.scrollTop = scrollFor(anchor, viewer.geometry);
+  enable(VIEWER_CONTROLS, true);
+  if (old) destroyPdf(old);
+  // A search that was open follows the document it is searching.
+  if (viewer.query) await runSearch(viewer.query, { keepIndex: true });
+  scheduleDraw();
 }
 
-async function renderPage(number) {
-  state.pageNumber = number;
-  state.pdfPage = await state.pdfDoc.getPage(number);
-  const viewport = state.pdfPage.getViewport({ scale: state.pdfScale });
-  pdfViewport = viewport;
-  const canvas = $("pdfcanvas");
-  const context = canvas.getContext("2d");
-  canvas.width = viewport.width;
-  canvas.height = viewport.height;
-  await state.pdfPage.render({ canvasContext: context, viewport }).promise;
-  $("pageLabel").textContent = `${number} / ${state.pdfDoc.numPages}`;
-  $("synctexHighlight").style.display = "none";
+function clearViewer() {
+  for (const p of viewer.pages) if (p.task) p.task.cancel();
+  Object.assign(viewer, { doc: null, pdfPages: [], sizes: [], geometry: null, pages: [],
+                          text: null, matches: [], matchIndex: -1, mark: null });
+  $("pdfpages").innerHTML = "";
+  $("pdfpages").style.height = "0px";
+  $("pageLabel").textContent = "";
+  $("zoomLabel").textContent = "";
+  $("searchCount").textContent = "";
+  enable(VIEWER_CONTROLS, false);
 }
 
+/** One element per page, each with an empty canvas and a click into the source. */
+function buildPages() {
+  const column = $("pdfpages");
+  column.innerHTML = "";
+  viewer.pages = viewer.sizes.map((_, index) => {
+    const el = document.createElement("div");
+    el.className = "pdfpage";
+    el.dataset.page = String(index + 1);
+    const canvas = document.createElement("canvas");
+    canvas.width = 0;
+    canvas.height = 0;
+    el.appendChild(canvas);
+    el.addEventListener("click", (event) => pageClicked(index, event).catch(report));
+    column.appendChild(el);
+    return { el, canvas, drawn: 0, task: null };
+  });
+}
+
+/** Size and place every page for the current scale. Drawings go stale, not blank. */
+function placePages() {
+  const geometry = layout(viewer.sizes, viewer.scale);
+  viewer.geometry = geometry;
+  const width = Math.max(0, ...geometry.widths) + 2 * COLUMN_PADDING;
+  const column = $("pdfpages");
+  column.style.width = `${width}px`;
+  column.style.height = `${geometry.total}px`;
+  viewer.pages.forEach((p, i) => {
+    p.el.style.top = `${geometry.tops[i]}px`;
+    p.el.style.left = `${(width - geometry.widths[i]) / 2}px`;
+    p.el.style.width = `${geometry.widths[i]}px`;
+    p.el.style.height = `${geometry.heights[i]}px`;
+  });
+  $("zoomLabel").textContent = `${Math.round(viewer.scale * 100)}%`;
+  $("zoomFit").classList.toggle("primary", viewer.fit);
+  drawHits();
+}
+
+/** Change the scale, keeping the reader on the same part of the same page. */
+function setScale(scale, { fit = false } = {}) {
+  if (!viewer.doc) return;
+  const anchor = anchorAt(pdfWrap.scrollTop, viewer.geometry);
+  viewer.fit = fit;
+  viewer.scale = clampZoom(scale);
+  try { localStorage.setItem("tex.pdfZoom", fit ? "fit" : String(viewer.scale)); } catch { /* ignore */ }
+  placePages();
+  pdfWrap.scrollTop = scrollFor(anchor, viewer.geometry);
+  if (viewer.mark) placeMark();
+  scheduleDraw();
+}
+
+/** Draw what is near the viewport, release what is far: at most once a frame. */
+function scheduleDraw() {
+  if (viewer.frame) return;
+  viewer.frame = requestAnimationFrame(() => {
+    viewer.frame = 0;
+    if (!viewer.geometry) return;
+    const near = new Set(pagesNear(pdfWrap.scrollTop, pdfWrap.clientHeight, viewer.geometry, 1));
+    viewer.pages.forEach((p, i) => {
+      if (near.has(i)) {
+        if (p.drawn !== viewer.scale) drawPage(i).catch(report);
+      } else if (p.drawn || p.task) {
+        // A canvas at device density is megabytes; a hundred of them is a
+        // tab the browser kills. Far pages give theirs back.
+        if (p.task) { p.task.cancel(); p.task = null; }
+        p.canvas.width = 0;
+        p.canvas.height = 0;
+        p.drawn = 0;
+      }
+    });
+    const current = currentPage(pdfWrap.scrollTop, pdfWrap.clientHeight, viewer.geometry);
+    $("pageLabel").textContent = `${current + 1} / ${viewer.pages.length}`;
+  });
+}
+
+async function drawPage(index) {
+  const p = viewer.pages[index];
+  const gen = viewer.gen;
+  const scale = viewer.scale;
+  if (p.task) p.task.cancel();
+  p.drawn = scale;
+  const ratio = window.devicePixelRatio || 1;
+  const viewport = viewer.pdfPages[index].getViewport({ scale: scale * ratio });
+  const canvas = document.createElement("canvas");
+  canvas.width = Math.floor(viewport.width);
+  canvas.height = Math.floor(viewport.height);
+  const task = viewer.pdfPages[index].render({ canvasContext: canvas.getContext("2d"), viewport });
+  p.task = task;
+  try {
+    await task.promise;
+  } catch (err) {
+    if (err instanceof pdfjs.RenderingCancelledException || (err && err.name === "RenderingCancelledException")) {
+      if (p.task === task) { p.task = null; p.drawn = 0; }
+      return;
+    }
+    throw err;
+  }
+  // Superseded while drawing: a newer document, a newer render of this page.
+  if (gen !== viewer.gen || p.task !== task) return;
+  p.task = null;
+  p.el.replaceChild(canvas, p.canvas);
+  p.canvas = canvas;
+}
+
+pdfWrap.addEventListener("scroll", scheduleDraw, { passive: true });
+
+// Fit-width follows the pane: a dragged split or a resized window refits.
+new ResizeObserver(() => {
+  if (viewer.doc && viewer.fit) {
+    const scale = fitWidth(viewer.sizes.map((s) => s.width), pdfWrap.clientWidth);
+    if (Math.abs(scale - viewer.scale) > 0.005) setScale(scale, { fit: true });
+  }
+  scheduleDraw();
+}).observe(pdfWrap);
+
+$("zoomIn").addEventListener("click", () => setScale(stepZoom(viewer.scale, 1)));
+$("zoomOut").addEventListener("click", () => setScale(stepZoom(viewer.scale, -1)));
+$("zoomFit").addEventListener("click", () =>
+  setScale(fitWidth(viewer.sizes.map((s) => s.width), pdfWrap.clientWidth), { fit: true }));
+pdfWrap.addEventListener("wheel", (event) => {
+  if (!event.ctrlKey || !viewer.doc) return;
+  event.preventDefault();
+  setScale(stepZoom(viewer.scale, event.deltaY < 0 ? 1 : -1));
+}, { passive: false });
+
+function scrollToPage(index) {
+  if (!viewer.geometry) return;
+  const i = Math.min(Math.max(index, 0), viewer.pages.length - 1);
+  pdfWrap.scrollTop = viewer.geometry.tops[i] - COLUMN_PADDING;
+}
 $("prevPage").addEventListener("click", () => {
-  if (state.pageNumber > 1) renderPage(state.pageNumber - 1).catch(report);
+  if (viewer.geometry) scrollToPage(currentPage(pdfWrap.scrollTop, pdfWrap.clientHeight, viewer.geometry) - 1);
 });
 $("nextPage").addEventListener("click", () => {
-  if (state.pdfDoc && state.pageNumber < state.pdfDoc.numPages) {
-    renderPage(state.pageNumber + 1).catch(report);
-  }
+  if (viewer.geometry) scrollToPage(currentPage(pdfWrap.scrollTop, pdfWrap.clientHeight, viewer.geometry) + 1);
 });
+
+// --- searching the PDF ----------------------------------------------------------------
+
+/**
+ * Find a phrase in the PDF's text. The text is read once per document, page
+ * by page, the first time it is searched; matches are drawn on every page
+ * and the current one is brought into view.
+ */
+async function runSearch(query, { keepIndex = false } = {}) {
+  viewer.query = query;
+  if (!viewer.doc) return;
+  if (!viewer.text) {
+    const gen = viewer.gen;
+    const text = [];
+    for (const page of viewer.pdfPages) text.push((await page.getTextContent()).items);
+    if (gen !== viewer.gen) return;
+    viewer.text = text;
+  }
+  const previous = viewer.matchIndex;
+  viewer.matches = searchPages(viewer.text, query);
+  if (!viewer.matches.length) viewer.matchIndex = -1;
+  else if (keepIndex && previous >= 0) viewer.matchIndex = Math.min(previous, viewer.matches.length - 1);
+  else {
+    // The first match at or after the page being read, as a find bar does.
+    const here = currentPage(pdfWrap.scrollTop, pdfWrap.clientHeight, viewer.geometry);
+    const next = viewer.matches.findIndex((m) => m.page >= here);
+    viewer.matchIndex = next >= 0 ? next : 0;
+  }
+  drawHits();
+  if (!keepIndex) revealMatch();
+}
+
+function stepMatch(direction) {
+  if (!viewer.matches.length) return;
+  viewer.matchIndex = (viewer.matchIndex + direction + viewer.matches.length) % viewer.matches.length;
+  drawHits();
+  revealMatch();
+}
+
+/** The boxes a match covers on its page, in the page's CSS pixels. */
+function hitBoxes(match) {
+  const items = viewer.text[match.page];
+  const viewport = viewer.pdfPages[match.page].getViewport({ scale: viewer.scale });
+  return match.spans.map((span) => {
+    const item = items[span.item];
+    const tx = pdfjs.Util.transform(viewport.transform, item.transform);
+    const height = Math.hypot(tx[2], tx[3]);
+    const width = item.width * viewer.scale;
+    const per = item.str.length ? width / item.str.length : 0;
+    return { left: tx[4] + per * span.from, top: tx[5] - height, width: per * (span.to - span.from), height };
+  });
+}
+
+/** A common word matches thousands of times; that many boxes is a stall. */
+const MAX_DRAWN_HITS = 500;
+
+function drawHits() {
+  for (const el of document.querySelectorAll("#pdfpages .pdfhit")) el.remove();
+  const count = viewer.matches.length;
+  $("searchCount").textContent = viewer.query
+    ? (count ? `${viewer.matchIndex + 1} / ${count}` : "no matches")
+    : "";
+  if (!count || !viewer.text) return;
+  viewer.matches.forEach((match, index) => {
+    if (index >= MAX_DRAWN_HITS && index !== viewer.matchIndex) return;
+    for (const box of hitBoxes(match)) {
+      const el = document.createElement("div");
+      el.className = "pdfhit" + (index === viewer.matchIndex ? " current" : "");
+      Object.assign(el.style, {
+        left: `${box.left}px`, top: `${box.top}px`, width: `${box.width}px`, height: `${box.height}px`
+      });
+      viewer.pages[match.page].el.appendChild(el);
+    }
+  });
+}
+
+function revealMatch() {
+  const match = viewer.matches[viewer.matchIndex];
+  if (!match) return;
+  const [box] = hitBoxes(match);
+  const top = viewer.geometry.tops[match.page] + (box ? box.top : 0);
+  pdfWrap.scrollTop = Math.max(0, top - pdfWrap.clientHeight / 3);
+}
+
+function searchFromBox(direction) {
+  const query = $("pdfSearch").value;
+  if (query !== viewer.query || !viewer.matches.length) runSearch(query).catch(report);
+  else stepMatch(direction);
+}
+$("pdfSearch").addEventListener("keydown", (event) => {
+  if (event.key !== "Enter") return;
+  event.preventDefault();
+  searchFromBox(event.shiftKey ? -1 : 1);
+});
+$("pdfSearch").addEventListener("input", () => {
+  // Cleared: the highlights go with it.
+  if (!$("pdfSearch").value) { viewer.query = ""; viewer.matches = []; viewer.matchIndex = -1; drawHits(); }
+});
+$("searchNext").addEventListener("click", () => searchFromBox(1));
+$("searchPrev").addEventListener("click", () => searchFromBox(-1));
 
 /**
  * The project file a synctex input path names. The compiler records inputs
@@ -1550,30 +2929,27 @@ function projectFileFor(inputPath) {
 }
 
 /**
- * Click in the PDF, land in the source. The click arrives in CSS pixels over
- * a canvas the stylesheet may have shrunk, so it is scaled back to the
- * canvas's own coordinate system, the viewport turns that into PDF points,
- * y is flipped (viewers count it up from the bottom, synctex down from the
- * top), the units are bridged (PDF big points to TeX points to synctex sp),
- * and the nearest mark on that page names the line. The mark also names the
- * file it came from, so text typeset from an \input chapter opens that
- * chapter before the line is highlighted -- otherwise the jump would
- * highlight the same line number of whatever file happened to be open.
+ * Click in the PDF, land in the source. The click is in the page element's
+ * CSS pixels, which is exactly what a viewport at the current scale maps:
+ * it turns them into PDF points, y is flipped (viewers count it up from the
+ * bottom, synctex down from the top), the units are bridged (PDF big points
+ * to TeX points to synctex sp), and the nearest mark on that page names the
+ * line. The mark also names the file it came from, so text typeset from an
+ * \input chapter opens that chapter before the line is highlighted --
+ * otherwise the jump would highlight the same line number of whatever file
+ * happened to be open.
  */
-$("pdfcanvas").addEventListener("click", async (event) => {
-  if (!state.synctexDoc || !pdfViewport) return;
-  const canvas = $("pdfcanvas");
-  const rect = canvas.getBoundingClientRect();
-  const [pdfX, pdfY] = pdfViewport.convertToPdfPoint(
-    (event.clientX - rect.left) * (canvas.width / rect.width),
-    (event.clientY - rect.top) * (canvas.height / rect.height)
-  );
+async function pageClicked(index, event) {
+  if (!state.synctexDoc || !viewer.doc) return;
+  const rect = viewer.pages[index].el.getBoundingClientRect();
+  const viewport = viewer.pdfPages[index].getViewport({ scale: viewer.scale });
+  const [pdfX, pdfY] = viewport.convertToPdfPoint(event.clientX - rect.left, event.clientY - rect.top);
   // The viewport's own origin in PDF space is the page's top corner, so the
   // flip is one subtraction whatever the page's size is.
-  const [, topY] = pdfViewport.convertToPdfPoint(0, 0);
+  const [, topY] = viewport.convertToPdfPoint(0, 0);
   const synctexX = pdfX * TEX_PT_PER_BP * SP_PER_POINT;
   const synctexY = (topY - pdfY) * TEX_PT_PER_BP * SP_PER_POINT;
-  const mark = fromPdfPoint(state.synctexDoc, state.pageNumber, synctexX, synctexY);
+  const mark = fromPdfPoint(state.synctexDoc, index + 1, synctexX, synctexY);
   if (!mark) return;
 
   const inputPath = mark.tag != null ? state.synctexDoc.files[String(mark.tag)] : null;
@@ -1582,39 +2958,44 @@ $("pdfcanvas").addEventListener("click", async (event) => {
     try { await openFile(file); } catch (err) { report(err); return; }
   }
   gotoLine(mark.line);
-});
+}
 
-/** The other direction: this line's place in the PDF, highlighted. */
-$("showInPdf").addEventListener("click", async () => {
-  if (!state.synctexDoc || !state.pdfDoc) return;
+/**
+ * Draw the synctex mark where viewer.mark says, at the current scale, and
+ * return its y within the page (null when the page is gone).
+ */
+function placeMark() {
+  const { page, x, y } = viewer.mark;
+  if (!viewer.pages[page]) return null;
+  let el = document.querySelector("#pdfpages .synctex-mark");
+  if (!el) { el = document.createElement("div"); el.className = "synctex-mark"; }
+  const viewport = viewer.pdfPages[page].getViewport({ scale: viewer.scale });
+  // Synctex y is from the page's top, PDF y from the bottom: flip it back
+  // before the viewport maps the point to the page's CSS pixels.
+  const [, topY] = viewport.convertToPdfPoint(0, 0);
+  const [vx, vy] = viewport.convertToViewportPoint(x / TEX_PT_PER_BP, topY - y / TEX_PT_PER_BP);
+  const width = 60 * viewer.scale;
+  const height = 16 * viewer.scale;
+  Object.assign(el.style, {
+    left: `${vx - width / 2}px`, top: `${vy - height * 0.75}px`, width: `${width}px`, height: `${height}px`
+  });
+  viewer.pages[page].el.appendChild(el);
+  return vy;
+}
+
+/** The other direction: this line's place in the PDF, highlighted and scrolled to. */
+$("showInPdf").addEventListener("click", () => {
+  if (!state.synctexDoc || !viewer.doc || state.previewing) return;
   const line = view.state.doc.lineAt(view.state.selection.main.from).number;
   // Pinned to the open file: line numbers are per-file, and the nearest
   // anchor above is only this line's neighbor within its own document.
   const point = toPdfPoint(state.synctexDoc, line, tagForFile(state.synctexDoc, state.currentFile));
   if (!point) { status("Synctex has nothing for that line.", "warn"); return; }
-  if (point.page !== state.pageNumber) await renderPage(point.page);
-
   const tex = toPoints(point);
-  // Synctex y is from the page's top, PDF y from the bottom: flip it back
-  // before the viewport maps the point to canvas pixels.
-  const [, topY] = pdfViewport.convertToPdfPoint(0, 0);
-  const [vx, vy] = pdfViewport.convertToViewportPoint(
-    tex.x / TEX_PT_PER_BP, topY - tex.y / TEX_PT_PER_BP
-  );
-  // vx, vy are in the canvas's own pixels. The stylesheet may display the
-  // canvas smaller, and the pane scrolls, so both are folded into the final
-  // offset from the pane's box.
-  const canvas = $("pdfcanvas");
-  const canvasRect = canvas.getBoundingClientRect();
-  const paneRect = $("pdfpane").getBoundingClientRect();
-  const cssX = vx * (canvasRect.width / canvas.width);
-  const cssY = vy * (canvasRect.height / canvas.height);
-  const marker = $("synctexHighlight");
-  marker.style.left = `${canvasRect.left - paneRect.left + cssX - 30}px`;
-  marker.style.top = `${canvasRect.top - paneRect.top + cssY - 9}px`;
-  marker.style.width = "60px";
-  marker.style.height = "18px";
-  marker.style.display = "block";
+  viewer.mark = { page: point.page - 1, x: tex.x, y: tex.y };
+  const vy = placeMark();
+  if (vy === null) return;
+  pdfWrap.scrollTop = Math.max(0, viewer.geometry.tops[point.page - 1] + vy - pdfWrap.clientHeight / 2);
 });
 
 // --- sync ------------------------------------------------------------------------
@@ -1644,8 +3025,11 @@ async function commitProject({ message } = {}) {
 
   const index = state.project.index;
   const dirty = state.project.dirty;
+  // Frozen before the reads: a path saved again while this push is out stays
+  // owed afterwards, which clearing the whole set on success used to forget.
+  const carried = dirty.snapshot();
   const adopting = index.size === 0;
-  const paths = new Set(dirty);
+  const paths = new Set(carried.keys());
   if (adopting) {
     for (const path of state.files) paths.add(path);
   }
@@ -1662,11 +3046,14 @@ async function commitProject({ message } = {}) {
     else writes.push({ path, bytes });
   }
   try {
+    const note = state.project.note;
     const result = await projectModule.commit(state.host, {
-      branch: state.machine.branch, writes, removes, index, message
+      branch: state.machine.branch, writes, removes, index,
+      message: message || (note ? `project: ${note}` : undefined)
     });
+    if (note === state.project.note) state.project.note = null;
     state.project.index = result.index;
-    dirty.clear();
+    dirty.settle(carried);
     if (result.commit) {
       log(`project: ${result.files} file${result.files === 1 ? "" : "s"} ` +
           `-> ${result.commit.slice(0, 8)}`, "ok");
@@ -1694,6 +3081,17 @@ async function doSync({ autosave = false } = {}) {
 
 async function doSyncOnce({ autosave = false } = {}) {
   if (!state.machine) return;
+  // The whole sync holds the guest: the unmount, the flush and the snapshot
+  // must not have a compile pass or a terminal command between them.
+  const release = await guestLock.acquire();
+  try {
+    return await syncHeld({ autosave });
+  } finally {
+    release();
+  }
+}
+
+async function syncHeld({ autosave }) {
   if (state.dirty) await saveNow();
   clearTimeout(state.syncTimer);
   let result;
@@ -1926,6 +3324,8 @@ function appendBootLog(text) {
 // --- the terminal input -------------------------------------------------------------
 
 let termBusy = false;
+/** The command holds the guest: only then is Ctrl+C this command's. */
+let termRunning = false;
 let termInterrupted = false;
 let termIndex = 0;
 const termHistory = [];
@@ -1978,8 +3378,14 @@ async function runTerminalCommand(line) {
   $("termInput").value = "";
   // The box stays enabled on purpose: a disabled input cannot hear the one
   // keystroke that helps, Ctrl+C. Enter while busy gets the hint above.
-  $("termInput").placeholder = "running… — Ctrl+C interrupts";
+  let release = null;
   try {
+    // A compile or a sync may hold the guest. Until this command has the
+    // turn, Ctrl+C must not go down the console: it would interrupt theirs.
+    if (guestLock.busy) $("termInput").placeholder = "waiting for the machine…";
+    release = await guestLock.acquire();
+    termRunning = true;
+    $("termInput").placeholder = "running… — Ctrl+C interrupts";
     // Sync unmounts the chroot's kernel mounts; put them back before using it.
     if (!state.chrootReady) await ensureChroot();
     // Sent on the console rather than through alpine.inside(): a run the user
@@ -1994,13 +3400,24 @@ async function runTerminalCommand(line) {
     const code = exits ? Number(exits[exits.length - 1].slice(3)) : null;
     if (code === null) log("terminal: interrupted", "warn");
     else if (code !== 0) log(`terminal: "${line.trim()}" exited ${code}`, "warn");
+    // A command can create, rewrite or remove project files; the tree, the
+    // project lane and the open buffer all hear about it here.
+    const changes = await refreshFiles();
+    const touched = changes.changed.length + changes.removed.length;
+    if (touched) {
+      log(`terminal: ${touched} project file${touched === 1 ? "" : "s"} changed`);
+      scheduleSync();
+    }
+    await reconcileOpenFile(changes);
   } catch (err) {
     // A run can fail while its command still owns the console: the timeout
     // leaves the program waiting, not the shell. One Ctrl+C hands it back;
     // without it the next line would be typed into that program.
-    interruptGuest();
+    if (termRunning) interruptGuest();
     log("terminal: " + err.message, "bad");
   } finally {
+    release?.();
+    termRunning = false;
     termBusy = false;
     termInterrupted = false;
     termPlaceholder();
@@ -2015,6 +3432,10 @@ $("termInput").addEventListener("keydown", (event) => {
   // runs, the browser's own Ctrl+C (copy) is left alone.
   if (termBusy && event.ctrlKey && (event.key === "c" || event.key === "C")) {
     event.preventDefault();
+    if (!termRunning) {
+      status("The command has not started — the machine is busy with another operation.", "warn");
+      return;
+    }
     termInterrupted = true;
     interruptGuest();
     return;

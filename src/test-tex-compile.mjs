@@ -52,12 +52,26 @@ function scriptedGuest(replies, emulator) {
   const run = async (command) => {
     const bare = command.replace(/; echo rc=\$\?$/, "");
     seen.push(bare);
+    const echoed = bare.match(/.{1,80}/g).join("\n");
 
-    // Every cp to the share hands over the asset that path names. The share
-    // name stops at whitespace: the command carries a 2>&1 the shell eats.
+    // The guest's own file moves are answered from the fake disk, which is
+    // the assets map: `find` lists what is on it (the redirect onto the share
+    // is the shell's doing, as on the real guest), a cp to the share hands
+    // over the asset its path names, and a cp from the share lands in the
+    // assets under its project path. The share name stops at whitespace: the
+    // commands carry a 2>&1 the shell eats.
+    const ls = bare.match(/^find \/disk\/project -type f > \/mnt\/(\S+) 2>&1$/);
+    if (ls) {
+      emulator.files.set(ls[1], new TextEncoder().encode(Object.keys(emulator.assets).join("\n")));
+      return `${echoed}\nrc=0`;
+    }
     const cp = bare.match(/^cp \/disk\/project\/(\S+) \/mnt\/(\S+?)(?:\s+2>&1)?$/);
     if (cp && emulator.assets[cp[1]]) {
       emulator.files.set(cp[2], emulator.assets[cp[1]]);
+    }
+    const save = bare.match(/^mkdir -p \/disk\/project(?:\/\S+)? && cp \/mnt\/(\S+?) \/disk\/project\/(\S+) 2>&1$/);
+    if (save) {
+      emulator.assets[save[2]] = emulator.files.get(save[1]);
     }
 
     let reply = "";
@@ -70,7 +84,6 @@ function scriptedGuest(replies, emulator) {
       break;
     }
 
-    const echoed = bare.match(/.{1,80}/g).join("\n");
     const body = [echoed, reply].filter(Boolean).join("\n");
     return `${body}\nrc=${code}`;
   };
@@ -133,7 +146,157 @@ console.log("\na document with citations settles in two passes and a bibtex");
   check("pdflatex ran inside the chroot", pdflatexCommands.every((c) => c.startsWith("chroot /disk")));
   check("with nonstopmode and synctex",
         pdflatexCommands.every((c) => c.includes("-interaction=nonstopmode -synctex=1")));
+  // The transcript is the .log on the disk; the console copy is bytes over
+  // the serial line at ~56 KB/s (spikes/tex/compile-cost.mjs), so it is
+  // discarded on every pass.
+  check("and stdout discarded rather than piped to the console",
+        pdflatexCommands.every((c) => c.includes("> /dev/null")));
   check("every console line stayed short", guest.seen.every((c) => c.length < 200));
+  eq("a project with no xref convention writes no xref files", result.xrefs, []);
+  check("and never probes the other documents", guest.seen.every((c) => !/-newer/.test(c)));
+}
+
+// ------------------------------------------------------------- two documents
+
+console.log("\na cross-referencing pair: compiling one document builds the other first");
+{
+  const mainSource = new TextEncoder().encode(
+    "\\makeatletter\n" +
+    "\\newcommand{\\Sref}[1]{\\@ifundefined{xr@S@#1}{\\textbf{??}}{\\@nameuse{xr@S@#1}}}\n" +
+    "\\makeatother\n" +
+    "\\InputIfFileExists{xref-supplement.tex}{}{}\n"
+  );
+  const supplementSource = new TextEncoder().encode(
+    "\\makeatletter\n" +
+    "\\newcommand{\\Mref}[1]{\\@ifundefined{xr@M@#1}{\\textbf{??}}{\\@nameuse{xr@M@#1}}}\n" +
+    "\\makeatother\n" +
+    "\\InputIfFileExists{xref-main.tex}{}{}\n"
+  );
+  const assets = {
+    "repo-as-root-disk.tex": mainSource,
+    "supplement.tex": supplementSource,
+    "repo-as-root-disk.log": cleanLog,
+    "repo-as-root-disk.aux": new TextEncoder().encode(
+      "\\newlabel{sec:loop}{{VII}{12}{The Loop}{section.7}{}}\n"),
+    "repo-as-root-disk.pdf": new Uint8Array([1]),
+    "supplement.log": cleanLog,
+    "supplement.aux": new TextEncoder().encode(
+      "\\newlabel{sup:capabilities}{{S-XIV}{9}{Provider Capabilities}{section.14}{}}\n"),
+    "supplement.pdf": new Uint8Array([1])
+  };
+  const emulator = fakeEmulator({ ...assets });
+  const guest = scriptedGuest([
+    [/pdflatex/, ["", 0]],
+    [/^grep -q .*citation/, ["", 1]],
+    [/-newer/, () => emulator.assets["xref-supplement.tex"] ? ["xref-supplement.tex", 0] : ["", 1]],
+    [/^test -f /, (bare) => {
+      const m = bare.match(/\/disk\/project\/(\S+)$/);
+      return ["", m && emulator.assets[m[1]] !== undefined ? 0 : 1];
+    }]
+  ], emulator);
+
+  const steps = [];
+  const result = await compile(guest, emulator,
+    { job: "repo-as-root-disk", onStep: (e) => steps.push(e) });
+
+  const build = steps.find((e) => e.type === "xref-build");
+  eq("the stale dependency is announced before the passes",
+     build && [build.job, build.file], ["supplement", "xref-supplement.tex"]);
+  check("the supplement's pass is tagged with its document",
+        steps.some((e) => e.type === "pass" && e.dependency === "supplement"));
+  eq("and does not count as one of this document's passes", result.passes.length, 1);
+  check("pdflatex ran for both documents",
+        guest.seen.some((c) => c.includes("pdflatex") && c.includes("supplement.tex")) &&
+        guest.seen.some((c) => c.includes("pdflatex") && c.includes("repo-as-root-disk.tex")));
+
+  const written = new TextDecoder().decode(emulator.assets["xref-supplement.tex"] || new Uint8Array());
+  check("the supplement wrote its labels for the main text",
+        written.includes("\\def\\csname xr@S@sup:capabilities\\endcsname{S-XIV}"), written);
+  const back = new TextDecoder().decode(emulator.assets["xref-main.tex"] || new Uint8Array());
+  check("the main text wrote its labels for the supplement, under its alias",
+        back.includes("xr@M@sec:loop\\endcsname{VII}"), back);
+  eq("the outer compile reports its own write",
+     result.xrefs.map((x) => x.file), ["xref-main.tex"]);
+}
+
+console.log("\nan xref file newer than the document it comes from is not rebuilt");
+{
+  const emulator = fakeEmulator({
+    "repo-as-root-disk.tex": new TextEncoder().encode(
+      "\\makeatletter\n\\newcommand{\\Sref}[1]{\\@ifundefined{xr@S@#1}{}{}}\n\\makeatother\n" +
+      "\\InputIfFileExists{xref-supplement.tex}{}{}\n"),
+    "supplement.tex": new TextEncoder().encode(
+      "\\makeatletter\n\\newcommand{\\Mref}[1]{\\@ifundefined{xr@M@#1}{}{}}\n\\makeatother\n" +
+      "\\InputIfFileExists{xref-main.tex}{}{}\n"),
+    "repo-as-root-disk.log": cleanLog,
+    "repo-as-root-disk.aux": new TextEncoder().encode(
+      "\\newlabel{sec:loop}{{VII}{12}{The Loop}{section.7}{}}\n"),
+    "repo-as-root-disk.pdf": new Uint8Array([1]),
+    "xref-supplement.tex": new TextEncoder().encode("% current\n")
+  });
+  const guest = scriptedGuest([
+    [/pdflatex/, ["", 0]],
+    [/^grep -q .*citation/, ["", 1]],
+    [/-newer/, ["xref-supplement.tex", 0]],
+    [/^test -f /, (bare) => {
+      const m = bare.match(/\/disk\/project\/(\S+)$/);
+      return ["", m && emulator.assets[m[1]] !== undefined ? 0 : 1];
+    }]
+  ], emulator);
+
+  const steps = [];
+  const result = await compile(guest, emulator,
+    { job: "repo-as-root-disk", onStep: (e) => steps.push(e) });
+
+  check("no nested compile ran",
+        guest.seen.every((c) => !(c.includes("pdflatex") && c.includes("supplement.tex"))));
+  check("no build step was announced", !steps.some((e) => e.type === "xref-build"));
+  eq("but the main text's own labels still travel",
+     result.xrefs.map((x) => x.file), ["xref-main.tex"]);
+  eq("the supplement's file was left alone",
+     new TextDecoder().decode(emulator.assets["xref-supplement.tex"]), "% current\n");
+}
+
+console.log("\na dependency that will not build does not stop the document");
+{
+  const emulator = fakeEmulator({
+    "repo-as-root-disk.tex": new TextEncoder().encode(
+      "\\makeatletter\n\\newcommand{\\Sref}[1]{\\@ifundefined{xr@S@#1}{}{}}\n\\makeatother\n" +
+      "\\InputIfFileExists{xref-supplement.tex}{}{}\n"),
+    "supplement.tex": new TextEncoder().encode(
+      "\\makeatletter\n\\newcommand{\\Mref}[1]{\\@ifundefined{xr@M@#1}{}{}}\n\\makeatother\n" +
+      "\\InputIfFileExists{xref-main.tex}{}{}\n"),
+    "repo-as-root-disk.log": cleanLog,
+    "repo-as-root-disk.aux": new TextEncoder().encode(
+      "\\newlabel{sec:loop}{{VII}{12}{The Loop}{section.7}{}}\n"),
+    "repo-as-root-disk.pdf": new Uint8Array([1])
+  });
+  const guest = scriptedGuest([
+    // The supplement's engine is on strike; the main text's is not.
+    [/pdflatex/, (bare) => ["", bare.includes("supplement.tex") ? 127 : 0]],
+    [/^grep -q .*citation/, ["", 1]],
+    [/-newer/, ["", 1]],
+    [/^test -f /, (bare) => {
+      const m = bare.match(/\/disk\/project\/(\S+)$/);
+      return ["", m && emulator.assets[m[1]] !== undefined ? 0 : 1];
+    }]
+  ], emulator);
+
+  const steps = [];
+  const result = await compile(guest, emulator,
+    { job: "repo-as-root-disk", onStep: (e) => steps.push(e) });
+
+  const failure = steps.find((e) => e.type === "xref-failed");
+  check("the refusal is on the record", failure && failure.job === "supplement" &&
+        failure.file === "xref-supplement.tex");
+  check("with the reason the engine gave", failure && /not installed/.test(failure.message || ""),
+        failure && failure.message);
+  eq("and the main text still compiled", result.passes.length, 1);
+  eq("converged on its own", result.converged, true);
+  eq("its own labels still traveled",
+     result.xrefs.map((x) => x.file), ["xref-main.tex"]);
+  eq("but no impossible file appeared",
+     emulator.assets["xref-supplement.tex"], undefined);
 }
 
 console.log("\na document with no bibliography needs no bibtex");

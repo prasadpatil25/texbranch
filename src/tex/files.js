@@ -254,3 +254,103 @@ export async function remove(run, { path, mountpoint = MOUNTPOINT } = {}) {
   if (!ok) throw new MountError(UNKNOWN, `deleting ${path} failed.`, output);
   return { path };
 }
+
+/**
+ * Every project file with a signature that changes when the file does: its
+ * size and its modification time to the nanosecond.
+ *
+ * The browser only knows about writes it made itself. A compile writes
+ * xref-*.tex and pdfa.xmpi, and the terminal can `mv`, `sed -i` or generate
+ * anything; none of that passed through the editor, so none of it reached the
+ * project lane. Comparing two scans names what changed between them. Busybox
+ * `find -newer` was the cheaper probe and was rejected: it compares whole
+ * seconds, so a file written in the stamp's own second is never "newer".
+ * Busybox stat's %y carries nanoseconds (measured against the guest's own
+ * busybox 1.35.0). One `find -exec stat {} +` and one share read, whatever
+ * the project's size.
+ *
+ * @returns {Promise<Map<string, string>>} path -> signature
+ */
+export async function scan(run, emulator, {
+  mountpoint = MOUNTPOINT, transfer = TRANSFER
+} = {}) {
+  const root = `${mountpoint}/${PROJECT_DIR}`;
+  const share = shareName("scan");
+
+  await rc(run, `mkdir -p ${quote(root)}`);
+  const { ok, output } = await rc(
+    run,
+    `find ${quote(root)} -type f -exec stat -c '%s %y %n' {} + > ${quote(`${transfer}/${share}`)} 2>&1`
+  );
+  if (!ok) {
+    await rc(run, `rm -f ${quote(`${transfer}/${share}`)}`);
+    throw new MountError(UNKNOWN, `scanning the project failed.`, output);
+  }
+  try {
+    return parseScan(new TextDecoder().decode(await readBack(emulator, share)), root);
+  } finally {
+    await rc(run, `rm -f ${quote(`${transfer}/${share}`)}`);
+  }
+}
+
+/**
+ * `<size> <date> <time> <zone> <path>` lines as path -> signature. The path
+ * is last so spaces inside it survive; control characters cannot be in it
+ * (safePath refuses them), so a line is a file.
+ */
+export function parseScan(text, root) {
+  const files = new Map();
+  for (const line of text.split(/\r?\n/)) {
+    const match = line.match(/^(\d+) (\S+ \S+ \S+) (.+)$/);
+    if (!match || !match[3].startsWith(`${root}/`)) continue;
+    files.set(match[3].slice(root.length + 1), `${match[1]} ${match[2]}`);
+  }
+  return files;
+}
+
+/** Create an empty project file, refusing one that exists. */
+export async function create(run, { path, mountpoint = MOUNTPOINT } = {}) {
+  safePath(path);
+  const target = `${mountpoint}/${PROJECT_DIR}/${path}`;
+  const dir = target.slice(0, target.lastIndexOf("/"));
+  // touch, not a share copy: v86 keeps no data buffer for an empty file, and
+  // an empty create_file is the case read_file reports as missing.
+  const { ok, output } = await rc(
+    run, `test ! -e ${quote(target)} && mkdir -p ${quote(dir)} && touch ${quote(target)} 2>&1`
+  );
+  if (!ok) throw new MountError(UNKNOWN, `${path} exists already or could not be created.`, output);
+  return { path };
+}
+
+/**
+ * Move a project file or folder. The target must not exist: mv onto an
+ * existing directory moves *into* it, and onto a file replaces it, and
+ * neither is what renaming means.
+ */
+export async function rename(run, { from, to, mountpoint = MOUNTPOINT } = {}) {
+  safePath(from);
+  safePath(to);
+  if (from === to) return { from, to };
+  const base = `${mountpoint}/${PROJECT_DIR}`;
+  const target = `${base}/${to}`;
+  const dir = target.slice(0, target.lastIndexOf("/"));
+  const { ok, output } = await rc(
+    run,
+    `test -e ${quote(`${base}/${from}`)} && test ! -e ${quote(target)} && ` +
+    `mkdir -p ${quote(dir)} && mv ${quote(`${base}/${from}`)} ${quote(target)} 2>&1`
+  );
+  if (!ok) throw new MountError(UNKNOWN, `renaming ${from} to ${to} failed: is ${to} taken?`, output);
+  return { from, to };
+}
+
+/** Delete a project folder and everything under it. */
+export async function removeDir(run, { path, mountpoint = MOUNTPOINT } = {}) {
+  safePath(path);
+  // safePath already refuses "", "/" and "..": a bare "." would be the project.
+  if (path.replace(/\/+$/, "") === "." || path.split("/").every((p) => p === "." || p === "")) {
+    throw new Error("the project itself cannot be deleted");
+  }
+  const { ok, output } = await rc(run, `rm -rf ${quote(`${mountpoint}/${PROJECT_DIR}/${path}`)} 2>&1`);
+  if (!ok) throw new MountError(UNKNOWN, `deleting ${path}/ failed.`, output);
+  return { path };
+}

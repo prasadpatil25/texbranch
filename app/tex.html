@@ -255,6 +255,18 @@ main {
 }
 #filetree .tree-file:hover { background: var(--surface-2); }
 #filetree .tree-file.on { background: var(--accent-soft); color: var(--accent); }
+/* A row is its button plus actions that appear on hover (and on keyboard
+   focus inside the row), so the tree stays one quiet column at rest. */
+#filetree .tree-row { display: flex; align-items: center; }
+#filetree .tree-row > .tree-head, #filetree .tree-row > .tree-file { flex: 1; min-width: 0; }
+#filetree .tree-row .acts { display: none; gap: 2px; padding-right: 4px; }
+#filetree .tree-row:hover .acts, #filetree .tree-row:focus-within .acts { display: flex; }
+#filetree .tree-row .acts button {
+  background: none; border: none; padding: 1px 4px; font-size: 11px;
+  color: var(--ink-3); border-radius: 3px;
+}
+#filetree .tree-row .acts button:hover { color: var(--ink); background: var(--surface-2); }
+#filetree .tree-row .acts button.del:hover { color: var(--crit); }
 #sidebarGrip {
   position: absolute; top: 0; right: 0; bottom: 0; width: 5px;
   cursor: ew-resize; z-index: 4;
@@ -271,12 +283,91 @@ main {
 #sidebar.collapsed .head { padding: 7px 4px; }
 #sidebar.collapsed #sidebarTitle,
 #sidebar.collapsed #addFiles,
+#sidebar.collapsed #newFile,
 #sidebar.collapsed .head .spacer,
 #sidebar.collapsed #filetree,
 #sidebar.collapsed #sidebarGrip { display: none; }
 #editor { flex: 1; min-height: 0; overflow: hidden; }
 #editor .cm-editor { height: 100%; font-size: 13px; }
 #editor .cm-scroller { font-family: inherit; }
+/* A binary file shows here instead of the editor: an image as itself, a PDF
+   figure as its first page, anything else as a line saying what it is. */
+#preview {
+  flex: 1; min-height: 0; overflow: auto; display: flex; flex-direction: column;
+  align-items: center; justify-content: center; gap: 8px; padding: 12px;
+  color: var(--ink-3); font-size: 12px;
+}
+#preview[hidden], #editor[hidden] { display: none; }
+#preview img, #preview canvas { max-width: 100%; height: auto; background: #fff; }
+/* The open file's sections, under the tree as in Overleaf's file outline.
+   It takes what the tree leaves, up to a third of the sidebar. */
+#outlinePane { border-top: 1px solid var(--rule-soft); max-height: 34%; display: flex; flex-direction: column; min-height: 0; }
+#outlinePane .outline-head { font-size: 12px; color: var(--ink-2); padding: 6px 12px 2px; }
+#outline { overflow: auto; padding: 2px 0 8px; min-height: 0; }
+#outline .empty { padding: 4px 12px; color: var(--ink-3); font-size: 12px; }
+#outline button {
+  display: block; width: 100%; text-align: left; background: none; border: none; border-radius: 0;
+  padding: 2px 8px; padding-left: calc(10px + var(--depth, 0) * 12px); font-size: 12px; color: var(--ink-2);
+  white-space: nowrap; overflow: hidden; text-overflow: ellipsis; cursor: pointer;
+}
+#outline button:hover { background: var(--surface-2); color: var(--ink); }
+#outline button.on { color: var(--accent); background: var(--accent-soft); }
+#sidebar.collapsed #outlinePane { display: none; }
+.toggle { color: var(--ink-3); font-size: 11px; display: flex; align-items: center; gap: 3px; }
+.toggle input { margin: 0; }
+button.small { padding: 2px 8px; font-size: 12px; }
+/* History: versions, the files a version changed, and the selected file's
+   change as a unified diff. A dialog, because it is a view over the branch,
+   not part of editing; Close returns to exactly where the editor was. */
+#historyDialog {
+  border: 1px solid var(--rule); border-radius: 6px; background: var(--surface); color: var(--ink);
+  padding: 0; width: min(1200px, 94vw); height: min(780px, 88vh); font-size: 12.5px;
+}
+#historyDialog[open] { display: flex; flex-direction: column; }
+#historyDialog::backdrop { background: rgba(0,0,0,.3); }
+.hist-head { display: flex; align-items: center; gap: 10px; padding: 8px 12px; border-bottom: 1px solid var(--rule-soft); }
+.hist-head .spacer { flex: 1; }
+#histBranch, #histStatus { color: var(--ink-3); }
+.hist-body { flex: 1; min-height: 0; display: grid; grid-template-columns: 290px 260px minmax(0, 1fr); }
+.hist-body > div { overflow: auto; min-height: 0; border-right: 1px solid var(--rule-soft); }
+.hist-body > div:last-child { border-right: none; }
+.hist-body .empty { padding: 10px 12px; color: var(--ink-3); }
+.hist-version, .hist-file {
+  display: block; width: 100%; text-align: left; background: none; border: none; border-radius: 0;
+  border-bottom: 1px solid var(--rule-soft); padding: 6px 12px; cursor: pointer; color: var(--ink);
+}
+.hist-version:hover, .hist-file:hover { background: var(--surface-2); }
+.hist-version.on, .hist-file.on { background: var(--accent-soft); }
+.hist-version .msg { display: block; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.hist-version .meta { display: block; color: var(--ink-3); font-size: 11.5px; margin-top: 2px; }
+.hist-version.machine .msg { color: var(--ink-3); }
+.hist-file { display: flex; gap: 8px; align-items: baseline; }
+.hist-file .kind { width: 14px; font-weight: 600; }
+.hist-file .kind.added { color: var(--accent); }
+.hist-file .kind.removed { color: var(--crit); }
+.hist-file .kind.modified { color: var(--warn); }
+.hist-file .path { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.hist-file .stat { color: var(--ink-3); font-size: 11px; }
+.hist-actions { padding: 8px 12px; border-bottom: 1px solid var(--rule-soft); display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+.hist-actions .note { color: var(--ink-3); }
+.hist-diff { font-size: 12px; line-height: 1.45; }
+.hist-diff .hunk { border-bottom: 1px solid var(--rule-soft); }
+.hist-diff .hunk-head { color: var(--ink-3); background: var(--surface-2); padding: 2px 10px; }
+.hist-diff .row { display: grid; grid-template-columns: 44px 44px 16px minmax(0, 1fr); white-space: pre-wrap; word-break: break-word; }
+.hist-diff .row .n { color: var(--ink-3); text-align: right; padding-right: 6px; user-select: none; }
+.hist-diff .row.add { background: var(--accent-soft); }
+.hist-diff .row.del { background: var(--crit-soft); }
+#wordDialog {
+  border: 1px solid var(--rule); border-radius: 6px; background: var(--surface); color: var(--ink);
+  padding: 14px 18px; min-width: 300px; font-size: 13px;
+}
+#wordDialog::backdrop { background: rgba(0,0,0,.25); }
+#wordDialog h3 { margin: 0 0 10px; font-size: 14px; }
+#wordDialog table { border-collapse: collapse; width: 100%; margin-bottom: 8px; }
+#wordDialog td { padding: 2px 6px; border-bottom: 1px solid var(--rule-soft); }
+#wordDialog td.n { text-align: right; font-variant-numeric: tabular-nums; }
+#wordDialog .files { font-size: 12px; color: var(--ink-2); }
+#wordDialog form { text-align: right; margin-top: 8px; }
 #diagnostics { max-height: 140px; overflow: auto; border-top: 1px solid var(--rule-soft); }
 #diagnostics .d {
   padding: 4px 10px; font-size: 12px; cursor: pointer;
@@ -288,11 +379,40 @@ main {
 #diagnostics .d .where { color: var(--ink-3); flex-shrink: 0; }
 /* align-items: flex-start keeps the canvas at its natural height -- a stretched
    flex item is squashed to the wrap, which renders the page shorter than it is. */
-#pdfwrap { flex: 1; overflow: auto; padding: 10px; display: flex; justify-content: center; align-items: flex-start; background: var(--surface-2); }
-#pdfwrap canvas { max-width: 100%; height: auto; box-shadow: 0 1px 6px rgba(0,0,0,.25); }
-#synctexHighlight {
+/* Said above the PDF when it is not this compile's: the last good one stays
+   on screen after a compile that wrote none. */
+#pdfnotice { padding: 5px 10px; font-size: 12px; background: var(--warn-soft); color: var(--warn); border-bottom: 1px solid var(--rule-soft); }
+#pdfnotice[hidden] { display: none; }
+/* The viewer: every page in one column, each absolutely placed at the top
+   the layout gives it (src/tex/viewer.js), drawn only near the viewport. A
+   page is white whatever the theme, as paper is. */
+/* The PDF pane's two rows wrap rather than push Publish or the search box
+   past the pane's edge when the split leaves it narrow. */
+#pdfpane > .head { flex-wrap: wrap; row-gap: 6px; }
+.pdftools {
+  display: flex; flex-wrap: wrap; row-gap: 4px; align-items: center; gap: 6px; padding: 4px 10px;
+  border-bottom: 1px solid var(--rule-soft); font-size: 12px; color: var(--ink-2);
+}
+/* The find controls are one unit: pushed right, and wrapped as a whole. */
+.pdftools .find { display: flex; align-items: center; gap: 6px; margin-left: auto; }
+.pdftools .sep { width: 1px; height: 16px; background: var(--rule-soft); margin: 0 4px; }
+.pdftools button { padding: 2px 8px; }
+#pageLabel { min-width: 56px; text-align: center; }
+#zoomLabel { min-width: 40px; text-align: center; }
+#pdfSearch { width: 140px; padding: 3px 6px; font-size: 12px; }
+#searchCount { min-width: 48px; color: var(--ink-3); white-space: nowrap; }
+#pdfwrap { flex: 1; min-height: 0; overflow: auto; background: var(--surface-2); outline: none; }
+#pdfpages { position: relative; margin: 0 auto; }
+.pdfpage {
+  position: absolute; background: #fff; box-shadow: 0 1px 6px rgba(0,0,0,.25);
+  cursor: pointer; overflow: hidden;
+}
+.pdfpage canvas { position: absolute; inset: 0; width: 100%; height: 100%; display: block; }
+.pdfhit { position: absolute; background: rgba(255, 200, 0, .35); pointer-events: none; border-radius: 1px; }
+.pdfhit.current { background: rgba(255, 120, 0, .55); outline: 1px solid rgba(200, 80, 0, .8); }
+.synctex-mark {
   position: absolute; border: 2px solid var(--accent); background: var(--accent-soft);
-  opacity: .45; pointer-events: none; display: none; border-radius: 2px;
+  opacity: .55; pointer-events: none; border-radius: 2px;
 }
 #pdfpane { position: relative; }
 #passes { font-size: 11.5px; color: var(--ink-2); padding: 6px 10px; border-top: 1px solid var(--rule-soft); }
@@ -378,6 +498,7 @@ pre.term .cur { background: var(--accent); color: var(--bg); }
   <button id="boot">Boot</button>
   <button id="provision" disabled title="Puts Alpine and the TeX distribution on the disk. Once per machine; every later session restores it from the branch.">Install TeX</button>
   <button id="sync" disabled>Sync</button>
+  <button id="history" disabled title="The document's versions on this branch: what each save changed, and a way back to any of them. A restore is a new change, synced like an edit; history itself is never rewritten.">History</button>
   <button id="switch" disabled title="Closes this machine and returns to the boot form, where another branch can be entered. Unsaved work is synced first; the question is only asked when something cannot be.">Switch branch</button>
   <div id="status" class="status">Connect to a repository, then boot a machine.</div>
 </div>
@@ -388,10 +509,15 @@ pre.term .cur { background: var(--accent); color: var(--bg); }
       <button class="rail" id="sidebarToggle" title="Collapse the file list"></button>
       <span id="sidebarTitle">files</span>
       <span class="spacer"></span>
+      <button id="newFile" disabled title="Create an empty file. A path with folders (chapters/intro.tex) creates them too.">New</button>
       <button id="addFiles" disabled title="Add a folder of sources to the project: the tree is kept, so a paper's includes and figures arrive with their paths.">Add files</button>
       <input type="file" id="addFilesInput" webkitdirectory multiple hidden>
     </div>
     <div id="filetree"></div>
+    <div id="outlinePane">
+      <div class="outline-head">outline</div>
+      <div id="outline"><div class="empty">Sections of the open file appear here.</div></div>
+    </div>
     <div id="sidebarGrip" title="Drag to resize the file list"></div>
   </aside>
 
@@ -400,8 +526,13 @@ pre.term .cur { background: var(--accent); color: var(--bg); }
       <span>editor</span>
       <span class="spacer"></span>
       <span id="savestate" style="color:var(--ink-3)"></span>
+      <label for="spellcheck" class="toggle" title="The browser's own spellchecker over the prose. Commands, labels, citation keys, math and comments are left out of it.">
+        <input type="checkbox" id="spellcheck">spell
+      </label>
+      <button id="wordCount" class="small" disabled title="Count the words of the main document and the files it includes, the way texcount reports them">Words</button>
     </div>
     <div id="editor"></div>
+    <div id="preview" hidden></div>
     <div id="diagnostics"></div>
     <div id="editorGrip" title="Drag to resize the editor and the PDF"></div>
   </section>
@@ -409,6 +540,8 @@ pre.term .cur { background: var(--accent); color: var(--bg); }
   <section class="pane" id="pdfpane">
     <div class="head">
       <button id="compile" class="primary" disabled title="Ctrl+Enter in the editor">Compile</button>
+      <label for="mainDoc" style="color:var(--ink-3);font-size:11px">main</label>
+      <select id="mainDoc" disabled title="The main document: what Compile builds, whichever file is open. Only .tex files at the project root can be one; the choice is kept per branch in this browser."></select>
       <label for="compiler" style="color:var(--ink-3);font-size:11px">compiler</label>
       <select id="compiler" disabled title="The engine the compile runs, under the names Overleaf offers. LaTeX writes a DVI (turned into a PDF when the machine can); XeLaTeX and LuaLaTeX are greyed out when this machine does not carry them.">
         <option value="pdflatex" selected>pdfLaTeX</option>
@@ -416,19 +549,61 @@ pre.term .cur { background: var(--accent); color: var(--bg); }
         <option value="xelatex">XeLaTeX</option>
         <option value="lualatex">LuaLaTeX</option>
       </select>
+      <label for="autoCompile" style="color:var(--ink-3);font-size:11px;display:flex;align-items:center;gap:3px" title="Compile by itself after each pause in typing, once the edit is saved. Off by default: a compile here takes tens of seconds and holds the machine while it runs.">
+        <input type="checkbox" id="autoCompile" disabled style="margin:0">auto
+      </label>
       <span id="compilestate" style="color:var(--ink-3)"></span>
       <span class="spacer"></span>
-      <button id="prevPage" disabled>&larr;</button>
-      <span id="pageLabel" style="min-width:60px;text-align:center"></span>
-      <button id="nextPage" disabled>&rarr;</button>
       <button id="showInPdf" disabled title="Jump to this line's place in the PDF">In PDF</button>
       <button id="downloadPdf" disabled title="Save the compiled PDF to this machine — or the DVI, when the LaTeX compiler ran without a converter">Download PDF</button>
       <button id="publish" disabled>Publish</button>
     </div>
-    <div id="pdfwrap"><canvas id="pdfcanvas"></canvas><div id="synctexHighlight"></div></div>
+    <div class="pdftools">
+      <button id="prevPage" disabled title="Previous page">&larr;</button>
+      <span id="pageLabel"></span>
+      <button id="nextPage" disabled title="Next page">&rarr;</button>
+      <span class="sep"></span>
+      <button id="zoomOut" disabled title="Zoom out (Ctrl+wheel over the PDF)">&minus;</button>
+      <span id="zoomLabel"></span>
+      <button id="zoomIn" disabled title="Zoom in (Ctrl+wheel over the PDF)">+</button>
+      <button id="zoomFit" disabled title="Fit the page width to the pane">Fit</button>
+      <span class="find">
+        <input id="pdfSearch" type="search" placeholder="Search the PDF" disabled
+               title="Enter for the next match, Shift+Enter for the previous">
+        <span id="searchCount"></span>
+        <button id="searchPrev" disabled title="Previous match">&uarr;</button>
+        <button id="searchNext" disabled title="Next match">&darr;</button>
+      </span>
+    </div>
+    <div id="pdfnotice" hidden></div>
+    <div id="pdfwrap" tabindex="-1"><div id="pdfpages"></div></div>
     <div id="passes"></div>
   </section>
 </main>
+
+<dialog id="historyDialog">
+  <div class="hist-head">
+    <b>History</b>
+    <span id="histBranch"></span>
+    <label class="toggle" title="Machine commits (autosaves) too. They carry the project unchanged, so they rarely show a change.">
+      <input type="checkbox" id="histAll">all commits
+    </label>
+    <span id="histStatus"></span>
+    <span class="spacer"></span>
+    <button id="histClose">Close</button>
+  </div>
+  <div class="hist-body">
+    <div id="histVersions"></div>
+    <div id="histFiles"></div>
+    <div id="histDiff"><div class="empty">Choose a version, then a file.</div></div>
+  </div>
+</dialog>
+
+<dialog id="wordDialog">
+  <h3>Word count</h3>
+  <div id="wordBody"></div>
+  <form method="dialog"><button>Close</button></form>
+</dialog>
 
 <section id="panel">
   <div class="grip" id="panelGrip" title="Drag to resize the panel"></div>

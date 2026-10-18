@@ -21,6 +21,13 @@
 // backslash while still writing a usable log. The log is the only honest
 // signal, which is what src/tex/log.js exists to read.
 //
+// The engine's console copy of that transcript is discarded on every pass
+// (`> /dev/null`): every byte crosses the serial line at the measured ~56 KB/s
+// (spikes/tex/compile-cost.mjs prices 1 MB at 15-20 s against 1-2 s through a
+// file), a typical pass prints its ~40 KB log in about a second, and a log
+// that balloons pays that bill for output nothing parses. Stderr stays, so a
+// missing engine still explains itself in the 127 path below.
+//
 // A log that names a file that is not installed -- `File `foo.sty' not found`
 // -- is the one error that does not have to be final. When the caller passes
 // an autoInstall -- the machine's owner map and a way to install from its
@@ -36,12 +43,24 @@
 // tail window is 400 characters, so the guest copies artifacts to /mnt and the
 // browser reads them from there; only the short commands that do the copying
 // ever touch the serial line.
+//
+// A project whose documents point into one another has a second kind of
+// input and output. The pointers -- \Sref reads xr@S@, \Mref reads xr@M@ --
+// are defined by the xref-*.tex files src/tex/xref.js generates from the
+// other document's .aux, so the chain rebuilds them around the passes: a
+// document this one reads numbers from is compiled first when its xref file
+// is missing or older than that document's source (one level deep; the pair
+// is mutual and the recursion has to stop somewhere), and afterwards this
+// document's own labels are written out for the readers that name it. None
+// of that runs when no source in the project mentions xref, which is every
+// single-document project.
 
 import { MOUNTPOINT, rc } from "../guest/fs.js";
 import { inside } from "../guest/alpine.js";
 import { parse as parseLog } from "./log.js";
 import { parseBytes as parseSynctex } from "./synctex.js";
-import { read, maybeRead, PROJECT_DIR, PROJECT_IN_CHROOT } from "./files.js";
+import { read, maybeRead, list, write, PROJECT_DIR, PROJECT_IN_CHROOT } from "./files.js";
+import { labelsFromAux, xrefFile, targets as xrefTargets, dependencies as xrefDependencies } from "./xref.js";
 import { checkJob, compilerSpec, BIBTEX, DEFAULT_COMPILER } from "./profile.js";
 import { planInstall, texImports, texFonts } from "./packages.js";
 
@@ -61,6 +80,8 @@ import { planInstall, texImports, texFonts } from "./packages.js";
  * @param {{map: Map<string, string[]>, install: (names: string[]) => Promise<{added: string[]}>, maxRounds?: number}|null} [options.autoInstall]
  *   the owner map and installer that let a missing file become an installed
  *   package; null (the default) leaves a missing file an error, as before
+ * @param {boolean} [options.buildDependencies] set false on the nested compile
+ *   of another document, which must not chase the mutual relationship back
  * @param {(event: Object) => void} [options.onStep]
  * @returns {Promise<{
  *   job: string,
@@ -69,6 +90,7 @@ import { planInstall, texImports, texFonts } from "./packages.js";
  *   bibtex: {ran: boolean, code: number|null, ms: number}|null,
  *   convert: {ran: boolean, code: number|null, ms: number}|null,
  *   installs: Array<{pass: number, packages: string[], added: string[], reasons: Object}>,
+ *   xrefs: Array<{file: string, from: string, labels: number}>,
  *   log: Object, parsed by src/tex/log.js
  *   pdf: Uint8Array|null,
  *   dvi: Uint8Array|null,
@@ -79,7 +101,7 @@ import { planInstall, texImports, texFonts } from "./packages.js";
  */
 export async function compile(run, emulator, {
   job = "main", compiler = DEFAULT_COMPILER, maxPasses = 4, wantBibtex = true,
-  onStep = () => {}, timeoutMs = 900000, autoInstall = null
+  onStep = () => {}, timeoutMs = 900000, autoInstall = null, buildDependencies = true
 } = {}) {
   // The name is the user's; the command it selects is looked up, not built
   // from the name, so an unknown one is refused before the shell sees it.
@@ -90,8 +112,9 @@ export async function compile(run, emulator, {
   const passes = [];
   const installs = [];
 
+  // stdout to /dev/null (header): the .log on the disk is what readLog reads.
   const runPass = () => inside(
-    run, `cd ${PROJECT_IN_CHROOT} && ${spec.command} ${job}.tex`, { timeoutMs }
+    run, `cd ${PROJECT_IN_CHROOT} && ${spec.command} ${job}.tex > /dev/null`, { timeoutMs }
   );
   const readLog = async () => parseLog(
     new TextDecoder().decode(await read(run, emulator, { path: `${job}.log` }))
@@ -137,6 +160,50 @@ export async function compile(run, emulator, {
     }
   }
 
+  // One scan of the project's root .tex files serves both ends of the xref
+  // scheme: who this compile depends on, and who is waiting for its labels.
+  const projectSources = (() => {
+    let pending = null;
+    return () => (pending ??= (async () => {
+      const sources = [];
+      for (const file of await list(run, emulator)) {
+        // Root .tex documents only; the xref-*.tex files are this module's
+        // own output and never carry probes.
+        if (!/^[A-Za-z0-9_-]+\.tex$/.test(file) || file.startsWith("xref-")) continue;
+        const bytes = await maybeRead(run, emulator, { path: file });
+        if (bytes) sources.push({ name: file.slice(0, -4), text: new TextDecoder().decode(bytes) });
+      }
+      return sources;
+    })());
+  })();
+
+  // A document this one reads numbers from is built before the passes when
+  // its xref file is missing or older than that document's source -- the same
+  // freshness test latexmk applies to an index. One level: that compile is
+  // told not to build its own dependencies, and it writes this compile's
+  // input on its way out.
+  if (buildDependencies) {
+    for (const dep of xrefDependencies(await projectSources(), job)) {
+      if (await xrefFresh(run, dep)) continue;
+      onStep({ type: "xref-build", job: dep.job, file: dep.file });
+      // A dependency that will not build is not a reason to refuse the
+      // document the user asked for: its pointers print ?? and the events
+      // say why.
+      try {
+        await compile(run, emulator, {
+          job: dep.job, compiler, maxPasses, wantBibtex, timeoutMs, autoInstall,
+          buildDependencies: false,
+          onStep: (event) => onStep({ ...event, dependency: dep.job })
+        });
+      } catch (err) {
+        onStep({ type: "xref-failed", job: dep.job, file: dep.file, message: err.message });
+        continue;
+      }
+      if (!await xrefFresh(run, dep)) onStep({ type: "xref-failed", job: dep.job, file: dep.file });
+    }
+  }
+
+  const xrefs = [];
   let log = null;
   let bibtex = null;
 
@@ -231,6 +298,29 @@ export async function compile(run, emulator, {
   const synctexBytes = await maybeRead(run, emulator, { path: `${job}.synctex.gz` });
   const synctex = synctexBytes ? await parseSynctex(synctexBytes) : null;
 
+  // The labels this compile produced, for the documents that point in. A
+  // failed run's aux is partial, so it replaces nothing; an unchanged file is
+  // left alone, so the project lane does not carry a rewrite whose only
+  // difference is a date.
+  if (log && !log.errors.length) {
+    const aux = await maybeRead(run, emulator, { path: `${job}.aux` });
+    const labels = aux ? labelsFromAux(new TextDecoder().decode(aux)) : new Map();
+    if (labels.size) {
+      for (const target of xrefTargets(await projectSources(), job)) {
+        const text = xrefFile(labels, target.prefix, `Generated from ${job}.aux by the compile chain`);
+        const bytes = new TextEncoder().encode(text);
+        const current = await maybeRead(run, emulator, { path: target.file });
+        if (current && new TextDecoder().decode(current) === text) continue;
+        await write(run, emulator, { path: target.file, bytes });
+        xrefs.push({ file: target.file, from: job, labels: labels.size });
+        onStep({
+          type: "xref", file: target.file, from: job, reader: target.reader,
+          labels: labels.size
+        });
+      }
+    }
+  }
+
   const totalMs = Date.now() - started;
   onStep({ type: "done", totalMs, pages: log.pages, errors: log.errors.length });
 
@@ -241,6 +331,7 @@ export async function compile(run, emulator, {
     bibtex,
     convert,
     installs,
+    xrefs,
     log,
     pdf,
     dvi,
@@ -262,6 +353,21 @@ function settled(log) {
          log.citations.length === 0 &&
          log.references.length === 0 &&
          !log.warnings.some((w) => w.kind === "rerun");
+}
+
+/**
+ * Whether an xref file is current: written after the document source whose
+ * labels it carries. Compiled bytes can lag their source -- TeX's own habit --
+ * so the test is by time of writing, and a document never compiled has no file
+ * at all, which is the stalest state there is.
+ */
+async function xrefFresh(run, dep) {
+  const project = `${MOUNTPOINT}/${PROJECT_DIR}`;
+  const { ok } = await rc(
+    run,
+    `find ${project} -maxdepth 1 -name ${dep.file} -newer ${project}/${dep.job}.tex | grep -q .`
+  );
+  return ok;
 }
 
 /** Whether the first pass recorded any citations, which is what bibtex reads. */

@@ -36,6 +36,15 @@
 }
 </script>
 <script>
+  // A stored theme choice is applied before the first paint, or a reader who
+  // chose light on a dark system watches the page flash dark every reload.
+  // tex.js reads the same key and owns every later change.
+  try {
+    const savedTheme = localStorage.getItem("tex.theme");
+    if (savedTheme === "light" || savedTheme === "dark") {
+      document.documentElement.dataset.theme = savedTheme;
+    }
+  } catch { /* storage may be unavailable */ }
   // A module that fails to load takes every listener in it down with it, and
   // the symptom is buttons that look fine and do nothing. Surface the failure
   // in the status bar instead of dying silently.
@@ -95,6 +104,7 @@
 </script>
 <style>
 :root {
+  color-scheme: light;
   --bg: #EFF2F1; --surface: #FBFCFC; --surface-2: #E6EBE9;
   --ink: #131C1A; --ink-2: #4A5754; --ink-3: #6E7C78;
   --rule: #D1D9D6; --rule-soft: #E1E7E5;
@@ -105,6 +115,7 @@
 }
 @media (prefers-color-scheme: dark) {
   :root:not([data-theme="light"]) {
+    color-scheme: dark;
     --bg: #0D1412; --surface: #141D1A; --surface-2: #1A2521;
     --ink: #E1E9E6; --ink-2: #A2B0AC; --ink-3: #7E8C88;
     --rule: #263330; --rule-soft: #1E2A27;
@@ -113,6 +124,33 @@
     --crit: #DD8A72; --crit-soft: #32201B;
     --code-bg: #18231F;
   }
+}
+/* The Theme button writes one of the two explicit attributes; a reader who has
+   not chosen has no attribute at all and follows the system above, so an OS
+   that flips at night flips the page too. Same mechanism as index.html. */
+:root[data-theme="dark"] {
+  color-scheme: dark;
+  --bg: #0D1412; --surface: #141D1A; --surface-2: #1A2521;
+  --ink: #E1E9E6; --ink-2: #A2B0AC; --ink-3: #7E8C88;
+  --rule: #263330; --rule-soft: #1E2A27;
+  --accent: #55C4A6; --accent-soft: #16322B;
+  --warn: #D6A751; --warn-soft: #2C2617;
+  --crit: #DD8A72; --crit-soft: #32201B;
+  --code-bg: #18231F;
+}
+/* Scrollbars wear the theme the way the rules do: --rule is the frame colour,
+   so a bar reads as chrome rather than as the OS poking through. The standard
+   property covers Chrome 121+ and Firefox; the pseudo-elements are the
+   fallback for older browsers, behind the guard so the two never compete (a
+   non-auto scrollbar-color makes browsers ignore the pseudo-elements anyway,
+   but a browser that does not know the property skips this whole block). */
+:root { scrollbar-color: var(--rule) transparent; }
+@supports not (scrollbar-color: auto) {
+  ::-webkit-scrollbar { width: 10px; height: 10px; }
+  ::-webkit-scrollbar-track { background: transparent; }
+  ::-webkit-scrollbar-thumb { background: var(--rule); border-radius: 5px; }
+  ::-webkit-scrollbar-thumb:hover { background: var(--ink-3); }
+  ::-webkit-scrollbar-corner { background: transparent; }
 }
 * { box-sizing: border-box; }
 html { height: 100%; }
@@ -135,6 +173,11 @@ header h1 {
 }
 header a { color: var(--accent); text-decoration: none; font-size: 12px; }
 header a:hover { text-decoration: underline; }
+header button.themer {
+  background: none; border: none; padding: 0; cursor: pointer;
+  color: var(--accent); font-family: inherit; font-size: 12px;
+}
+header button.themer:hover { text-decoration: underline; }
 .bar {
   display: flex; flex-wrap: wrap; gap: 8px; align-items: end;
   padding: 10px 12px; background: var(--surface); border: 1px solid var(--rule);
@@ -167,7 +210,10 @@ button:disabled { opacity: .45; cursor: default; }
 .status.bad { background: var(--crit-soft); color: var(--crit); }
 .status.warn { background: var(--warn-soft); color: var(--warn); }
 main {
-  display: grid; grid-template-columns: var(--sidebar-w, 210px) minmax(0, 1fr) minmax(0, 1fr); gap: 12px;
+  /* The sidebar is a pixel width (its grip measures pixels); editor and PDF
+     split what is left as flex factors, so a window resize keeps their
+     arrangement. Both pairs of vars are written by their grip; see tex.js. */
+  display: grid; grid-template-columns: var(--sidebar-w, 210px) minmax(0, var(--editor-fr, 0.5fr)) minmax(0, var(--pdf-fr, 0.5fr)); gap: 12px;
   /* The working area takes the leftover height and never shrinks below a
      usable editor: the inner scrollers absorb whatever the window gives. */
   flex: 1 1 auto; min-height: 260px;
@@ -214,6 +260,14 @@ main {
   cursor: ew-resize; z-index: 4;
 }
 #sidebarGrip:hover { background: var(--accent-soft); }
+/* The editor's right edge, the way the file list's has one: drag to trade
+   width between the editor and the PDF. */
+#editorpane { position: relative; }
+#editorGrip {
+  position: absolute; top: 0; right: 0; bottom: 0; width: 5px;
+  cursor: ew-resize; z-index: 4;
+}
+#editorGrip:hover { background: var(--accent-soft); }
 #sidebar.collapsed .head { padding: 7px 4px; }
 #sidebar.collapsed #sidebarTitle,
 #sidebar.collapsed #addFiles,
@@ -305,6 +359,7 @@ pre.term .cur { background: var(--accent); color: var(--bg); }
   <h1>LaTeX</h1>
   <span style="color:var(--ink-3);font-size:12px">a paper compiled on a machine whose disk is a git branch</span>
   <span style="flex:1"></span>
+  <button id="theme" class="themer" title="Follows the system until you choose; the choice is kept in this browser.">dark theme</button>
   <a href="./index.html">the machine app &rarr;</a>
 </header>
 
@@ -340,7 +395,7 @@ pre.term .cur { background: var(--accent); color: var(--bg); }
     <div id="sidebarGrip" title="Drag to resize the file list"></div>
   </aside>
 
-  <section class="pane">
+  <section class="pane" id="editorpane">
     <div class="head">
       <span>editor</span>
       <span class="spacer"></span>
@@ -348,6 +403,7 @@ pre.term .cur { background: var(--accent); color: var(--bg); }
     </div>
     <div id="editor"></div>
     <div id="diagnostics"></div>
+    <div id="editorGrip" title="Drag to resize the editor and the PDF"></div>
   </section>
 
   <section class="pane" id="pdfpane">

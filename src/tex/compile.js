@@ -198,6 +198,8 @@ export async function compile(run, emulator, {
           onStep: (event) => onStep({ ...event, dependency: dep.job })
         });
       } catch (err) {
+        // A Stop is not the dependency failing: it ends this compile too.
+        if (err.cancelled) throw err;
         onStep({ type: "xref-failed", job: dep.job, file: dep.file, message: err.message });
         continue;
       }
@@ -208,8 +210,19 @@ export async function compile(run, emulator, {
   const xrefs = [];
   let log = null;
   let bibtex = null;
+  const tools = [];
+
+  // What the artifact looked like before this compile, and the tool inputs
+  // cleared so that whatever exists after pass 1 is pass 1's. See prepare().
+  const artifact = `${job}.${spec.writes === "dvi" ? "dvi" : "pdf"}`;
+  const before = await prepare(run, job, artifact);
+  // A bibliography whose tool is not on the machine can never resolve its
+  // citations; passes spent waiting for them are passes that change nothing.
+  let citationsFinal = false;
+  let rerun = false;
 
   for (let pass = 1; pass <= maxPasses; pass++) {
+    rerun = false;
     const passStarted = Date.now();
     let result = await runPass();
     if (result.code === 127) {
@@ -260,7 +273,20 @@ export async function compile(run, emulator, {
       onStep({ type: "bibtex", code: bib.code, ms: bibtex.ms });
     }
 
-    if (settled(log)) break;
+    // The other programs a document can ask for between passes, the way
+    // latexmk runs them: biber for biblatex, makeindex for \makeindex,
+    // makeglossaries for glossaries, makeindex with nomencl's style for
+    // \makenomenclature. Each one's input exists after pass 1 only if pass 1
+    // wrote it (prepare() cleared the old ones), and a pass after the tool is
+    // owed whether or not the log asks for one: an index changes no warning.
+    if (pass === 1) {
+      const outcome = await runTools(run, job, { timeoutMs, onStep });
+      tools.push(...outcome.tools);
+      rerun = outcome.tools.some((t) => t.ran);
+      if (outcome.citationsFinal) citationsFinal = true;
+    }
+
+    if (!rerun && settled(log, { citationsFinal })) break;
     if (pass === maxPasses) break;
   }
 
@@ -275,10 +301,20 @@ export async function compile(run, emulator, {
   // itself is the artifact when it cannot. The conversion runs only after a
   // fresh DVI exists, so a PDF left in the project by an earlier pdflatex
   // run cannot masquerade as this compile's output.
+  //
+  // And the artifact must be this compile's. A fatal error writes no PDF, but
+  // pdflatex does not delete the last one either, so a failed compile used to
+  // hand the viewer -- and Publish -- the previous run's PDF as if it were
+  // current. The signature taken before pass 1 is the test: an artifact whose
+  // size and nanosecond mtime did not move was not written now. Its synctex
+  // is the same age and is left with it.
   let pdf = null;
   let dvi = null;
   let convert = null;
-  if (spec.writes === "dvi") {
+  const stale = !await written(run, artifact, before);
+  if (stale) {
+    onStep({ type: "stale", file: artifact });
+  } else if (spec.writes === "dvi") {
     dvi = await maybeRead(run, emulator, { path: `${job}.dvi` });
     if (dvi) {
       const convertStarted = Date.now();
@@ -297,7 +333,7 @@ export async function compile(run, emulator, {
   } else {
     pdf = await maybeRead(run, emulator, { path: `${job}.pdf` });
   }
-  const synctexBytes = await maybeRead(run, emulator, { path: `${job}.synctex.gz` });
+  const synctexBytes = stale ? null : await maybeRead(run, emulator, { path: `${job}.synctex.gz` });
   const synctex = synctexBytes ? await parseSynctex(synctexBytes) : null;
 
   // The labels this compile produced, for the documents that point in. A
@@ -338,6 +374,8 @@ export async function compile(run, emulator, {
     pdf,
     dvi,
     synctex,
+    tools,
+    stale,
     converged: settled(log),
     totalMs
   };
@@ -348,13 +386,108 @@ export async function compile(run, emulator, {
  *
  * Undefined citations and references clear once bibtex and the aux file have
  * had their turn, and the rerun warnings cover the rest -- a table of contents
- * or a changed label asks for another pass in exactly these words.
+ * or a changed label asks for another pass in exactly these words. With
+ * `citationsFinal` the citations are known not to clear (their tool is not
+ * on the machine), so they stop counting as a reason to go round again.
  */
-function settled(log) {
+function settled(log, { citationsFinal = false } = {}) {
   return log.errors.length === 0 &&
-         log.citations.length === 0 &&
+         (citationsFinal || log.citations.length === 0) &&
          log.references.length === 0 &&
          !log.warnings.some((w) => w.kind === "rerun");
+}
+
+/** The tool inputs pass 1 writes, which prepare() clears before it. */
+const TOOL_INPUTS = ["bcf", "idx", "glo", "acn", "nlo"];
+
+/**
+ * Before pass 1: clear the tool inputs, and read the artifact's signature.
+ *
+ * A stale .idx from a document that no longer says \makeindex would run
+ * makeindex forever, and a stale .bcf would ask for biber on behalf of a
+ * document that moved to natbib; removing them means what exists after pass 1
+ * is pass 1's (they are build outputs, regenerated by the pass that needs
+ * them). One console command for both jobs. The signature -- size and
+ * nanosecond mtime, from the guest's busybox stat -- is null when the
+ * artifact is absent or the answer cannot be read; null never counts as
+ * stale, so a guest that cannot say keeps the old behaviour.
+ */
+async function prepare(run, job, artifact) {
+  const project = `${MOUNTPOINT}/${PROJECT_DIR}`;
+  const { output } = await rc(
+    run,
+    `cd ${quote(project)} && j=${quote(job)} && for e in ${TOOL_INPUTS.join(" ")}; do rm -f "$j.$e"; done; ` +
+    `echo "sig:$(stat -c '%s %y' ${quote(artifact)} 2>/dev/null)"`
+  );
+  return signatureIn(output);
+}
+
+/** Whether the artifact was written since prepare() looked (unknown counts as yes). */
+async function written(run, artifact, before) {
+  if (!before) return true;
+  const { output } = await rc(
+    run, `echo "sig:$(stat -c '%s %y' ${quote(`${MOUNTPOINT}/${PROJECT_DIR}/${artifact}`)} 2>/dev/null)"`
+  );
+  const after = signatureIn(output);
+  return !after || after !== before;
+}
+
+/**
+ * The signature a `sig:` line carries. The echoed command holds `sig:$(stat`,
+ * which the pattern cannot match, so only the shell's answer is read.
+ */
+function signatureIn(output) {
+  const match = String(output).match(/sig:(\d+ \S+ \S+ \S+)/);
+  return match ? match[1] : null;
+}
+
+/**
+ * Run the between-passes tools pass 1 asked for. Returns what ran, and
+ * whether the citations are final -- true when the document needs biber and
+ * the machine has none, which no number of passes changes.
+ *
+ * biber is not in the TeX image (its Alpine package drags a Perl XS stack
+ * the image does not carry, and rebuilding the image would change its
+ * identity and refuse every branch built on the old one), so its absence is
+ * reported with the fix rather than left as undefined citations. biblatex's
+ * `backend=bibtex` writes \citation lines and goes through the bibtex step.
+ */
+async function runTools(run, job, { timeoutMs, onStep }) {
+  // One probe for every input, and for biber. Markers come from variables so
+  // the echoed command (`has:$e`, `has:$b`) cannot read as an answer.
+  const probe = await inside(
+    run,
+    `cd ${PROJECT_IN_CHROOT} && j=${quote(job)}; for e in ${TOOL_INPUTS.join(" ")}; ` +
+    `do test -f "$j.$e" && echo "has:$e"; done; b=biber; command -v $b >/dev/null && echo "has:$b"`,
+    { timeoutMs }
+  );
+  const has = new Set([...String(probe.output).matchAll(/has:([a-z]+)/g)].map((m) => m[1]));
+  const input = (ext) => has.has(ext);
+
+  const tools = [];
+  let citationsFinal = false;
+  const tool = async (name, command) => {
+    const started = Date.now();
+    const result = await inside(run, `cd ${PROJECT_IN_CHROOT} && ${command}`, { timeoutMs });
+    const record = { tool: name, ran: true, code: result.code, ms: Date.now() - started };
+    tools.push(record);
+    onStep({ type: "tool", ...record });
+  };
+
+  if (input("bcf")) {
+    if (has.has("biber")) await tool("biber", `biber ${quote(job)}`);
+    else {
+      citationsFinal = true;
+      tools.push({ tool: "biber", ran: false, missing: true, code: null, ms: 0 });
+      onStep({ type: "tool-missing", tool: "biber" });
+    }
+  }
+  if (input("idx")) await tool("makeindex", `makeindex ${quote(`${job}.idx`)}`);
+  if (input("glo") || input("acn")) await tool("makeglossaries", `makeglossaries ${quote(job)}`);
+  if (input("nlo")) {
+    await tool("nomencl", `makeindex ${quote(`${job}.nlo`)} -s nomencl.ist -o ${quote(`${job}.nls`)}`);
+  }
+  return { tools, citationsFinal };
 }
 
 /**

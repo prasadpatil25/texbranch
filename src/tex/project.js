@@ -32,12 +32,13 @@
 // where N is the files that changed.
 //
 // Deletion: GitHub expresses it by leaving the path out of the tree, which
-// this module's file list does naturally. The batch hosts cannot through the
-// current adapter -- FileWrite has no delete marker -- so a removal survives
-// there as a stale file until the adapter grows one (`deleted: true` mapping
-// to `action: "delete"` in gitlab.js and forgejo.js; github.js needs
-// nothing). Stale files are a storage cost, not a correctness one: pull
-// deletes anything the tree no longer names.
+// this module's file list does naturally. The batch hosts inherit the tree,
+// so leaving a path out deletes nothing there: the removal travels as the
+// commit's `removed` list, which gitlab.js and forgejo.js send as delete
+// actions (github.js ignores it). Without it a file deleted in the editor
+// stayed on the branch and the next boot's pull wrote it back. Only paths
+// the branch has are sent -- both batch hosts refuse to delete a missing
+// one, and a removal of a file that never reached the branch is no change.
 //
 // Conflicts: the lease is what decides whose turn a tab is having; this layer
 // only needs to not delete the other writer's work when it loses the race.
@@ -73,7 +74,15 @@ const EMPTY = new Uint8Array(0);
 const BUILD_OUTPUT_EXTENSIONS = new Set([
   ".aux", ".log", ".out", ".toc", ".lof", ".lot", ".fls", ".fdb_latexmk",
   ".synctex", ".synctex.gz", ".bbl", ".blg", ".nav", ".snm", ".vrb",
-  ".idx", ".ind", ".ilg", ".bcf", ".run.xml", ".dvi", ".xdv"
+  ".idx", ".ind", ".ilg", ".bcf", ".run.xml", ".dvi", ".xdv",
+  // Package outputs. They used to be harmless here because nothing but the
+  // editor's own saves reached the lane; now the workspace scan picks up
+  // what a compile writes, so each one a common package regenerates has to
+  // be named or it lands in the history. (.ist and .xdy are not here: a
+  // glossaries style is as often written by hand as generated.)
+  ".loa", ".lol", ".thm", ".glo", ".gls", ".glg", ".acn", ".acr", ".alg",
+  ".nlo", ".nls", ".nlg", ".brf", ".ptc", ".maf", ".upa", ".upb", ".auxlock",
+  ".figlist", ".makefile", ".tdo", "-blx.bib"
 ]);
 
 /**
@@ -269,8 +278,12 @@ export async function commit(host, {
     upload.push({ path: write.path, bytes: write.bytes, id, replaces: index.get(write.path) });
     entries.set(write.path, id);
   }
-  const removed = new Set(removes);
-  for (const path of removed) entries.delete(path);
+  // path -> the blob being deleted, for the paths the branch actually has.
+  let removed = new Map();
+  for (const path of removes) {
+    if (index.has(path)) removed.set(path, index.get(path));
+    entries.delete(path);
+  }
   const changed = upload.length + removed.size;
   if (!changed) return { commit: null, index, files: 0, requests: 0 };
 
@@ -284,7 +297,8 @@ export async function commit(host, {
       const committed = await host.commit({
         branch, parent: ref ? ref.commit : null, branchExists: !!ref,
         message: message || `project: ${changed} file${changed === 1 ? "" : "s"} changed`,
-        files: fileList(upload, entries, prefix, foreign)
+        files: fileList(upload, entries, prefix, foreign),
+        removed: [...removed].map(([path, id]) => ({ path: prefix + path, id }))
       });
       return {
         commit: committed.commit, index: entries, files: changed,
@@ -306,7 +320,14 @@ export async function commit(host, {
       // the same changes makes the diff of what actually differs from the
       // new base, not from the stale one.
       const theirs = await treeIndex(host, ref, prefix);
-      for (const path of removed) theirs.delete(path);
+      // A removal replays only where their tree still has the path, with
+      // their blob id: the winner may have deleted it already.
+      const replayed = new Map();
+      for (const path of removed.keys()) {
+        if (theirs.has(path)) replayed.set(path, theirs.get(path));
+        theirs.delete(path);
+      }
+      removed = replayed;
       for (const write of upload) {
         write.replaces = theirs.get(write.path);
         theirs.set(write.path, write.id);

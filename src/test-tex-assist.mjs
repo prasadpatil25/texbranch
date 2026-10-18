@@ -1,0 +1,182 @@
+// Tests for the editor's LaTeX readings (src/tex/assist.js): completion,
+// the outline, the word count, and what a spellchecker must leave alone.
+//
+// Each reading is a regex-sized model of a TeX construct, so the cases here
+// are the ones a real document throws at it: a \cite with options and a
+// key list, a \\ line break that is not a command, a heading with \emph in
+// it, a commented-out section, a dollar sign that is not math, a preamble
+// that is not the paper. The samples in texs/ are read too, so the outline
+// and the count meet the documents the image ships with.
+//
+// Run with: node src/test-tex-assist.mjs
+
+import { readFileSync, existsSync } from "node:fs";
+import {
+  completionContext, stripComments, labelsIn, bibEntries, definitionsIn, outline, sectionAt,
+  includesOf, countWords, nonProse, COMMANDS, ENVIRONMENTS
+} from "./tex/assist.js";
+
+let passed = 0, failed = 0;
+const failures = [];
+function check(name, ok, detail = "") {
+  if (ok) { passed++; console.log("  PASS  " + name); }
+  else { failed++; failures.push(name); console.log("  FAIL  " + name + (detail ? "   [" + detail + "]" : "")); }
+}
+function eq(name, actual, expected) {
+  check(name, JSON.stringify(actual) === JSON.stringify(expected),
+        `got ${JSON.stringify(actual)}, want ${JSON.stringify(expected)}`);
+}
+
+// --------------------------------------------------------------- completion
+
+console.log("\nwhat the cursor is asking to complete");
+{
+  eq("inside \\ref{", completionContext("see Fig.~\\ref{fig:ar"), { kind: "ref", prefix: "fig:ar", from: 14 });
+  eq("an empty \\eqref{", completionContext("(\\eqref{"), { kind: "ref", prefix: "", from: 8 });
+  eq("\\cref* counts", completionContext("\\cref*{sec").kind, "ref");
+  eq("a cite key", completionContext("as in \\cite{knu"), { kind: "cite", prefix: "knu", from: 12 });
+  eq("the key after the last comma of a list",
+     completionContext("\\citep{knuth84, lamp"), { kind: "cite", prefix: "lamp", from: 16 });
+  eq("with a space after the comma, from where the key starts",
+     completionContext("\\cite{a, b").from, 9);
+  eq("options before the keys", completionContext("\\parencite[see][p.~3]{doe").kind, "cite");
+  eq("an environment name", completionContext("\\begin{ali"), { kind: "env", prefix: "ali", from: 7 });
+  eq("and its \\end", completionContext("\\end{").kind, "env");
+  eq("a command", completionContext("text \\sec"), { kind: "command", prefix: "sec", from: 5 });
+  eq("a bare backslash starts one", completionContext("\\"), { kind: "command", prefix: "", from: 0 });
+  eq("\\\\ is a line break, not a command", completionContext("end of line \\\\"), null);
+  eq("and text after it is not one either", completionContext("a \\\\next"), null);
+  eq("but \\\\\\foo is a break then a command", completionContext("\\\\\\foo").kind, "command");
+  eq("a closed \\ref is done", completionContext("\\ref{a} and"), null);
+  eq("plain text asks nothing", completionContext("hello world"), null);
+}
+
+console.log("\nwhere the keys come from");
+{
+  const tex = "\\section{A}\\label{sec:a}\n% \\label{sec:commented}\nx \\label{ eq:1 }\n";
+  eq("labels in order, comments skipped, spaces trimmed", labelsIn(tex), ["sec:a", "eq:1"]);
+  eq("an escaped percent is not a comment", stripComments("50\\% done % note"), "50\\% done ");
+
+  const bib = [
+    "@string{ieee = {IEEE}}",
+    "@article{knuth84,",
+    "  author = {Donald E. Knuth},",
+    "  title  = {Literate {P}rogramming},",
+    "  year   = 1984,",
+    "}",
+    "@InProceedings{ lamport:94 , title = \"LaTeX: A Document\", year={1994}}",
+    "@comment{ignored, x}"
+  ].join("\n");
+  const entries = bibEntries(bib);
+  eq("entries, not @string or @comment", entries.map((e) => e.key), ["knuth84", "lamport:94"]);
+  eq("fields with nested braces, quotes and bare numbers",
+     entries.map((e) => [e.type, e.title, e.author, e.year]),
+     [["article", "Literate Programming", "Donald E. Knuth", "1984"],
+      ["inproceedings", "LaTeX: A Document", "", "1994"]]);
+
+  const defs = definitionsIn(
+    "\\newcommand{\\R}{\\mathbb{R}}\n\\renewcommand*\\vec[1]{#1}\n\\DeclareMathOperator{\\argmax}{arg\\,max}\n" +
+    "\\def\\foo{x}\n\\newenvironment{proofsketch}{}{}\n\\newtheorem{conjecture}{Conjecture}\n% \\newcommand{\\gone}{}\n");
+  eq("defined commands", defs.commands.sort(), ["R", "argmax", "foo", "vec"]);
+  eq("defined environments", defs.environments.sort(), ["conjecture", "proofsketch"]);
+  check("built-in lists are there", COMMANDS.includes("section") && ENVIRONMENTS.includes("align*"));
+}
+
+// --------------------------------------------------------------- outline
+
+console.log("\nthe outline of a file");
+{
+  const tex = [
+    "\\documentclass{article}",          // 1
+    "\\begin{document}",                 // 2
+    "\\section{Introduction}",           // 3
+    "Text.",                             // 4
+    "\\subsection*{The \\emph{real} goal}", // 5
+    "% \\section{Commented out}",        // 6
+    "\\section[Short]{A Much Longer \\\\ Title}", // 7
+    "\\paragraph{Aside}",                // 8
+    "\\section{Unclosed"                 // 9
+  ].join("\n");
+  const entries = outline(tex);
+  eq("titles and lines, commented and unclosed sections skipped",
+     entries.map((e) => [e.level, e.title, e.line]),
+     [[2, "Introduction", 3], [3, "The real goal", 5], [2, "A Much Longer Title", 7], [5, "Aside", 8]]);
+  eq("starred is recorded", entries[1].starred, true);
+  eq("the current section is the last one above the cursor", sectionAt(entries, 6), 1);
+  eq("above every section there is none", sectionAt(entries, 1), -1);
+
+  const sample = "texs/qdoa/paper_qdoa.tex";
+  if (existsSync(sample)) {
+    const real = outline(readFileSync(sample, "utf8"));
+    check("a real paper has an outline", real.length > 5, String(real.length));
+    check("with no empty titles", real.every((e) => e.title.length > 0),
+          JSON.stringify(real.filter((e) => !e.title)));
+    check("and lines in order", real.every((e, i) => i === 0 || e.line >= real[i - 1].line));
+  }
+}
+
+console.log("\nwhat a document pulls in");
+{
+  eq("\\input and \\include, .tex added, ./ removed, comments skipped",
+     includesOf("\\input{chapters/intro}\n\\include{./appendix}\n% \\input{gone}\n\\input{table.tikz}\n\\subfile{part2.tex}"),
+     ["chapters/intro.tex", "appendix.tex", "table.tikz", "part2.tex"]);
+}
+
+// --------------------------------------------------------------- word count
+
+console.log("\ncounting words the way texcount does");
+{
+  const tex = [
+    "\\documentclass{article}",
+    "\\usepackage{amsmath}",
+    "\\title{Not Counted Here}",
+    "\\begin{document}",
+    "\\section{Two Words}",
+    "One two three, four-five; it's \\emph{six} seven.",
+    "Inline $x^2 + y$ math and \\(a\\) more. Cost is 50\\% or \\$5.",
+    "\\begin{equation} E = mc^2 \\label{eq:e} \\end{equation}",
+    "See \\ref{eq:e} and \\cite{knuth84}. % a comment with words",
+    "\\begin{figure}\\includegraphics{plot.png}\\caption{A \\textbf{bold} caption}\\end{figure}",
+    "\\[ \\int f \\]",
+    "\\end{document}",
+    "after the end"
+  ].join("\n");
+  const count = countWords(tex);
+  eq("headers", count.headers, 2);
+  eq("captions", count.captions, 3);
+  eq("inline formulas", count.inlineMath, 2);
+  eq("display formulas", count.displayMath, 2);
+  // One two three four-five it's six seven (7) + Inline math and more Cost
+  // is 50 or 5 (9) + See and (2) = 18.
+  eq("running text: preamble, math, keys, labels, comments and commands excluded", count.words, 18);
+  eq("a fragment with no \\begin{document} is counted whole", countWords("Just three words.").words, 3);
+  eq("an escaped dollar does not open math",
+     countWords("Pay \\$5 now, then $x$ and \\$6 later.").words, 7);
+  eq("unicode words count", countWords("Ünïcode wörds ćount").words, 3);
+}
+
+// --------------------------------------------------------------- spellcheck
+
+console.log("\nwhat the spellchecker must not mark");
+{
+  const text = "The \\textbf{quik} fox \\cite{knuthh} and $\\alpha x$ % commnt\n\\begin{itemize}";
+  const ranges = nonProse(text);
+  const cover = (word) => {
+    const at = text.indexOf(word);
+    return ranges.some(([from, to]) => from <= at && at + word.length <= to);
+  };
+  check("command names are not prose", cover("\\textbf") && cover("\\begin{itemize}"));
+  check("but a command's text argument is", !cover("quik"));
+  check("citation keys are not", cover("knuthh"));
+  check("math is not", cover("\\alpha x"));
+  check("comments are not", cover("commnt"));
+  check("plain words are", !cover("The") && !cover("fox"));
+  check("ranges come back merged and ordered",
+        ranges.every(([f, t], i) => f < t && (i === 0 || f > ranges[i - 1][1])));
+  const dollar = "costs \\$5 and words";
+  check("text after an escaped dollar stays prose",
+        !nonProse(dollar).some(([f, t]) => f <= dollar.indexOf("words") && dollar.indexOf("words") < t));
+}
+
+console.log(`\n${passed} passed, ${failed} failed`);
+if (failed) { console.log("failures: " + failures.join("; ")); process.exit(1); }

@@ -1,0 +1,268 @@
+// Tests for the editor's bookkeeping (src/tex/editing.js).
+//
+// Each block replays one way the TeX page lost or misplaced work: keystrokes
+// typed during a save marked as saved, a path saved during a project push
+// forgotten when the push cleared the set, undo carried from one file into
+// the next, an image opened as text and saved back as replacement
+// characters, and a chapter's error drawn on the main file's gutter. The
+// page's own wiring is a browser; the decisions it now delegates are here.
+//
+// Run with: node src/test-tex-editing.mjs
+
+import {
+  SaveGate, DirtyPaths, Buffers, isBinary, projectFile, placeDiagnostics,
+  previewKind, guestChanges, renames, filesUnder, checkNewPath
+} from "./tex/editing.js";
+import { candidates as mainCandidates, chooseMain, needsSources, isDocument, jobOf } from "./tex/maindoc.js";
+
+let passed = 0, failed = 0;
+const failures = [];
+function check(name, ok, detail = "") {
+  if (ok) { passed++; console.log("  PASS  " + name); }
+  else { failed++; failures.push(name); console.log("  FAIL  " + name + (detail ? "   [" + detail + "]" : "")); }
+}
+function eq(name, actual, expected) {
+  check(name, JSON.stringify(actual) === JSON.stringify(expected),
+        `got ${JSON.stringify(actual)}, want ${JSON.stringify(expected)}`);
+}
+
+const bytes = (text) => new TextEncoder().encode(text);
+const tick = () => new Promise((resolve) => setTimeout(resolve, 1));
+
+// --------------------------------------------------------------- SaveGate
+
+console.log("\nsaving while the user keeps typing");
+{
+  // The page's save, in miniature: read the buffer, write it (slowly), then
+  // decide whether the buffer is clean. The old rule was "always clean".
+  const disk = { text: "" };
+  const editor = { text: "", dirty: false };
+  const gate = new SaveGate();
+  const type = (s) => { editor.text += s; editor.dirty = true; gate.edit(); };
+  const save = async () => {
+    const token = gate.begin();
+    const text = editor.text;
+    await tick();
+    disk.text = text;
+    if (gate.clean(token)) editor.dirty = false;
+  };
+
+  type("Hello");
+  const saving = save();
+  type(", world"); // arrives while the write is in flight
+  await saving;
+  eq("what was typed during the write is not on the disk yet", disk.text, "Hello");
+  check("so the buffer is still dirty", editor.dirty);
+  await save();
+  eq("and the next save writes it", disk.text, "Hello, world");
+  check("after which the buffer is clean", !editor.dirty);
+}
+{
+  const gate = new SaveGate();
+  const token = gate.begin();
+  check("a save with no edit since is clean", gate.clean(token));
+  gate.edit();
+  check("one edit since makes it not clean", !gate.clean(token));
+}
+
+// --------------------------------------------------------------- DirtyPaths
+
+console.log("\npaths owed to the branch across a push");
+{
+  const dirty = new DirtyPaths();
+  dirty.mark("main.tex");
+  dirty.mark("refs.bib");
+  const carried = dirty.snapshot();
+  // The push is out; the user saves main.tex again and adds a chapter.
+  dirty.mark("main.tex");
+  dirty.mark("chapters/intro.tex");
+  dirty.settle(carried);
+  eq("a path saved again during the push is still owed, and so is a new one",
+     [...dirty].sort(), ["chapters/intro.tex", "main.tex"]);
+  check("a path the push carried and nobody touched is settled", !dirty.has("refs.bib"));
+  eq("size counts what is owed", dirty.size, 2);
+  dirty.settle(dirty.snapshot());
+  eq("settling everything leaves nothing", dirty.size, 0);
+}
+{
+  const dirty = new DirtyPaths();
+  dirty.mark("a.tex");
+  const carried = dirty.snapshot();
+  // A failed push never settles; the snapshot is simply dropped.
+  check("an unsettled snapshot leaves the path owed", dirty.has("a.tex") && carried.size === 1);
+  eq("iteration yields paths, as a Set did", [...new Set(dirty)], ["a.tex"]);
+}
+
+// --------------------------------------------------------------- Buffers
+
+console.log("\none editor state per file");
+{
+  // A state stands in for CodeMirror's: its text and its undo stack.
+  const make = (text) => ({ text, undo: [] });
+  const buffers = new Buffers({ textOf: (s) => s.text });
+
+  const main = make("\\documentclass{article}");
+  main.undo.push("typed in main");
+  buffers.put("main.tex", main);
+
+  check("a file never opened has no kept state", buffers.take("intro.tex", "Intro") === null);
+  const back = buffers.take("main.tex", "\\documentclass{article}");
+  check("returning to a file gets its own state back", back === main);
+  eq("with its own history, not another file's", back.undo, ["typed in main"]);
+
+  buffers.put("main.tex", main);
+  check("a file changed behind the editor gets no kept state",
+        buffers.take("main.tex", "\\documentclass{report}") === null);
+  check("and the stale state is gone for good",
+        buffers.take("main.tex", "\\documentclass{article}") === null);
+
+  buffers.put("a.tex", make("a"));
+  buffers.drop("a.tex");
+  check("drop forgets a file", buffers.take("a.tex", "a") === null);
+  buffers.put("b.tex", make("b"));
+  buffers.clear();
+  check("clear forgets every file", buffers.take("b.tex", "b") === null);
+}
+
+// --------------------------------------------------------------- isBinary
+
+console.log("\nwhich files the editor must not open");
+{
+  check("a .tex file is text", !isBinary("main.tex", bytes("\\section{Intro}\n")));
+  check("UTF-8 prose is text", !isBinary("notes.txt", bytes("naïve café — ü\n")));
+  check("a .png is binary by name", isBinary("figures/plot.png", bytes("anything")));
+  check("the extension is case-blind", isBinary("Figure.JPG", bytes("x")));
+  check("a .pdf is binary even though its header is ASCII", isBinary("paper.pdf", bytes("%PDF-1.5\n")));
+  check("a NUL byte makes an unnamed file binary", isBinary("blob", new Uint8Array([65, 0, 66])));
+  check("invalid UTF-8 is binary", isBinary("data.dat", new Uint8Array([0xff, 0xfe, 0x41])));
+  check("a dot in a directory is not an extension", !isBinary("v1.png/readme", bytes("hello")));
+  // A multi-byte character cut by the 8 KB sniff window is not corruption.
+  const long = new Uint8Array(9000).fill(0x61);
+  long.set(bytes("é"), 8191);
+  check("a character split by the sniff window is still text", !isBinary("long.tex", long));
+  check("an empty file is text", !isBinary("empty.tex", new Uint8Array(0)));
+}
+
+// --------------------------------------------------------------- diagnostics
+
+console.log("\nwhich gutter a compile message belongs in");
+{
+  const files = ["main.tex", "chapters/intro.tex", "refs.bib"];
+  eq("the log's ./ is not part of the project path", projectFile("./chapters/intro.tex", files), "chapters/intro.tex");
+  eq("the chroot's absolute /project path is a project path", projectFile("/project/main.tex", files), "main.tex");
+  eq("a package is not a project file", projectFile("/usr/share/texmf-dist/tex/latex/base/article.cls", files), null);
+  eq("no name is no file", projectFile(null, files), null);
+
+  const items = [
+    { severity: "error", message: "Undefined control sequence", file: "chapters/intro.tex", line: 40 },
+    { severity: "error", message: "Missing $ inserted", file: "main.tex", line: 12 },
+    { severity: "warning", message: "Option clash", file: "/usr/share/texmf-dist/tex/latex/geometry/geometry.sty", line: 310 },
+    { severity: "warning", message: "There were undefined references", file: null, line: null },
+    { severity: "error", message: "Runaway argument", file: null, line: 7 }
+  ];
+
+  const inMain = placeDiagnostics(items, { open: "main.tex", main: "main.tex", files });
+  eq("the main file shows its own error, the package's without a line, and the unfiled ones", inMain, [
+    { severity: "error", message: "Missing $ inserted", line: 12 },
+    { severity: "warning", message: "Option clash", line: null },
+    { severity: "warning", message: "There were undefined references", line: null },
+    { severity: "error", message: "Runaway argument", line: 7 }
+  ]);
+  check("the chapter's line 40 is not drawn on main.tex",
+        !inMain.some((d) => d.message === "Undefined control sequence"));
+
+  const inChapter = placeDiagnostics(items, { open: "chapters/intro.tex", main: "main.tex", files });
+  eq("the chapter shows exactly its own error", inChapter, [
+    { severity: "error", message: "Undefined control sequence", line: 40 }
+  ]);
+
+  eq("a file with no messages shows none", placeDiagnostics(items, { open: "refs.bib", main: "main.tex", files }), []);
+  eq("no open file, no gutter", placeDiagnostics(items, { open: null, main: "main.tex", files }), []);
+}
+
+// --------------------------------------------------------------- main document
+
+console.log("\nwhich document Compile builds");
+{
+  const files = ["abstract.tex", "main.tex", "chapters/intro.tex", "xref-S.tex", "refs.bib"];
+  eq("candidates are root .tex files, never xref output or a chapter",
+     mainCandidates(files), ["abstract.tex", "main.tex"]);
+  // The old rule compiled whatever root .tex was open, so opening the \input
+  // fragment abstract.tex made it the job. The setting does not follow the
+  // open file at all.
+  eq("main.tex by default, whatever is open", chooseMain({ files }), "main.tex");
+  eq("a saved choice wins while it exists", chooseMain({ files, saved: "abstract.tex" }), "abstract.tex");
+  eq("a saved choice that is gone falls back", chooseMain({ files, saved: "old.tex" }), "main.tex");
+  eq("a subdirectory document is never chosen, even if saved",
+     chooseMain({ files, saved: "chapters/intro.tex" }), "main.tex");
+
+  const pair = ["paper.tex", "supplement.tex", "macros.tex"];
+  check("without main.tex and with several candidates, sources are needed", needsSources({ files: pair }));
+  check("but not once a choice is saved", !needsSources({ files: pair, saved: "supplement.tex" }));
+  check("nor with a single candidate", !needsSources({ files: ["resume.tex", "a.cls"] }));
+  eq("the first one that declares a class wins over a fragment",
+     chooseMain({ files: pair, documents: new Set(["paper.tex", "supplement.tex"]) }), "paper.tex");
+  eq("a lone root .tex is the main document", chooseMain({ files: ["Resume v0.2.tex", "altacv.cls"] }), "Resume v0.2.tex");
+  eq("no root .tex, no main document", chooseMain({ files: ["chapters/a.tex"] }), null);
+
+  check("\\documentclass on a line makes a document", isDocument("% header\n\\documentclass[11pt]{article}\n"));
+  check("a commented-out one does not", !isDocument("% \\documentclass{article}\n\\section{x}\n"));
+  check("nor does a fragment", !isDocument("\\section{Abstract}\nText.\n"));
+  eq("the job is the name without .tex", jobOf("Resume v0.2.tex"), "Resume v0.2");
+}
+
+// --------------------------------------------------------------- file operations
+
+console.log("\nnaming, renaming and previewing files");
+{
+  const files = ["main.tex", "chapters/intro.tex", "chapters/sub/deep.tex", "figures/plot.png"];
+  eq("a new nested path is normalized", checkNewPath(" ./chapters/two.tex ", files), "chapters/two.tex");
+  const refusal = (input) => { try { checkNewPath(input, files); return null; } catch (err) { return err.message; } };
+  check("an existing file is refused", /exists/.test(refusal("main.tex")));
+  check("an existing folder is refused", /is a folder/.test(refusal("chapters")));
+  check("a path inside a file is refused", /is a file/.test(refusal("main.tex/x.tex")));
+  check("climbing out is refused", /climbs/.test(refusal("../x.tex")));
+  check("an absolute path is refused", /absolute/.test(refusal("/etc/passwd")));
+  check("a trailing slash is refused", /slash/.test(refusal("newdir/")));
+  check("an empty name is refused", /required/.test(refusal("   ")));
+  check("a . segment is refused", /"\." segment/.test(refusal("a/./b.tex")));
+
+  eq("a file rename is one move", renames(files, "main.tex", "paper.tex"), [["main.tex", "paper.tex"]]);
+  eq("a folder rename moves every file under it", renames(files, "chapters", "parts"),
+     [["chapters/intro.tex", "parts/intro.tex"], ["chapters/sub/deep.tex", "parts/sub/deep.tex"]]);
+  eq("a prefix that is not a folder boundary moves nothing", renames(files, "chap", "x"), []);
+  eq("filesUnder respects the boundary", filesUnder(["ab/c", "a/b"], "a"), ["a/b"]);
+
+  const buffers = new Buffers({ textOf: (s) => s.text });
+  const state = { text: "x", undo: ["typed"] };
+  buffers.put("old.tex", state);
+  buffers.move("old.tex", "new.tex");
+  check("a renamed file keeps its history under the new name", buffers.take("new.tex", "x") === state);
+  check("and nothing under the old one", buffers.take("old.tex", "x") === null);
+
+  eq("a PNG previews as an image", previewKind("figures/plot.png"), { kind: "image", type: "image/png" });
+  eq("a JPEG too, case-blind", previewKind("a.JPG"), { kind: "image", type: "image/jpeg" });
+  eq("a PDF figure previews as a PDF", previewKind("figures/plot.pdf"), { kind: "pdf", type: "application/pdf" });
+  eq("a font has no preview", previewKind("fonts/x.ttf"), null);
+  eq("a dotted folder is not an extension", previewKind("v1.png/readme"), null);
+}
+
+// --------------------------------------------------------------- guest changes
+
+console.log("\nwhat changed behind the editor");
+{
+  const before = new Map([["main.tex", "1 t0"], ["old.tex", "1 t0"], ["main.pdf", "9 t0"]]);
+  const after = new Map([
+    ["main.tex", "1 t0"], ["main.pdf", "9 t1"], ["main.aux", "3 t1"],
+    ["xref-S.tex", "2 t1"], ["figures/plot.pdf", "5 t1"]
+  ]);
+  const index = new Map([["main.tex", "a"], ["old.tex", "b"]]);
+  eq("new and rewritten sources are changes; build outputs and main.pdf are not",
+     guestChanges(before, after, { index }), {
+       changed: ["figures/plot.pdf", "xref-S.tex"], removed: ["old.tex"]
+     });
+  eq("an unchanged scan names nothing", guestChanges(after, after, { index }), { changed: [], removed: [] });
+}
+
+console.log(`\n${passed} passed, ${failed} failed`);
+if (failed) { console.log("failures: " + failures.join("; ")); process.exit(1); }

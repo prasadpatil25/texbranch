@@ -12,6 +12,7 @@
 import { readFileSync } from "node:fs";
 import { compile } from "./tex/compile.js";
 import { parseOwnerMap } from "./tex/packages.js";
+import { cancellable } from "./guest/runner.js";
 
 let passed = 0, failed = 0;
 const failures = [];
@@ -691,6 +692,147 @@ console.log("\nwithout an installer the old behaviour is untouched");
   eq("run exactly once", result.passes[0].attempts, 1);
   eq("no installs to report", result.installs, []);
   eq("the file is still listed missing", result.log.missingFiles, ["newpkg.sty"]);
+}
+
+// ------------------------------------------------- tools between the passes
+
+/**
+ * A guest for the between-passes tools: `probe` is what the inputs probe
+ * answers (has:idx, has:bcf, has:biber ...), and the pass, bibtex and tool
+ * commands are recorded. The log is clean from the first pass on, so any
+ * pass after the first is one the tools asked for.
+ */
+function toolGuest(probe, { log = cleanLog, sig = null } = {}) {
+  const emulator = fakeEmulator({ "main.log": log, "main.pdf": new TextEncoder().encode("%PDF-1.5\n") });
+  const guest = scriptedGuest([
+    [/pdflatex/, ["", 0]],
+    [/^grep -q .*citation/, ["", 1]],
+    [/for e in bcf idx glo acn nlo; do test -f/, [probe, 0]],
+    [/for e in bcf idx glo acn nlo; do rm -f/, sig ? [`sig:${sig.before}`, 0] : ["", 0]],
+    [/^echo "sig:/, sig ? [`sig:${sig.after}`, 0] : ["", 0]],
+    [/^test -f /, (cmd) => { const p = tested(cmd); return ["", p && emulator.assets[p] ? 0 : 1]; }]
+  ], emulator);
+  return { emulator, guest };
+}
+
+console.log("\nan index: makeindex after pass 1, and the pass it owes");
+{
+  const { emulator, guest } = toolGuest("has:idx");
+  const steps = [];
+  const result = await compile(guest, emulator, { onStep: (e) => steps.push(e) });
+  check("makeindex ran on the job's .idx inside the chroot",
+        guest.seen.some((c) => c.startsWith("chroot") && c.includes("makeindex '\\''main.idx'\\''")),
+        guest.seen.filter((c) => c.includes("makeindex")).join(" | "));
+  // A clean log asks for no rerun, but the .ind only reaches the PDF on the
+  // next pass: the old loop stopped after pass 1 and printed no index.
+  eq("a second pass ran even though the log was settled", result.passes.length, 2);
+  eq("the tool is reported", result.tools.map((t) => [t.tool, t.ran]), [["makeindex", true]]);
+  check("as a step", steps.some((e) => e.type === "tool" && e.tool === "makeindex"));
+  check("and the probe ran once, after pass 1",
+        guest.seen.filter((c) => /do test -f/.test(c)).length === 1);
+}
+
+console.log("\nno tool inputs: the chain is as it was");
+{
+  const { emulator, guest } = toolGuest("");
+  const result = await compile(guest, emulator, {});
+  eq("one pass for a clean document", result.passes.length, 1);
+  eq("no tools", result.tools, []);
+  check("the old inputs were cleared before pass 1, so a stale .idx cannot ask",
+        guest.seen.findIndex((c) => /do rm -f/.test(c)) < guest.seen.findIndex((c) => c.includes("pdflatex")));
+}
+
+console.log("\nglossaries and a nomenclature");
+{
+  const { emulator, guest } = toolGuest("has:glo\nhas:nlo");
+  const result = await compile(guest, emulator, {});
+  eq("both tools ran, in order", result.tools.map((t) => t.tool), ["makeglossaries", "nomencl"]);
+  check("makeglossaries is given the job name",
+        guest.seen.some((c) => c.includes("makeglossaries '\\''main'\\''")));
+  check("nomencl runs makeindex with its style and output",
+        guest.seen.some((c) => c.includes("-s nomencl.ist -o '\\''main.nls'\\''")));
+  eq("and the owed pass ran", result.passes.length, 2);
+}
+
+console.log("\nbiblatex with biber");
+{
+  const { emulator, guest } = toolGuest("has:bcf\nhas:biber");
+  const result = await compile(guest, emulator, {});
+  eq("biber runs where the machine has it", result.tools.map((t) => [t.tool, t.ran]), [["biber", true]]);
+  check("on the job", guest.seen.some((c) => c.includes("biber '\\''main'\\''")));
+  check("and bibtex does not, since the aux has no \\citation", !guest.seen.some((c) => /&& bibtex/.test(c)));
+}
+{
+  // The image has no biber. The citations can then never resolve, and the
+  // old loop ran all four passes waiting for them.
+  const citationOnly = new TextEncoder().encode(
+    "This is pdfTeX, Version 3.141592653-2.6-1.55.0 (TeX Live 2024)\n" +
+    "LaTeX Warning: Citation `knuth1984' on page 1 undefined on input line 5.\n" +
+    "Output written on main.pdf (1 page, 9123 bytes).\n"
+  );
+  const { emulator, guest } = toolGuest("has:bcf", { log: citationOnly });
+  const steps = [];
+  const result = await compile(guest, emulator, { onStep: (e) => steps.push(e) });
+  check("a missing biber is reported as such", steps.some((e) => e.type === "tool-missing" && e.tool === "biber"));
+  eq("and recorded as not run", result.tools, [{ tool: "biber", ran: false, missing: true, code: null, ms: 0 }]);
+  eq("no passes are spent waiting for citations that cannot come", result.passes.length, 1);
+  eq("the document is not called converged", result.converged, false);
+  check("biber was never invoked", !guest.seen.some((c) => /biber '/.test(c)));
+}
+
+console.log("\na Stop ends the compile, including from inside a dependency");
+{
+  const token = { requested: false };
+  const emulator = fakeEmulator({
+    "main.tex": new TextEncoder().encode(
+      "\\makeatletter\n\\newcommand{\\Sref}[1]{\\@ifundefined{xr@S@#1}{}{}}\n\\makeatother\n" +
+      "\\InputIfFileExists{xref-supplement.tex}{}{}\n"),
+    "supplement.tex": new TextEncoder().encode("\\documentclass{article}\n"),
+    "main.log": cleanLog, "supplement.log": cleanLog
+  });
+  const guest = scriptedGuest([
+    // The user presses Stop while the dependency's first pass runs.
+    [/pdflatex/, () => { token.requested = true; return ["", 0]; }],
+    [/-newer/, ["", 1]],
+    [/^test -f /, (cmd) => { const p = tested(cmd); return ["", p && emulator.assets[p] ? 0 : 1]; }]
+  ], emulator);
+  const steps = [];
+  let error = null;
+  try {
+    await compile(cancellable(guest, token), emulator, { onStep: (e) => steps.push(e) });
+  } catch (err) { error = err; }
+  check("the compile ends as cancelled", error && error.cancelled === true, error && error.message);
+  check("not as a dependency that failed to build", !steps.some((e) => e.type === "xref-failed"));
+  eq("and main.tex's passes never ran",
+     guest.seen.filter((c) => c.includes("pdflatex") && c.includes("'\\''main.tex'\\''")).length, 0);
+}
+
+console.log("\na PDF this compile did not write is not this compile's");
+{
+  // A fatal error writes no PDF and leaves the last one in place: same size,
+  // same nanosecond mtime before and after.
+  const sig = "9 2026-10-18 16:30:00.178856890 +0000";
+  const { emulator, guest } = toolGuest("", { sig: { before: sig, after: sig } });
+  const steps = [];
+  const result = await compile(guest, emulator, { onStep: (e) => steps.push(e) });
+  eq("the stale PDF is not returned", result.pdf, null);
+  eq("the result says why", result.stale, true);
+  check("and a step says which file", steps.some((e) => e.type === "stale" && e.file === "main.pdf"));
+  eq("its synctex is not read either", result.synctex, null);
+  check("the PDF was never copied out", !guest.seen.some((c) => /^cp '\/disk\/project\/main\.pdf'/.test(c)));
+}
+{
+  const { emulator, guest } = toolGuest("", {
+    sig: { before: "9 2026-10-18 16:30:00.1 +0000", after: "9 2026-10-18 16:30:04.7 +0000" }
+  });
+  const result = await compile(guest, emulator, {});
+  check("a PDF rewritten at the same size is fresh", result.pdf && !result.stale);
+}
+{
+  // No PDF before: whatever exists after is this compile's.
+  const { emulator, guest } = toolGuest("", { sig: { before: "", after: "9 2026-10-18 16:30:04.7 +0000" } });
+  const result = await compile(guest, emulator, {});
+  check("a first PDF is fresh", result.pdf && !result.stale);
 }
 
 console.log(`\n${passed} passed, ${failed} failed`);

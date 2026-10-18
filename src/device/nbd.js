@@ -39,9 +39,12 @@ export class NbdDevice {
     this._epoch = [];
     this._discarded = [];
     this._flushes = 0;
+    this._writesSinceFlush = 0;
     this._requestFlush = requestFlush;
     this._onDiscard = onDiscard;
     this._waiters = [];
+    this._connections = new Set();
+    this._attachedOnce = false;
   }
 
   // ----------------------------------------------------------- Device contract
@@ -54,6 +57,15 @@ export class NbdDevice {
    * Waiting for that flush is what makes the epoch complete. Returning early
    * here is the same failure the browser implementation had, and it loses the
    * user's most recent work at every sync rather than failing loudly.
+   *
+   * Two states have nothing to wait for, and a real kernel showed that
+   * waiting in them never ends. A kernel that has detached can send nothing
+   * more, and every write it sent was applied as it arrived; this is the
+   * state a daemon stops in, after unmounting and detaching. And a kernel
+   * that has written nothing since its last flush has nothing to flush and
+   * sends none, as an unmounted or idle device does. The second is judged
+   * after sync(1) returns, since sync waits for the writeback it starts, so
+   * anything the kernel was holding has arrived by then as writes.
    */
   async flush({ timeoutMs = FLUSH_TIMEOUT_MS } = {}) {
     if (!this._requestFlush) {
@@ -62,10 +74,12 @@ export class NbdDevice {
         "commit a disk missing whatever is still in the page cache"
       );
     }
+    if (this._attachedOnce && this._connections.size === 0) return;
     const before = this._flushes;
-    const arrived = this._awaitFlush(before, timeoutMs);
+    const wait = this._awaitFlush(before, timeoutMs);
     await this._requestFlush();
-    await arrived;
+    if (this._flushes === before && this._writesSinceFlush === 0) { wait.cancel(); return; }
+    await wait.arrived;
   }
 
   seal() {
@@ -112,10 +126,12 @@ export class NbdDevice {
       case CMD.WRITE:
         this._bytes.set(request.data, request.offset);
         this._epoch.push({ offset: request.offset, length: request.length });
+        this._writesSinceFlush++;
         return { error: ERR.NONE, data: null, disconnect: false };
 
       case CMD.FLUSH:
         this._flushes++;
+        this._writesSinceFlush = 0;
         this._wake();
         return { error: ERR.NONE, data: null, disconnect: false };
 
@@ -188,6 +204,9 @@ export class NbdDevice {
       }
     };
 
+    const connection = {};
+    this._connections.add(connection);
+    this._attachedOnce = true;
     socket.write(greeting());
     socket.on("data", (incoming) => {
       buffer = Buffer.concat([buffer, incoming]);
@@ -195,6 +214,14 @@ export class NbdDevice {
       // is what the handle field is for, but ordering costs nothing here and a
       // reordered reply stream is a miserable thing to debug.
       busy = busy.then(drain).catch(onError);
+    });
+    // Once what arrived is applied, a detached kernel can add nothing, so a
+    // flush waiting on it has everything it will get.
+    socket.on("close", () => {
+      busy.then(() => {
+        this._connections.delete(connection);
+        if (this._connections.size === 0) this._wake();
+      });
     });
 
     return this;
@@ -208,16 +235,23 @@ export class NbdDevice {
     for (const resolve of waiting) resolve();
   }
 
+  /** A flush to wait for, which can be called off when there is none to come. */
   _awaitFlush(before, timeoutMs) {
-    if (this._flushes > before) return Promise.resolve();
-    return new Promise((resolve, reject) => {
-      const onFlush = () => { clearTimeout(timer); resolve(); };
-      const timer = setTimeout(() => {
+    if (this._flushes > before) return { arrived: Promise.resolve(), cancel: () => {} };
+    let onFlush, timer;
+    const arrived = new Promise((resolve, reject) => {
+      onFlush = () => { clearTimeout(timer); resolve(); };
+      timer = setTimeout(() => {
         this._waiters = this._waiters.filter((w) => w !== onFlush);
         reject(new Error(`the kernel did not flush within ${timeoutMs}ms`));
       }, timeoutMs);
       this._waiters.push(onFlush);
     });
+    const cancel = () => {
+      clearTimeout(timer);
+      this._waiters = this._waiters.filter((w) => w !== onFlush);
+    };
+    return { arrived, cancel };
   }
 
   /** Ranges the kernel has told us are free since the last call. */

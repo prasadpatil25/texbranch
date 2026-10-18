@@ -8,8 +8,52 @@
 import { blobId, objectPath, sha256Hex, OBJECT_PREFIX } from "./objectid.js";
 import { dirtyChunks, chunkExtent, chunkCount } from "./chunker.js";
 import * as manifestModule from "./manifest.js";
-import { plaintextCipher } from "./crypto.js";
+import { plaintextCipher, positionAad, AAD_INDEX, MANIFEST_MAC } from "./crypto.js";
 import { Governor } from "./governor.js";
+
+/** Where objectPath() puts chunk objects in a commit's tree. */
+const OBJECTS_DIR = objectPath("0".repeat(40)).split("/")[0] + "/";
+
+/**
+ * Whether a host's refusal means another writer moved the reference first.
+ * One spelling per host, each measured rather than read off documentation;
+ * the contention probe uses the same test, so it and the engine agree.
+ */
+export function isLostRace(err) {
+  if (!err) return false;
+  const m = err.message || "";
+  // GitHub answers 422 to any validation failure, a tree naming a missing
+  // object as much as a stale parent, so the status alone says nothing. Its
+  // adapter marks a 422 from the reference update, the one step where a
+  // refused fast-forward is all that is left to fail; other hosts are
+  // recognised by what they say.
+  return err.lostRace === true
+    || /not a fast forward/i.test(m)
+    || /file has changed/i.test(m)
+    || /reference does not point to expected object/i.test(m)
+    || /sha does not match/i.test(m)
+    // Forgejo under simultaneous writers: both pass the sha check, the
+    // contents API commits each in a scratch clone and pushes it with the
+    // head it started from, and git's ref lock refuses the second push as
+    // 403 PushRejected "cannot lock ref ...: is at X but expected Y".
+    // Measured on Codeberg on 2026-09-23. Only the stale-head form is a lost
+    // race; a ref lock refused for any other reason is not.
+    || /cannot lock ref [^\n]*is at [0-9a-f]{7,40} but expected [0-9a-f]{7,40}/i.test(m);
+}
+
+/** Whether a chunk is all zeros, which on a blank base is what "absent" means. */
+export function isZeroChunk(bytes) {
+  const words = new Uint32Array(bytes.buffer, bytes.byteOffset, bytes.byteLength >>> 2);
+  for (let i = 0; i < words.length; i++) if (words[i] !== 0) return false;
+  for (let i = words.length << 2; i < bytes.byteLength; i++) if (bytes[i] !== 0) return false;
+  return true;
+}
+
+function sameBytes(a, b) {
+  if (a.byteLength !== b.byteLength) return false;
+  for (let i = 0; i < a.byteLength; i++) if (a[i] !== b[i]) return false;
+  return true;
+}
 
 export class ConflictError extends Error {
   constructor(message, details) {
@@ -27,13 +71,20 @@ export class Machine {
    * @param {string} options.branch
    * @param {Object} [options.cipher] from deriveCipher(), or omitted for plaintext
    * @param {Governor} [options.governor]
+   * @param {import("./lease.js").Lease} [options.lease] when given, sync()
+   *   refuses without it; one tab holds the machine
    * @param {(event: Object) => void} [options.onEvent]
+   * @param {boolean} [options.acceptUnauthenticatedManifest] attach to an
+   *   encrypted machine whose manifest carries no MAC, as one written before
+   *   manifests were authenticated does; its next sync adds one
    */
-  constructor({ host, device, branch, cipher, governor, lease, onEvent }) {
+  constructor({ host, device, branch, cipher, governor, lease, onEvent, acceptUnauthenticatedManifest = false }) {
+    this.acceptUnauthenticatedManifest = acceptUnauthenticatedManifest;
+    this._carried = [];
     this.host = host;
     this.device = device;
-    this.lease = lease || null;
     this.branch = branch;
+    this.lease = lease || null;
     this.cipher = cipher || plaintextCipher;
     this.governor = governor || new Governor();
     this.onEvent = onEvent || (() => {});
@@ -46,7 +97,42 @@ export class Machine {
     this._hydrated = false;
     /** Object ids the repository is known to hold, so P4 costs nothing. */
     this.known = new Set();
-    /** The parent a 422 disproved while a conflict replay is in flight. */
+    /**
+     * Object ids the branch's tree holds as files, from the last listing or
+     * the last commit. A batch-commit host builds each commit on the previous
+     * tree, so the engine names what to delete: without that the tree keeps
+     * every object ever written, and the listing restore pays for grows with
+     * history rather than with the live set.
+     */
+    this._treeIds = new Set();
+    /**
+     * Chunks another writer changed that this device has not seen, left by a
+     * rebase. A write to one of them would be committed over theirs with
+     * nothing left to detect it, so sync() refuses until they are hydrated.
+     */
+    this._stale = new Set();
+    /**
+     * An epoch this branch refused for overlapping another writer's. It stays
+     * refused here, without a request, until fork() or abandonEpoch().
+     */
+    this._conflict = null;
+    /**
+     * What the last attempt that failed without a refusal would have
+     * published. The failure may have come after the host moved the
+     * reference, with only the reply lost; _resolveConflict then recognises
+     * the head as this device's own commit rather than another writer's.
+     */
+    this._inDoubt = null;
+    /**
+     * The chunks a failed attempt prepared, by index, kept under encryption
+     * only. A retry reuses a ciphertext whose plaintext has not changed, since
+     * a fresh nonce would make it a new object and orphan the one sent.
+     */
+    this._attempt = null;
+    /**
+     * The parent a 422 disproved while a conflict replay is in flight, so the
+     * replay's ref reads can tell lag from news; see _settledRef.
+     */
     this._staleParent = null;
   }
 
@@ -72,21 +158,44 @@ export class Machine {
       }
       this.manifest = manifestModule.create({
         diskSize, chunkSize, base, baseIsBlank, baseId,
-        encryption: this.cipher.saltHex ? { salt: this.cipher.saltHex } : null,
+        // Position-bound from the start; see positionAad.
+        encryption: this.cipher.saltHex ? { salt: this.cipher.saltHex, aad: AAD_INDEX, mac: MANIFEST_MAC } : null,
         machine: machineId || null
       });
       this.head = null;
       return { existing: false };
     }
 
-    this.head = ref.commit;
+    // Re-attaching after the head moved makes whatever the device holds an
+    // older state of the machine; it has to be put back before it can be
+    // committed from, exactly as on a first attach.
+    const moved = this.head !== null && ref.commit !== this.head;
+    const before = moved ? this.manifest : null;
     const entries = attached ? attached.entries : await this.host.readTree(ref.tree);
     const manifestEntry = entries.find((e) => e.path === manifestModule.MANIFEST_PATH);
     if (!manifestEntry) throw new Error(`commit ${ref.commit} has no manifest`);
-    this._manifestObjectId = manifestEntry.id;
-    this.manifest = attached
+    const manifest = attached
       ? attached.manifest
       : manifestModule.parse(await this.host.readObject(manifestEntry.id));
+    // Checked before anything is adopted, so a refused attach leaves this
+    // machine as it was.
+    checkCipher(manifest, this.cipher);
+    await checkManifestMac(manifest, this.cipher, this.acceptUnauthenticatedManifest);
+    if (moved) this._hydrated = false;
+    this.head = ref.commit;
+    this._manifestObjectId = manifestEntry.id;
+    this.manifest = manifest;
+    // Every chunk the branch now holds differently from the state this device
+    // was last in step with is not on the device, and that includes a chunk
+    // another writer zeroed, which is absent rather than different. Hydration
+    // puts each one back, zeros included. Without this a full hydrate left a
+    // zeroed chunk holding this device's old bytes, and after a refused
+    // overlap the carried epoch then re-committed them over the deletion.
+    if (before) {
+      for (const i of new Set([...Object.keys(before.chunks), ...Object.keys(this.manifest.chunks)])) {
+        if (before.chunks[i] !== this.manifest.chunks[i]) this._stale.add(Number(i));
+      }
+    }
 
     // Attaching to an existing machine takes its geometry from the manifest and
     // ignores whatever the caller asked for, so a device built to a different
@@ -105,6 +214,7 @@ export class Machine {
     // Everything reachable from this commit is already in the repository, which
     // is the whole of the dedup probe: no round trip needed to know it.
     for (const entry of entries) this.known.add(entry.id);
+    this._treeIds = new Set(entries.filter((e) => e.path.startsWith(OBJECTS_DIR)).map((e) => e.id));
     this._attachedExisting = true;
     return { existing: true, chunks: manifestModule.indices(this.manifest).length };
   }
@@ -121,15 +231,16 @@ export class Machine {
    * comes from the base image the device reads through, so a machine that has
    * written 1 MB costs 1 MB to put back, not the size of the disk.
    *
-   * A chunk is one round trip, and the round trips are independent, so a
-   * window of them is fetched, verified and decrypted at once. The device
-   * writes stay in order because they land on one disk; they are memory work
-   * and cost nothing next to the latency of a request.
-   *
    * Must run before capture is armed. It writes through writeRaw for that
    * reason: hydration is not the guest's work and must never be re-uploaded.
+   *
+   * Chunks are independent, so up to `concurrency` are in flight at once,
+   * and an object two positions share is fetched once. `indices` limits the
+   * work to some of the manifest's chunks, which is how the chunks a rebase
+   * left stale (see staleChunks) are brought onto a running device; the
+   * device is then only declared hydrated by a full pass.
    */
-  async hydrate({ onProgress = () => {}, concurrency = 8 } = {}) {
+  async hydrate({ onProgress = () => {}, concurrency = 8, indices = null } = {}) {
     if (!this.manifest) throw new Error("load() before hydrate()");
     if (typeof this.device.writeRaw !== "function") {
       throw new Error(
@@ -138,27 +249,66 @@ export class Machine {
       );
     }
 
-    const indices = manifestModule.indices(this.manifest);
-    const width = Math.max(1, Math.min(concurrency, indices.length));
+    const all = manifestModule.indices(this.manifest);
+    const wanted = indices ? all.filter((i) => indices.includes(i)) : all;
+    // An index asked for, or known stale, that the manifest no longer names
+    // was zeroed by another writer: on a blank base absence is zeros, and
+    // putting zeros on the device is what makes it current there. A full
+    // hydrate needs this as much as a partial one; a chunk nobody else
+    // changed is left alone, since it is either unwritten or this device's own
+    // unsynced work.
+    const absent = (indices || [...this._stale])
+      .filter((i) => !(String(i) in this.manifest.chunks));
+    if (absent.length && !this.manifest.baseIsBlank) {
+      throw new Error(
+        `chunk${absent.length === 1 ? "" : "s"} ${absent.join(", ")} ${absent.length === 1 ? "is" : "are"} ` +
+        `not in the manifest and the base is not blank, so there is nothing to put back there`
+      );
+    }
     let applied = 0;
-    for (let at = 0; at < indices.length; at += width) {
-      const batch = indices.slice(at, at + width);
-      const plaintexts = await Promise.all(batch.map(async (index) => {
+    const inFlight = new Map();
+    const fetchObject = (id) => {
+      if (!inFlight.has(id)) inFlight.set(id, this.host.readObject(id));
+      return inFlight.get(id);
+    };
+    let next = 0;
+    const worker = async () => {
+      for (;;) {
+        const at = next++;
+        if (at >= wanted.length) return;
+        const index = wanted[at];
         const id = this.manifest.chunks[String(index)];
-        const stored = await this.host.readObject(id);
-        await verifyChunk(stored, this.manifest, index, id);
-        return this.cipher.decrypt(stored);
-      }));
-      for (let i = 0; i < batch.length; i++) {
-        const { offset, length } = chunkExtent(batch[i], this.chunkSize, this.manifest.diskSize);
-        await this.device.writeRaw(offset, plaintexts[i].subarray(0, length));
+        const stored = await fetchObject(id);
+        await verifyChunk(stored, this.manifest, index, id, manifestModule.requiresDigests(this.manifest));
+        const plaintext = await this.cipher.decrypt(stored, positionAad(this.manifest.encryption, index));
+        const { offset, length } = chunkExtent(index, this.chunkSize, this.manifest.diskSize);
+        await this.device.writeRaw(offset, plaintext.subarray(0, length));
+        this._stale.delete(index);
         applied++;
-        onProgress({ applied, total: indices.length });
+        onProgress({ applied, total: wanted.length + absent.length });
       }
+    };
+    const width = Math.max(1, Math.min(Math.floor(concurrency) || 1, wanted.length || 1));
+    await Promise.all(Array.from({ length: width }, worker));
+    for (const index of absent) {
+      const { offset, length } = chunkExtent(index, this.chunkSize, this.manifest.diskSize);
+      await this.device.writeRaw(offset, new Uint8Array(length));
+      this._stale.delete(index);
+      applied++;
+      onProgress({ applied, total: wanted.length + absent.length });
     }
 
-    this._hydrated = true;
-    this.onEvent({ type: "hydrated", chunks: applied });
+    if (!indices) {
+      // The device now holds the branch's state: a chunk the manifest no
+      // longer names is free space on a blank base, and an epoch this branch
+      // refused now differs from it only where this device's own later writes
+      // do, so the refusal is resolved in the branch's favour. The carried
+      // epoch stays and re-commits identical bytes where they overlapped.
+      this._stale.clear();
+      this._conflict = null;
+      this._hydrated = true;
+    }
+    this.onEvent({ type: "hydrated", chunks: applied, partial: !!indices });
     return { chunks: applied };
   }
 
@@ -166,7 +316,51 @@ export class Machine {
    * Declare the device already carries this machine's state, for a caller that
    * built the disk itself rather than hydrating in place.
    */
-  markHydrated() { this._hydrated = true; }
+  markHydrated() { this._hydrated = true; this._stale.clear(); }
+
+  /** Chunks another writer changed that this device has not seen, ascending. */
+  get staleChunks() { return [...this._stale].sort((a, b) => a - b); }
+
+  /**
+   * Carry a refused epoch to a new branch, where it can land.
+   *
+   * Two writers who changed the same chunks hold two filesystem states, and
+   * the only honest resolution keeps both: the branch stays with the writer
+   * who landed, and this one's epoch goes onto a branch forked from the last
+   * commit this device was synced against. The next sync() lands it there.
+   */
+  async fork(branch) {
+    if (!branch || branch === this.branch) {
+      throw new Error(`fork needs a branch name other than ${this.branch}`);
+    }
+    if (this.head === null) {
+      throw new Error(`${this.branch} has never been committed, so there is nothing to fork from`);
+    }
+    if (typeof this.host.createBranch !== "function") {
+      throw new Error(`${this.host.constructor.name} cannot create a branch from a commit`);
+    }
+    await this.host.createBranch(branch, this.head);
+    const from = this.branch;
+    this.branch = branch;
+    this._conflict = null;
+    this.onEvent({ type: "forked", from, branch, commit: this.head });
+    return { from, branch, commit: this.head };
+  }
+
+  /**
+   * Drop the epoch a refused or failed sync carried, and the refusal with it.
+   *
+   * The writes stay on the device, so a caller that keeps using it must put
+   * the branch's state back first; this is for one that will rebuild or
+   * discard the device, such as a harness starting a fresh round.
+   */
+  abandonEpoch() {
+    const dropped = this._carried.length;
+    this._carried = [];
+    this._conflict = null;
+    this._attempt = null;
+    return { ranges: dropped };
+  }
 
   /**
    * Name the machine's current state so it can be booted later by that name.
@@ -210,14 +404,22 @@ export class Machine {
   /**
    * One sync. Returns what it cost, which is the shape the evaluation reports.
    */
+  /**
+   * @param {Object} [options]
+   * @param {string} [options.message]
+   * @param {boolean|number} [options.retryOnConflict]  how many times a lost
+   *   race may be rebased before the sync gives up: `true` is one, the
+   *   policy the paper evaluates as Algorithm 3; a number bounds it; `false`
+   *   surfaces the first refusal.
+   */
   async sync({ message, retryOnConflict = true } = {}) {
     const started = Date.now();
     const requestsBefore = this.host.requestCount;
 
-    // A machine that is held is held by one writer. Conflict retry below settles
-    // two writes that meet; it cannot settle two tabs that each believe they own
-    // this machine, because both of their commits are correct and only one of
-    // their disks is. Optional: a machine with no lease behaves as it always did.
+    // A machine that is held is held by one writer. The conflict path settles
+    // two writes that meet; it cannot settle two tabs that each believe they
+    // own this machine, because both of their commits are correct and only one
+    // of their disks is. Optional: a machine with no lease behaves as before.
     if (this.lease) await this.lease.assertHeld();
 
     // Committing from a device that was never hydrated would write blank-derived
@@ -231,14 +433,47 @@ export class Machine {
       );
     }
 
+    // An epoch this branch refused stays refused. Its parent is the commit it
+    // was prepared against, so the host would refuse it again; answering here
+    // saves the request and keeps the epoch for fork().
+    if (this._conflict && this._conflict.branch === this.branch) {
+      const { overlappingChunks, theirHead } = this._conflict;
+      throw new ConflictError(
+        `${this.branch} refused this epoch: another writer changed ${overlappingChunks.length} ` +
+        `of the same chunks. Syncing it here again would commit over their work; fork() ` +
+        `carries it to a new branch, abandonEpoch() drops it.`,
+        { branch: this.branch, overlappingChunks, head: theirHead }
+      );
+    }
+
     // P1 Quiesce. The flush is not hygiene. A guest that has written a file but
     // not flushed has produced zero disk writes, so sealing first would commit a
     // machine missing the user's most recent work.
     await this.device.flush();
-    const sealed = this.device.seal();
+    // A sync that was refused or lost its race has already sealed its epoch,
+    // and the device will not hand those ranges out again. They are carried
+    // here until a commit lands, so a failed sync loses nothing and the next
+    // one commits what the guest actually wrote.
+    const sealed = [...this._carried, ...this.device.seal()];
+    this._carried = [];
 
     // P2 Snapshot, P3 chunk and hash.
     const indices = dirtyChunks(sealed, this.chunkSize, this.manifest.diskSize);
+
+    // A rebase adopted another writer's chunks into the manifest without
+    // putting them on this device. A write to one of them is an overlap the
+    // reference can no longer detect, since the parent is current, so it is
+    // refused here instead, with the epoch kept.
+    const stale = indices.filter((i) => this._stale.has(i));
+    if (stale.length) {
+      this._carried = sealed;
+      throw new ConflictError(
+        `${stale.length} chunk${stale.length === 1 ? "" : "s"} in this epoch ${stale.length === 1 ? "was" : "were"} ` +
+        `changed by another writer and never put onto this device. Hydrate them ` +
+        `(hydrate({ indices: staleChunks })), reboot from ${this.branch}, or fork.`,
+        { branch: this.branch, overlappingChunks: stale, head: this.head, stale: true }
+      );
+    }
 
     // A machine that has never been committed must be written out even with
     // nothing dirty. load() creates the manifest in memory only, so until this
@@ -255,12 +490,46 @@ export class Machine {
       };
     }
 
-    const prepared = [];
+    // P3: read every dirty chunk back through the device, so the base image
+    // is merged in (a local shadow initialised to zeros is correct only for a
+    // blank base), and read them all before any hashing or upload, so the
+    // window in which the guest can write under the read loop is as short as
+    // the reads. The guest is not stopped: a chunk it writes during the loop
+    // is read once more, so every chunk in the commit is at least the whole
+    // of some write to it, though the commit is not a point-in-time image of
+    // the disk; with the guest at an idle prompt, which the flush requires,
+    // the two coincide.
+    const plaintexts = new Map();
     for (const index of indices) {
-      // P3: read through the device so the base image is merged in. A local
-      // shadow initialised to zeros is correct only for a blank base.
-      const plaintext = await this.device.readChunk(index, this.chunkSize);
-      const stored = await this.cipher.encrypt(plaintext);
+      plaintexts.set(index, await this.device.readChunk(index, this.chunkSize));
+    }
+    if (typeof this.device.pending === "function") {
+      const late = new Set(dirtyChunks(this.device.pending(), this.chunkSize, this.manifest.diskSize));
+      for (const index of indices) {
+        if (late.has(index)) plaintexts.set(index, await this.device.readChunk(index, this.chunkSize));
+      }
+    }
+
+    const prepared = [];
+    const zeroed = [];
+    for (const index of indices) {
+      const plaintext = plaintexts.get(index);
+      plaintexts.delete(index);
+      // On a blank base a chunk the guest has zeroed is what an unwritten one
+      // is, so it is represented the same way: by absence. Free space costs no
+      // object and no ciphertext, which is what lets every stored chunk carry
+      // a random nonce without giving up the one deduplication there was.
+      if (this.manifest.baseIsBlank && isZeroChunk(plaintext)) { zeroed.push(index); continue; }
+      const aad = positionAad(this.manifest.encryption, index);
+      // A retry under encryption: the failed attempt's ciphertext still holds
+      // this plaintext, so it is sent again rather than re-encrypted. Measured:
+      // re-encrypting orphaned every object a failed attempt had uploaded.
+      const earlier = this._attempt && this._attempt.get(index);
+      if (earlier && sameBytes(await this.cipher.decrypt(earlier.bytes, aad), plaintext)) {
+        prepared.push(earlier);
+        continue;
+      }
+      const stored = await this.cipher.encrypt(plaintext, aad);
       // The git object id addresses the chunk; the digest is what proves the
       // bytes at that address are the ones we put there.
       prepared.push({
@@ -281,13 +550,21 @@ export class Machine {
       fresh.push(chunk);
     }
 
-    const result = await this._commit({
-      fresh, prepared,
-      message: message || (establishing && indices.length === 0
-        ? `create machine on ${this.branch}`
-        : `sync ${this.manifest.sync + 1}: ${indices.length} chunks`),
-      retryOnConflict
-    });
+    let result;
+    try {
+      result = await this._commit({
+        fresh, prepared, zeroed,
+        message: message || (establishing && indices.length === 0
+          ? `create machine on ${this.branch}`
+          : `sync ${this.manifest.sync + 1}: ${indices.length} chunks`),
+        retryOnConflict
+      });
+    } catch (err) {
+      this._carried = sealed;
+      if (this.cipher !== plaintextCipher) this._attempt = new Map(prepared.map((c) => [c.index, c]));
+      throw err;
+    }
+    this._attempt = null;
 
     const bytesUploaded = fresh.reduce((sum, c) => sum + c.bytes.length, 0);
     return {
@@ -298,7 +575,11 @@ export class Machine {
       bytesUploaded,
       requests: this.host.requestCount - requestsBefore,
       seconds: (Date.now() - started) / 1000,
-      skipped: false
+      skipped: false,
+      // How many lost races this sync rebased over, and the chunks those
+      // writers changed that this device has still not seen.
+      rebased: result.rebased || 0,
+      staleChunks: this.staleChunks
     };
   }
 
@@ -371,7 +652,7 @@ export class Machine {
     return { parent: movedByOtherLane ? ref.commit : this.head, foreign };
   }
 
-  async _commit({ fresh, prepared, message, retryOnConflict }) {
+  async _commit({ fresh, prepared, zeroed = [], message, retryOnConflict }) {
     // The manifest is cumulative: every chunk the disk needs, not only this
     // epoch's. That is what keeps restore cost constant in machine age.
     const next = { ...this.manifest, chunks: { ...this.manifest.chunks } };
@@ -380,47 +661,71 @@ export class Machine {
       next.chunks[String(chunk.index)] = chunk.id;
       next.digests[String(chunk.index)] = chunk.digest;
     }
+    for (const index of zeroed) {
+      delete next.chunks[String(index)];
+      delete next.digests[String(index)];
+    }
     next.sync = this.manifest.sync + 1;
+    await this._authenticate(next);
 
     const manifestBytes = manifestModule.serialize(next);
     // Digested here because this is the only place the exact committed bytes
     // exist. Recomputing it later would mean fetching the object back and
     // trusting the address we fetched it by, which is the thing being avoided.
     const manifestDigest = await sha256Hex(manifestBytes);
+    const nextIds = new Set(Object.values(next.chunks));
+    const freshIds = new Set(fresh.map((c) => c.id));
     const files = fresh.map((chunk) => ({
-      path: objectPath(chunk.id), bytes: chunk.bytes, id: chunk.id
+      path: objectPath(chunk.id), bytes: chunk.bytes, id: chunk.id, create: true
     }));
     // Objects already in the repository still belong in the tree, referenced
-    // rather than re-uploaded. The fresh set as a Set: `some` against the
-    // array is quadratic, and the manifest is all of history.
-    const freshIds = new Set(fresh.map((chunk) => chunk.id));
-    for (const id of new Set(Object.values(next.chunks))) {
-      if (!freshIds.has(id)) {
-        files.push({ path: objectPath(id), bytes: new Uint8Array(0), id, skipUpload: true });
-      }
+    // rather than re-uploaded. A batch-commit host needs each one as a file in
+    // its tree: one the tree no longer holds is put back when this epoch has
+    // its bytes, and otherwise stays in the repository, where restore reads it
+    // by id.
+    const bytesById = new Map(prepared.map((c) => [c.id, c.bytes]));
+    for (const id of nextIds) {
+      if (freshIds.has(id)) continue;
+      const back = !this._treeIds.has(id) && bytesById.has(id);
+      files.push({
+        path: objectPath(id), bytes: back ? bytesById.get(id) : new Uint8Array(0), id,
+        skipUpload: true, create: back
+      });
     }
+    // Objects the tree holds that this commit's manifest no longer names.
+    const removed = [...this._treeIds].filter((id) => !nextIds.has(id))
+      .map((id) => ({ path: objectPath(id), id }));
     // Another lane's entries live on this branch too, and a replacing tree
-    // keeps only what the list names.
+    // keeps only what the list names. The manifest stays the last file, which
+    // is the batch hosts' cue for which commit carries the machine's state.
     const { parent, foreign } = await this._branchCarry();
     files.push(...foreign);
     files.push({
       path: manifestModule.MANIFEST_PATH,
       bytes: manifestBytes,
       id: await blobId(manifestBytes),
-      replaces: this._manifestObjectId
+      replaces: this._manifestObjectId,
+      // The commit this machine attached at, which is the last one that touched
+      // the manifest, since every sync does. A host with a per-file lock refuses
+      // the update if the manifest has moved since, which makes the lock on this
+      // one file a compare-and-swap on the whole machine. Measured on GitLab:
+      // the ordinary commit accepts a stale writer, this field refuses one.
+      lastCommit: this.head
     });
 
     try {
       // P5, P6, P7 all happen inside the host adapter, because how they divide
       // is the one thing that differs between hosts.
       const committed = await this.host.commit({
-        branch: this.branch, message, files,
+        branch: this.branch, message, files, removed,
         parent, branchExists: parent !== null
       });
 
       // P8 Prune.
+      this._inDoubt = null;
       this.manifest = next;
       this.head = committed.commit;
+      this._treeIds = nextIds;
       this._manifestObjectId = files[files.length - 1].id;
       // Only after the commit succeeded. A digest for a manifest the host
       // rejected would name a state that does not exist.
@@ -429,13 +734,34 @@ export class Machine {
       this.known.add(this._manifestObjectId);
       return committed;
     } catch (err) {
-      const lost = err.status === 422 || /not a fast forward/i.test(err.message || "");
-      if (!lost || !retryOnConflict) throw err;
+      // GitHub says 422 or "not a fast forward"; GitLab's per-file lock says
+      // 400 "The file has changed", and under simultaneous commits GitLab's
+      // own reference check says 400 "reference does not point to expected
+      // object"; Forgejo's says 409 "sha does not match" to a writer already
+      // stale, and 403 "cannot lock ref ... but expected" to one that went
+      // stale while its commit was being made. All mean another
+      // writer moved first, and all take the same conflict path. Each was
+      // measured, not read off documentation.
+      const lost = isLostRace(err);
+      // Anything but a refusal leaves open whether the reference moved: a
+      // dropped connection or a server error on the update itself can come
+      // after the host applied it. Remember what would then be at the head.
+      if (!lost) {
+        this._inDoubt = {
+          manifest: next, manifestObjectId: files[files.length - 1].id, manifestDigest,
+          fresh: fresh.map((c) => c.id)
+        };
+      }
+      const budget = retryOnConflict === true ? 1 : Number(retryOnConflict) || 0;
+      // A first commit has no parent and so no race to lose: a refusal there is
+      // the service objecting to the commit itself, and rebasing onto a branch
+      // that does not exist would only bury it.
+      if (!lost || budget <= 0 || this.head === null) throw err;
       // The 422 proved the head is not `parent`; the replay's reads must not
       // answer `parent` again. That is what _settledRef is for.
       this._staleParent = parent;
       try {
-        return await this._resolveConflict({ fresh, prepared, message });
+        return await this._resolveConflict({ fresh, prepared, zeroed, message, budget });
       } finally {
         this._staleParent = null;
       }
@@ -447,35 +773,98 @@ export class Machine {
    * disjoint chunks the histories can be combined; if they overlap they cannot,
    * because two divergent filesystem states do not merge.
    */
-  async _resolveConflict({ fresh, prepared, message }) {
+  async _resolveConflict({ fresh, prepared, zeroed = [], message, budget = 1 }) {
     this.onEvent({ type: "conflict-detected", branch: this.branch });
 
+    // The state this epoch was prepared against, kept whole so a refusal can
+    // put it back. The reload below is the engine's, not the caller's: it
+    // says nothing about whether the device holds this machine.
     const previous = this.manifest;
-    const ours = new Set(prepared.map((c) => String(c.index)));
+    const previousHead = this.head;
+    const previousManifestId = this._manifestObjectId;
+    const previousDigest = this._manifestDigest;
+    const previousStale = new Set(this._stale);
+    const attached = this._attachedExisting;
+    const hydrated = this._hydrated;
+    const ours = new Set([...prepared.map((c) => String(c.index)), ...zeroed.map(String)]);
     await this.load();
+    this._attachedExisting = attached;
+    this._hydrated = hydrated;
     const theirs = this.manifest;
+    const theirHead = this.head;
 
-    const changedByThem = new Set(
-      Object.keys(theirs.chunks).filter((i) => theirs.chunks[i] !== previous.chunks[i])
-    );
+    // The head may be this device's own commit. An attempt that failed
+    // without a refusal can have failed after the host moved the reference;
+    // the head then names the very manifest that attempt built. Measured by
+    // failing the reply rather than the update: taken for another writer's,
+    // it refused the epoch and left the branch stuck behind its own work.
+    const doubt = this._inDoubt;
+    this._inDoubt = null;
+    let base = previous;
+    if (doubt && this._manifestObjectId === doubt.manifestObjectId) {
+      for (const id of doubt.fresh) this.known.add(id);
+      this.known.add(doubt.manifestObjectId);
+      this._manifestDigest = doubt.manifestDigest;
+      // The reload marked as stale the chunks that differ from our parent,
+      // and those are this device's own.
+      this._stale = previousStale;
+      this.onEvent({ type: "conflict-own-commit", branch: this.branch, commit: theirHead });
+      const unchanged = prepared.every((c) => theirs.chunks[String(c.index)] === c.id)
+        && zeroed.every((i) => !(String(i) in theirs.chunks));
+      if (unchanged) return { commit: theirHead, rebased: 0, adopted: true };
+      base = doubt.manifest;
+    }
+
+    // What they changed since our parent, including chunks they zeroed, which
+    // are absent from their manifest rather than different in it.
+    const changedByThem = new Set();
+    for (const i of new Set([...Object.keys(theirs.chunks), ...Object.keys(base.chunks)])) {
+      if (theirs.chunks[i] !== base.chunks[i]) changedByThem.add(i);
+    }
     const overlap = [...ours].filter((i) => changedByThem.has(i));
 
     if (overlap.length > 0) {
+      // Back to the state we prepared against. With the old head as parent
+      // the host refuses this epoch on every retry, so the refusal holds on
+      // this branch until the epoch is forked or abandoned; carried forward
+      // as a rebase, it would land over their chunks on the next sync.
+      this.manifest = previous;
+      this.head = previousHead;
+      this._manifestObjectId = previousManifestId;
+      this._manifestDigest = previousDigest;
+      // The reload marked their chunks stale against a manifest this refusal
+      // now puts back; a later reload marks them again against it.
+      this._stale = previousStale;
+      const overlappingChunks = overlap.map(Number);
+      this._conflict = { branch: this.branch, overlappingChunks, theirHead };
       throw new ConflictError(
         `another writer changed ${overlap.length} of the same chunks; ` +
         `these states cannot be merged, fork to a new branch instead`,
-        { branch: this.branch, overlappingChunks: overlap.map(Number), head: this.head }
+        { branch: this.branch, overlappingChunks, head: theirHead }
       );
     }
 
-    this.onEvent({ type: "conflict-rebased", disjointChunks: ours.size });
-    return this._commit({ fresh, prepared, message, retryOnConflict: false });
+    // Disjoint: rebase onto them. Their chunks are now in this manifest and
+    // not on this device, and a later write to one of them would be committed
+    // over theirs with nothing left to detect it, since the parent would be
+    // current. Remember them; sync() refuses such a write until they are
+    // hydrated. They are remembered whether or not the commit below lands,
+    // because the manifest keeps them either way.
+    for (const i of changedByThem) this._stale.add(Number(i));
+    this.onEvent({
+      type: "conflict-rebased", disjointChunks: ours.size, theirChunks: changedByThem.size
+    });
+    // One rebase spent; whatever budget remains covers a race lost again.
+    // Objects our own landed commit already sent are not sent again.
+    const unsent = fresh.filter((c) => !this.known.has(c.id));
+    const result = await this._commit({ fresh: unsent, prepared, zeroed, message, retryOnConflict: budget - 1 });
+    return { ...result, rebased: (result.rebased || 0) + 1 };
   }
 
   /**
    * Re-baseline: snapshot the whole disk into one commit and drop history.
    *
-   * Cost is content, not disk size. A 94%-full 256 MB machine snapshots to 941
+   * Cost is content, not disk size. A 94%-full 256 MB machine snapshots to 944
    * distinct objects, and at the enforced write rate that is minutes rather than
    * seconds, so this is the one operation a rate limit actually bounds. It is
    * also read bound rather than write bound: reading the disk back is the slow
@@ -490,26 +879,67 @@ export class Machine {
         `cannot be dropped atomically. Delete and recreate the branch instead.`
       );
     }
+    // Compaction commits the whole device and force-moves the reference, so
+    // every refusal sync() makes applies here with more at stake: a device
+    // that does not hold the machine would replace it with a blank one, and
+    // history would not be there to recover it from.
+    if (this._attachedExisting && !this._hydrated) {
+      throw new Error(
+        `${this.branch} holds a machine that has not been put back onto this device; ` +
+        `compacting now would replace it with this disk and drop its history.`
+      );
+    }
+    if (this._conflict && this._conflict.branch === this.branch) {
+      throw new ConflictError(
+        `${this.branch} refused this device's last epoch for overlapping another ` +
+        `writer's; compacting would commit it over their work. Fork or abandon it first.`,
+        { branch: this.branch, overlappingChunks: this._conflict.overlappingChunks, head: this._conflict.theirHead }
+      );
+    }
+    if (this._stale.size) {
+      throw new ConflictError(
+        `${this._stale.size} chunk${this._stale.size === 1 ? "" : "s"} another writer changed ` +
+        `${this._stale.size === 1 ? "is" : "are"} not on this device; compacting would commit ` +
+        `over them. Hydrate them first.`,
+        { branch: this.branch, overlappingChunks: this.staleChunks, head: this.head, stale: true }
+      );
+    }
 
     const started = Date.now();
     const requestsBefore = this.host.requestCount;
     await this.device.flush();
-    this.device.seal();
+    // The whole disk goes into this commit, so the open epoch and anything
+    // carried from a failed sync are in it by construction; they are kept
+    // only for the case where this commit fails.
+    const carried = [...this._carried, ...this.device.seal()];
+    this._carried = [];
 
     const total = chunkCount(this.manifest.diskSize, this.chunkSize);
     const chunks = {};
+    // Digested afresh: the objects are re-created here, and under a random
+    // nonce every one differs from the object the last sync digested.
+    const digests = {};
     const byId = new Map();
     for (let index = 0; index < total; index++) {
       const plaintext = await this.device.readChunk(index, this.chunkSize);
-      const stored = await this.cipher.encrypt(plaintext);
+      // Free space is absence here too; see sync().
+      if (this.manifest.baseIsBlank && isZeroChunk(plaintext)) continue;
+      const stored = await this.cipher.encrypt(plaintext, positionAad(this.manifest.encryption, index));
       const id = await blobId(stored);
       chunks[String(index)] = id;
+      digests[String(index)] = await sha256Hex(stored);
       if (!byId.has(id)) byId.set(id, stored);
     }
     const readSeconds = (Date.now() - started) / 1000;
 
-    const next = { ...this.manifest, chunks, sync: this.manifest.sync + 1, compacted: true };
+    // Every chunk now has a digest, so the manifest takes the current format.
+    const next = {
+      ...this.manifest, version: manifestModule.MANIFEST_VERSION,
+      chunks, digests, sync: this.manifest.sync + 1, compacted: true
+    };
+    await this._authenticate(next);
     const manifestBytes = manifestModule.serialize(next);
+    const manifestDigest = await sha256Hex(manifestBytes);
 
     const files = [...byId.entries()].map(([id, bytes]) => ({
       path: objectPath(id), bytes, id, skipUpload: this.known.has(id)
@@ -531,17 +961,35 @@ export class Machine {
     // snapshot also introduces objects that were never separately known. The
     // other lane's entries ride along in the file list above and stay
     // reachable, so they do not count.
-    const carried = new Set(foreign.map((file) => file.id));
-    const nowUnreachable = [...this.known].filter((id) => !byId.has(id) && !carried.has(id));
-    const committed = await this.host.commit({
-      branch: this.branch, message: message || `compaction: ${total} chunks, history dropped`,
-      files, parent: null, orphan: true, branchExists: this.head !== null
-    });
+    const carriedForeign = new Set(foreign.map((file) => file.id));
+    const nowUnreachable = [...this.known].filter((id) => !byId.has(id) && !carriedForeign.has(id));
+    let committed;
+    try {
+      committed = await this.host.commit({
+        branch: this.branch, message: message || `compaction: ${total} chunks, history dropped`,
+        files, parent: null, orphan: true, branchExists: this.head !== null,
+        // The one move that cannot compare and swap: see the host's commit.
+        expectedHead: this.head
+      });
+    } catch (err) {
+      // Nothing landed, and the device will not hand these ranges out again.
+      this._carried = carried;
+      if (err && err.moved) {
+        throw new ConflictError(
+          `another writer synced to ${this.branch} since this device last loaded it; ` +
+          `compacting would discard their commit. Load, hydrate, and compact again.`,
+          { branch: this.branch, overlappingChunks: [], head: this.head, moved: true }
+        );
+      }
+      throw err;
+    }
 
     this.manifest = next;
     this.head = committed.commit;
     this._manifestObjectId = files[files.length - 1].id;
+    this._manifestDigest = manifestDigest;
     this.known = new Set(byId.keys());
+    this._treeIds = new Set(byId.keys());
 
     return {
       commit: committed.commit,
@@ -559,6 +1007,71 @@ export class Machine {
   stats() {
     return manifestModule.stats(this.manifest);
   }
+
+  /** Set an encrypted machine's manifest MAC over everything else in it. */
+  async _authenticate(next) {
+    if (!next.encryption || typeof this.cipher.macHex !== "function") return;
+    if (next.encryption.salt && !next.encryption.mac) next.encryption = { ...next.encryption, mac: MANIFEST_MAC };
+    next.mac = await this.cipher.macHex(manifestModule.authenticatedBytes(next));
+  }
+}
+
+/**
+ * Whether this cipher can read this manifest's chunks. The plaintext cipher
+ * passes bytes through, so an encrypted machine restored without its
+ * passphrase would put ciphertext on the disk, and one attached without it
+ * would mix plaintext chunks into an encrypted machine. A cipher derived for
+ * another salt would fail on every chunk; a cipher on a plaintext machine would
+ * mix the other way.
+ */
+export function checkCipher(manifest, cipher) {
+  const salt = manifest.encryption && manifest.encryption.salt;
+  const have = cipher && cipher.saltHex;
+  if (manifest.encryption && !have) {
+    throw new Error(
+      "this machine is encrypted and no passphrase was given. Without one its " +
+      "chunks would reach the disk as ciphertext; nothing was written."
+    );
+  }
+  if (!manifest.encryption && have) {
+    throw new Error(
+      "this machine is not encrypted, but a cipher was given. Its chunks would " +
+      "fail to decrypt, and a sync would put ciphertext into a plaintext machine."
+    );
+  }
+  if (salt && have && salt !== cipher.saltHex) {
+    throw new Error(
+      `the cipher was derived for salt ${cipher.saltHex}, and this machine's is ${salt}; ` +
+      `derive it with the manifest's salt.`
+    );
+  }
+}
+
+/**
+ * Check an encrypted machine's manifest MAC. Without it, anyone who can write
+ * the repository could rewrite which object sits at which index, or strip the
+ * digests, and the chunks would still decrypt. A plaintext machine has no key
+ * to authenticate with; its manifest is authenticated only by a pinned digest.
+ */
+export async function checkManifestMac(manifest, cipher, acceptUnauthenticated = false) {
+  if (!manifest.encryption) return;
+  if (!manifest.mac) {
+    if (acceptUnauthenticated) return;
+    throw new Error(
+      "this encrypted machine's manifest carries no MAC, so its chunk list could " +
+      "have been changed by anyone who can write the repository. Pass " +
+      "acceptUnauthenticatedManifest for a machine written before manifests were " +
+      "authenticated; its next sync adds one."
+    );
+  }
+  const ok = typeof cipher.verifyMac === "function"
+    && await cipher.verifyMac(manifestModule.authenticatedBytes(manifest), manifest.mac);
+  if (!ok) {
+    throw new Error(
+      "the manifest's MAC does not verify under this passphrase: it was changed by " +
+      "someone without the key, or the passphrase is wrong. Nothing was written."
+    );
+  }
 }
 
 /**
@@ -574,11 +1087,11 @@ export class Machine {
  * @param {Object} [options.cipher]
  * @param {(url: string) => Promise<Uint8Array>} [options.fetchBase] how to load the base image
  * @param {(id: string) => Promise<Uint8Array|null>} [options.cdn] optional fast path for objects
- * @param {number} [options.concurrency] how many chunk fetches to keep in flight
  */
 export async function restore({
   host, branch, commit, tree, cipher = plaintextCipher, fetchBase, cdn,
-  manifestDigest = null, onEvent = () => {}, concurrency = 8
+  manifestDigest = null, concurrency = 8, onEvent = () => {},
+  acceptUnauthenticatedManifest = false
 }) {
   // A branch names the newest state; a commit names any of them. Bisect needs
   // the second, and it is the same work once the tree is known.
@@ -609,36 +1122,63 @@ export async function restore({
     }
   }
   const manifest = manifestModule.parse(manifestObject);
+  checkCipher(manifest, cipher);
+  await checkManifestMac(manifest, cipher, acceptUnauthenticatedManifest);
+  // A pinned manifest promises a restore checked end to end, which a manifest
+  // with a chunk lacking its digest cannot keep; nor can a current-format
+  // manifest that lacks one, since the engine writes one for every chunk.
+  const requireDigests = !!manifestDigest || manifestModule.requiresDigests(manifest);
+  if (manifestDigest && !manifestModule.verifiable(manifest).complete) {
+    throw new Error(
+      "the pinned manifest names chunks with no SHA-256 digest, so this restore " +
+      "could not be checked end to end; nothing was written."
+    );
+  }
 
   const disk = await loadBase(manifest, fetchBase, onEvent);
 
-  let fromCdn = 0, fromApi = 0;
+  // Chunks are independent, so up to `concurrency` of them are in flight at
+  // once. The count of requests is the same at any width; only the wall clock
+  // changes, which is what a machine waiting to boot cares about.
+  let fromCdn = 0, fromApi = 0, reused = 0;
   const indices = manifestModule.indices(manifest);
-  // Fetch a window at a time and write in order, the same shape as hydrate().
-  // The chunks do not depend on each other and a boot from the repository alone
-  // is the slow path this app is judged by, so a serial loop spends its time
-  // waiting on round trips to the host.
-  const width = Math.max(1, Math.min(concurrency, indices.length));
-  for (let at = 0; at < indices.length; at += width) {
-    const batch = indices.slice(at, at + width);
-    const plaintexts = await Promise.all(batch.map(async (index) => {
-      const id = manifest.chunks[String(index)];
-      let stored = null;
-      if (cdn) {
-        // Read-your-writes: the CDN can lag a commit it has not seen, so a miss
-        // falls back to the object API rather than failing the boot.
-        try { stored = await cdn(id); } catch { stored = null; }
-        if (stored) fromCdn++;
-      }
-      if (!stored) { stored = await host.readObject(id); fromApi++; }
-      await verifyChunk(stored, manifest, index, id);
-      return cipher.decrypt(stored);
-    }));
-    for (let i = 0; i < batch.length; i++) {
-      const { offset } = chunkExtent(batch[i], manifest.chunkSize, manifest.diskSize);
-      disk.set(plaintexts[i], offset);
+  // Two positions can name one object, when the guest copied a file onto
+  // chunk-aligned blocks. The object is fetched once and written to each.
+  const inFlight = new Map();
+  const fetchObject = (id) => {
+    if (!inFlight.has(id)) {
+      inFlight.set(id, (async () => {
+        let stored = null;
+        if (cdn) {
+          // Read-your-writes: the CDN can lag a commit it has not seen, so a
+          // miss falls back to the object API rather than failing the boot.
+          try { stored = await cdn(id); } catch { stored = null; }
+          if (stored) fromCdn++;
+        }
+        if (!stored) { stored = await host.readObject(id); fromApi++; }
+        return stored;
+      })());
+    } else {
+      reused++;
     }
-  }
+    return inFlight.get(id);
+  };
+  let next = 0;
+  const worker = async () => {
+    for (;;) {
+      const at = next++;
+      if (at >= indices.length) return;
+      const index = indices[at];
+      const id = manifest.chunks[String(index)];
+      const stored = await fetchObject(id);
+      await verifyChunk(stored, manifest, index, id, requireDigests);
+      const plaintext = await cipher.decrypt(stored, positionAad(manifest.encryption, index));
+      const { offset } = chunkExtent(index, manifest.chunkSize, manifest.diskSize);
+      disk.set(plaintext, offset);
+    }
+  };
+  const width = Math.max(1, Math.min(Math.floor(concurrency) || 1, indices.length || 1));
+  await Promise.all(Array.from({ length: width }, worker));
 
   return {
     manifest,
@@ -646,20 +1186,28 @@ export async function restore({
     commit: ref.commit,
     chunksApplied: indices.length,
     fromCdn,
-    fromApi
+    fromApi,
+    reused
   };
 }
 
 /**
  * Check a chunk against the digest the manifest recorded for it.
  *
- * Silent on a manifest that has no digest for this chunk, because one written
- * before digests existed is still readable and refusing it would strand those
- * machines. A caller that needs the guarantee asks verifiable() first.
+ * A chunk with no digest is refused wherever the format promises one, which
+ * is every manifest from version 4 and any pinned one: there, a missing digest
+ * is a manifest someone stripped. A manifest written before digests existed
+ * still restores unpinned, unverified; verifiable() says so.
  */
-async function verifyChunk(stored, manifest, index, id) {
+async function verifyChunk(stored, manifest, index, id, required = false) {
   const expected = (manifest.digests || {})[String(index)];
-  if (!expected) return;
+  if (!expected) {
+    if (!required) return;
+    throw new Error(
+      `chunk ${index} has no digest in a manifest that promises one for every chunk; ` +
+      `the manifest was altered. The disk was not modified.`
+    );
+  }
   const actual = await sha256Hex(stored);
   if (actual !== expected) {
     throw new Error(

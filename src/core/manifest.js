@@ -94,6 +94,28 @@ export function serialize(manifest) {
   return new TextEncoder().encode(JSON.stringify(manifest));
 }
 
+/** The version from which every chunk a manifest names carries a digest. */
+export const DIGESTS_FROM_VERSION = 4;
+
+/**
+ * Whether a missing digest is a fault rather than an older format. From
+ * version 4 the engine writes one for every chunk, so a chunk without one is a
+ * manifest someone stripped, and restore refuses it.
+ */
+export function requiresDigests(manifest) {
+  return manifest.version >= DIGESTS_FROM_VERSION;
+}
+
+/**
+ * The bytes an encrypted machine's manifest MAC covers: the manifest without
+ * its `mac` field, serialized as written. JSON keeps a parsed object's key
+ * order, so the writer and a later reader compute the same bytes.
+ */
+export function authenticatedBytes(manifest) {
+  const { mac, ...rest } = manifest;
+  return serialize(rest);
+}
+
 export function parse(bytes) {
   const manifest = JSON.parse(new TextDecoder().decode(bytes));
   if (typeof manifest.version !== "number") throw new Error("manifest has no version");
@@ -105,6 +127,29 @@ export function parse(bytes) {
   }
   for (const field of ["diskSize", "chunkSize", "base", "chunks"]) {
     if (manifest[field] === undefined) throw new Error(`manifest is missing ${field}`);
+  }
+  // An object id becomes part of a request path with the user's token on
+  // it. From a repository the user did not write, anything else here could
+  // steer that request somewhere; a git id is hex and nothing else.
+  if (typeof manifest.chunks !== "object" || Array.isArray(manifest.chunks)) {
+    throw new Error("manifest chunks must map indices to object ids");
+  }
+  // The geometry is read from the repository, so it is checked like the ids
+  // are: a chunk size of zero made compaction count an infinite disk, and an
+  // index past the end was caught only by the restore that tripped over it.
+  for (const field of ["diskSize", "chunkSize"]) {
+    if (!Number.isSafeInteger(manifest[field]) || manifest[field] <= 0) {
+      throw new Error(`manifest ${field} must be a positive integer, not ${JSON.stringify(manifest[field])}`);
+    }
+  }
+  const chunkTotal = Math.ceil(manifest.diskSize / manifest.chunkSize);
+  for (const [index, id] of Object.entries(manifest.chunks)) {
+    if (!/^\d+$/.test(index) || !/^[0-9a-f]{40}([0-9a-f]{24})?$/.test(String(id))) {
+      throw new Error(`manifest names an object that is not a git id at chunk ${index}`);
+    }
+    if (Number(index) >= chunkTotal) {
+      throw new Error(`manifest names chunk ${index} on a disk of ${chunkTotal} chunks`);
+    }
   }
   // Version 3 and earlier carry no digests. Such a machine still restores; it
   // just cannot be verified, and verifiable() is how a caller finds that out.
@@ -129,8 +174,9 @@ export function distinctObjects(manifest) {
 /**
  * What this machine costs, and why.
  *
- * Deduplication here is the reciprocal of occupancy and nothing more: on a
- * 94%-full disk it measured 1.09x, entirely from chunks that were still zero.
+ * Deduplication here is mostly the reciprocal of occupancy: on a 94%-full disk
+ * it measured 1.08x, from chunks that were still zero. A format's repeated
+ * structure and copies the user makes are the only other sources measured.
  * Reporting occupancy alongside the ratio keeps that visible rather than letting
  * a sparse machine look like compression.
  */
@@ -145,6 +191,7 @@ export function stats(manifest) {
     occupancy: total > 0 ? written / total : 0,
     dedupRatio: distinct > 0 ? written / distinct : 0,
     storedBytes: distinct * manifest.chunkSize,
-    treeEntries: written + 1
+    // One tree entry per distinct object, plus the manifest.
+    treeEntries: distinct + 1
   };
 }

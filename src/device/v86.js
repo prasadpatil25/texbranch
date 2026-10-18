@@ -83,6 +83,9 @@ export class V86Device {
     if (buffer.__machineDevice) {
       this.buffer = buffer;
       this.bufferPath = found.path;
+      // The setter beneath the wrapper, kept on the buffer so any device
+      // attached to it can write without being recorded as the guest.
+      this._original = buffer.__machineOriginal || null;
       return true;
     }
 
@@ -92,6 +95,7 @@ export class V86Device {
       return original(offset, data, callback);
     };
     buffer.__machineDevice = true;
+    buffer.__machineOriginal = original;
 
     this.buffer = buffer;
     this.bufferPath = found.path;
@@ -120,6 +124,7 @@ export class V86Device {
     if (this.buffer && this._original) {
       this.buffer.set = this._original;
       delete this.buffer.__machineDevice;
+      delete this.buffer.__machineOriginal;
     }
     this.buffer = null;
     this._original = null;
@@ -174,22 +179,26 @@ export class V86Device {
     if (offset + bytes.length > this.diskSize) {
       throw new RangeError("write runs past the device end");
     }
-    // Prefer the unwrapped setter. Suppressing capture as well covers the case
-    // where this wrapper attached to a buffer another wrapper had already wound.
-    const write = this._original || this.buffer.set.bind(this.buffer);
-    const wasCapturing = this.capturing;
-    this.capturing = false;
+    // The unwrapped setter never enters the capture wrapper, so nothing has to
+    // be switched off. This once also turned capture off until the write
+    // called back, which guarded nothing and meant a guest write landing in
+    // that gap, on a buffer that answers asynchronously, went unrecorded.
+    if (!this._original) {
+      throw new Error(
+        "this device has no unwrapped setter for its buffer, so a hydrating write " +
+        "would be recorded as the guest's; attach it before writing"
+      );
+    }
+    const write = this._original;
     return new Promise((resolve_, reject) => {
       let settled = false;
       try {
         write(offset, bytes, () => {
           if (settled) return;
           settled = true;
-          this.capturing = wasCapturing;
           resolve_();
         });
       } catch (err) {
-        this.capturing = wasCapturing;
         if (!settled) { settled = true; reject(err); }
       }
     });
@@ -247,6 +256,16 @@ export function serialFlush(emulator, { command = "sync", prompt = /[#$%>]\s*$/,
   });
 
   return async function flush() {
+    // The command below is typed onto the console. At a shell prompt it is a
+    // command; inside an editor or a running program it is keystrokes, which
+    // would corrupt the user's work and then hang here. So the console must
+    // be showing a prompt before anything is sent.
+    if (!prompt.test(tail)) {
+      throw new Error(
+        "the guest is not at a shell prompt, so the flush command cannot be sent: it would " +
+        "be typed into whatever is running. Return to the prompt, or press Enter, and sync again."
+      );
+    }
     tail = "";
     // Ask for the exit status rather than watching for a prompt. Spotting a
     // prompt is a guess about what the guest's output means, and this is the one

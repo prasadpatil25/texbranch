@@ -7,6 +7,7 @@ import { blobId, objectPath } from "./core/objectid.js";
 import { dirtyChunks, chunkExtent, chunkCount, alignmentCost } from "./core/chunker.js";
 import * as manifest from "./core/manifest.js";
 import { Governor, RateLimited } from "./core/governor.js";
+import { positionAad, AAD_INDEX } from "./core/crypto.js";
 import { deriveCipher, randomSaltHex, plaintextCipher, describe } from "./core/crypto.js";
 import { createHost, compareHosts, GitHubHost, ForgejoHost, GitLabHost } from "./host/index.js";
 
@@ -76,16 +77,17 @@ console.log("\nmanifest");
 const m = manifest.create({
   diskSize: 16 * 1024 * K, chunkSize: 256 * K, base: "images/base.img", baseIsBlank: true
 });
-manifest.apply(m, { 0: "aa", 1: "bb", 32: "aa" });
+const idA = "a".repeat(40), idB = "b".repeat(40);
+manifest.apply(m, { 0: idA, 1: idB, 32: idA });
 eq("sync counter advances", m.sync, 1);
 eq("indices are numeric and sorted", manifest.indices(m), [0, 1, 32]);
 eq("distinct objects collapse duplicates", manifest.distinctObjects(m).size, 2);
 const st = manifest.stats(m);
 eq("three chunks written", st.chunksWritten, 3);
 eq("dedup ratio is written over distinct", Number(st.dedupRatio.toFixed(2)), 1.5);
-eq("tree entries include the manifest", st.treeEntries, 4);
+eq("tree entries are the distinct objects plus the manifest", st.treeEntries, 3);
 const round = manifest.parse(manifest.serialize(m));
-eq("serialize and parse round trip", round.chunks["32"], "aa");
+eq("serialize and parse round trip", round.chunks["32"], idA);
 eq("a base without a recorded identity is unknown, not matching", m.baseId, null);
 const withBase = manifest.create({
   diskSize: 16 * 1024 * K, chunkSize: 256 * K,
@@ -99,6 +101,22 @@ eq("a manifest from before identity tracking reads as unknown",
    manifest.parse(enc.encode(JSON.stringify({
      version: 4, diskSize: 1, chunkSize: 1, base: "x", chunks: {}
    }))).baseId, null);
+check("an object id that is not hex is refused, since it becomes a request path", (() => {
+  try {
+    manifest.parse(enc.encode(JSON.stringify({
+      version: 4, diskSize: 1, chunkSize: 1, base: "x", chunks: { 0: "../../../repos/other" }
+    })));
+    return false;
+  } catch (err) { return /not a git id/.test(err.message); }
+})());
+check("a SHA-256 object id is accepted", (() => {
+  try {
+    manifest.parse(enc.encode(JSON.stringify({
+      version: 4, diskSize: 1, chunkSize: 1, base: "x", chunks: { 0: "c".repeat(64) }
+    })));
+    return true;
+  } catch { return false; }
+})());
 check("a newer manifest version is refused", (() => {
   try {
     manifest.parse(enc.encode(JSON.stringify({
@@ -111,6 +129,18 @@ check("a manifest missing a field is refused", (() => {
   try { manifest.parse(enc.encode(JSON.stringify({ version: 3 }))); return false; }
   catch { return true; }
 })());
+const refusedWith = (fields, pattern) => {
+  try {
+    manifest.parse(enc.encode(JSON.stringify({ version: 4, diskSize: 1024, chunkSize: 256, base: "x", chunks: {}, ...fields })));
+    return false;
+  } catch (err) { return pattern.test(err.message); }
+};
+check("a chunk size of zero is refused, since compaction would count forever",
+      refusedWith({ chunkSize: 0 }, /chunkSize must be a positive integer/));
+check("and so is a disk size that is not an integer", refusedWith({ diskSize: 10.5 }, /diskSize/));
+check("a chunk index past the end of the disk is refused",
+      refusedWith({ chunks: { 4: "a".repeat(40) } }, /chunk 4 on a disk of 4 chunks/));
+check("the last chunk of the disk is not", !refusedWith({ chunks: { 3: "a".repeat(40) } }, /./));
 
 // ---------------------------------------------------------------- encryption
 
@@ -124,16 +154,18 @@ eq("round trips", new TextDecoder().decode(opened),
    "machine state that should not be readable by the host");
 check("ciphertext differs from plaintext", !sealed.every((b, i) => b === plain[i]));
 
-// Determinism is the property that preserves the only dedup actually available.
+// Nonces are random, so nothing about two ciphertexts says whether their
+// plaintexts were equal. Free space is kept out of the store by the engine
+// (a zeroed chunk on a blank base is absent), not by making zeros encrypt alike.
 const again = await cipher.encrypt(plain);
-check("same plaintext yields identical ciphertext",
-      sealed.length === again.length && sealed.every((b, i) => b === again[i]));
+check("the same plaintext encrypts differently every time",
+      await blobId(again) !== await blobId(sealed));
+eq("and both decrypt", new TextDecoder().decode(await cipher.decrypt(again)),
+   new TextDecoder().decode(plain));
 const zerosA = await cipher.encrypt(new Uint8Array(4096));
 const zerosB = await cipher.encrypt(new Uint8Array(4096));
-check("zero chunks still collapse to one object",
-      await blobId(zerosA) === await blobId(zerosB));
-const other = await cipher.encrypt(enc.encode("different"));
-check("different plaintext yields different ciphertext", await blobId(other) !== await blobId(sealed));
+check("two zero chunks do not encrypt alike either", await blobId(zerosA) !== await blobId(zerosB));
+check("the recorded parameters say so", describe({ saltHex: salt }).nonce === "random-96");
 
 const wrong = await deriveCipher("wrong passphrase", salt);
 let rejected = false;
@@ -148,6 +180,25 @@ check("described params never carry a key",
 eq("the plaintext cipher passes bytes through",
    new TextDecoder().decode(await plaintextCipher.encrypt(plain)),
    new TextDecoder().decode(plain));
+
+// A ciphertext is bound to the chunk index it was made for, so a host that
+// rearranged a machine's own objects would not produce a disk that decrypts.
+{
+  const record = { salt, aad: AAD_INDEX };
+  const atSeven = await cipher.encrypt(plain, positionAad(record, 7));
+  eq("bound ciphertext decrypts at its own index",
+     new TextDecoder().decode(await cipher.decrypt(atSeven, positionAad(record, 7))),
+     new TextDecoder().decode(plain));
+  let moved = false;
+  try { await cipher.decrypt(atSeven, positionAad(record, 8)); } catch { moved = true; }
+  check("and not at another", moved);
+  let unbound = false;
+  try { await cipher.decrypt(atSeven); } catch { unbound = true; }
+  check("nor without the binding", unbound);
+  check("a manifest written before positions were bound asks for no binding",
+        positionAad({ salt }, 7) === undefined && positionAad(null, 7) === undefined);
+  eq("the recorded parameters name the binding", describe({ saltHex: salt }).aad, AAD_INDEX);
+}
 
 // ----------------------------------------------------------------- governor
 
@@ -182,6 +233,41 @@ const recovered = await limitGov.write(async () => {
 eq("a refusal is retried after backoff", recovered, "ok");
 eq("the refusal is counted", limitGov.stats.refused, 1);
 
+// A halving must take effect inside the batch it happens in, not after it.
+{
+  const gov4 = new Governor({ ratePerMin: 60000, concurrency: 4 });
+  let inFlight = 0, peakBefore = 0, peakAfter = 0, halved = false;
+  const task = (n) => async () => {
+    inFlight++;
+    if (halved) peakAfter = Math.max(peakAfter, inFlight); else peakBefore = Math.max(peakBefore, inFlight);
+    await new Promise((r) => setTimeout(r, 5));
+    if (n === 2 && !halved) { halved = true; gov4.concurrency = 1; }
+    inFlight--;
+    return n;
+  };
+  await gov4.all([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12].map(task));
+  check("the batch ran at width before the halving", peakBefore >= 2, `peak ${peakBefore}`);
+  eq("and at width one after it, within the same batch", peakAfter, 1);
+}
+// And concurrency returns when latency does, rather than ratcheting down for
+// the rest of the session.
+{
+  const g = new Governor({ ratePerMin: 60000, concurrency: 8, sampleWindow: 4, backpressureRatio: 1.5 });
+  let t = 0;
+  const realNow = Date.now;
+  const run = async (latencies) => {
+    for (const l of latencies) { Date.now = () => (t += l); await g.write(async () => true); }
+  };
+  await run([10, 10, 10, 10]);
+  await run([100, 100, 100, 100]);
+  const shed = g.concurrency;
+  await run([10, 10, 10, 10]);
+  await run([10, 10, 10, 10]);
+  Date.now = realNow;
+  check("latency shed concurrency", shed < 8, `shed to ${shed}`);
+  eq("and its return restored it", g.concurrency, 8);
+}
+
 // -------------------------------------------------------------- host adapters
 
 console.log("\nhost adapters");
@@ -202,14 +288,17 @@ function mockFetch(routes) {
   return seen;
 }
 
-function mockResponse(status, json) {
-  return {
+function mockResponse(status, json, headers = {}) {
+  const lower = Object.fromEntries(Object.entries(headers).map(([k, v]) => [k.toLowerCase(), String(v)]));
+  const response = {
     ok: status >= 200 && status < 300,
     status,
-    headers: { get: () => null },
+    headers: { get: (k) => lower[String(k).toLowerCase()] ?? null },
     text: async () => JSON.stringify(json),
-    arrayBuffer: async () => new TextEncoder().encode(JSON.stringify(json)).buffer
+    arrayBuffer: async () => new TextEncoder().encode(JSON.stringify(json)).buffer,
+    clone: () => response
   };
+  return response;
 }
 
 // GitHub: N+3
@@ -236,6 +325,64 @@ function mockResponse(status, json) {
      posts, ["blobs", "blobs", "trees", "commits", "refs"]);
   check("github asks for the raw media type on reads",
         GitHubHost.prototype.readObject.toString().includes("vnd.github.raw"));
+}
+
+// GitHub: a 422 is a lost race only when the reference update gives it
+{
+  const { isLostRace } = await import("./core/machine.js");
+  const commitWith = async (failing) => {
+    mockFetch([
+      [/\/git\/blobs$/, (m) => m === "POST" ? { status: 201, json: { sha: "blob1" } } : null],
+      [/\/git\/trees$/, () => failing === "tree" ? { status: 422, json: { message: "Invalid tree info" } } : { status: 201, json: { sha: "tree1" } }],
+      [/\/git\/commits$/, () => ({ status: 201, json: { sha: "commit1" } })],
+      [/\/git\/refs\/heads\//, (m) => m === "PATCH"
+        ? (failing === "ref" ? { status: 422, json: { message: "Update is not a fast forward" } } : { status: 200, json: {} })
+        : null]
+    ]);
+    const host = createHost("github", { token: "t", owner: "o", repo: "r" });
+    try {
+      await host.commit({ branch: "m", message: "s", parent: "p", branchExists: true,
+        files: [{ path: "objects/aa/1", bytes: enc.encode("one") }] });
+      return null;
+    } catch (err) { return err; }
+  };
+  const tree = await commitWith("tree"), ref = await commitWith("ref");
+  check("github: a 422 building the tree is not a lost race", tree && tree.status === 422 && !isLostRace(tree));
+  check("github: a 422 from the reference update is one", ref && ref.lostRace === true && isLostRace(ref));
+  // Gitea answers a stale writer with 422 too, recognised by what it says
+  // (the message as traces/cas-probe-gitea.log recorded it).
+  const gitea = Object.assign(new Error("POST /repos/o/r/contents -> 422 sha does not match [given: 86a, expected: 4f2]"), { status: 422 });
+  check("gitea: its 422 'sha does not match' is still a lost race", isLostRace(gitea));
+}
+
+// GitHub: a tree the endpoint will not build in one call is built in pieces
+{
+  // 2,300 entries: over the batch size, and the endpoint answers 502 to any
+  // batch above 300, which is what a machine with thousands of live chunks
+  // met. The tree must still come out, chained through base_tree, and the
+  // request count must say what it cost.
+  let treeCalls = 0;
+  const seen = mockFetch([
+    [/\/git\/blobs$/, (m) => m === "POST" ? { status: 201, json: { sha: "blob" } } : null],
+    [/\/git\/trees$/, (m, u, body) => {
+      treeCalls++;
+      if (body.tree.length > 300) return { status: 502, json: { message: "Server Error" } };
+      return { status: 201, json: { sha: "tree" + treeCalls } };
+    }],
+    [/\/git\/commits$/, () => ({ status: 201, json: { sha: "commit1" } })],
+    [/\/git\/refs$/, () => ({ status: 201, json: {} })]
+  ]);
+  const host = createHost("github", { token: "t", owner: "o", repo: "r" });
+  const files = Array.from({ length: 2300 }, (_, i) => ({ path: `objects/${i}`, bytes: new Uint8Array(0), id: "blob", skipUpload: true }));
+  const result = await host.commit({ branch: "machine", message: "big", files, branchExists: false });
+  eq("the commit lands", result.commit, "commit1");
+  const treeBodies = seen.filter((r) => r.url.endsWith("/git/trees")).map((r) => r.body);
+  const landed = treeBodies.filter((b) => b.tree.length <= 300);
+  eq("every entry reached a tree", landed.reduce((a, b) => a + b.tree.length, 0), 2300);
+  check("later batches chain onto the earlier tree", landed.slice(1).every((b) => b.base_tree));
+  check("no batch exceeded the size the endpoint accepted after the halving", landed.every((b) => b.tree.length <= 250));
+  eq("and the model counts one blob-free tree per batch plus commit and reference",
+     result.requests, seen.length);
 }
 
 // Forgejo: one batch request onto a branch that already exists
@@ -274,14 +421,113 @@ function mockResponse(status, json) {
   eq("gitlab commits in one request", result.requests, 1);
   eq("gitlab returns the commit id", result.commit, "glcommit");
   eq("gitlab uses base64 encoding", seen[0].body.actions[0].encoding, "base64");
-  // It cannot pin the parent, and we had this backwards. start_sha means
-  // "create this branch from that commit", so sending it for a branch that
-  // already exists is refused with "A branch called X already exists". An
-  // ordinary sync therefore carries no statement about the parent it expected,
-  // which is why casRef is declared false for this host.
+  // It cannot pin the parent on the reference, and we had this backwards.
+  // start_sha means "create this branch from that commit", so sending it for a
+  // branch that already exists is refused with "A branch called X already
+  // exists". The compare-and-swap on this host comes from last_commit_id on
+  // the manifest instead, tested below.
   check("gitlab sends no parent pin, because the API has no way to accept one",
         seen[0].body.start_sha === undefined && seen[0].body.start_branch === undefined,
         JSON.stringify(Object.keys(seen[0].body)));
+}
+
+// GitLab: a sync over the body ceiling becomes several commits, manifest last
+{
+  const seen = mockFetch([
+    [/\/repository\/commits$/, () => ({ status: 201, json: { id: "gl" + seen.length } })]
+  ]);
+  // A 1 MB ceiling and four 300 KB chunks plus a manifest: about 400 KB each
+  // in base64, so two chunks per commit, and the manifest rides in the last.
+  const host = createHost("gitlab", { token: "t", owner: "o", repo: "r", maxBodyBytes: 1024 * 1024 });
+  const chunk = () => ({ path: "objects/" + Math.random().toString(36).slice(2), bytes: new Uint8Array(300 * 1024) });
+  const files = [chunk(), chunk(), chunk(), chunk(), { path: "manifest.json", bytes: enc.encode("{}"), replaces: "old" }];
+  const result = await host.commit({ branch: "machine", message: "big", parent: "p", branchExists: true, files });
+  const commits = seen.filter((r) => r.url.endsWith("/repository/commits"));
+  eq("two commits for what would have been one", [result.requests, result.commits], [2, 2]);
+  check("every commit fits the ceiling", commits.every((r) => JSON.stringify(r.body).length <= 1024 * 1024));
+  eq("the manifest is in the last commit only",
+     commits.map((r) => r.body.actions.some((a) => a.file_path === "manifest.json")), [false, true]);
+  eq("every chunk went exactly once", commits.reduce((a, r) => a + r.body.actions.length, 0), 5);
+  check("commit messages are numbered", commits.every((r, i) => r.body.commit_message === `big (${i + 1}/2)`));
+}
+
+// The batch hosts: only what the inherited tree lacks is created, and what the
+// next manifest no longer names is deleted, in the same commit as the manifest
+console.log("\ndeletions on the batch-commit hosts");
+{
+  const files = [
+    { path: "objects/aa/new", bytes: enc.encode("fresh"), id: "aanew", create: true },
+    { path: "objects/bb/live", bytes: new Uint8Array(0), id: "bblive", skipUpload: true, create: false },
+    { path: "objects/cc/back", bytes: enc.encode("back"), id: "ccback", skipUpload: true, create: true },
+    { path: "manifest.json", bytes: enc.encode("{}"), replaces: "oldsha", lastCommit: "head1" }
+  ];
+  const removed = [{ path: "objects/dd/gone", id: "ddgone" }];
+
+  const gl = mockFetch([[/\/repository\/commits$/, () => ({ status: 201, json: { id: "glc" } })]]);
+  const glHost = createHost("gitlab", { token: "t", owner: "o", repo: "r" });
+  const glResult = await glHost.commit({ branch: "m", message: "s", parent: "head1", branchExists: true, files, removed });
+  const actions = gl[0].body.actions;
+  eq("gitlab: still one request", glResult.requests, 1);
+  eq("gitlab: creates what the tree lacks, updates the manifest, deletes what left",
+     actions.map((a) => [a.action, a.file_path]),
+     [["create", "objects/aa/new"], ["create", "objects/cc/back"], ["update", "manifest.json"], ["delete", "objects/dd/gone"]]);
+  check("gitlab: an object already in the tree is not sent",
+        !actions.some((a) => a.file_path === "objects/bb/live"));
+  eq("gitlab: the manifest still carries the per-file lock",
+     actions.find((a) => a.file_path === "manifest.json").last_commit_id, "head1");
+
+  const fj = mockFetch([[/\/contents$/, () => ({ status: 201, json: { commit: { sha: "fjc" } } })]]);
+  const fjHost = createHost("forgejo", { token: "t", owner: "o", repo: "r" });
+  await fjHost.commit({ branch: "m", message: "s", parent: "head1", branchExists: true, files, removed });
+  eq("forgejo: the same files, and a deletion that names its blob",
+     fj[0].body.files.map((f) => [f.operation, f.path, f.sha || null]),
+     [["create", "objects/aa/new", null], ["create", "objects/cc/back", null],
+      ["update", "manifest.json", "oldsha"], ["delete", "objects/dd/gone", "ddgone"]]);
+}
+{
+  // Over the ceiling: the deletions ride in the last commit, with the manifest,
+  // so the tree never lacks an object the branch's manifest names.
+  const seen = mockFetch([
+    [/\/repository\/commits$/, () => ({ status: 201, json: { id: "gl" + seen.length } })]
+  ]);
+  const host = createHost("gitlab", { token: "t", owner: "o", repo: "r", maxBodyBytes: 1024 * 1024 });
+  const chunk = (i) => ({ path: `objects/0${i}/x`, bytes: new Uint8Array(300 * 1024), id: `0${i}x`, create: true });
+  const files = [chunk(1), chunk(2), chunk(3), chunk(4), { path: "manifest.json", bytes: enc.encode("{}"), replaces: "old" }];
+  const removed = [{ path: "objects/ee/a", id: "eea" }, { path: "objects/ff/b", id: "ffb" }];
+  await host.commit({ branch: "m", message: "big", parent: "p", branchExists: true, files, removed });
+  const commits = seen.filter((r) => r.url.endsWith("/repository/commits"));
+  eq("the deletions are in the last commit only",
+     commits.map((r) => r.body.actions.filter((a) => a.action === "delete").length), [0, 2]);
+  eq("and the manifest is there with them",
+     commits.map((r) => r.body.actions.some((a) => a.file_path === "manifest.json")), [false, true]);
+}
+
+// Forgejo's tree listing comes in pages
+console.log("\nforgejo reads every page of a tree");
+{
+  const pageOf = (n, from) => Array.from({ length: n }, (_, i) => ({ type: "blob", path: `objects/p${from + i}`, sha: `s${from + i}` }));
+  const seen = mockFetch([[/\/git\/trees\//, (m, url) => {
+    const page = Number(new URL(url).searchParams.get("page") || 1);
+    return page === 1 ? { json: { tree: pageOf(3, 0), truncated: true, total_count: 5 } }
+      : { json: { tree: pageOf(2, 3), truncated: false, total_count: 5 } };
+  }]]);
+  const host = createHost("forgejo", { token: "t", owner: "o", repo: "r" });
+  const entries = await host.readTree("tree1");
+  eq("both pages are read", seen.length, 2);
+  eq("and every entry returned", entries.map((e) => e.id), ["s0", "s1", "s2", "s3", "s4"]);
+}
+{
+  // A server that ignores the page parameter answers the first page again.
+  mockFetch([[/\/git\/trees\//, () => ({ json: { tree: [{ type: "blob", path: "objects/a", sha: "a" }], truncated: true } })]]);
+  const host = createHost("forgejo", { token: "t", owner: "o", repo: "r" });
+  let message = "";
+  try { await host.readTree("tree1"); } catch (err) { message = err.message; }
+  check("a listing that cannot be completed is refused, not taken as whole", /truncated/.test(message), message);
+}
+{
+  mockFetch([[/\/git\/trees\//, () => ({ json: { tree: [{ type: "blob", path: "objects/a", sha: "a" }], truncated: false } })]]);
+  const host = createHost("forgejo", { token: "t", owner: "o", repo: "r" });
+  eq("a small tree is one request", (await host.readTree("tree1")).length, 1);
 }
 
 // Creating a branch, which is what a machine's first commit has to do
@@ -493,16 +739,164 @@ console.log("\nstarting a new branch on the batch-commit hosts");
   eq("and only the small file was sent", seen[seen.length - 1].body.actions.length, 1);
 }
 
+{
+  // The one field GitLab's API offers that might refuse a stale writer is only
+  // sent when a caller supplies it, so an ordinary sync's payload is unchanged.
+  const seen = mockFetch([
+    [/\/projects\/[^/]+$/, () => ({ json: { default_branch: "main", empty: false } })],
+    [/repository\/commits$/, () => ({ json: { id: "c2" } })]
+  ]);
+  const host = createHost("gitlab", { token: "t", owner: "o", repo: "r" });
+  await host.commit({
+    branch: "machine", message: "with a lock", parent: "c1", branchExists: true,
+    files: [
+      { path: "manifest.json", bytes: enc.encode("{}"), replaces: "b1", lastCommit: "c1" },
+      { path: "objects/aa/new", bytes: enc.encode("x") }
+    ]
+  });
+  const actions = seen[seen.length - 1].body.actions;
+  eq("a file that names its last commit sends last_commit_id",
+     actions.find((a) => a.file_path === "manifest.json").last_commit_id, "c1");
+  check("and one that does not, does not",
+        !("last_commit_id" in actions.find((a) => a.file_path === "objects/aa/new")));
+}
+
+// Branch deletion, which exists so a tool can remove the branch it created.
+{
+  const cases = [
+    ["github",  /\/git\/refs\/heads\/cas-probe-x$/,        "DELETE /git/refs/heads/{branch}"],
+    ["gitlab",  /\/repository\/branches\/cas-probe-x$/,     "DELETE /repository/branches/{branch}"],
+    ["forgejo", /\/branches\/cas-probe-x$/,                 "DELETE /branches/{branch}"]
+  ];
+  for (const [kind, pattern, label] of cases) {
+    const seen = mockFetch([[pattern, () => ({ status: 204, json: null })]]);
+    const host = createHost(kind, { token: "t", owner: "o", repo: "r" });
+    const got = await host.deleteBranch("cas-probe-x");
+    const call = seen[seen.length - 1];
+    eq(`${kind} deletes with ${label}`, call.method, "DELETE");
+    check(`${kind} names the branch in the path`, pattern.test(call.url), call.url);
+    eq(`${kind} returns the branch it removed`, got, "cas-probe-x");
+  }
+}
+
 // Capabilities are declared honestly rather than emulated badly
+// A 403 is a refusal to wait out only when the service says so. A token
+// without the scope answers 403 too, and three minutes of sleeping before
+// reporting it would be the wrong answer.
+{
+  let calls = 0;
+  globalThis.fetch = async () => {
+    calls++;
+    return mockResponse(403, { message: "Resource not accessible by personal access token" });
+  };
+  const host = createHost("github", { token: "t", owner: "o", repo: "r" });
+  const started = Date.now();
+  let err = null;
+  try { await host.governed(() => host.request("GET", "/user")); } catch (e) { err = e; }
+  check("a 403 that is not a rate limit is an ordinary error", err && err.status === 403 && !(err instanceof RateLimited),
+        err && err.message);
+  eq("made once, with no backoff", calls, 1);
+  check("and immediately", Date.now() - started < 500);
+
+  globalThis.fetch = async () => mockResponse(403, { message: "You have exceeded a secondary rate limit" }, { "retry-after": "1" });
+  let limited = null;
+  try { await host.request("GET", "/user"); } catch (e) { limited = e; }
+  check("a 403 carrying retry-after is a rate limit", limited instanceof RateLimited && limited.retryAfterSeconds === 1,
+        limited && limited.message);
+  globalThis.fetch = async () => mockResponse(403, { message: "API rate limit exceeded for user" }, { "x-ratelimit-remaining": "0" });
+  limited = null;
+  try { await host.request("GET", "/user"); } catch (e) { limited = e; }
+  check("so is one with the budget exhausted", limited instanceof RateLimited);
+}
+
+// No read may come from a browser's HTTP cache. GitHub lets a reference be
+// cached for 60 s and updates it at another URL; in Chrome that restored a
+// state six syncs old. Writes keep the default mode, since skipping the cache
+// also skips Chrome's preflight cache and costs a preflight per write.
+{
+  for (const kind of ["github", "gitlab", "forgejo"]) {
+    const modes = [];
+    globalThis.fetch = async (url, init = {}) => { modes.push([init.method, init.cache]); return mockResponse(200, {}); };
+    const host = createHost(kind, { token: "t", owner: "o", repo: "r" });
+    await host.request("GET", "/x");
+    await host.request("POST", "/x", { body: {} });
+    await host.request("PATCH", "/x", { body: {} });
+    eq(`${kind}: a read skips the browser's cache`, modes[0], ["GET", "no-store"]);
+    eq(`${kind}: writes keep the default`, modes.slice(1), [["POST", "default"], ["PATCH", "default"]]);
+  }
+  const modes = [];
+  globalThis.fetch = async (url, init = {}) => { modes.push(init.cache); return mockResponse(200, {}); };
+  await createHost("github", { token: "t", owner: "o", repo: "r", bypassCache: "all" }).request("POST", "/x", { body: {} });
+  await createHost("github", { token: "t", owner: "o", repo: "r", bypassCache: "none" }).request("GET", "/x");
+  eq("the measured variants: every request uncached, or none", modes, ["no-store", "default"]);
+  let refused = null;
+  try { createHost("github", { token: "t", owner: "o", repo: "r", bypassCache: "sometimes" }); } catch (e) { refused = e; }
+  check("an unknown mode is refused, not read as none", refused && /bypassCache/.test(refused.message));
+}
+
+// The tree endpoint says when it has cut a listing short; a listing missing
+// entries would read as a machine missing chunks.
+{
+  mockFetch([
+    [/\/git\/trees\/t1/, () => ({ json: { sha: "t1", truncated: true, tree: [{ path: "manifest.json", type: "blob", sha: "m" }] } })]
+  ]);
+  const host = createHost("github", { token: "t", owner: "o", repo: "r" });
+  let err = null;
+  try { await host.readTree("t1"); } catch (e) { err = e; }
+  check("a truncated tree listing is refused rather than used", err && /truncated/.test(err.message), err && err.message);
+}
+// History pages at 100; a bisect over a longer history needs the pages.
+{
+  const seen = mockFetch([
+    [/\/commits\?sha=machine&per_page=100&page=1/, () => ({ json: Array.from({ length: 100 }, (_, i) => ({ sha: `c${i}`, commit: { message: "m" } })) })],
+    // Page 2 at the same per_page: the service offsets pages by it, so asking
+    // for page 2 at 50 would return commits 51 to 100 again.
+    [/\/commits\?sha=machine&per_page=100&page=2/, () => ({ json: Array.from({ length: 20 }, (_, i) => ({ sha: `d${i}`, commit: { message: "m" } })) })]
+  ]);
+  const host = createHost("github", { token: "t", owner: "o", repo: "r" });
+  const log = await host.history("machine", { limit: 150 });
+  eq("two pages were fetched", seen.length, 2);
+  eq("and joined, stopping at the short page", log.length, 120);
+}
+// A branch name with a slash is a nested ref, and one with a space must be
+// encoded without losing the slash.
+{
+  const seen = mockFetch([[/./, () => ({ status: 404, json: {} })]]);
+  const host = createHost("github", { token: "t", owner: "o", repo: "r" });
+  await host.resolveRef("feature/a b");
+  check("ref paths keep slashes and encode the rest", seen[0].url.endsWith("/git/ref/heads/feature/a%20b"), seen[0].url);
+}
+// Forking starts a branch at a commit on every host.
+{
+  const gh = mockFetch([[/\/git\/refs$/, (m, u, body) => ({ status: 201, json: body })]]);
+  const host = createHost("github", { token: "t", owner: "o", repo: "r" });
+  eq("github: a branch from a commit", await host.createBranch("fork-1", "abc"), "fork-1");
+  eq("as a heads ref", gh[0].body, { ref: "refs/heads/fork-1", sha: "abc" });
+
+  const gl = mockFetch([[/\/repository\/branches$/, (m, u, body) => ({ status: 201, json: { name: body.branch } })]]);
+  const lab = createHost("gitlab", { token: "t", owner: "o", repo: "r" });
+  eq("gitlab: a branch from a commit", await lab.createBranch("fork-1", "abc"), "fork-1");
+  eq("naming the commit as ref", gl[0].body, { branch: "fork-1", ref: "abc" });
+
+  const fj = mockFetch([[/\/branches$/, (m, u, body) => ({ status: 201, json: { name: body.new_branch_name } })]]);
+  const forge = createHost("forgejo", { token: "t", owner: "o", repo: "r", endpoint: "https://codeberg.org/api/v1" });
+  eq("forgejo: a branch from a commit", await forge.createBranch("fork-1", "abc"), "fork-1");
+  eq("naming the commit as old_ref_name", fj[0].body, { new_branch_name: "fork-1", old_ref_name: "abc" });
+}
+
 console.log("\ncapabilities");
 check("only github offers parentless commits",
       GitHubHost.capabilities.orphanCommit &&
       !ForgejoHost.capabilities.orphanCommit &&
       !GitLabHost.capabilities.orphanCommit);
-check("only github offers a real compare-and-swap",
+// GitHub's is on the reference. GitLab's and Forgejo's are per-file locks on
+// the manifest, which every sync updates, so each amounts to the same
+// guarantee. All three measured by cas-probe; Forgejo's is the strongest, since
+// its API requires the lock on every update and no unlocked path exists.
+check("all three hosts offer a compare-and-swap, each by a measured mechanism",
       GitHubHost.capabilities.casRef &&
-      !ForgejoHost.capabilities.casRef &&
-      !GitLabHost.capabilities.casRef);
+      GitLabHost.capabilities.casRef &&
+      ForgejoHost.capabilities.casRef);
 {
   let refused = false;
   const host = createHost("gitlab", { token: "t", owner: "o", repo: "r" });
@@ -534,6 +928,100 @@ eq("compaction is 944 requests on github", gh.requests, 944);
 eq("compaction is 1 request on forgejo", fj.requests, 1);
 check("but forgejo's single body blows the size ceiling", fj.exceedsBodyLimit);
 check("github's per-object body stays small", !gh.exceedsBodyLimit);
+
+console.log("\nhistory pages the way the service does");
+{
+  // 250 commits, newest first, paged by offset = (page - 1) * per_page as the
+  // REST API documents. Shrinking per_page for the last page re-read commits
+  // already returned: a limit of 150 came back as 100 distinct commits.
+  const commits = Array.from({ length: 250 }, (_, i) => ({ sha: `c${249 - i}`,
+    commit: { message: "", committer: { date: "2026-01-01" } } }));
+  const gh = new GitHubHost({ token: "t", owner: "o", repo: "r" });
+  gh.request = async (method, url) => {
+    const q = new URL(url, "https://api.github.com").searchParams;
+    const per = Number(q.get("per_page")), page = Number(q.get("page") || 1);
+    return commits.slice((page - 1) * per, page * per);
+  };
+  for (const limit of [50, 150, 250, 400]) {
+    const got = (await gh.history("main", { limit })).map((c) => c.commit);
+    const want = commits.slice(0, limit).map((c) => c.sha);
+    check(`a limit of ${limit} returns the newest ${want.length}, each once, in order`,
+          got.length === want.length && got.every((x, i) => x === want[i]),
+          `${got.length} returned, ${new Set(got).size} distinct`);
+  }
+}
+
+{
+  // The same on GitLab and Forgejo, each with the service's own cap. Forgejo's
+  // cap here is 30, below the 50 the adapter asks for, as an instance may set:
+  // every page is short and only an empty one ends the history.
+  const make = (n, id) => Array.from({ length: n }, (_, i) => ({ [id]: `c${n - 1 - i}`,
+    id: `c${n - 1 - i}`, sha: `c${n - 1 - i}`, message: "", commit: { message: "" } }));
+  const gitlabCommits = make(250, "id");
+  const gl = new GitLabHost({ token: "t", owner: "o", repo: "r" });
+  gl.request = async (method, url) => {
+    const q = new URL(url, "https://gitlab.com").searchParams;
+    const per = Math.min(100, Number(q.get("per_page"))), page = Number(q.get("page") || 1);
+    return gitlabCommits.slice((page - 1) * per, page * per);
+  };
+  const forgejoCommits = make(130, "sha");
+  const fj = new ForgejoHost({ token: "t", owner: "o", repo: "r", endpoint: "https://codeberg.org" });
+  fj.request = async (method, url) => {
+    const q = new URL(url, "https://codeberg.org").searchParams;
+    const per = Math.min(30, Number(q.get("limit"))), page = Number(q.get("page") || 1);
+    return forgejoCommits.slice((page - 1) * per, page * per);
+  };
+  for (const [name, host, all] of [["gitlab", gl, gitlabCommits], ["forgejo", fj, forgejoCommits]]) {
+    for (const limit of [200]) {
+      const got = (await host.history("main", { limit })).map((c) => c.commit);
+      const want = all.slice(0, limit).map((c) => c.id);
+      check(`${name}: bisect's limit of ${limit} returns all ${want.length} commits, each once`,
+            got.length === want.length && got.every((x, i) => x === want[i]),
+            `${got.length} returned, ${new Set(got).size} distinct`);
+    }
+  }
+}
+
+{
+  // Each kind goes to its own service unless told otherwise; a Gitea token
+  // must not reach Codeberg because gitea shares Forgejo's adapter.
+  const endpointOf = (kind, extra = {}) => createHost(kind, { token: "t", owner: "o", repo: "r", ...extra }).endpoint;
+  check("gitea defaults to gitea.com", endpointOf("gitea") === "https://gitea.com/api/v1", endpointOf("gitea"));
+  check("forgejo and codeberg still default to Codeberg",
+        endpointOf("forgejo") === "https://codeberg.org/api/v1" && endpointOf("codeberg") === "https://codeberg.org/api/v1");
+  check("and an endpoint given explicitly wins",
+        endpointOf("gitea", { endpoint: "https://git.example.org/api/v1" }) === "https://git.example.org/api/v1");
+}
+
+{
+  // Compaction's forced move looks at the branch first and does not move it
+  // if another writer has.
+  const files = [{ path: "manifest.json", bytes: new Uint8Array([1]), id: "a".repeat(40) }];
+  const routes = (head) => [
+    [/\/git\/blobs$/, () => ({ status: 201, json: { sha: "a".repeat(40) } })],
+    [/\/git\/trees$/, () => ({ status: 201, json: { sha: "t".repeat(40) } })],
+    [/\/git\/commits$/, () => ({ status: 201, json: { sha: "c".repeat(40) } })],
+    [/\/git\/ref\/heads\/m$/, (m) => (m === "GET" ? { json: { object: { sha: head } } } : null)],
+    [/\/git\/commits\//, () => ({ json: { tree: { sha: "t".repeat(40) } } })],
+    [/\/git\/refs\/heads\/m$/, (m, u, body) => (m === "PATCH" ? { json: { object: { sha: body.sha } } } : null)]
+  ];
+  let seen = mockFetch(routes("b".repeat(40)));
+  let gh = createHost("github", { token: "t", owner: "o", repo: "r" });
+  let err = null;
+  try {
+    await gh.commit({ branch: "m", message: "compaction", files, parent: null, orphan: true,
+      branchExists: true, expectedHead: "e".repeat(40) });
+  } catch (e) { err = e; }
+  check("a forced move over a moved branch is refused", err && err.moved === true && err.status === 409,
+        err && err.message);
+  check("and no PATCH is sent", !seen.some((r) => r.method === "PATCH"));
+  seen = mockFetch(routes("e".repeat(40)));
+  gh = createHost("github", { token: "t", owner: "o", repo: "r" });
+  await gh.commit({ branch: "m", message: "compaction", files, parent: null, orphan: true,
+    branchExists: true, expectedHead: "e".repeat(40) });
+  const patch = seen.find((r) => r.method === "PATCH");
+  check("a branch where it was expected is forced", patch && patch.body.force === true, JSON.stringify(patch));
+}
 
 console.log(`\n${passed} passed, ${failed} failed`);
 if (failed) { console.log("failures: " + failures.join("; ")); process.exit(1); }

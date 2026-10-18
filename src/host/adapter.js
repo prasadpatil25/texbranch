@@ -42,8 +42,15 @@ export class Host {
    * @param {string} options.repo
    * @param {string} [options.endpoint] API base, for self-hosted instances
    * @param {import("../core/governor.js").Governor} [options.governor]
+   * @param {"reads"|"all"|"none"} [options.bypassCache] which requests skip a
+   *   browser's HTTP cache. Reads must: GitHub lets a reference be cached for
+   *   60 s and an update goes to another URL, so in Chrome, with "none", a
+   *   rebuild after six syncs restored the state before them. Writes are never
+   *   answered from that cache, and skipping it costs them a CORS preflight
+   *   each, since Chrome then skips its preflight cache too. "all" and "none"
+   *   exist for the harness that measures both.
    */
-  constructor({ token, owner, repo, endpoint, governor, maxBodyBytes }) {
+  constructor({ token, owner, repo, endpoint, governor, maxBodyBytes, bypassCache = "reads" }) {
     if (!token) throw new Error("a token is required");
     if (!owner || !repo) throw new Error("owner and repo are required");
     this.token = token;
@@ -55,6 +62,8 @@ export class Host {
     // service what it accepts, and a measurement that runs into this number is
     // measuring us. Overridable so a probe can find the real one.
     this.maxBodyBytes = maxBodyBytes || this.constructor.capabilities.maxBodyBytes;
+    if (!["reads", "all", "none"].includes(bypassCache)) throw new Error(`bypassCache must be reads, all or none, not ${bypassCache}`);
+    this.bypassCache = bypassCache;
     this.requestCount = 0;
   }
 
@@ -91,6 +100,9 @@ export class Host {
    * @param {FileWrite[]} options.files
    * @param {string|null} [options.parent] previous head, null for a first or orphan commit
    * @param {boolean} [options.orphan] discard history, used only by compaction
+   * @param {string|null} [options.expectedHead] for an orphan commit, the head the
+   *   caller last saw; the forced move is refused (status 409, moved: true) if
+   *   the branch no longer points there
    * @returns {Promise<{commit: string, requests: number}>}
    */
   async commit() { throw new Error("not implemented"); }
@@ -122,19 +134,59 @@ export class Host {
    */
   async createRef() { throw new Error("not implemented"); }
 
+  /**
+   * Start a branch at an existing commit. A fork after a refused sync: the
+   * epoch that could not land on one branch lands on this one, whose tip is
+   * the commit it was prepared against.
+   * @returns {Promise<string>} the branch name
+   */
+  async createBranch() { throw new Error("not implemented"); }
+
+  /**
+   * Remove a branch. Exists so a tool that creates a branch can remove it;
+   * callers are expected to delete only what they made.
+   */
+  async deleteBranch() { throw new Error("not implemented"); }
+
   // --- shared plumbing -------------------------------------------------------
 
-  async request(method, path, { body, headers = {}, binary = false, raw = false } = {}) {
+  /**
+   * One HTTP request. With `retryOn5xx`, a 5xx answer is retried a few times
+   * with backoff: a content-addressed write (blob, tree, commit) is safe to
+   * repeat, and a service that answers 502 to a large tree is not refusing it.
+   * Each attempt counts as a request, since each one was made.
+   */
+  async request(method, path, { body, headers = {}, binary = false, raw = false, retryOn5xx = false } = {}) {
     const url = path.startsWith("http") ? path : this.endpoint + path;
-    const init = { method, headers: { ...this.authHeaders(), ...headers } };
+    // A machine's state is a mutable reference read at one URL and written at
+    // another, so no read may be answered from a browser's cache. Node has none.
+    const noStore = this.bypassCache === "all" || (this.bypassCache === "reads" && method === "GET");
+    const init = { method, headers: { ...this.authHeaders(), ...headers }, cache: noStore ? "no-store" : "default" };
     if (body !== undefined) {
       init.headers["Content-Type"] = "application/json";
       init.body = JSON.stringify(body);
     }
-    this.requestCount++;
-    const response = await fetch(url, init);
+    let response;
+    for (let attempt = 1; ; attempt++) {
+      this.requestCount++;
+      try {
+        response = await fetch(url, init);
+      } catch (err) {
+        // A connection dropped mid-request is not an answer at all. On a
+        // content-addressed write it is safe to ask again.
+        if (!retryOn5xx || attempt >= 4) throw err;
+        await new Promise((r) => setTimeout(r, 2000 * attempt));
+        continue;
+      }
+      if (response.status < 500 || !retryOn5xx || attempt >= 4) break;
+      await new Promise((r) => setTimeout(r, 2000 * attempt));
+    }
 
-    if (response.status === 403 || response.status === 429) {
+    // 429 is a refusal to be waited out. 403 is one only when the service
+    // says so: GitHub's secondary limit answers 403 with retry-after or an
+    // exhausted budget, but so does a token without the scope, and waiting a
+    // minute three times over for that would only delay the real message.
+    if (response.status === 429 || (response.status === 403 && await isRateLimit(response))) {
       const retryAfter = Number(response.headers.get("retry-after")) || 60;
       throw new RateLimited(retryAfter);
     }
@@ -167,6 +219,21 @@ export class Host {
 
   governedAll(fns) {
     return this.governor ? this.governor.all(fns) : Promise.all(fns.map((f) => f()));
+  }
+}
+
+/**
+ * Whether a 403 is the service pacing us rather than refusing us. The body is
+ * read on a clone so the caller can still report it as an ordinary error.
+ */
+async function isRateLimit(response) {
+  if (response.headers.get("retry-after")) return true;
+  if (response.headers.get("x-ratelimit-remaining") === "0") return true;
+  try {
+    const text = await response.clone().text();
+    return /rate limit|abuse|secondary|too many requests/i.test(text);
+  } catch {
+    return false;
   }
 }
 

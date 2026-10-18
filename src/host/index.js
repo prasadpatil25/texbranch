@@ -13,6 +13,13 @@ const REGISTRY = {
   gitlab: GitLabHost
 };
 
+// A kind that shares an adapter does not share its service. Without this, gitea
+// took the Forgejo adapter's default, Codeberg, and a Gitea token given no
+// endpoint was sent to codeberg.org.
+const DEFAULT_ENDPOINT = {
+  gitea: "https://gitea.com/api/v1"
+};
+
 /**
  * @param {"github"|"forgejo"|"gitea"|"codeberg"|"gitlab"} kind
  * @param {ConstructorParameters<typeof Host>[0]} options
@@ -24,7 +31,8 @@ export function createHost(kind, options) {
       `unknown host "${kind}". Known: ${Object.keys(REGISTRY).join(", ")}`
     );
   }
-  return new Adapter(options);
+  const endpoint = options.endpoint || DEFAULT_ENDPOINT[String(kind).toLowerCase()];
+  return new Adapter({ ...options, endpoint });
 }
 
 /**

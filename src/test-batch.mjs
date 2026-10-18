@@ -229,6 +229,14 @@ console.log("\nfinding the body-size ceiling");
   eq("an unbounded host reports no refusal", refusal, null);
   eq("having reached the cap it was given", largestOk, 8);
 }
+{
+  // A host that splits a sync over its body ceiling passes the step; the
+  // request count is what shows the split.
+  const host = new ShapedHost({ perCommit: (uploaded) => Math.ceil(uploaded / 4) });
+  const { machine, device } = await build(host);
+  const { steps } = await findCeiling({ machine, device, chunkSize: CHUNK, from: 2, cap: 8 });
+  eq("each step records the requests it took", steps.map((s) => s.requests), [1, 2, 3]);
+}
 
 // ------------------------------------------------ why a host actually refused
 

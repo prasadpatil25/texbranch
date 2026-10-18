@@ -30,8 +30,7 @@ function bytesEqual(a, b) {
 // reference updates, so the conflict paths below are genuinely exercised.
 class FakeHost {
   static get capabilities() {
-    return { orphanCommit: true, casRef: true, batchCommit: false,
-             replaceTree: true, maxBodyBytes: 1e9 };
+    return { orphanCommit: true, casRef: true, batchCommit: false, maxBodyBytes: 1e9 };
   }
   static requestsPerCommit(n) { return n + 3; }
 
@@ -43,6 +42,9 @@ class FakeHost {
     this.requestCount = 0;
     this.governor = null;
     this.uploads = [];
+    // GitHub's ref reads are eventually consistent: after a push, a read can
+    // still answer the head the push replaced. A test opts in by preloading
+    // staleReads, and each such read consumes one.
     this.previousHeads = new Map();
     this.staleReads = 0;
     this._counter = 0;
@@ -53,15 +55,12 @@ class FakeHost {
   async validate() { return { login: "tester", private: false, canWrite: true }; }
 
   async resolveRef(branch) {
-    // GitHub's ref reads are eventually consistent: after a push, a read can
-    // still answer the head the push replaced. A test opts in by preloading
-    // staleReads, and each such read consumes one.
+    this.requestCount++;
     let head = this.branches.get(branch);
     if (head && this.staleReads > 0 && this.previousHeads.has(branch)) {
       this.staleReads--;
       head = this.previousHeads.get(branch);
     }
-    this.requestCount++;
     return head ? { commit: head, tree: this.commits.get(head).tree } : null;
   }
 
@@ -76,7 +75,14 @@ class FakeHost {
     return this.objects.get(id);
   }
 
-  async commit({ branch, message, files, parent = null, orphan = false }) {
+  async createBranch(branch, commit) {
+    this.requestCount++;
+    if (this.branches.has(branch)) throw new Error(`${branch} already exists`);
+    this.branches.set(branch, commit);
+    return branch;
+  }
+
+  async commit({ branch, message, files, parent = null, orphan = false, expectedHead = null }) {
     const before = this.requestCount;
     for (const file of files) {
       if (file.skipUpload) continue;
@@ -94,6 +100,13 @@ class FakeHost {
 
     this.requestCount++; // ref
     const current = this.branches.get(branch) || null;
+    // As GitHub's adapter does: a forced move is preceded by a look.
+    if (orphan && expectedHead && current !== expectedHead) {
+      const err = new Error(`${branch} moved since ${expectedHead}`);
+      err.status = 409;
+      err.moved = true;
+      throw err;
+    }
     if (!orphan && current !== parent) {
       const err = new Error("Update is not a fast forward");
       err.status = 422;
@@ -102,6 +115,16 @@ class FakeHost {
     this.previousHeads.set(branch, current);
     this.branches.set(branch, commitId);
     return { commit: commitId, requests: this.requestCount - before };
+  }
+}
+
+// GitHub replaces the whole tree with the files a commit lists, so a writer
+// sharing the branch carries the other lane's entries. FakeHost models a batch
+// host (the tree survives on its own); this models the replacing one, which is
+// where the carry and its conflict interplay have to be exercised.
+class ReplacingHost extends FakeHost {
+  static get capabilities() {
+    return { ...super.capabilities, replaceTree: true };
   }
 }
 
@@ -138,6 +161,17 @@ console.log("\nthe full loop");
   check("the restored disk matches the live one byte for byte",
         bytesEqual(restored.disk, device.snapshot()));
   eq("restore applied both chunks", restored.chunksApplied, 2);
+
+  // Width changes the wall clock, never the bytes or the request count.
+  const b1 = host.requestCount;
+  await restore({ host, branch: "machine" });
+  const serialRequests = host.requestCount - b1;
+  const b2 = host.requestCount;
+  const wide = await restore({ host, branch: "machine", concurrency: 8 });
+  check("an eight-wide restore reproduces the same disk",
+        bytesEqual(wide.disk, device.snapshot()));
+  eq("and makes the same number of requests as a serial one",
+     host.requestCount - b2, serialRequests);
 }
 
 // ------------------------------------------------------------- flush contract
@@ -272,6 +306,61 @@ console.log("\nencrypted machines");
   check("the manifest records the salt but never a key",
         restored.manifest.encryption.salt === salt &&
         !JSON.stringify(restored.manifest).includes("passphrase"));
+  eq("and that ciphertexts are bound to their positions", restored.manifest.encryption.aad, "index-salt");
+
+  // A host that rewrote the manifest to swap two of the machine's own
+  // objects would hand back a disk that decrypts and is wrong, were the
+  // ciphertexts not bound to their indices. Simulate the host doing exactly
+  // that, with the digests kept consistent so only the binding can catch it.
+  device.write(2 * 256 * K, enc.encode("a second secret, at chunk two"));
+  await machine.sync({});
+  const headId = host.branches.get("machine");
+  const tree = host.trees.get(host.commits.get(headId).tree);
+  const manifestEntry = tree.find((e) => e.path === "manifest.json");
+  const spliced = JSON.parse(new TextDecoder().decode(host.objects.get(manifestEntry.id)));
+  [spliced.chunks["0"], spliced.chunks["2"]] = [spliced.chunks["2"], spliced.chunks["0"]];
+  [spliced.digests["0"], spliced.digests["2"]] = [spliced.digests["2"], spliced.digests["0"]];
+  const splicedBytes = enc.encode(JSON.stringify(spliced));
+  const splicedId = await blobId(splicedBytes);
+  host.objects.set(splicedId, splicedBytes);
+  manifestEntry.id = splicedId;
+  let caught = null;
+  try { await restore({ host, branch: "machine", cipher }); } catch (err) { caught = err; }
+  check("a manifest that moves objects between positions cannot be restored: its MAC refuses it",
+        caught && /MAC does not verify/.test(caught.message), caught && caught.message);
+
+  // The binding holds without the MAC too. Strip it, accept a manifest with
+  // none, and the swapped ciphertexts still refuse to decrypt where they lie.
+  const stripped = { ...spliced };
+  delete stripped.mac;
+  const strippedBytes = enc.encode(JSON.stringify(stripped));
+  const strippedId = await blobId(strippedBytes);
+  host.objects.set(strippedId, strippedBytes);
+  manifestEntry.id = strippedId;
+  caught = null;
+  try { await restore({ host, branch: "machine", cipher }); } catch (err) { caught = err; }
+  check("a manifest stripped of its MAC is refused by default", caught && /carries no MAC/.test(caught.message), caught && caught.message);
+  caught = null;
+  try { await restore({ host, branch: "machine", cipher, acceptUnauthenticatedManifest: true }); } catch (err) { caught = err; }
+  check("and, accepted without one, the moved objects still fail at their positions",
+        caught && /position|decrypt/.test(caught.message), caught && caught.message);
+}
+{
+  // A machine encrypted before positions were bound carries no binding in
+  // its manifest, and must keep restoring.
+  const host = new FakeHost();
+  const device = new MemoryDevice({ diskSize: DISK });
+  const salt = randomSaltHex();
+  const cipher = await deriveCipher("an older machine", salt);
+  const machine = newMachine(host, device, { cipher });
+  await machine.load({ diskSize: DISK, chunkSize: CHUNK, base: "base.img", baseIsBlank: true });
+  // What an older client wrote: the manifest names the salt only.
+  machine.manifest.encryption = { salt };
+  device.write(0, enc.encode("written by an older client"));
+  await machine.sync({});
+  const restored = await restore({ host, branch: "machine", cipher });
+  check("an unbound machine still restores", bytesEqual(restored.disk, device.snapshot()));
+  check("and stays unbound rather than half-bound", restored.manifest.encryption.aad === undefined);
 }
 
 // ------------------------------------------------------- reboot sees the files
@@ -433,9 +522,121 @@ console.log("\nchunks are verified, not just addressed");
   eq("and says how much is covered", [coverage.covered, coverage.total], [1, 2]);
 }
 
-// ------------------------------------------------------------ restore in flight
+// ------------------------------------------------------- a refused first commit
 
-console.log("\nrestoring a machine fetches a window at a time");
+console.log("\na refused first commit is not a lost race");
+{
+  // A 422 while creating the branch is the service objecting to the commit,
+  // not another writer; the engine must surface it, not try to rebase onto a
+  // branch that does not exist.
+  const host = new FakeHost();
+  const realCommit = host.commit.bind(host);
+  host.commit = async (args) => {
+    if (!args.branchExists) { const e = new Error("POST /git/trees -> 422 Unprocessable Entity"); e.status = 422; throw e; }
+    return realCommit(args);
+  };
+  const device = new MemoryDevice({ diskSize: DISK });
+  const machine = newMachine(host, device);
+  await machine.load({ diskSize: DISK, chunkSize: CHUNK, base: "base.img", baseIsBlank: true });
+  device.write(0, enc.encode("first"));
+  let err = null;
+  try { await machine.sync({}); } catch (e) { err = e; }
+  check("the service's own refusal comes back", err && /422/.test(err.message), err && err.message);
+  check("not a complaint about a missing branch", !(err && /does not exist/.test(err.message)));
+}
+
+// ------------------------------------------------------------ duplicates
+
+console.log("\nduplicate chunks restore once");
+{
+  // A file copied onto chunk-aligned blocks gives two positions one object.
+  // The store holds it once already; the restore should fetch it once too.
+  const host = new FakeHost();
+  const device = new MemoryDevice({ diskSize: DISK });
+  const machine = newMachine(host, device);
+  await machine.load({ diskSize: DISK, chunkSize: CHUNK, base: "base.img", baseIsBlank: true });
+  const content = new Uint8Array(CHUNK); for (let i = 0; i < CHUNK; i++) content[i] = i & 255;
+  device.write(1 * CHUNK, content);
+  device.write(5 * CHUNK, content);
+  device.write(9 * CHUNK, content);
+  const r = await machine.sync({});
+  eq("three positions, one upload", [r.chunks, r.uploaded, r.reused], [3, 1, 2]);
+  const before = host.requestCount;
+  const restored = await restore({ host, branch: "machine" });
+  eq("restore fetched the object once and applied it three times", [restored.chunksApplied, restored.reused], [3, 2]);
+  eq("so it cost one object read plus the reference, tree and manifest", host.requestCount - before, 4);
+  check("and the disk is right", bytesEqual(restored.disk, device.snapshot()));
+  const wide = await restore({ host, branch: "machine", concurrency: 4 });
+  check("at width too", bytesEqual(wide.disk, device.snapshot()) && wide.reused === 2);
+
+  // Hydration is the same read, onto a device instead of a buffer, and at
+  // width it must still fetch the shared object once.
+  const other = new MemoryDevice({ diskSize: DISK });
+  const returning = newMachine(host, other);
+  await returning.load();
+  const reads = host.requestCount;
+  const seen = [];
+  const put = await returning.hydrate({ concurrency: 8, onProgress: (p) => seen.push(p.applied) });
+  eq("hydration at width eight applied all three positions", put.chunks, 3);
+  eq("with one object read", host.requestCount - reads, 1);
+  eq("reporting progress for each", seen, [1, 2, 3]);
+  check("and the device matches the disk", bytesEqual(other.snapshot(), device.snapshot()));
+}
+
+// ------------------------------------------------------------- free space
+
+console.log("\nfree space is absence");
+{
+  // A chunk the guest zeroes on a blank base leaves the manifest, exactly as
+  // if it had never been written: no object, no ciphertext, nothing to
+  // deduplicate. That is what lets the cipher use random nonces.
+  const host = new FakeHost();
+  const device = new MemoryDevice({ diskSize: DISK });
+  const machine = newMachine(host, device);
+  await machine.load({ diskSize: DISK, chunkSize: CHUNK, base: "base.img", baseIsBlank: true });
+  device.write(2 * CHUNK, enc.encode("something in chunk two"));
+  await machine.sync({});
+  eq("a written chunk is in the manifest", manifestModule.indices(machine.manifest), [2]);
+
+  const objectsBefore = host.objects.size;
+  device.write(2 * CHUNK, new Uint8Array(CHUNK));   // the guest zeroes it
+  const r = await machine.sync({});
+  eq("zeroing it counts as a dirty chunk", r.chunks, 1);
+  eq("but uploads nothing for it", r.uploaded, 0);
+  eq("and the manifest no longer names it", manifestModule.indices(machine.manifest), []);
+  eq("only the manifest was added to the store", host.objects.size - objectsBefore, 1);
+  const restored = await restore({ host, branch: "machine" });
+  check("a restore reads it back as zeros", restored.disk.subarray(2 * CHUNK, 3 * CHUNK).every((b) => b === 0));
+  check("which is the live disk", bytesEqual(restored.disk, device.snapshot()));
+
+  // A partial zero is content, not free space.
+  const half = new Uint8Array(CHUNK); half[CHUNK - 1] = 7;
+  device.write(2 * CHUNK, half);
+  await machine.sync({});
+  eq("a chunk with one non-zero byte is stored", manifestModule.indices(machine.manifest), [2]);
+}
+{
+  // Under encryption the same content stored twice makes two objects, and
+  // free space still makes none.
+  const host = new FakeHost();
+  const device = new MemoryDevice({ diskSize: DISK });
+  const cipher = await deriveCipher("a passphrase the host never sees", randomSaltHex());
+  const machine = newMachine(host, device, { cipher });
+  await machine.load({ diskSize: DISK, chunkSize: CHUNK, base: "base.img", baseIsBlank: true });
+  device.write(0, enc.encode("same content"));
+  await machine.sync({});
+  const first = machine.manifest.chunks["0"];
+  device.write(0, enc.encode("same content"));
+  await machine.sync({});
+  check("identical plaintext committed twice is two distinct objects", machine.manifest.chunks["0"] !== first);
+  device.write(1 * CHUNK, new Uint8Array(CHUNK));
+  const r = await machine.sync({});
+  eq("and a zeroed chunk still uploads nothing", r.uploaded, 0);
+}
+
+// ------------------------------------------------------------------- conflicts
+
+console.log("\na reboot fetches a window at a time");
 {
   // Every chunk is one independent round trip. Serialising them made the wait
   // for a reboot scale with branch size times request latency; a window keeps
@@ -523,8 +724,6 @@ console.log("\nattaching reuses what the peek already read");
   eq("and the head the peek saw", returning.head, ref.commit);
 }
 
-// ------------------------------------------------------------------- conflicts
-
 console.log("\nconcurrent writers");
 {
   // Disjoint chunks: the loser rebases onto the winner and both survive.
@@ -580,14 +779,338 @@ console.log("\nconcurrent writers");
   try { await machineA.sync({}); } catch (err) { conflict = err; }
   check("an overlapping write is refused", conflict instanceof ConflictError);
   eq("and it names the chunk that overlapped", conflict.overlappingChunks, [0]);
+
+  // The refusal holds. Carried into the next sync on this branch, the epoch
+  // would land over B's chunk with nothing left to refuse it, since the parent
+  // would by then be current. So the branch keeps refusing it, without a
+  // request, however much else A writes.
+  deviceA.write(3 * 256 * K, enc.encode("A writes elsewhere"));
+  const requestsBefore = host.requestCount;
+  let again = null;
+  try { await machineA.sync({}); } catch (err) { again = err; }
+  check("syncing the refused epoch again on the same branch is refused again",
+        again instanceof ConflictError, again && again.message);
+  eq("without a request", host.requestCount, requestsBefore);
+  const headNow = await restore({ host, branch: "machine" });
+  eq("and B's chunk is untouched",
+     new TextDecoder().decode(headNow.disk.subarray(0, 20)), "B changed chunk zero");
+
+  // What the refused epoch is for: a fork. The new branch starts at the commit
+  // A prepared against, and A's epoch, both writes, lands there; B's branch
+  // keeps B's state. Two filesystem states, kept as two.
+  const forked = await machineA.fork("machine-a");
+  // B's commit is the head A collided with; its parent is the commit A last
+  // synced against, and that is where the fork starts.
+  const seedCommit = host.commits.get(conflict.head).parents[0];
+  eq("the fork starts at the commit A last synced against", forked.commit, seedCommit);
+  const landed = await machineA.sync({});
+  eq("the carried epoch lands on the fork, both writes of it", landed.chunks, 2);
+  const forkState = await restore({ host, branch: "machine-a" });
+  eq("the fork holds A's chunk zero",
+     new TextDecoder().decode(forkState.disk.subarray(0, 25)), "A also changed chunk zero");
+  eq("and A's later write", new TextDecoder().decode(forkState.disk.subarray(3 * 256 * K, 3 * 256 * K + 18)),
+     "A writes elsewhere");
+  const original = await restore({ host, branch: "machine" });
+  eq("while the original branch still holds B's",
+     new TextDecoder().decode(original.disk.subarray(0, 20)), "B changed chunk zero");
+  eq("the fork's parent is the pre-race commit, not B's",
+     host.commits.get(landed.commit).parents, [seedCommit]);
 }
+{
+  // A rebase adopts the winner's chunks into the manifest, not onto the
+  // device. The same machine must be able to keep syncing afterwards, and a
+  // write to one of the winner's chunks must be refused, since the reference
+  // could no longer tell it apart from an ordinary write.
+  const host = new FakeHost();
+  const deviceA = new MemoryDevice({ diskSize: DISK });
+  const machineA = newMachine(host, deviceA);
+  await machineA.load({ diskSize: DISK, chunkSize: CHUNK, base: "base.img", baseIsBlank: true });
+  deviceA.write(0, enc.encode("seed"));
+  await machineA.sync({});
+
+  const deviceB = new MemoryDevice({ diskSize: DISK });
+  const machineB = newMachine(host, deviceB);
+  await machineB.load();
+  await machineB.hydrate();
+  deviceB.write(5 * 256 * K, enc.encode("B owns chunk five"));
+  await machineB.sync({});
+
+  deviceA.write(9 * 256 * K, enc.encode("A owns chunk nine"));
+  const rebased = await machineA.sync({});
+  eq("A rebased once", rebased.rebased, 1);
+  eq("and knows which chunk it has not seen", rebased.staleChunks, [5]);
+
+  deviceA.write(10 * 256 * K, enc.encode("A again, elsewhere"));
+  let third = null, thirdErr = null;
+  try { third = await machineA.sync({}); } catch (err) { thirdErr = err; }
+  check("the same machine syncs again after a rebase", !!(third && third.commit),
+        thirdErr && thirdErr.message);
+
+  deviceA.write(5 * 256 * K, enc.encode("A writes over B's chunk"));
+  let stale = null;
+  try { await machineA.sync({}); } catch (err) { stale = err; }
+  check("a write to the winner's chunk is refused", stale instanceof ConflictError && stale.stale === true,
+        stale && stale.message);
+  eq("naming the chunk", stale.overlappingChunks, [5]);
+  const untouched = await restore({ host, branch: "machine" });
+  eq("and B's chunk is untouched",
+     new TextDecoder().decode(untouched.disk.subarray(5 * 256 * K, 5 * 256 * K + 17)), "B owns chunk five");
+
+  // Hydrating the stale chunks puts the winner's bytes on the device, after
+  // which the guard lifts. Here that overwrites A's unsynced write to chunk
+  // five, which is the point: the device then matches the commit.
+  await machineA.hydrate({ indices: machineA.staleChunks, concurrency: 4 });
+  eq("hydrating the stale chunks clears the guard", machineA.staleChunks, []);
+  eq("and puts the winner's bytes on the device",
+     new TextDecoder().decode(deviceA.snapshot().subarray(5 * 256 * K, 5 * 256 * K + 17)), "B owns chunk five");
+  deviceA.write(5 * 256 * K, enc.encode("A now edits chunk five knowingly"));
+  const afterHydrate = await machineA.sync({});
+  check("and a write to it then lands", !!afterHydrate.commit);
+}
+{
+  // A chunk the other writer zeroed is absent from their manifest, not
+  // different in it. It is still a chunk they changed.
+  const host = new FakeHost();
+  const deviceA = new MemoryDevice({ diskSize: DISK });
+  const machineA = newMachine(host, deviceA);
+  await machineA.load({ diskSize: DISK, chunkSize: CHUNK, base: "base.img", baseIsBlank: true });
+  deviceA.write(0, enc.encode("seed"));
+  deviceA.write(4 * 256 * K, enc.encode("chunk four, to be zeroed by B"));
+  await machineA.sync({});
+
+  const deviceB = new MemoryDevice({ diskSize: DISK });
+  const machineB = newMachine(host, deviceB);
+  await machineB.load();
+  await machineB.hydrate();
+  deviceB.write(4 * 256 * K, new Uint8Array(256 * K));
+  const zeroing = await machineB.sync({});
+  check("B's zeroing sync landed", !!zeroing.commit);
+  check("and chunk four left the manifest", !("4" in machineB.manifest.chunks));
+
+  deviceA.write(4 * 256 * K, enc.encode("A rewrites chunk four"));
+  let conflict = null;
+  try { await machineA.sync({}); } catch (err) { conflict = err; }
+  check("A's write to the chunk B zeroed is an overlap", conflict instanceof ConflictError,
+        conflict && conflict.message);
+  eq("naming chunk four", conflict && conflict.overlappingChunks, [4]);
+}
+{
+  // A chunk the winner zeroed is stale on the loser's device but absent from
+  // the manifest. Hydrating the stale set must still clear it, by putting the
+  // zeros there, or the guard would hold until a full hydrate.
+  const host = new FakeHost();
+  const deviceA = new MemoryDevice({ diskSize: DISK });
+  const machineA = newMachine(host, deviceA);
+  await machineA.load({ diskSize: DISK, chunkSize: CHUNK, base: "base.img", baseIsBlank: true });
+  deviceA.write(0, enc.encode("seed"));
+  deviceA.write(4 * 256 * K, enc.encode("chunk four, which B will zero"));
+  await machineA.sync({});
+  const deviceB = new MemoryDevice({ diskSize: DISK });
+  const machineB = newMachine(host, deviceB);
+  await machineB.load();
+  await machineB.hydrate();
+  deviceB.write(4 * 256 * K, new Uint8Array(256 * K));
+  await machineB.sync({});
+  deviceA.write(9 * 256 * K, enc.encode("A, elsewhere"));
+  const rebased = await machineA.sync({});
+  eq("the zeroed chunk is stale on A", rebased.staleChunks, [4]);
+  const put = await machineA.hydrate({ indices: machineA.staleChunks });
+  eq("hydrating it counts it", put.chunks, 1);
+  eq("and clears the guard", machineA.staleChunks, []);
+  check("with zeros on the device where B zeroed",
+        deviceA.snapshot().subarray(4 * 256 * K, 5 * 256 * K).every((b) => b === 0));
+  deviceA.write(4 * 256 * K, enc.encode("A reuses chunk four"));
+  check("so A can write there again", !!(await machineA.sync({})).commit);
+}
+{
+  // A full hydrate must put zeros where another writer zeroed a chunk, as a
+  // partial one does. It used to leave this device's old bytes there and clear
+  // the guard anyway, so the device disagreed with the branch in silence.
+  const host = new FakeHost();
+  const deviceA = new MemoryDevice({ diskSize: DISK });
+  const machineA = newMachine(host, deviceA);
+  await machineA.load({ diskSize: DISK, chunkSize: CHUNK, base: "base.img", baseIsBlank: true });
+  deviceA.write(0, enc.encode("seed"));
+  deviceA.write(4 * 256 * K, enc.encode("chunk four, which B will zero"));
+  await machineA.sync({});
+  const deviceB = new MemoryDevice({ diskSize: DISK });
+  const machineB = newMachine(host, deviceB);
+  await machineB.load();
+  await machineB.hydrate();
+  deviceB.write(4 * 256 * K, new Uint8Array(256 * K));
+  await machineB.sync({});
+  deviceA.write(9 * 256 * K, enc.encode("A, elsewhere"));
+  await machineA.sync({});
+  await machineA.hydrate();
+  eq("a full hydrate clears the guard too", machineA.staleChunks, []);
+  check("and leaves zeros where B zeroed, not A's old bytes",
+        deviceA.snapshot().subarray(4 * 256 * K, 5 * 256 * K).every((b) => b === 0));
+}
+{
+  // The same gap, where it did harm. A's overlapping write is refused; A then
+  // takes the branch's state by reloading and hydrating in full. The carried
+  // epoch re-commits whatever the device holds in its ranges, so if the
+  // hydrate left A's bytes in the chunk B deleted, the refused write landed
+  // over the deletion after all.
+  const host = new FakeHost();
+  const deviceA = new MemoryDevice({ diskSize: DISK });
+  const machineA = newMachine(host, deviceA);
+  await machineA.load({ diskSize: DISK, chunkSize: CHUNK, base: "base.img", baseIsBlank: true });
+  deviceA.write(0, enc.encode("seed"));
+  deviceA.write(4 * 256 * K, enc.encode("chunk four, original"));
+  await machineA.sync({});
+  const deviceB = new MemoryDevice({ diskSize: DISK });
+  const machineB = newMachine(host, deviceB);
+  await machineB.load();
+  await machineB.hydrate();
+  deviceB.write(4 * 256 * K, new Uint8Array(256 * K));
+  await machineB.sync({});
+  deviceA.write(4 * 256 * K, enc.encode("A overwrites four"));
+  let refused = null;
+  try { await machineA.sync({}); } catch (err) { refused = err; }
+  check("A's write to the chunk B deleted is refused", refused instanceof ConflictError);
+  eq("and the refusal leaves the stale set as it was", machineA.staleChunks, []);
+  await machineA.load();
+  eq("reloading marks the chunk B deleted as stale", machineA.staleChunks, [4]);
+  await machineA.hydrate();
+  const landed = await machineA.sync({});
+  check("the carried epoch lands", !!landed.commit);
+  check("without bringing back what B deleted", !("4" in machineA.manifest.chunks));
+  const fresh = new MemoryDevice({ diskSize: DISK });
+  const reader = newMachine(host, fresh);
+  await reader.load();
+  await reader.hydrate();
+  check("so a machine restored from the branch agrees",
+        fresh.snapshot().subarray(4 * 256 * K, 5 * 256 * K).every((b) => b === 0));
+}
+{
+  // The other resolution of a refused epoch: take the branch's state. After a
+  // reload and a full hydrate the device holds the winner's chunks, the
+  // refusal is resolved, and the carried epoch lands with only its
+  // non-overlapping writes changing anything.
+  const host = new FakeHost();
+  const deviceA = new MemoryDevice({ diskSize: DISK });
+  const machineA = newMachine(host, deviceA);
+  await machineA.load({ diskSize: DISK, chunkSize: CHUNK, base: "base.img", baseIsBlank: true });
+  deviceA.write(0, enc.encode("initial"));
+  await machineA.sync({});
+  const deviceB = new MemoryDevice({ diskSize: DISK });
+  const machineB = newMachine(host, deviceB);
+  await machineB.load();
+  await machineB.hydrate();
+  deviceB.write(0, enc.encode("B changed chunk zero"));
+  await machineB.sync({});
+  deviceA.write(0, enc.encode("A also changed chunk zero"));
+  deviceA.write(2 * 256 * K, enc.encode("A elsewhere"));
+  try { await machineA.sync({}); } catch { /* refused */ }
+  await machineA.load();
+  let early = null;
+  try { await machineA.sync({}); } catch (err) { early = err; }
+  check("after a reload the device must be put back before syncing", early && /not been put back/.test(early.message));
+  await machineA.hydrate();
+  const landed = await machineA.sync({});
+  check("a full hydrate resolves the refusal in the branch's favour", !!landed.commit);
+  eq("the carried epoch commits both chunks, chunk zero now identical to B's", [landed.chunks, landed.uploaded], [2, 1]);
+  const state = await restore({ host, branch: "machine" });
+  eq("chunk zero is B's", new TextDecoder().decode(state.disk.subarray(0, 20)), "B changed chunk zero");
+  eq("and A's other write is in", new TextDecoder().decode(state.disk.subarray(2 * 256 * K, 2 * 256 * K + 11)), "A elsewhere");
+}
+{
+  // A race lost more often than the retry budget allows is an abort, not a
+  // merge. Three writers from one parent: with one rebase allowed, the third
+  // loses twice and gives up; with two, it lands.
+  for (const [budget, wantAbort] of [[true, true], [2, false]]) {
+    const host = new FakeHost();
+    const devices = [], machines = [];
+    for (let i = 0; i < 3; i++) {
+      devices.push(new MemoryDevice({ diskSize: DISK }));
+      machines.push(newMachine(host, devices[i]));
+    }
+    await machines[0].load({ diskSize: DISK, chunkSize: CHUNK, base: "base.img", baseIsBlank: true });
+    devices[0].write(0, enc.encode("seed"));
+    await machines[0].sync({});
+    for (let i = 1; i < 3; i++) { await machines[i].load(); machines[i].markHydrated(); }
+    // Two winners land first, then the third writer tries from the old parent.
+    devices[1].write(1 * 256 * K, enc.encode("one"));
+    await machines[1].sync({});
+    await machines[0].load(); machines[0].markHydrated();
+    devices[0].write(2 * 256 * K, enc.encode("zero again"));
+    await machines[0].sync({});
+    devices[2].write(3 * 256 * K, enc.encode("two"));
+    // machine 2 believes the head is the seed commit; it is two commits behind.
+    let err = null, ok = null;
+    // Force a second lost race: after its first rebase lands on the current
+    // head, another commit slips in. Emulate by wrapping the host's commit.
+    const realCommit = host.commit.bind(host);
+    let calls = 0;
+    host.commit = async (args) => {
+      calls++;
+      if (calls === 2) {
+        // Between the rebase's load() and its commit, someone else moved.
+        const d = new MemoryDevice({ diskSize: DISK });
+        const m = newMachine(host, d);
+        await m.load(); m.markHydrated();
+        d.write(4 * 256 * K, enc.encode("interloper"));
+        await realCommitFor(m);
+      }
+      return realCommit(args);
+    };
+    async function realCommitFor(m) {
+      const saved = host.commit; host.commit = realCommit;
+      try { await m.sync({}); } finally { host.commit = saved; }
+    }
+    try { ok = await machines[2].sync({ retryOnConflict: budget }); } catch (e) { err = e; }
+    host.commit = realCommit;
+    if (wantAbort) {
+      check("with one rebase, a race lost twice aborts", err !== null && /fast forward/i.test(err.message));
+    } else {
+      check("with a budget of two, a race lost twice still lands", ok !== null && !!ok.commit);
+    }
+  }
+}
+
+// ------------------------------------ the same races, on a GitLab-shaped host
+
+/**
+ * A host with no compare-and-swap on the reference and a per-file lock on
+ * update actions, which is what src/analysis/cas-probe.mjs measured GitLab to
+ * be. A stale parent is accepted. An update whose declared last commit is not
+ * the one that last touched the file is refused with GitLab's own message.
+ */
+class LockingHost extends FakeHost {
+  static get capabilities() {
+    return { orphanCommit: false, casRef: true, batchCommit: true, maxBodyBytes: 1e9 };
+  }
+  constructor() {
+    super();
+    this.lastTouched = new Map();     // path -> commit that last wrote it
+  }
+  async commit({ branch, message, files, parent = null }) {
+    for (const file of files) {
+      if (file.skipUpload || !file.replaces) continue;
+      const last = this.lastTouched.get(file.path);
+      if (file.lastCommit && last && file.lastCommit !== last) {
+        const err = new Error("POST /repository/commits -> 400 The file has changed");
+        err.status = 400;
+        throw err;
+      }
+    }
+    // No parent check: this host accepts a stale parent, as measured.
+    const current = this.branches.get(branch) || null;
+    const result = await super.commit({ branch, message, files, parent: current });
+    for (const file of files) if (!file.skipUpload) this.lastTouched.set(file.path, result.commit);
+    return result;
+  }
+}
+
+console.log("\na head that moved under a foreign lane, read through the lag");
 {
   // The head moves under a foreign lane that carries the machine's own
   // manifest -- a project commit does exactly this -- and every ref read the
   // sync makes still answers the pre-move head: measured on a real branch,
   // where the retry re-read the same stale value and the raw 422 surfaced.
   // The retry must poll the read out instead of parenting into it again.
-  const host = new FakeHost();
+  const host = new ReplacingHost();
   const device = new MemoryDevice({ diskSize: DISK });
   const machine = newMachine(host, device);
   await machine.load({ diskSize: DISK, chunkSize: CHUNK, base: "base.img", baseIsBlank: true });
@@ -618,6 +1141,234 @@ console.log("\nconcurrent writers");
         tree.some((entry) => entry.path === "project/main.tex"));
 }
 
+console.log("\nconcurrent writers on a host with a per-file lock, not a reference lock");
+{
+  // Disjoint chunks: the loser must still be told it lost, and rebase.
+  const host = new LockingHost();
+  const deviceA = new MemoryDevice({ diskSize: DISK });
+  const machineA = newMachine(host, deviceA);
+  await machineA.load({ diskSize: DISK, chunkSize: CHUNK, base: "base.img", baseIsBlank: true });
+  deviceA.write(0, enc.encode("from A"));
+  await machineA.sync({});
+
+  const deviceB = new MemoryDevice({ diskSize: DISK });
+  const machineB = newMachine(host, deviceB);
+  await machineB.load();
+  await machineB.hydrate();
+  deviceB.write(1 * 256 * K, enc.encode("from B"));
+  await machineB.sync({});
+
+  deviceA.write(2 * 256 * K, enc.encode("from A again"));
+  const events = [];
+  machineA.onEvent = (e) => events.push(e.type);
+  const result = await machineA.sync({});
+  check("the manifest lock told A it lost, and A rebased", events.includes("conflict-rebased"),
+        events.join(","));
+  check("A's sync still succeeded", !!result.commit);
+  const merged = await restore({ host, branch: "machine" });
+  eq("nothing was lost: all three chunks are in the merged manifest",
+     manifestModule.indices(merged.manifest).length, 3);
+}
+{
+  // Overlapping chunks: refused, not silently clobbered.
+  const host = new LockingHost();
+  const deviceA = new MemoryDevice({ diskSize: DISK });
+  const machineA = newMachine(host, deviceA);
+  await machineA.load({ diskSize: DISK, chunkSize: CHUNK, base: "base.img", baseIsBlank: true });
+  deviceA.write(0, enc.encode("initial"));
+  await machineA.sync({});
+
+  const deviceB = new MemoryDevice({ diskSize: DISK });
+  const machineB = newMachine(host, deviceB);
+  await machineB.load();
+  await machineB.hydrate();
+  deviceB.write(0, enc.encode("B changed chunk zero"));
+  await machineB.sync({});
+
+  deviceA.write(0, enc.encode("A also changed chunk zero"));
+  let conflict = null;
+  try { await machineA.sync({}); } catch (err) { conflict = err; }
+  check("an overlapping write is refused on this host too", conflict instanceof ConflictError,
+        conflict && conflict.message);
+  const head = await restore({ host, branch: "machine" });
+  eq("and B's write, which won, is what the machine holds",
+     new TextDecoder().decode(head.disk.subarray(0, 20)), "B changed chunk zero");
+}
+{
+  // The failure the probe demonstrated, reproduced: without the lock, the
+  // stale writer wins and the first writer's chunk vanishes. This pins that
+  // the lock is what prevents it, not something else in the engine.
+  class NoLockHost extends LockingHost {
+    async commit(opts) {
+      return super.commit({ ...opts, files: opts.files.map((f) => ({ ...f, lastCommit: undefined })) });
+    }
+  }
+  const host = new NoLockHost();
+  const deviceA = new MemoryDevice({ diskSize: DISK });
+  const machineA = newMachine(host, deviceA);
+  await machineA.load({ diskSize: DISK, chunkSize: CHUNK, base: "base.img", baseIsBlank: true });
+  deviceA.write(0, enc.encode("from A"));
+  await machineA.sync({});
+  const deviceB = new MemoryDevice({ diskSize: DISK });
+  const machineB = newMachine(host, deviceB);
+  await machineB.load();
+  await machineB.hydrate();
+  deviceB.write(1 * 256 * K, enc.encode("from B"));
+  await machineB.sync({});
+  deviceA.write(2 * 256 * K, enc.encode("from A again"));
+  const events = [];
+  machineA.onEvent = (e) => events.push(e.type);
+  await machineA.sync({});
+  check("without the lock, the stale writer is not told it lost",
+        !events.includes("conflict-rebased"));
+  const merged = await restore({ host, branch: "machine" });
+  check("and B's chunk is silently gone, which is what the probe showed",
+        manifestModule.indices(merged.manifest).length === 2,
+        `${manifestModule.indices(merged.manifest).length} chunks survive`);
+}
+
+// ------------------------------------ the same races, on a Forgejo-shaped host
+
+/**
+ * A host whose contents API requires the blob sha a writer expects to replace,
+ * and refuses a mismatch with 409 "sha does not match". No parent check on the
+ * reference, and no way to omit the lock: what cas-probe measured on Forgejo.
+ */
+class ShaLockHost extends FakeHost {
+  static get capabilities() {
+    return { orphanCommit: false, casRef: true, batchCommit: true, maxBodyBytes: 1e9 };
+  }
+  constructor() {
+    super();
+    this.currentBlob = new Map();     // path -> blob id now at that path
+  }
+  async commit({ branch, message, files, parent = null }) {
+    for (const file of files) {
+      if (file.skipUpload || !file.replaces) continue;
+      const now = this.currentBlob.get(file.path);
+      if (now && file.replaces !== now) {
+        const err = new Error("POST /contents -> 409 sha does not match");
+        err.status = 409;
+        throw err;
+      }
+    }
+    const current = this.branches.get(branch) || null;
+    const result = await super.commit({ branch, message, files, parent: current });
+    for (const file of files) if (!file.skipUpload) this.currentBlob.set(file.path, file.id);
+    return result;
+  }
+}
+
+console.log("\nconcurrent writers on a host whose lock is the replaced blob's sha");
+{
+  const host = new ShaLockHost();
+  const deviceA = new MemoryDevice({ diskSize: DISK });
+  const machineA = newMachine(host, deviceA);
+  await machineA.load({ diskSize: DISK, chunkSize: CHUNK, base: "base.img", baseIsBlank: true });
+  deviceA.write(0, enc.encode("from A"));
+  await machineA.sync({});
+
+  const deviceB = new MemoryDevice({ diskSize: DISK });
+  const machineB = newMachine(host, deviceB);
+  await machineB.load();
+  await machineB.hydrate();
+  deviceB.write(1 * 256 * K, enc.encode("from B"));
+  await machineB.sync({});
+
+  deviceA.write(2 * 256 * K, enc.encode("from A again"));
+  const events = [];
+  machineA.onEvent = (e) => events.push(e.type);
+  const result = await machineA.sync({});
+  check("the sha lock told A it lost, and A rebased", events.includes("conflict-rebased"),
+        events.join(","));
+  check("A's sync still succeeded", !!result.commit);
+  const merged = await restore({ host, branch: "machine" });
+  eq("nothing was lost", manifestModule.indices(merged.manifest).length, 3);
+}
+{
+  const host = new ShaLockHost();
+  const deviceA = new MemoryDevice({ diskSize: DISK });
+  const machineA = newMachine(host, deviceA);
+  await machineA.load({ diskSize: DISK, chunkSize: CHUNK, base: "base.img", baseIsBlank: true });
+  deviceA.write(0, enc.encode("initial"));
+  await machineA.sync({});
+  const deviceB = new MemoryDevice({ diskSize: DISK });
+  const machineB = newMachine(host, deviceB);
+  await machineB.load();
+  await machineB.hydrate();
+  deviceB.write(0, enc.encode("B changed chunk zero"));
+  await machineB.sync({});
+  deviceA.write(0, enc.encode("A also changed chunk zero"));
+  let conflict = null;
+  try { await machineA.sync({}); } catch (err) { conflict = err; }
+  check("an overlapping write is refused, not clobbered", conflict instanceof ConflictError,
+        conflict && conflict.message);
+}
+
+{
+  // Two writers that pass the sha check together. Forgejo commits each in a
+  // scratch clone and pushes with the head it started from, and git's ref
+  // lock refuses the second push. The message is Codeberg's, verbatim in
+  // form; before the engine knew it, the loser's sync crashed instead of
+  // rebasing.
+  // git prints full object names; this host's commit ids are not hex, so
+  // the message carries a hex stand-in, as the real one would.
+  const asSha = (id) => Buffer.from(String(id)).toString("hex").padEnd(40, "0").slice(0, 40);
+  class RefLockHost extends FakeHost {
+    static get capabilities() {
+      return { orphanCommit: false, casRef: true, batchCommit: true, maxBodyBytes: 1e9 };
+    }
+    async commit({ branch, message, files, parent = null }) {
+      const current = this.branches.get(branch) || null;
+      if (parent !== null && current !== null && parent !== current) {
+        const err = new Error(
+          `POST /repos/o/r/contents -> 403 PushRejected Error: exit status 1 - remote: error: ` +
+          `cannot lock ref 'refs/heads/${branch}': is at ${asSha(current)} but expected ${asSha(parent)}`);
+        err.status = 403;
+        throw err;
+      }
+      return super.commit({ branch, message, files, parent: current });
+    }
+  }
+  const host = new RefLockHost();
+  const deviceA = new MemoryDevice({ diskSize: DISK });
+  const machineA = newMachine(host, deviceA);
+  await machineA.load({ diskSize: DISK, chunkSize: CHUNK, base: "base.img", baseIsBlank: true });
+  deviceA.write(0, enc.encode("from A"));
+  await machineA.sync({});
+  const deviceB = new MemoryDevice({ diskSize: DISK });
+  const machineB = newMachine(host, deviceB);
+  await machineB.load();
+  await machineB.hydrate();
+  deviceB.write(1 * 256 * K, enc.encode("from B"));
+  await machineB.sync({});
+  deviceA.write(2 * 256 * K, enc.encode("from A again"));
+  const events = [];
+  machineA.onEvent = (e) => events.push(e.type);
+  let crashed = null, result = null;
+  try { result = await machineA.sync({}); } catch (err) { crashed = err; }
+  check("a push refused at git's ref lock is a lost race, not a crash", !crashed,
+        crashed && crashed.message.slice(0, 80));
+  check("and the loser rebased", events.includes("conflict-rebased"), events.join(","));
+  const merged = await restore({ host, branch: "machine" });
+  eq("with nothing lost", manifestModule.indices(merged.manifest).length, 3);
+}
+{
+  const { isLostRace } = await import("./core/machine.js");
+  const codeberg = new Error("POST /repos/prasadpatil25/mindspark-maps/contents -> 403 PushRejected Error: " +
+    "exit status 1 - remote: error: cannot lock ref 'refs/heads/contention-mue5fhtm': is at " +
+    "34dd42ec0d833d57862817b0777d0e40225bbb66 but expected 98dbf28e227d3908bf4fecb76b60bfbbc37e2c1d");
+  codeberg.status = 403;
+  check("Codeberg's refusal, as it arrived, is recognised", isLostRace(codeberg));
+  const hook = new Error("POST /contents -> 403 PushRejected remote: error: cannot lock ref 'refs/heads/x': " +
+    "reference already exists");
+  hook.status = 403;
+  check("a ref lock refused for another reason is not a lost race", !isLostRace(hook));
+  const forbidden = new Error("POST /contents -> 403 user does not have write access");
+  forbidden.status = 403;
+  check("nor is a 403 that means no permission", !isLostRace(forbidden));
+}
+
 // ------------------------------------------------------------------ compaction
 
 console.log("\ncompaction");
@@ -637,8 +1388,9 @@ console.log("\ncompaction");
 
   const result = await machine.compact({});
   eq("compaction reads every chunk on the disk", result.chunksRead, 16);
-  // A 4 MB disk with four small edits is almost entirely zeros, and zero chunks
-  // collapse to one object. This ratio is occupancy, not compression.
+  // A 4 MB disk with four small edits is almost entirely zeros, and a zeroed
+  // chunk on a blank base is absent rather than stored. This ratio is
+  // occupancy, not compression.
   check("mostly-empty disks collapse hard", result.distinctObjects <= 3,
         `${result.distinctObjects} distinct`);
   check("earlier objects became unreachable", result.unreachableAfter > 0,
@@ -650,10 +1402,142 @@ console.log("\ncompaction");
   const restored = await restore({ host, branch: "machine" });
   check("a compacted machine still restores exactly",
         bytesEqual(restored.disk, device.snapshot()));
-  eq("and its manifest covers the whole disk",
-     manifestModule.indices(restored.manifest).length, 16);
+  eq("and its manifest names the one occupied chunk, free space being absent",
+     manifestModule.indices(restored.manifest), [0]);
   check("compaction is reported as read time as well as total", result.readSeconds >= 0);
   check("objects did not grow without bound", host.objects.size >= beforeObjects);
+}
+{
+  // Compaction re-creates every object. Under a random nonce each one differs
+  // from what the last sync digested, and a write since the last sync is
+  // compacted in with no digest at all, so the digests must be made afresh or
+  // the compacted machine cannot pass its own verification.
+  const host = new FakeHost();
+  const device = new MemoryDevice({ diskSize: DISK });
+  const cipher = await deriveCipher("compact me", randomSaltHex());
+  const machine = newMachine(host, device, { cipher });
+  await machine.load({ diskSize: DISK, chunkSize: CHUNK, base: "base.img", baseIsBlank: true });
+  device.write(0, enc.encode("synced before compaction"));
+  device.write(3 * 256 * K, enc.encode("also synced"));
+  await machine.sync({});
+  device.write(5 * 256 * K, enc.encode("written after the last sync"));
+  await machine.compact({});
+  let restored = null, failure = null;
+  try { restored = await restore({ host, branch: "machine", cipher }); } catch (err) { failure = err; }
+  check("an encrypted machine restores after compaction", !!restored, failure && failure.message);
+  check("byte for byte, including the write compaction found unsynced",
+        restored && bytesEqual(restored.disk, device.snapshot()));
+  eq("and the manifest digests exactly the chunks it names",
+     restored && Object.keys(restored.manifest.digests).sort(), ["0", "3", "5"]);
+  check("the compacted manifest's digest is pinned", !!machine.manifestDigest);
+  const after = await machine.sync({});
+  check("nothing is dirty after compaction, the open epoch having gone into it", after.skipped);
+}
+{
+  // Compaction force-moves the reference with a parentless commit, so it must
+  // refuse in every state where sync() would, with more at stake.
+  const host = new FakeHost();
+  const deviceA = new MemoryDevice({ diskSize: DISK });
+  const machineA = newMachine(host, deviceA);
+  await machineA.load({ diskSize: DISK, chunkSize: CHUNK, base: "base.img", baseIsBlank: true });
+  deviceA.write(0, enc.encode("the machine"));
+  deviceA.write(2 * 256 * K, enc.encode("has three"));
+  deviceA.write(4 * 256 * K, enc.encode("live chunks"));
+  await machineA.sync({});
+  const before = host.branches.get("machine");
+
+  const blank = newMachine(host, new MemoryDevice({ diskSize: DISK }));
+  await blank.load();
+  let refused = null;
+  try { await blank.compact({}); } catch (err) { refused = err; }
+  check("compaction from a device never hydrated is refused", refused && /not been put back/.test(refused.message),
+        refused && refused.message);
+  eq("and the branch is untouched", host.branches.get("machine"), before);
+
+  const deviceB = new MemoryDevice({ diskSize: DISK });
+  const machineB = newMachine(host, deviceB);
+  await machineB.load();
+  await machineB.hydrate();
+  deviceB.write(0, enc.encode("B changed chunk zero"));
+  await machineB.sync({});
+  deviceA.write(0, enc.encode("A changed it too"));
+  try { await machineA.sync({}); } catch { /* refused: overlap */ }
+  refused = null;
+  try { await machineA.compact({}); } catch (err) { refused = err; }
+  check("compaction of a refused epoch is refused", refused instanceof ConflictError, refused && refused.message);
+  await machineA.fork("machine-a");
+  await machineA.sync({});
+
+  const deviceC = new MemoryDevice({ diskSize: DISK });
+  const machineC = newMachine(host, deviceC);
+  await machineC.load();
+  await machineC.hydrate();
+  deviceC.write(6 * 256 * K, enc.encode("C, disjoint"));
+  await machineC.sync({});
+  deviceB.write(8 * 256 * K, enc.encode("B, disjoint too"));
+  const rebased = await machineB.sync({});
+  eq("B rebased over C", rebased.staleChunks, [6]);
+  refused = null;
+  try { await machineB.compact({}); } catch (err) { refused = err; }
+  check("compaction with stale chunks is refused", refused instanceof ConflictError && refused.stale === true,
+        refused && refused.message);
+  await machineB.hydrate({ indices: machineB.staleChunks });
+  const compacted = await machineB.compact({});
+  check("and allowed once they are hydrated", !!compacted.commit);
+  const state = await restore({ host, branch: "machine" });
+  eq("with C's chunk in the compacted machine",
+     new TextDecoder().decode(state.disk.subarray(6 * 256 * K, 6 * 256 * K + 11)), "C, disjoint");
+}
+{
+  // Compaction forces the reference, because a parentless commit is not a
+  // fast-forward. It used to force it unconditionally, so a sync another
+  // writer landed after this device last looked was discarded.
+  const host = new FakeHost();
+  const deviceA = new MemoryDevice({ diskSize: DISK });
+  const machineA = newMachine(host, deviceA);
+  await machineA.load({ diskSize: DISK, chunkSize: CHUNK, base: "base.img", baseIsBlank: true });
+  deviceA.write(0, enc.encode("A's seed"));
+  await machineA.sync({});
+  const deviceB = new MemoryDevice({ diskSize: DISK });
+  const machineB = newMachine(host, deviceB);
+  await machineB.load();
+  await machineB.hydrate();
+  deviceB.write(5 * 256 * K, enc.encode("B landed this"));
+  const landed = await machineB.sync({});
+  let refused = null;
+  try { await machineA.compact({}); } catch (err) { refused = err; }
+  check("compacting over a sync this device has not seen is refused",
+        refused instanceof ConflictError && refused.moved === true, refused && refused.message);
+  eq("and the branch still points at the other writer's commit", host.branches.get("machine"), landed.commit);
+  await machineA.load();
+  await machineA.hydrate();
+  const compacted = await machineA.compact({});
+  check("after a reload the compaction goes ahead", !!compacted.commit);
+  const state = await restore({ host, branch: "machine" });
+  eq("with the other writer's chunk in it",
+     new TextDecoder().decode(state.disk.subarray(5 * 256 * K, 5 * 256 * K + 13)), "B landed this");
+}
+{
+  // A compaction the host refuses leaves nothing behind but must lose
+  // nothing either: the epoch it sealed is carried to the next sync.
+  const host = new FakeHost();
+  const device = new MemoryDevice({ diskSize: DISK });
+  const machine = newMachine(host, device);
+  await machine.load({ diskSize: DISK, chunkSize: CHUNK, base: "base.img", baseIsBlank: true });
+  device.write(0, enc.encode("seed"));
+  await machine.sync({});
+  device.write(7 * 256 * K, enc.encode("unsynced when compaction failed"));
+  const realCommit = host.commit.bind(host);
+  host.commit = async () => { const e = new Error("POST /git/refs -> 500"); e.status = 500; throw e; };
+  let failed = null;
+  try { await machine.compact({}); } catch (err) { failed = err; }
+  host.commit = realCommit;
+  check("the failure surfaces", failed && failed.status === 500);
+  const next = await machine.sync({});
+  eq("and the sealed epoch reaches the next sync", next.chunks, 1);
+  const state = await restore({ host, branch: "machine" });
+  eq("with the write in it", new TextDecoder().decode(state.disk.subarray(7 * 256 * K, 7 * 256 * K + 31)),
+     "unsynced when compaction failed");
 }
 
 // ----------------------------------------------------------- nothing to do
@@ -738,6 +1622,171 @@ console.log("\nedge cases");
   const attached = await right.load();
   check("a device of the right size attaches with no parameters at all", attached.existing);
   eq("and takes its chunk size from the manifest", right.chunkSize, CHUNK);
+}
+
+// --------------------------------------- refusals, ciphers, digests, the MAC
+
+/** Replace the head commit's manifest with an edited copy, as a host could. */
+async function rewriteManifest(host, branch, edit) {
+  const tree = host.trees.get(host.commits.get(host.branches.get(branch)).tree);
+  const entry = tree.find((e) => e.path === "manifest.json");
+  const manifest = JSON.parse(new TextDecoder().decode(host.objects.get(entry.id)));
+  edit(manifest);
+  const bytes = enc.encode(JSON.stringify(manifest));
+  const id = await blobId(bytes);
+  host.objects.set(id, bytes);
+  entry.id = id;
+}
+
+console.log("\nonly a refused publish is a lost race");
+{
+  // A host that fails a commit with the status GitHub gives any validation
+  // failure. That is the service objecting to the commit, not another writer.
+  class ObjectingHost extends FakeHost {
+    async commit(args) {
+      if (this.object) {
+        const err = new Error("POST /git/trees -> 422 Invalid tree info");
+        err.status = 422;
+        throw err;
+      }
+      return super.commit(args);
+    }
+  }
+  const host = new ObjectingHost();
+  const device = new MemoryDevice({ diskSize: DISK });
+  const m = newMachine(host, device);
+  const events = [];
+  m.onEvent = (e) => events.push(e.type);
+  await m.load({ diskSize: DISK, chunkSize: CHUNK, base: "blank", baseIsBlank: true });
+  m.markHydrated();
+  device.write(0, enc.encode("first"));
+  await m.sync({});
+  host.object = true;
+  device.write(CHUNK, enc.encode("second"));
+  let caught = null;
+  try { await m.sync({}); } catch (err) { caught = err; }
+  check("a 422 from building the tree comes back as itself", caught && /Invalid tree info/.test(caught.message), caught && caught.message);
+  check("and is not taken for another writer", !events.includes("conflict-detected"), events.join(","));
+  host.object = false;
+  const r = await m.sync({});
+  eq("the write it carried lands on the next sync, with no rebase spent", [r.chunks, r.rebased], [1, 0]);
+}
+
+console.log("\na cipher that cannot read the machine is refused");
+{
+  const salt = randomSaltHex();
+  const cipher = await deriveCipher("the passphrase", salt);
+  const host = new FakeHost();
+  const device = new MemoryDevice({ diskSize: DISK });
+  const m = newMachine(host, device, { cipher });
+  await m.load({ diskSize: DISK, chunkSize: CHUNK, base: "blank", baseIsBlank: true });
+  m.markHydrated();
+  device.write(0, enc.encode("encrypted content"));
+  await m.sync({});
+
+  let caught = null;
+  try { await restore({ host, branch: "machine" }); } catch (err) { caught = err; }
+  check("restoring an encrypted machine with no passphrase is refused, not written as ciphertext",
+        caught && /no passphrase/.test(caught.message), caught && caught.message);
+
+  const bare = newMachine(host, new MemoryDevice({ diskSize: DISK }));
+  caught = null;
+  try { await bare.load(); } catch (err) { caught = err; }
+  check("attaching to it with no passphrase is refused", caught && /no passphrase/.test(caught.message), caught && caught.message);
+  check("and the refused attach adopted nothing", bare.head === null && bare.manifest === null);
+
+  const otherSalt = await deriveCipher("the passphrase", randomSaltHex());
+  caught = null;
+  try { await restore({ host, branch: "machine", cipher: otherSalt }); } catch (err) { caught = err; }
+  check("a cipher derived for another salt is refused by name", caught && /salt/.test(caught.message), caught && caught.message);
+
+  const plainHost = new FakeHost();
+  const plainDevice = new MemoryDevice({ diskSize: DISK });
+  const plain = newMachine(plainHost, plainDevice);
+  await plain.load({ diskSize: DISK, chunkSize: CHUNK, base: "blank", baseIsBlank: true });
+  plain.markHydrated();
+  plainDevice.write(0, enc.encode("plain content"));
+  await plain.sync({});
+  caught = null;
+  try { await newMachine(plainHost, new MemoryDevice({ diskSize: DISK }), { cipher }).load(); } catch (err) { caught = err; }
+  check("a cipher on a plaintext machine is refused before it can mix ciphertext in",
+        caught && /not encrypted/.test(caught.message), caught && caught.message);
+}
+
+console.log("\na digest the format promises cannot be stripped");
+{
+  const host = new FakeHost();
+  const device = new MemoryDevice({ diskSize: DISK });
+  const m = newMachine(host, device);
+  await m.load({ diskSize: DISK, chunkSize: CHUNK, base: "blank", baseIsBlank: true });
+  m.markHydrated();
+  device.write(0, enc.encode("zero"));
+  device.write(CHUNK, enc.encode("one"));
+  await m.sync({});
+  eq("the engine writes the current format", m.manifest.version, manifestModule.MANIFEST_VERSION);
+
+  await rewriteManifest(host, "machine", (man) => { delete man.digests["1"]; });
+  let caught = null;
+  try { await restore({ host, branch: "machine" }); } catch (err) { caught = err; }
+  check("a current-format manifest missing one digest is refused",
+        caught && /has no digest/.test(caught.message), caught && caught.message);
+
+  // A manifest from before digests existed still restores, unpinned.
+  await rewriteManifest(host, "machine", (man) => { man.version = 3; delete man.digests; });
+  const old = await restore({ host, branch: "machine" });
+  check("a version 3 manifest with no digests still restores unpinned", old.disk[CHUNK] === "o".charCodeAt(0));
+  const tree = host.trees.get(host.commits.get(host.branches.get("machine")).tree);
+  const pinnedBytes = host.objects.get(tree.find((e) => e.path === "manifest.json").id);
+  const { sha256Hex } = await import("./core/objectid.js");
+  caught = null;
+  try { await restore({ host, branch: "machine", manifestDigest: await sha256Hex(pinnedBytes) }); } catch (err) { caught = err; }
+  check("but pinned, it is refused: a pin promises a restore checked end to end",
+        caught && /could not be checked end to end/.test(caught.message), caught && caught.message);
+}
+
+console.log("\nan encrypted machine's manifest is authenticated");
+{
+  const salt = randomSaltHex();
+  const cipher = await deriveCipher("the passphrase", salt);
+  const host = new FakeHost();
+  const device = new MemoryDevice({ diskSize: DISK });
+  const m = newMachine(host, device, { cipher });
+  await m.load({ diskSize: DISK, chunkSize: CHUNK, base: "blank", baseIsBlank: true });
+  m.markHydrated();
+  device.write(0, enc.encode("content"));
+  await m.sync({});
+  check("every manifest it commits carries a MAC", /^[0-9a-f]{64}$/.test(m.manifest.mac));
+  eq("and names it", m.manifest.encryption.mac, "hmac-sha256");
+  const ok = await restore({ host, branch: "machine", cipher });
+  check("which verifies on restore", ok.disk[0] === "c".charCodeAt(0));
+
+  const wrong = await deriveCipher("not the passphrase", salt);
+  let caught = null;
+  try { await newMachine(host, new MemoryDevice({ diskSize: DISK }), { cipher: wrong }).load(); } catch (err) { caught = err; }
+  check("a wrong passphrase is refused on attach, before any chunk is read",
+        caught && /MAC does not verify/.test(caught.message), caught && caught.message);
+
+  await rewriteManifest(host, "machine", (man) => { man.sync += 5; });
+  caught = null;
+  try { await restore({ host, branch: "machine", cipher }); } catch (err) { caught = err; }
+  check("any field changed without the key is refused, the sync counter included",
+        caught && /MAC does not verify/.test(caught.message), caught && caught.message);
+
+  // A machine written before manifests carried a MAC attaches only when told
+  // to, and its next sync authenticates it.
+  await rewriteManifest(host, "machine", (man) => { man.sync -= 5; delete man.mac; delete man.encryption.mac; });
+  caught = null;
+  try { await newMachine(host, new MemoryDevice({ diskSize: DISK }), { cipher }).load(); } catch (err) { caught = err; }
+  check("an encrypted manifest with no MAC is refused by default", caught && /carries no MAC/.test(caught.message), caught && caught.message);
+  const legacyDevice = new MemoryDevice({ diskSize: DISK });
+  const legacy = newMachine(host, legacyDevice, { cipher, acceptUnauthenticatedManifest: true });
+  await legacy.load();
+  await legacy.hydrate();
+  legacyDevice.write(CHUNK, enc.encode("more"));
+  await legacy.sync({});
+  check("accepted, its next sync adds the MAC", /^[0-9a-f]{64}$/.test(legacy.manifest.mac));
+  const after = await restore({ host, branch: "machine", cipher });
+  check("and the machine restores authenticated", after.disk[CHUNK] === "m".charCodeAt(0));
 }
 
 console.log(`\n${passed} passed, ${failed} failed`);

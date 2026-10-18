@@ -72,7 +72,7 @@ Get-ChildItem src/test*.mjs | ForEach-Object { node $_.FullName }   # all of the
 Each prints `N passed, 0 failed` and exits non-zero on failure. There is no
 shared test library: each file defines its own `check(name, ok, detail)` /
 `eq` / `same` helpers and a header comment saying why the suite exists. Follow
-that shape when adding one. Current state: 25 suites, ~1438 assertions, no
+that shape when adding one. Current state: 26 suites, 1748 assertions, no
 network, no tokens (`test-fake-github.mjs` self-skips with a reason when there
 is no POSIX shell).
 
@@ -136,7 +136,11 @@ whose `ReplacingHost` is shaped like the host that ate branch 19.
 
 - GitHub's ref update is fast-forward-only: that is the compare-and-swap
   (`casRef`). A losing sync replays through `_resolveConflict` (load theirs,
-  rebase, retry). GitLab/Forgejo have no CAS; the lease is advisory there.
+  rebase, retry). GitLab and Forgejo report `casRef` too, each by a measured
+  mechanism: GitLab refuses an update whose manifest `last_commit_id` moved
+  (check-then-act, so two writers arriving together can both pass); Forgejo
+  requires the replaced blob's sha on every batch and locks the ref with it.
+  The lease remains the app-level hold on all hosts.
 - `_branchCarry()` follows the current head only when the branch's manifest id
   is our own (`this._manifestObjectId`) -- i.e. the head moved because another
   lane (the project) committed. If the manifest is someone else's, it keeps
@@ -162,7 +166,9 @@ whose `ReplacingHost` is shaped like the host that ate branch 19.
   hosts models the lag. One read that follows nothing settles instantly, so
   the poll costs a single ordinary resolve outside a conflict. On a refusal
   from a read that will not settle, the old behavior stands: throw, keep the
-  dirty set, retry next sync.
+  dirty set, retry next sync. The browser compounds the lag: Chrome's HTTP
+  cache answered a ref read for up to 60 s, so hosts are created with
+  `bypassCache: "reads"` (the default), sending GETs with `cache: "no-store"`.
 
 ## The TeX app (the thing being built)
 
@@ -238,10 +244,12 @@ to shrink them. Use a repo you do not mind filling with junk.
 
 ## Known gaps (do not rediscover these)
 
-- Batch hosts (GitLab/Forgejo) cannot express file deletion: `FileWrite` has no
-  delete marker, so a removed project file stays in the tree as a stale blob
-  until the adapter grows `deleted: true` -> `action: "delete"`. Pull deletes it
-  from the workspace anyway, so it is a storage cost, not correctness.
+- Batch hosts (GitLab/Forgejo) cannot create a parentless commit, so compaction
+  on them is refused by the engine (`orphanCommit: false`) rather than faked:
+  dropping history there means deleting and recreating the branch, which is a
+  different, non-atomic operation. Deleting files is no longer a gap -- both
+  adapters send `action: "delete"` for the `removed` list, riding with the
+  manifest in the last commit so the tree never lacks a live object.
 - The boot "-site" publish lane and the machine lane must never share a ref.
 - `spikes/tex/image/` (including `image.json` and `parts/`) is gitignored; a
   deployment that serves the TeX app needs those files present beside the page.

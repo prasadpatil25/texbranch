@@ -561,9 +561,12 @@ console.log("\na machine sync and a compaction keep the project's files");
      host.paths("19").includes("project/main.tex"), true);
   eq("and the manifest",
      host.paths("19").includes(MANIFEST), true);
+  // A blank base's zero chunks are absence, not objects, so the compacted
+  // manifest names exactly the two chunks the test wrote: offset 0 and the
+  // later write one megabyte in (chunk 4 of 256 KB).
   const manifest = manifestModule.parse(await host.bytesAt("19", MANIFEST));
-  eq("the compacted manifest names every chunk of the disk",
-     manifestModule.indices(manifest).length, DISK / CHUNK);
+  eq("the compacted manifest names exactly the chunks that are not blank",
+     manifestModule.indices(manifest), [0, 4]);
 }
 
 // ------------------------------------------------------------------- summary

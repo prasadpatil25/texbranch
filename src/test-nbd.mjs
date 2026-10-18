@@ -206,10 +206,23 @@ console.log("\nmaking the kernel let go");
 }
 {
   const device = new NbdDevice({ diskSize: DISK, requestFlush: async () => {} });
+  await device.handle({ type: CMD.WRITE, offset: 0, length: 4, data: enc.encode("held") });
   let message = "";
   try { await device.flush({ timeoutMs: 60 }); } catch (err) { message = err.message; }
-  check("a kernel that never flushes is a loud failure, not a silent short commit",
+  check("a kernel that wrote and never flushes is a loud failure, not a silent short commit",
         /did not flush within/.test(message), message);
+}
+{
+  // An unmounted or idle device: sync(1) returns having written nothing to it,
+  // and a kernel with nothing to flush sends no flush. Waiting would never end.
+  let asked = 0;
+  const device = new NbdDevice({ diskSize: DISK, requestFlush: async () => { asked++; } });
+  await device.handle({ type: CMD.WRITE, offset: 0, length: 4, data: enc.encode("seen") });
+  await device.handle({ type: CMD.FLUSH, offset: 0, length: 0 });
+  const started = Date.now();
+  await device.flush({ timeoutMs: 5000 });
+  check("a kernel with nothing written since its last flush is not waited for",
+        asked === 1 && Date.now() - started < 1000, `asked ${asked}, ${Date.now() - started}ms`);
 }
 
 // ------------------------------------------------------------------- the wire
@@ -407,6 +420,24 @@ console.log("\nthe sync engine against a kernel-shaped device");
     eq("including the later one",
        dec.decode(after.disk.subarray(2 * CHUNK, 2 * CHUNK + more.length)), more);
   } finally { wire.close(); }
+}
+
+{
+  // A kernel that has detached can send nothing more. A daemon stops in this
+  // state, after unmount and detach, and its final sync waited forever for a
+  // flush that could not come.
+  let asked = 0;
+  const device = new NbdDevice({ diskSize: DISK, requestFlush: async () => { asked++; } });
+  const { client, close } = await connect(device);
+  await client.handshake();
+  await client.send({ type: CMD.WRITE, handle: handle(1), offset: 0, length: 4, data: enc.encode("last") });
+  close();
+  await new Promise((r) => setTimeout(r, 100));
+  const started = Date.now();
+  await device.flush({ timeoutMs: 5000 });
+  check("a detached kernel is not waited for", Date.now() - started < 1000, `${Date.now() - started}ms`);
+  eq("nor asked to sync", asked, 0);
+  eq("and what it wrote is in the epoch", device.pending(), [{ offset: 0, length: 4 }]);
 }
 
 console.log(`\n${passed} passed, ${failed} failed`);

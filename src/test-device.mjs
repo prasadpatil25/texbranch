@@ -112,6 +112,47 @@ console.log("\nrefusing configurations that would corrupt a machine");
 
 // ---------------------------------------------------------------- capture
 
+console.log("\nhydrating while the guest writes");
+{
+  // A buffer that calls back on a later turn, as a buffer backed by storage
+  // would. writeRaw used to switch capture off until the callback, so a guest
+  // write landing in between was never recorded, and never committed.
+  const bytes = new Uint8Array(DISK);
+  const pending = [];
+  const buffer = {
+    byteLength: DISK,
+    load() { return Promise.resolve(); },
+    get(offset, length, fn) { fn(bytes.subarray(offset, offset + length)); },
+    set(offset, data, fn) { bytes.set(data, offset); if (fn) pending.push(fn); }
+  };
+  const device = new V86Device({ emulator: makeEmulator(buffer), diskSize: DISK, flush: noFlush });
+  device.attach();
+  device.start();
+  const hydrating = device.writeRaw(0, new Uint8Array(CHUNK).fill(7));
+  buffer.set(2 * CHUNK, enc.encode("the guest, mid-hydration"));
+  for (const fn of pending.splice(0)) fn();
+  await hydrating;
+  eq("the guest's write during hydration is recorded", device.pending(),
+     [{ offset: 2 * CHUNK, length: 24 }]);
+  eq("and the hydrating write is not", device.pending().filter((r) => r.offset === 0).length, 0);
+  check("capture is still on afterwards", device.capturing);
+}
+{
+  // A second device on a buffer another already wrapped writes through the
+  // same unwrapped setter, rather than through the wrapper as the guest.
+  const { buffer } = makeBuffer(DISK);
+  const emulator = makeEmulator(buffer);
+  const a = new V86Device({ emulator, diskSize: DISK, flush: noFlush });
+  a.attach();
+  a.start();
+  const b = new V86Device({ emulator, diskSize: DISK, flush: noFlush });
+  b.attach();
+  await b.writeRaw(0, new Uint8Array(512).fill(1));
+  eq("a hydrating write by the second device is not recorded by the first", a.pending().length, 0);
+  a.detach();
+  check("and detaching forgets the setter it kept", buffer.__machineOriginal === undefined);
+}
+
 console.log("\ncapturing writes");
 {
   const { buffer, bytes } = makeBuffer(DISK);
@@ -200,11 +241,16 @@ console.log("\nreading chunks back");
 // -------------------------------------------------------------- serial flush
 
 console.log("\nflushing the guest");
+/** The guest sits at its prompt, which is the only state a flush may be sent in. */
+const showPrompt = (emulator, text = "\r\n~% ") => {
+  for (const ch of text) emulator.emit("serial0-output-byte", ch.charCodeAt(0));
+};
 {
   const { buffer } = makeBuffer(DISK);
   const emulator = makeEmulator(buffer);
   const flush = serialFlush(emulator, { prompt: /~%\s*$/, timeoutMs: 2000 });
 
+  showPrompt(emulator);
   const done = flush();
   await new Promise((r) => setTimeout(r, 20));
   // The flush asks for an exit status rather than watching for a prompt.
@@ -221,6 +267,7 @@ console.log("\nflushing the guest");
   // writes out a machine whose newest data is still in page cache.
   const emulator = makeEmulator(makeBuffer(DISK).buffer);
   const flush = serialFlush(emulator, { timeoutMs: 2000 });
+  showPrompt(emulator, "\r\n$ ");
   const done = flush();
   await new Promise((r) => setTimeout(r, 20));
   for (const ch of "\r\nsync: I/O error\r\nflushed=1\r\n~% ") {
@@ -234,6 +281,7 @@ console.log("\nflushing the guest");
 {
   const emulator = makeEmulator(makeBuffer(DISK).buffer);
   const flush = serialFlush(emulator, { prompt: /~%\s*$/, timeoutMs: 250 });
+  showPrompt(emulator);
   let timedOut = false;
   try { await flush(); } catch (err) { timedOut = /did not report back/.test(err.message); }
   check("a guest that never responds fails loudly rather than syncing anyway", timedOut);
@@ -243,6 +291,7 @@ console.log("\nflushing the guest");
   // watched for one and could be satisfied by output that meant nothing.
   const emulator = makeEmulator(makeBuffer(DISK).buffer);
   const flush = serialFlush(emulator, { prompt: /~%\s*$/, timeoutMs: 300 });
+  showPrompt(emulator);
   const done = flush();
   await new Promise((r) => setTimeout(r, 20));
   for (const ch of "\r\n~% ") emulator.emit("serial0-output-byte", ch.charCodeAt(0));
@@ -255,6 +304,7 @@ console.log("\nflushing the guest");
   // unaffected by colour, which is the reason to prefer it.
   const emulator = makeEmulator(makeBuffer(DISK).buffer);
   const flush = serialFlush(emulator, { timeoutMs: 2500 });
+  showPrompt(emulator, "\r\n$ ");
   const done = flush();
   await new Promise((r) => setTimeout(r, 20));
   const ESC = String.fromCharCode(0x1b);
@@ -264,6 +314,18 @@ console.log("\nflushing the guest");
   let ok = true;
   try { await done; } catch { ok = false; }
   check("colour around the prompt cannot affect the result", ok);
+}
+{
+  // The flush command is keystrokes to whatever owns the console. With an
+  // editor open, sending it would put "sync; echo flushed=$?" into the user's
+  // file and then wait a minute for a status that never comes.
+  const emulator = makeEmulator(makeBuffer(DISK).buffer);
+  const flush = serialFlush(emulator, { prompt: /~%\s*$/, timeoutMs: 300 });
+  showPrompt(emulator, "\r\n~% vim notes.txt\r\n~\r\n~\r\n-- INSERT --");
+  let refused = "";
+  try { await flush(); } catch (err) { refused = err.message; }
+  check("a guest that is not at its prompt is refused", /not at a shell prompt/.test(refused), refused);
+  check("and nothing was typed into it", !(emulator._sent || "").includes("sync"), emulator._sent);
 }
 
 // ------------------------------------------------- the wrapper drives the engine

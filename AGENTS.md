@@ -1,0 +1,222 @@
+# AGENTS.md
+
+Instructions for working in this repository. Read this before touching code.
+`README.md` explains what the project is and how to run it by hand; this file is
+the operating manual: what the invariants are, how to verify a change, and the
+things that have already gone wrong once.
+
+## What this is
+
+A browser-native Linux VM whose disk is committed into a git repository. Pure
+ESM, no build step, no bundler, no dependencies except v86 (and CodeMirror under
+`vendor/`). The committed code is what runs. The engine (`src/`) does not know
+what a browser is; the browser apps live in `app/`.
+
+## Repository map
+
+```
+src/core/         sync engine: machine.js (the protocol), chunker, manifest,
+                  objectid, governor (rate limiting), lease, publish, bisect, crypto
+src/host/         adapter.js (the Host contract + capabilities), github.js,
+                  gitlab.js, forgejo.js, device-flow.js, index.js (createHost)
+src/device/       the five-operation device contract + memory.js and nbd.js
+src/guest/        driving a guest shell: runner, control (client), fs, alpine, net
+src/net/          the tab's TCP/IP stack and the allowlisted outbound gateway
+src/tex/          project.js (the project lane), files.js (workspace), compile,
+                  log, packages, profile (image geometry), synctex
+src/ui/           terminal renderer and keyboard mapping
+src/analysis/     measurement harnesses behind the paper's tables (some need tokens)
+app/tex.html+tex.js    the LaTeX app (the main thing being built)
+app/index.html+app.js  the older general app (blank Alpine machine, Serve/Repo panels)
+app/idp.js        test identity provider: public signing key, do not trust
+net-sw.js         service worker that serves a machine; at root so it can claim root
+guest/            kernel + initramfs sources (init, build.mjs) for the machines
+spikes/tex/       TeX image pipeline: prepare.mjs, build-image.mjs, pack-image.mjs
+texs/             sample documents baked into the TeX image's /project
+tools/            bridge.mjs (loopback reach into a machine), fake-github.mjs
+traces/, spikes/*.csv   captured measurements; do not regenerate casually
+vendor/           redistributed third-party material; see NOTICE, keep licenses
+paper/            the manuscript, gitignored, under review -- never publish or move it
+```
+
+## Environment and commands
+
+- Windows + PowerShell 7 is the development environment (the shell documented in
+  the README is Unix-style; translate when needed).
+- Node 20+ (developed on 22). Python 3 only to serve.
+- Serve the project: `python serve.py --open` -- port 8000 is the app, port 8001
+  is machine origins. The mass of the app is at `/app/tex.html`. The page must be
+  served (it imports `../src` and `../vendor` by relative path); opening the HTML
+  from disk will not work.
+- Syntax check an edited file: `node --check <file>`.
+- Rebuild the guest initramfs after editing `guest/init`: `node guest/build.mjs`.
+- Rebuild the TeX image after changing `spikes/tex/`:
+  `node spikes/tex/prepare.mjs` (fetches packages, ~350 MB, gitignored) then
+  `node spikes/tex/build-image.mjs`; `node spikes/tex/pack-image.mjs` writes
+  `spikes/tex/image/parts/` and updates `image.json` (both gitignored but
+  required to serve the image; the page falls back to the raw file without them).
+- Tokens are read from the environment only, never from arguments. Nothing loads
+  the root `.env` automatically. Its `GITHUB_TOKEN` has been stale in the past;
+  for GitHub work prefer `gh auth token` (see "Verifying against a real host").
+- Never print, echo, or commit a token.
+
+## Tests
+
+Every suite is a standalone file, run directly:
+
+```
+node src/test.mjs            # one suite
+Get-ChildItem src/test*.mjs | ForEach-Object { node $_.FullName }   # all of them
+```
+
+Each prints `N passed, 0 failed` and exits non-zero on failure. There is no
+shared test library: each file defines its own `check(name, ok, detail)` /
+`eq` / `same` helpers and a header comment saying why the suite exists. Follow
+that shape when adding one. Current state: 25 suites, ~1412 assertions, no
+network, no tokens (`test-fake-github.mjs` self-skips with a reason when there
+is no POSIX shell).
+
+Rules that keep the suites meaningful:
+
+- **Assertion counts are exact on purpose.** Host-facing tests assert request
+  counts (`host.requestCount`, `requestsPerCommit`, literals like "7 requests").
+  If you add or remove a host call anywhere in a commit/sync path, grep for
+  every count assertion (`requestCount`, `requests`, `cost`, `N+`, `+ 3`) and
+  update them -- a stale count is a failing test, not a rounding error.
+- Fakes mirror real host behavior, including the unpleasant parts (GitHub
+  replacing the tree, a missing ref costing one request and not two, CAS
+  rejecting stale parents). When you learn a real-host behavior, change the
+  fake to match before changing the test expectation.
+- Run the affected suites plus the full sweep before claiming a change is done.
+  If you touched `src/core/`, `src/host/`, or `src/tex/`, run everything.
+
+## The invariant that matters most: two lanes, one branch
+
+A user's branch holds two independent writers:
+
+- the **machine lane**: `manifest.json` + `objects/...` (chunk objects), written
+  by `src/core/machine.js`;
+- the **project lane**: `project/...` (the user's source files as ordinary
+  blobs), written by `src/tex/project.js`.
+
+**Every commit in either lane must carry the other lane's entries.** GitHub
+replaces the whole tree with the files a commit lists, so a commit that forgets
+the other lane deletes it. This is not hypothetical: branch 19 died because a
+project commit listed only `project/` files, the tree became exactly those five
+files, and boot refused it with *"is not a machine: there is no manifest.json
+in it"* (`app/tex.js`; the same check exists in `app/app.js`). The inverse had
+not bitten yet but is equally real: a machine commit would delete `project/`.
+
+Mechanics (`src/host/adapter.js` capabilities, `src/host/github.js:20`):
+
+- `replaceTree: true` on GitHub: the tree is exactly the file list, so a writer
+  that shares the branch lists the foreign lane's paths as `skipUpload` entries
+  (path + existing blob id, no bytes). `src/tex/project.js` `foreignEntries()`
+  and `src/core/machine.js` `_branchCarry()` implement the two directions.
+- `replaceTree: false` on GitLab/Forgejo: the batch commit inherits the previous
+  tree, so there is nothing to carry, and the code must not read a tree for it.
+- Costs on GitHub (exact, from the E2E): a project save is N+6 requests
+  (2 resolveRef + 1 tree read + N blobs + tree + commit + ref); a steady machine
+  sync is also N+6 where N is dirty chunks + manifest; establishing costs N+4
+  (the ref check is a single 404). On a batch host each is one request.
+- Do not "fix" this by passing `base_tree` to the GitHub API: the machine lane
+  deliberately deletes objects by omission (GC), and `base_tree` would undo it.
+
+When you add any new writer of a branch (a new lane, a migration, a repair
+script), carry the other lane's entries and add it to `src/test-tex-project.mjs`,
+whose `ReplacingHost` is shaped like the host that ate branch 19.
+
+## Concurrency invariants (machine lane)
+
+- GitHub's ref update is fast-forward-only: that is the compare-and-swap
+  (`casRef`). A losing sync replays through `_resolveConflict` (load theirs,
+  rebase, retry). GitLab/Forgejo have no CAS; the lease is advisory there.
+- `_branchCarry()` follows the current head only when the branch's manifest id
+  is our own (`this._manifestObjectId`) -- i.e. the head moved because another
+  lane (the project) committed. If the manifest is someone else's, it keeps
+  `parent: this.head` so the fast-forward check rejects and the conflict path
+  decides. Do not weaken this to "always follow the head": two machine writers
+  would silently rebase and lose a device's writes.
+- A machine is held by a lease on `<branch>-lease` (`src/core/lease.js`); tabs
+  renew every 4 minutes, expiry is 10. `sync()` refuses without a lease when
+  one was given. Real branches (`18`, `19`, ...) may be held by a user's open
+  tab; do not force-push or rewrite user branches casually.
+
+## The TeX app (the thing being built)
+
+`app/tex.html` + `app/tex.js`, served at `/app/tex.html`. One page = one tab =
+one machine (a v86 emulator), the disk committed to a branch the user picks.
+
+Boot, in order: resolve the branch; if it exists, read tree + manifest and
+hydrate the disk from the chunk objects; pull `project/` files into the guest's
+`/project` over 9p; if the branch exists but has no project files and the
+workspace is non-empty, adopt them (the commit message is *"project: initial
+import from the machine"*). Adoption is gated on the branch **existing** -- a
+fresh branch must let the machine establish first, or the first commit would be
+project-only and the tree would be wrong from birth.
+
+Saving: compile writes into `/project` in the guest; Save (or the sync path)
+commits the project lane first, then the machine lane (`commitProject()` before
+`doSync`). `isBuildOutput()` in `src/tex/project.js` filters LaTeX build
+artifacts by suffix (compound extensions like `.synctex.gz`, `.run.xml`
+included). `pdfa.xmpi` is deliberately **not** filtered: it is generated once
+but is user-editable metadata and belongs in the history.
+
+The guest has `rrd` (a shell script over wget, baked onto the TeX disk) for
+`status`, `url`, `serve`, `unserve`, `sync`, `publish` -- `publish` writes the
+site to `<branch>-site` as ordinary files, a separate lane again, never the
+machine's ref.
+
+Dev loop: there is no HMR. After changing anything under `app/`, the user
+reloads the page. A machine that is mid-session keeps its state on the branch,
+not in the tab, but the tab holds the only device -- closing it before syncing
+loses the dirty set by design (that is what Save is for).
+
+## Verifying against a real host
+
+Offline tests are the requirement for every change; real-host runs are how the
+offline tests earn trust. Recipe that worked (GitHub):
+
+1. `$env:GH_TOKEN = (gh auth token)` -- do not touch `.env`, do not print it.
+2. Point a script or throwaway exercise at a branch named `opencode-*`. Never
+   `main` and never a user branch like `18`, `18-site`, `19`.
+3. Prefer a real `Machine` + `MemoryDevice` against `createHost("github", ...)`
+   for the machine lane and `project.commit()` for the project lane, and assert:
+   tree paths after each commit, request deltas, no `conflict-detected` event.
+4. Delete the ref when done:
+   `gh api -X DELETE repos/<owner>/<repo>/git/refs/heads/<branch>`.
+5. `gh api repos/<owner>/<repo>/commits/<ref>` is the read-only way to inspect
+   live branch state (message, parents, tree).
+
+The credentialed analysis harnesses (`src/analysis/batch-commit.mjs`,
+`cas-probe.mjs`) write real data and spend real rate limit; the README says how
+to shrink them. Use a repo you do not mind filling with junk.
+
+## Style and conventions
+
+- Module headers are prose that explain why: what was measured, what was
+  rejected, what it costs. Inline comments mark decisions, especially surprising
+  ones, with the reason. Keep that style; do not add comments that restate code.
+- ES modules, relative imports, no dependencies. Do not add one without a
+  conversation; everything so far was done with the platform.
+- Tests live in `src/test-<topic>.mjs`; new functionality gets assertions, and
+  regression fixes get a suite that fails without the fix (see
+  `src/test-tex-project.mjs` for the shape).
+- Do not commit unless asked. Do not reformat or "clean up" code you are not
+  changing. Do not touch `paper/` or `vendor/`.
+- Line endings: `.gitattributes` normalizes text; CRLF warnings on Windows are
+  normal. `.sh` stays LF.
+- Branch `19` history note: it was force-reset to its machine commit
+  (project-only head `004b0c49` discarded) after the carry bug; its chunks were
+  empty so nothing was lost. If you see odd `opencode-*` branches on the remote,
+  they should have been deleted; cleaning them up is safe.
+
+## Known gaps (do not rediscover these)
+
+- Batch hosts (GitLab/Forgejo) cannot express file deletion: `FileWrite` has no
+  delete marker, so a removed project file stays in the tree as a stale blob
+  until the adapter grows `deleted: true` -> `action: "delete"`. Pull deletes it
+  from the workspace anyway, so it is a storage cost, not correctness.
+- The boot "-site" publish lane and the machine lane must never share a ref.
+- `spikes/tex/image/` (including `image.json` and `parts/`) is gitignored; a
+  deployment that serves the TeX app needs those files present beside the page.

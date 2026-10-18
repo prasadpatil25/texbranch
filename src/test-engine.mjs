@@ -30,7 +30,8 @@ function bytesEqual(a, b) {
 // reference updates, so the conflict paths below are genuinely exercised.
 class FakeHost {
   static get capabilities() {
-    return { orphanCommit: true, casRef: true, batchCommit: false, maxBodyBytes: 1e9 };
+    return { orphanCommit: true, casRef: true, batchCommit: false,
+             replaceTree: true, maxBodyBytes: 1e9 };
   }
   static requestsPerCommit(n) { return n + 3; }
 

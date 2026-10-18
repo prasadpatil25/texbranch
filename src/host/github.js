@@ -11,6 +11,13 @@
 // lack: parentless commits, which compaction needs, and fast-forward-only
 // reference updates, which are a real compare-and-swap. A stale parent is
 // rejected with 422 every time.
+//
+// The tree below is built from exactly the files given, with no base_tree:
+// replacement, not a merge. That is a capability of its own (`replaceTree` in
+// adapter.js) because a caller sharing the branch with another lane must list
+// that lane's paths too, and a caller that forgot to cost the branch its
+// manifest -- measured on a real branch, where a project commit listing only
+// project files left a branch that could not boot.
 
 import { Host, toBase64 } from "./adapter.js";
 
@@ -22,6 +29,7 @@ export class GitHubHost extends Host {
       orphanCommit: true,
       casRef: true,
       batchCommit: false,
+      replaceTree: true,
       maxBodyBytes: 100 * 1024 * 1024
     };
   }

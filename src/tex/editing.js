@@ -1,0 +1,252 @@
+// The editor's bookkeeping, apart from the editor.
+//
+// The page keeps one CodeMirror view and moves files through it, saves on a
+// debounce, and remembers which paths still owe the branch a commit. Each of
+// those had a race or a leak that a browser test would have to stage with
+// timers, so the decisions live here as plain objects the suites can drive:
+//
+// - a save that finished while the user kept typing marked the buffer clean,
+//   and the keystrokes typed during the write were never written (SaveGate);
+// - a project commit cleared the whole dirty set after its round trip,
+//   dropping paths saved while it was in flight (DirtyPaths);
+// - one shared editor history meant Ctrl+Z after switching files put the
+//   previous file's text into this one (Buffers);
+// - an image opened as text, and a keystroke saved the replacement characters
+//   over it (isBinary);
+// - every error went into the open file's gutter, so line 40 of an included
+//   chapter was drawn on line 40 of main.tex (placeDiagnostics);
+// - a file the compile or the terminal wrote never reached the project lane,
+//   because only the editor's own saves were counted (guestChanges).
+
+import { safePath } from "./files.js";
+import { isBuildOutput } from "./project.js";
+
+/**
+ * Whether a save left the buffer clean. Every edit bumps a revision; a save
+ * records the revision it wrote, and only a save whose revision is still the
+ * current one may call the buffer saved.
+ */
+export class SaveGate {
+  constructor() { this.revision = 0; }
+  /** An edit happened. */
+  edit() { this.revision++; }
+  /** A save is about to read the buffer; the token is what it wrote. */
+  begin() { return this.revision; }
+  /** Whether nothing was typed between begin() and now. */
+  clean(token) { return token === this.revision; }
+}
+
+/**
+ * The paths that owe the branch a commit, each with the generation of its
+ * latest save. A commit reads the files, pushes, and then settles only the
+ * generations it read: a path saved again during the push stays owed.
+ */
+export class DirtyPaths {
+  constructor() { this._gen = 0; this._paths = new Map(); }
+  mark(path) { this._paths.set(path, ++this._gen); }
+  has(path) { return this._paths.has(path); }
+  get size() { return this._paths.size; }
+  [Symbol.iterator]() { return this._paths.keys(); }
+  /** What a commit is about to carry, frozen. */
+  snapshot() { return new Map(this._paths); }
+  /** The commit landed: forget what it carried, unless saved again since. */
+  settle(snapshot) {
+    for (const [path, gen] of snapshot) {
+      if (this._paths.get(path) === gen) this._paths.delete(path);
+    }
+  }
+}
+
+/**
+ * One editor state per file, so history, selection and scroll belong to the
+ * file they were made in. A cached state is reused only while its text is
+ * still what the disk holds: a compile, a pull, an upload or the terminal can
+ * change a file behind the editor, and undoing onto bytes that are gone would
+ * be the same bug in a new place.
+ */
+export class Buffers {
+  /** @param {{textOf: (state: any) => string}} options */
+  constructor({ textOf }) { this._textOf = textOf; this._states = new Map(); }
+  /** The cached state for `path` if it still matches `text`, else null. */
+  take(path, text) {
+    const cached = this._states.get(path);
+    if (cached === undefined) return null;
+    if (this._textOf(cached) === text) return cached;
+    this._states.delete(path);
+    return null;
+  }
+  put(path, state) { this._states.set(path, state); }
+  drop(path) { this._states.delete(path); }
+  /** A renamed file keeps its history under the new name. */
+  move(from, to) {
+    if (!this._states.has(from)) return;
+    this._states.set(to, this._states.get(from));
+    this._states.delete(from);
+  }
+  clear() { this._states.clear(); }
+}
+
+/** Extensions that are never text, whatever the bytes look like. */
+const BINARY_EXTENSIONS = new Set([
+  "png", "jpg", "jpeg", "gif", "bmp", "tif", "tiff", "webp", "ico", "pdf",
+  "zip", "gz", "tgz", "bz2", "xz", "7z", "tar", "ttf", "otf", "woff", "woff2",
+  "pfb", "tfm", "vf", "dvi", "xdv", "fmt", "mp3", "mp4", "wav", "ogg", "doc",
+  "docx", "xls", "xlsx", "ppt", "pptx", "odt"
+]);
+
+const SNIFF_BYTES = 8192;
+
+/**
+ * Whether a file must not be opened in a text editor. By extension first
+ * (a PDF is mostly ASCII and would pass a sniff), then by content: a NUL in
+ * the first 8 KB, or bytes that are not UTF-8. Saving a decoded binary writes
+ * U+FFFD where the undecodable bytes were, which is a destroyed file.
+ */
+export function isBinary(path, bytes) {
+  const dot = path.lastIndexOf(".");
+  if (dot > path.lastIndexOf("/") && BINARY_EXTENSIONS.has(path.slice(dot + 1).toLowerCase())) {
+    return true;
+  }
+  const head = bytes.subarray(0, SNIFF_BYTES);
+  if (head.includes(0)) return true;
+  try {
+    // stream: a multi-byte character cut by the sniff window is not an error.
+    new TextDecoder("utf-8", { fatal: true }).decode(head, { stream: head.length < bytes.length });
+    return false;
+  } catch {
+    return true;
+  }
+}
+
+/**
+ * The project file a log names, or null for a file outside the project
+ * (a class, a package, texmf). The log strips `./`; the chroot's cwd is
+ * /project, so an absolute path under it is a project path too.
+ */
+export function projectFile(name, files) {
+  if (!name) return null;
+  const norm = name.replace(/\\/g, "/").replace(/^(\.\/)+/, "").replace(/^\/project\//, "");
+  return files.includes(norm) ? norm : null;
+}
+
+/**
+ * The diagnostics that belong in the open file's gutter.
+ *
+ * A message whose file is a project file goes to that file, at its line. A
+ * message with no file goes to the compiled document, at its line -- that is
+ * where TeX was reading when the stack was empty. A message about a file
+ * outside the project (a .sty) is shown on the compiled document without a
+ * line: its line number counts lines of the package, not of anything here.
+ *
+ * @param {Array<{severity: string, message: string, file: string|null, line: number|null}>} items
+ * @param {{open: string|null, main: string, files: string[]}} where
+ * @returns {Array<{severity: string, message: string, line: number|null}>}
+ */
+export function placeDiagnostics(items, { open, main, files }) {
+  if (!open) return [];
+  const placed = [];
+  for (const item of items) {
+    const file = projectFile(item.file, files);
+    if (file) {
+      if (file === open) placed.push({ severity: item.severity, message: item.message, line: item.line });
+    } else if (open === main) {
+      placed.push({ severity: item.severity, message: item.message, line: item.file ? null : item.line });
+    }
+  }
+  return placed;
+}
+
+/** Files a preview can show in place of the editor, by extension. */
+const PREVIEW_TYPES = new Map([
+  ["png", "image/png"], ["jpg", "image/jpeg"], ["jpeg", "image/jpeg"],
+  ["gif", "image/gif"], ["webp", "image/webp"], ["bmp", "image/bmp"],
+  ["pdf", "application/pdf"]
+]);
+
+/**
+ * How a binary file is shown: as an image (with its type, for the Blob), as
+ * a PDF (first page through pdf.js -- figures are often PDFs), or not at all.
+ *
+ * @returns {{kind: "image"|"pdf", type: string}|null}
+ */
+export function previewKind(path) {
+  const dot = path.lastIndexOf(".");
+  if (dot <= path.lastIndexOf("/")) return null;
+  const type = PREVIEW_TYPES.get(path.slice(dot + 1).toLowerCase());
+  if (!type) return null;
+  return { kind: type === "application/pdf" ? "pdf" : "image", type };
+}
+
+/**
+ * What changed in the workspace between two scans (files.scan), as the paths
+ * the project lane owes a look at.
+ *
+ * Build outputs are left out, as the lane leaves them out. So is a compiled
+ * document's own PDF -- main.pdf beside main.tex -- unless the branch already
+ * tracks it: it is the compile's artifact, rewritten by every compile, and
+ * publishing is the lane for it. A PDF figure in figures/ is a source and is
+ * picked up like any other file. Saves the editor made itself show up here
+ * too; the commit hashes them against the index and sends nothing twice.
+ *
+ * @param {Map<string, string>} before path -> signature
+ * @param {Map<string, string>} after
+ * @param {{index: Map<string, string>}} options the lane's index
+ * @returns {{changed: string[], removed: string[]}}
+ */
+export function guestChanges(before, after, { index }) {
+  const changed = [];
+  const removed = [];
+  for (const [path, signature] of after) {
+    if (before.get(path) === signature || isBuildOutput(path)) continue;
+    if (isCompiledPdf(path, after) && !index.has(path)) continue;
+    changed.push(path);
+  }
+  for (const path of before.keys()) {
+    if (after.has(path) || isBuildOutput(path)) continue;
+    if (isCompiledPdf(path, before) && !index.has(path)) continue;
+    removed.push(path);
+  }
+  return { changed: changed.sort(), removed: removed.sort() };
+}
+
+/** A root PDF with a root .tex of the same stem: that document's output. */
+function isCompiledPdf(path, files) {
+  if (path.includes("/") || !/\.pdf$/i.test(path)) return false;
+  const stem = path.slice(0, -4);
+  return [...files.keys()].some((f) => !f.includes("/") && f.toLowerCase() === `${stem.toLowerCase()}.tex`);
+}
+
+/** The files under a folder (no trailing slash). */
+export function filesUnder(files, folder) {
+  return files.filter((f) => f.startsWith(`${folder}/`));
+}
+
+/**
+ * What a rename moves: [from, to] pairs, one for a file, one per file inside
+ * for a folder. Empty when `from` names neither.
+ */
+export function renames(files, from, to) {
+  if (files.includes(from)) return [[from, to]];
+  return filesUnder(files, from).map((f) => [f, to + f.slice(from.length)]);
+}
+
+/**
+ * A path typed for a new file or a rename, normalized, or an error saying
+ * why not. It must be a valid project path, and free: not an existing file,
+ * not an existing folder, and not inside something that is a file.
+ */
+export function checkNewPath(input, files) {
+  const path = String(input || "").trim().replace(/^(\.\/)+/, "").replace(/\/{2,}/g, "/");
+  if (!path) throw new Error("a name is required");
+  if (path.endsWith("/")) throw new Error(`${JSON.stringify(path)} ends in a slash; name the file inside it`);
+  safePath(path);
+  if (path.split("/").includes(".")) throw new Error(`${JSON.stringify(path)} has a "." segment`);
+  if (files.includes(path)) throw new Error(`${path} exists already`);
+  if (filesUnder(files, path).length) throw new Error(`${path} is a folder`);
+  const parts = path.split("/");
+  for (let i = 1; i < parts.length; i++) {
+    const parent = parts.slice(0, i).join("/");
+    if (files.includes(parent)) throw new Error(`${parent} is a file, not a folder`);
+  }
+  return path;
+}

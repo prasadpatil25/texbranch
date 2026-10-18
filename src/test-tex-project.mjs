@@ -195,7 +195,7 @@ class MergingHost {
 
   async readObject(id) { this.requestCount++; return this.objects.get(id); }
 
-  async commit({ branch, files }) {
+  async commit({ branch, files, removed = [] }) {
     const before = this.requestCount;
     const toCommit = files.filter((file) => !file.skipUpload);
     this.requestCount++; // the one batch request
@@ -204,6 +204,16 @@ class MergingHost {
       this.objects.set(file.id, file.bytes);
       this.actions.push({ path: file.path, update: !!file.replaces });
       tree.set(file.path, file.id);
+    }
+    // The batch inherits the tree, so omission deletes nothing; a removal is
+    // an explicit delete action, and both real hosts refuse one for a path
+    // the branch does not have (GitLab 400, Forgejo 404).
+    for (const file of removed) {
+      if (!tree.has(file.path)) {
+        throw Object.assign(new Error(`delete of a missing path: ${file.path}`), { status: 400 });
+      }
+      this.actions.push({ path: file.path, delete: true });
+      tree.delete(file.path);
     }
     const commitId = `batch${++this._counter}`;
     this.trees.set(commitId, tree);
@@ -290,6 +300,12 @@ console.log("\nwhat counts as a compile's output");
   eq("a source is not", isBuildOutput("main.tex"), false);
   eq("a bibliography is not", isBuildOutput("refs.bib"), false);
   eq("a class file is not", isBuildOutput("altacv.cls"), false);
+  // The workspace scan now reaches the lane, so package outputs must be named.
+  eq("a theorem list is", isBuildOutput("main.thm"), true);
+  eq("a glossary output is", isBuildOutput("main.gls"), true);
+  eq("biblatex's bibtex-backend file is", isBuildOutput("main-blx.bib"), true);
+  eq("but an ordinary bibliography is still not", isBuildOutput("refs-blx-notes.bib"), false);
+  eq("a hand-written glossary style is not", isBuildOutput("custom.ist"), false);
   eq("a PDF is not, because publishing is a decision", isBuildOutput("main.pdf"), false);
   eq("a log is", isBuildOutput("main.log"), true);
   eq("a fls is", isBuildOutput("main.fls"), true);
@@ -458,6 +474,38 @@ console.log("\na batch host merges, and needs no tree read");
   eq("the commit is the single batch request", result.requests, 1);
   eq("and the machine's manifest was never asked for again",
      host.paths("19"), [MANIFEST, objectPath(await blobId(OBJECT_BYTES)), "project/main.tex"].sort());
+
+  // A deletion on a batch host. The commit inherits the tree, so leaving the
+  // path out deleted nothing: the file stayed on the branch and the next
+  // boot's pull wrote it back into the workspace.
+  host.actions = [];
+  const before = host.requestCount;
+  const dropped = await commit(host, {
+    branch: "19", writes: [], removes: ["main.tex"], index: result.index
+  });
+  eq("a removal on a batch host is an explicit delete action", host.actions,
+     [{ path: "project/main.tex", delete: true }]);
+  eq("the file is gone from the branch", host.paths("19"),
+     [MANIFEST, objectPath(await blobId(OBJECT_BYTES))].sort());
+  eq("still one batch request, after the one resolve", host.requestCount - before, 2);
+  eq("and the index forgets it", dropped.index.has("main.tex"), false);
+}
+
+console.log("\nremoving a path the branch never had");
+{
+  // A file created and deleted between two syncs never reached the branch.
+  // Both batch hosts refuse to delete a missing path, and on any host it is
+  // no change worth a commit.
+  for (const host of [new ReplacingHost(), new MergingHost()]) {
+    await seedMachine(host, "19");
+    const kind = host.constructor.name;
+    const before = host.requestCount;
+    const result = await commit(host, {
+      branch: "19", writes: [], removes: ["scratch.tex"], index: new Map()
+    });
+    eq(`${kind}: no commit`, result.commit, null);
+    eq(`${kind}: and no requests`, host.requestCount - before, 0);
+  }
 }
 
 // --------------------------------------------------- pull, the read direction

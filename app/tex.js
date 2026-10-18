@@ -32,7 +32,7 @@ import { parseOwnerMap, mergeInstallIndex, packagesToFetch } from "../src/tex/pa
 import * as manifestModule from "../src/core/manifest.js";
 import { toPdfPoint, fromPdfPoint, toPoints, SP_PER_POINT, tagForFile } from "../src/tex/synctex.js";
 
-import { EditorState } from "@codemirror/state";
+import { Compartment } from "@codemirror/state";
 import {
   EditorView, keymap, lineNumbers, highlightActiveLine, drawSelection, placeholder
 } from "@codemirror/view";
@@ -40,8 +40,9 @@ import { defaultKeymap, history, historyKeymap, indentWithTab } from "@codemirro
 import { searchKeymap, highlightSelectionMatches } from "@codemirror/search";
 import { closeBrackets, closeBracketsKeymap } from "@codemirror/autocomplete";
 import { lintGutter, setDiagnostics } from "@codemirror/lint";
-import { StreamLanguage, syntaxHighlighting, defaultHighlightStyle } from "@codemirror/language";
+import { StreamLanguage, syntaxHighlighting, HighlightStyle } from "@codemirror/language";
 import { stex } from "@codemirror/legacy-modes/mode/stex";
+import { tags } from "@lezer/highlight";
 
 import * as pdfjs from "../vendor/pdfjs/build/pdf.mjs";
 
@@ -679,20 +680,71 @@ async function fetchArrayBuffer(url) {
   return response.arrayBuffer();
 }
 
+// --- the theme ---------------------------------------------------------------------
+
+/**
+ * Light or dark: the system's until the reader chooses, the reader's after.
+ * With no explicit choice the :root attribute is absent and the stylesheet's
+ * media query decides, so an OS that flips at night flips the page; the Theme
+ * button writes one of the two explicit values and remembers it per browser --
+ * it is about the tab, not the machine, so it does not travel the branch.
+ * The editor hears the change twice: once through the CSS variables (its
+ * colours all read from them), and once through the compartment below, which
+ * swaps the base theme CodeMirror considers current -- the flag behind
+ * tooltips and selection internals that variables alone cannot reach.
+ */
+const prefersDark = matchMedia("(prefers-color-scheme: dark)");
+const theme = { choice: null };
+try {
+  const saved = localStorage.getItem("tex.theme");
+  if (saved === "light" || saved === "dark") theme.choice = saved;
+} catch { /* storage may be unavailable */ }
+const themeMode = () => theme.choice ?? (prefersDark.matches ? "dark" : "light");
+
 // --- the editor --------------------------------------------------------------------
 
 const texLanguage = StreamLanguage.define(stex);
-const editorTheme = EditorView.theme({
+
+/**
+ * Syntax colours come from the page's palette rather than a bundled scheme:
+ * the same --accent that draws the frame draws the commands, --warn the
+ * labels and numbers, --crit an unmatched brace. The stock fallback style is
+ * built for a light background (#219 blues, #708 purples), so on the dark
+ * theme it was a coat of near-invisible tokens; a palette cannot drift from
+ * the theme the reader chose, in either direction.
+ */
+const texHighlight = HighlightStyle.define([
+  { tag: tags.tagName, color: "var(--accent)" },
+  { tag: [tags.atom, tags.number], color: "var(--warn)" },
+  { tag: [tags.string, tags.special(tags.string)], color: "var(--warn)" },
+  { tag: tags.standard(tags.variableName), color: "var(--ink-2)" },
+  { tag: tags.keyword, color: "var(--warn)" },
+  { tag: tags.comment, color: "var(--ink-3)" },
+  { tag: tags.invalid, color: "var(--crit)" }
+]);
+
+const editorThemeSpec = {
   "&": { height: "100%", backgroundColor: "var(--surface)", color: "var(--ink)" },
   ".cm-content": { caretColor: "var(--accent)", paddingBottom: "40px" },
   ".cm-cursor, .cm-dropCursor": { borderLeftColor: "var(--accent)" },
   ".cm-gutters": { backgroundColor: "var(--surface)", color: "var(--ink-3)", border: "none" },
   ".cm-activeLineGutter": { backgroundColor: "var(--surface-2)" },
   ".cm-activeLine": { backgroundColor: "var(--surface-2)" },
-  ".cm-selectionBackground, &.cm-focused .cm-selectionBackground": { backgroundColor: "var(--accent-soft)" },
+  // The base theme styles the focused selection with a five-class selector
+  // ("&dark.cm-focused > .cm-scroller > ...", a near-black), which beats a
+  // plain ".cm-selectionBackground" rule whatever the order -- that is the
+  // dark block the selection used to be. Matching its shape with one class
+  // more (".cm-editor" is on the same element as the theme class) is what
+  // makes --accent-soft actually win, focused or not.
+  ".cm-selectionLayer .cm-selectionBackground": { backgroundColor: "var(--accent-soft)" },
+  "&.cm-editor.cm-focused > .cm-scroller > .cm-selectionLayer .cm-selectionBackground":
+    { backgroundColor: "var(--accent-soft)" },
   ".cm-panels": { backgroundColor: "var(--surface-2)", color: "var(--ink)", border: "none" },
   ".cm-searchMatch": { backgroundColor: "var(--warn-soft)" }
-}, { dark: true });
+};
+const editorThemeDark = EditorView.theme(editorThemeSpec, { dark: true });
+const editorThemeLight = EditorView.theme(editorThemeSpec, { dark: false });
+const themeCompartment = new Compartment();
 
 const view = new EditorView({
   parent: $("editor"),
@@ -705,8 +757,10 @@ const view = new EditorView({
       { key: "Mod-s", run: () => { saveNow(); return true; } },
       ...closeBracketsKeymap, ...defaultKeymap, ...historyKeymap, ...searchKeymap, indentWithTab
     ]),
-    texLanguage, syntaxHighlighting(defaultHighlightStyle, { fallback: true }),
-    lintGutter(), editorTheme, placeholder("Connect, boot, and the project appears here."),
+    texLanguage, syntaxHighlighting(texHighlight),
+    lintGutter(),
+    themeCompartment.of(themeMode() === "dark" ? editorThemeDark : editorThemeLight),
+    placeholder("Connect, boot, and the project appears here."),
     EditorView.updateListener.of((update) => {
       if (update.docChanged) {
         state.dirty = true;
@@ -716,6 +770,30 @@ const view = new EditorView({
     })
   ]
 });
+
+function applyTheme() {
+  const mode = themeMode();
+  if (theme.choice) document.documentElement.dataset.theme = mode;
+  else delete document.documentElement.dataset.theme;
+  const button = $("theme");
+  button.textContent = mode === "dark" ? "light theme" : "dark theme";
+  button.title = theme.choice
+    ? `The ${mode} theme, chosen here. Click to switch back.`
+    : `Following the system, currently ${mode}. Clicking chooses explicitly.`;
+  view.dispatch({
+    effects: themeCompartment.reconfigure(mode === "dark" ? editorThemeDark : editorThemeLight)
+  });
+}
+
+$("theme").addEventListener("click", () => {
+  theme.choice = themeMode() === "dark" ? "light" : "dark";
+  try { localStorage.setItem("tex.theme", theme.choice); } catch { /* ignore */ }
+  applyTheme();
+});
+// While no choice is stored, a system flip (dark at sunset, say) moves the
+// page by itself; the editor and the button still need telling.
+prefersDark.addEventListener("change", () => { if (!theme.choice) applyTheme(); });
+applyTheme();
 
 function scheduleSave() {
   clearTimeout(state.saveTimer);
@@ -854,6 +932,59 @@ $("sidebarToggle").addEventListener("click", () => {
   });
 }
 
+// --- the editor split ---------------------------------------------------------------
+
+/**
+ * The editor's right edge drags the way the file list's does, trading width
+ * between the editor and the PDF. Stored as the editor's share of what the
+ * sidebar leaves, not as pixels: the panes then keep their arrangement when
+ * the window resizes, which a fixed width cannot promise. Kept per browser,
+ * like the other widths.
+ */
+const EDITOR_SPLIT_MIN = 0.2;
+const EDITOR_SPLIT_MAX = 0.8;
+const split = { editor: 0.5 };
+try {
+  const saved = Number(localStorage.getItem("tex.editorSplit"));
+  if (saved >= EDITOR_SPLIT_MIN && saved <= EDITOR_SPLIT_MAX) split.editor = saved;
+} catch { /* storage may be unavailable */ }
+
+function applySplit() {
+  const main = document.querySelector("main");
+  main.style.setProperty("--editor-fr", `${split.editor}fr`);
+  main.style.setProperty("--pdf-fr", `${1 - split.editor}fr`);
+  try { localStorage.setItem("tex.editorSplit", String(split.editor)); } catch { /* ignore */ }
+}
+
+{
+  const grip = $("editorGrip");
+  grip.addEventListener("pointerdown", (event) => {
+    event.preventDefault();
+    grip.setPointerCapture(event.pointerId);
+    const startX = event.clientX;
+    const startSplit = split.editor;
+    const move = (e) => {
+      // What the two panes share: the grid's content width minus the sidebar
+      // and the two 12px gaps. Dragging the boundary by d pixels moves the
+      // share by d over that span.
+      const main = document.querySelector("main");
+      const span = main.clientWidth - $("sidebar").getBoundingClientRect().width - 24;
+      if (span <= 0) return;
+      split.editor = Math.max(EDITOR_SPLIT_MIN,
+        Math.min(startSplit + (e.clientX - startX) / span, EDITOR_SPLIT_MAX));
+      applySplit();
+    };
+    const done = () => {
+      grip.removeEventListener("pointermove", move);
+      grip.removeEventListener("pointerup", done);
+    };
+    grip.addEventListener("pointermove", move);
+    grip.addEventListener("pointerup", done);
+  });
+}
+
+applySplit();
+
 renderTree();
 applySidebar();
 
@@ -991,12 +1122,27 @@ async function runCompile() {
       compiler,
       autoInstall: await autoInstaller(),
       onStep: (e) => {
+        // Steps of a nested compile -- the other document of a cross-reference
+        // pair -- name that document on every line, so the console never
+        // reads as if this document's own passes ran twice.
+        const dep = e.dependency ? `${e.dependency}: ` : "";
         if (e.type === "pass") {
-          log(`pass ${e.pass}: ${e.ms} ms, exit ${e.code}` +
+          log(`${dep}pass ${e.pass}: ${e.ms} ms, exit ${e.code}` +
               (e.errors ? `, ${e.errors} error${e.errors > 1 ? "s" : ""}` : "") +
               (e.attempts > 1 ? ` (${e.attempts} attempts)` : ""));
         }
-        if (e.type === "bibtex") log(`bibtex: ${e.ms} ms, exit ${e.code}`);
+        if (e.type === "bibtex") log(`${dep}bibtex: ${e.ms} ms, exit ${e.code}`);
+        if (e.type === "xref-build") {
+          log(`compiling ${e.job}.tex first — ${e.file} is missing or out of date`);
+        }
+        if (e.type === "xref") {
+          log(`${e.file}: ${e.labels} labels from ${e.from}.aux for ${e.reader}.tex`, "ok");
+        }
+        if (e.type === "xref-failed") {
+          log(`${e.file} could not be built from ${e.job}.tex — ` +
+              `pointers into it print ?? until it compiles` +
+              (e.message ? ` (${e.message})` : ""), "warn");
+        }
         if (e.type === "convert") {
           log(`${e.engine}: ${e.ms} ms, exit ${e.code}` +
               (e.code === 0 ? " — the DVI became a PDF" : ""), e.code === 0 ? "" : "warn");
@@ -1238,6 +1384,20 @@ function showPasses(result) {
                     `<span>exit ${result.convert.code}</span>`;
     el.appendChild(row);
   }
+  // An xref file is a pass's product too, and it is the row that explains why
+  // a pointer into another document stopped printing ??.
+  for (const xref of result.xrefs || []) {
+    const row = document.createElement("div");
+    row.className = "p";
+    const file = document.createElement("span");
+    file.textContent = xref.file;
+    const labels = document.createElement("b");
+    labels.textContent = `${xref.labels} labels`;
+    const from = document.createElement("span");
+    from.textContent = `from ${xref.from}.aux`;
+    row.append(file, labels, from);
+    el.appendChild(row);
+  }
 }
 
 // --- diagnostics --------------------------------------------------------------------
@@ -1388,10 +1548,11 @@ function projectFileFor(inputPath) {
  * Click in the PDF, land in the source. The click arrives in CSS pixels over
  * a canvas the stylesheet may have shrunk, so it is scaled back to the
  * canvas's own coordinate system, the viewport turns that into PDF points,
- * the two unit systems are bridged (PDF big points to TeX points to synctex
- * units), and the nearest mark on that page names the line. The mark also
- * names the file it came from, so text typeset from an \input chapter opens
- * that chapter before the line is highlighted -- otherwise the jump would
+ * y is flipped (viewers count it up from the bottom, synctex down from the
+ * top), the units are bridged (PDF big points to TeX points to synctex sp),
+ * and the nearest mark on that page names the line. The mark also names the
+ * file it came from, so text typeset from an \input chapter opens that
+ * chapter before the line is highlighted -- otherwise the jump would
  * highlight the same line number of whatever file happened to be open.
  */
 $("pdfcanvas").addEventListener("click", async (event) => {
@@ -1402,8 +1563,11 @@ $("pdfcanvas").addEventListener("click", async (event) => {
     (event.clientX - rect.left) * (canvas.width / rect.width),
     (event.clientY - rect.top) * (canvas.height / rect.height)
   );
+  // The viewport's own origin in PDF space is the page's top corner, so the
+  // flip is one subtraction whatever the page's size is.
+  const [, topY] = pdfViewport.convertToPdfPoint(0, 0);
   const synctexX = pdfX * TEX_PT_PER_BP * SP_PER_POINT;
-  const synctexY = pdfY * TEX_PT_PER_BP * SP_PER_POINT;
+  const synctexY = (topY - pdfY) * TEX_PT_PER_BP * SP_PER_POINT;
   const mark = fromPdfPoint(state.synctexDoc, state.pageNumber, synctexX, synctexY);
   if (!mark) return;
 
@@ -1426,8 +1590,11 @@ $("showInPdf").addEventListener("click", async () => {
   if (point.page !== state.pageNumber) await renderPage(point.page);
 
   const tex = toPoints(point);
+  // Synctex y is from the page's top, PDF y from the bottom: flip it back
+  // before the viewport maps the point to canvas pixels.
+  const [, topY] = pdfViewport.convertToPdfPoint(0, 0);
   const [vx, vy] = pdfViewport.convertToViewportPoint(
-    tex.x / TEX_PT_PER_BP, tex.y / TEX_PT_PER_BP
+    tex.x / TEX_PT_PER_BP, topY - tex.y / TEX_PT_PER_BP
   );
   // vx, vy are in the canvas's own pixels. The stylesheet may display the
   // canvas smaller, and the pane scrolls, so both are folded into the final

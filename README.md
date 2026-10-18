@@ -102,7 +102,7 @@ claims.
 | Restore cost is the live set plus three requests, constant in history | `node src/analysis/restore-scaling.mjs` | no |
 | Write amplification and the chunk-size trade-off | `node src/analysis/report.mjs traces/mke2fs-256mb.json` | no |
 | What a publish costs, and how it scales | `node src/analysis/publish-cost.mjs` | no |
-| Every invariant the design rests on (1748 assertions, 26 suites) | see below | no |
+| Every invariant the design rests on (1792 assertions, 27 suites) | see below | no |
 | GitHub costs 20x the requests and 13x the time of a batch-commit host | `node src/analysis/batch-commit.mjs github <owner/repo>` then `gitlab` | **yes** |
 | Whether a batch-commit host offers a compare-and-swap | `node src/analysis/cas-probe.mjs gitlab <owner/repo>` | **yes** |
 
@@ -122,12 +122,13 @@ for t in test test-engine test-device test-fs test-runner test-terminal \
          test-keyboard test-alpine test-sweep test-bisect test-nbd test-batch \
          test-net test-publish test-lease test-gateway test-idp test-device-flow \
          test-fake-github test-tex-compile test-tex-files test-tex-log \
-         test-tex-packages test-tex-parts test-tex-project test-tex-synctex; do
+         test-tex-packages test-tex-parts test-tex-project test-tex-synctex \
+         test-tex-xref; do
   node src/$t.mjs
 done
 ```
 
-1748 assertions. They need no network and no credentials. `test-nbd.mjs` speaks
+1792 assertions. They need no network and no credentials. `test-nbd.mjs` speaks
 the client half of the NBD protocol over a real socket, so the wire format and
 the server loop are exercised rather than mocked; the one hop that needs Linux
 is `nbd-client` binding the export to `/dev/nbd0`. `test-net.mjs` does the same

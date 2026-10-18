@@ -4,11 +4,12 @@
 // pdflatex -synctex=1 writes a gzipped record of where every piece of text
 // landed on the page. The format is a file table, then a box tree whose
 // records carry (page, line, x, y). The numbers are in scaled points --
-// 1/65536 of a TeX point -- with the origin at the page's bottom left, which
-// is the opposite corner and a different unit from what a PDF viewer deals
-// in. That conversion belongs to whoever places a cursor or a highlight, so
-// everything here stays in synctex's own units and this file only answers
-// where the text is.
+// 1/65536 of a TeX point -- with the origin at the page's top left and y
+// growing downward, DVI's own orientation; the fixture shows a one-page
+// article's heading above its paragraph at the smaller y. A PDF viewer
+// counts y the opposite way, from the bottom up, so placing a cursor or a
+// highlight is a flip plus the unit conversion. Everything here stays in
+// synctex's own units and this file only answers where the text is.
 //
 // Grounded in a file pdflatex actually wrote (MiKTeX 25.4, the fixture under
 // testdata). Two habits fall out of reading real output: the second field of
@@ -209,8 +210,8 @@ export function tagForFile(doc, name) {
  *
  * @param {{marks: Array}} doc
  * @param {number} page 1-based page number
- * @param {number} x in synctex units, from the page's left, bottom origin
- * @param {number} y in synctex units, from the page's bottom
+ * @param {number} x in synctex units, from the page's left
+ * @param {number} y in synctex units, from the page's top, downward
  * @returns {{page: number, line: number, x: number, y: number, tag: number|null, kind: string}|null}
  */
 export function fromPdfPoint(doc, page, x, y) {
@@ -231,7 +232,7 @@ export function fromPdfPoint(doc, page, x, y) {
 
 /**
  * Synctex units as TeX points, for whoever needs a number to put on screen.
- * The origin stays where synctex puts it: left, bottom.
+ * The origin stays where synctex puts it: left, top.
  */
 export function toPoints(record) {
   return { x: record.x / SP_PER_POINT, y: record.y / SP_PER_POINT };

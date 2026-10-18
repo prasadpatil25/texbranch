@@ -72,6 +72,16 @@ function scriptedGuest(replies, emulator) {
   return run;
 }
 
+/**
+ * The share name out of a command that copied through /mnt.
+ *
+ * Commands quote every path now, so the name arrives wrapped in single quotes;
+ * the shell would have stripped them by the time the real guest copies.
+ */
+function shareNameOf(command) {
+  return command.split("/mnt/")[1].trim().split(/\s+/)[0].replace(/^'|'$/g, "");
+}
+
 // ------------------------------------------------------------ writing a file
 
 console.log("\nputting a file on the disk");
@@ -87,13 +97,13 @@ console.log("\nputting a file on the disk");
   check("bytes went through the share first",
         [...emulator.files.values()].some((v) => v === bytes));
   // ...and the console only ever saw a short command.
-  const cp = guest.seen.find((c) => c.includes("cp /mnt/"));
+  const cp = guest.seen.find((c) => c.includes("cp '/mnt/"));
   check("the copy command is short", cp && cp.length < 200, cp);
-  check("the copy lands in the project", cp && cp.includes(`/${PROJECT_DIR}/main.tex`), cp);
+  check("the copy lands in the project", cp && cp.includes(`'/disk/${PROJECT_DIR}/main.tex'`), cp);
   check("mkdir -p makes room for the project", guest.seen.some((c) => c.startsWith("mkdir -p")));
 
   // The share copy is cleaned up once the guest has it.
-  const rm = guest.seen.find((c) => c.startsWith("rm -f /mnt/"));
+  const rm = guest.seen.find((c) => c.startsWith("rm -f '/mnt/"));
   check("the share file is deleted after the copy", !!rm);
 }
 
@@ -133,10 +143,10 @@ console.log("\nreading a file back");
   const emulator = fakeEmulator();
   const guest = scriptedGuest([
     [/^test -f /, ""],
-    [/^cp \/disk\/project\/main\.log/, (cmd) => {
+    [/^cp '\/disk\/project\/main\.log'/, (cmd) => {
       // The guest's cp lands the bytes in the share under the name it used,
       // which stops before the 2>&1 the shell eats.
-      emulator.files.set(cmd.split("/mnt/")[1].trim().split(/\s+/)[0], payload);
+      emulator.files.set(shareNameOf(cmd), payload);
       return "";
     }]
   ], emulator);
@@ -145,7 +155,7 @@ console.log("\nreading a file back");
   eq("bytes round-trip", new TextDecoder().decode(bytes), new TextDecoder().decode(payload));
   check("the console only saw short commands", guest.seen.every((c) => c.length < 200));
   check("the share copy is cleaned up after reading",
-        guest.seen.some((c) => c.startsWith("rm -f /mnt/")));
+        guest.seen.some((c) => c.startsWith("rm -f '/mnt/")));
 }
 
 console.log("\na file that is not there");
@@ -170,8 +180,8 @@ console.log("\nreading a file the machine owns outside the project");
   const emulator = fakeEmulator();
   const guest = scriptedGuest([
     [/^test -f /, ""],
-    [/^cp \/disk\/var\/cache\/packages\/owner\.map/, (cmd) => {
-      emulator.files.set(cmd.split("/mnt/")[1].trim().split(/\s+/)[0], payload);
+    [/^cp '\/disk\/var\/cache\/packages\/owner\.map'/, (cmd) => {
+      emulator.files.set(shareNameOf(cmd), payload);
       return "";
     }]
   ], emulator);
@@ -179,10 +189,10 @@ console.log("\nreading a file the machine owns outside the project");
   const bytes = await readDiskFile(guest, emulator, { path: "var/cache/packages/owner.map" });
   eq("the owner map round-trips", new TextDecoder().decode(bytes), new TextDecoder().decode(payload));
   check("it is read from the disk, not from the project",
-        guest.seen.some((c) => c.startsWith("cp /disk/var/cache/packages/owner.map")),
+        guest.seen.some((c) => c.startsWith("cp '/disk/var/cache/packages/owner.map'")),
         JSON.stringify(guest.seen));
   check("the share copy is cleaned up after reading",
-        guest.seen.some((c) => c.startsWith("rm -f /mnt/")));
+        guest.seen.some((c) => c.startsWith("rm -f '/mnt/")));
 }
 
 console.log("\na disk path cannot leave the disk");
@@ -215,7 +225,7 @@ console.log("\na file the guest created but never wrote");
   const emulator = fakeEmulator();
   const guest = scriptedGuest([
     [/^find /, (cmd) => {
-      emulator.files.set(cmd.split("/mnt/")[1].trim().split(/\s+/)[0], new Uint8Array(0));
+      emulator.files.set(shareNameOf(cmd), new Uint8Array(0));
       return "";
     }]
   ], emulator);
@@ -224,7 +234,7 @@ console.log("\na file the guest created but never wrote");
   const guest2 = scriptedGuest([
     [/^test -f /, ""],
     [/^cp /, (cmd) => {
-      emulator.files.set(cmd.split("/mnt/")[1].trim().split(/\s+/)[0], new Uint8Array(0));
+      emulator.files.set(shareNameOf(cmd), new Uint8Array(0));
       return "";
     }]
   ], emulator);
@@ -256,7 +266,7 @@ console.log("\nlisting the project");
   const emulator = fakeEmulator();
   const guest = scriptedGuest([
     [/^find /, (cmd) => {
-      emulator.files.set(cmd.split("/mnt/")[1].trim().split(/\s+/)[0], listing);
+      emulator.files.set(shareNameOf(cmd), listing);
       return "";
     }]
   ], emulator);
@@ -265,7 +275,7 @@ console.log("\nlisting the project");
   eq("paths come back relative and sorted",
     files, ["chapters/intro.tex", "main.tex", "refs.bib"]);
   check("the listing travelled through the share, not the console",
-        guest.seen.some((c) => c.includes("> /mnt/")));
+        guest.seen.some((c) => c.includes("> '/mnt/")));
 }
 
 console.log("\ndeleting");
@@ -274,10 +284,55 @@ console.log("\ndeleting");
   const guest = scriptedGuest([], emulator);
   await remove(guest, { path: "old.tex" });
   check("rm -f the project file",
-        guest.seen.some((c) => c.startsWith(`rm -f /disk/${PROJECT_DIR}/old.tex`)));
+        guest.seen.some((c) => c.startsWith(`rm -f '/disk/${PROJECT_DIR}/old.tex'`)));
   let threw = null;
   try { await remove(guest, { path: "../escape" }); } catch (err) { threw = err; }
   check("and the same path rules apply", threw instanceof Error);
+}
+
+// ------------------------------------------------- names the shell would eat
+
+console.log("\na file name with a space");
+{
+  // "Resume v0.11.tex" is a real project file, uploaded from a real disk, and
+  // unquoted interpolation split it at the space: cp saw three words where two
+  // paths were meant, the copy failed, and the upload surfaced it as a bare
+  // "writing Resume v0.11.tex onto the disk failed". The name has to reach the
+  // shell as one word.
+  const bytes = new TextEncoder().encode("% rescued\n");
+  const emulator = fakeEmulator();
+  const guest = scriptedGuest([[/^mkdir .* && cp /, ""], [/^rm -f /, ""]], emulator);
+
+  await write(guest, emulator, { path: "Resume v0.11.tex", bytes });
+  const cp = guest.seen.find((c) => c.includes("cp "));
+  check("the name reaches the shell as one quoted word",
+        cp && cp.includes(`'/disk/${PROJECT_DIR}/Resume v0.11.tex'`), cp);
+
+  const reader = scriptedGuest([
+    [/^test -f /, ""],
+    [/^cp /, (cmd) => { emulator.files.set(shareNameOf(cmd), bytes); return ""; }],
+    [/^rm -f /, ""]
+  ], emulator);
+  eq("and reads back",
+     new TextDecoder().decode(await read(reader, emulator, { path: "Resume v0.11.tex" })),
+     "% rescued\n");
+
+  await remove(guest, { path: "Resume v0.11.tex" });
+  check("and deletes by the same rule",
+        guest.seen.some((c) => c.startsWith(`rm -f '/disk/${PROJECT_DIR}/Resume v0.11.tex'`)),
+        JSON.stringify(guest.seen));
+
+  const quoter = scriptedGuest([[/^rm -f /, ""]], emulator);
+  await remove(quoter, { path: "a'b.tex" });
+  check("a quote in a name leaves and re-enters the shell's quoting",
+        quoter.seen.some((c) => c.includes(`'/disk/${PROJECT_DIR}/a'\\''b.tex'`)),
+        JSON.stringify(quoter.seen));
+
+  for (const bad of ["a\nb.tex", "a\rb.tex", "a\tb.tex"]) {
+    let threw = null;
+    try { await write(guest, emulator, { path: bad, bytes }); } catch (err) { threw = err; }
+    check(`refused a name with a control character: ${JSON.stringify(bad)}`, threw instanceof Error);
+  }
 }
 
 // --------------------------------------------------------------- the profile
@@ -314,10 +369,13 @@ console.log("\nthe machine profile");
   eq("memory holds a warm pdflatex pass", PROFILE.ramMb >= 1024, true);
   eq("job names take the ordinary ones", checkJob("main"), "main");
   eq("job names take dashes", checkJob("paper-1"), "paper-1");
-  for (const bad of ["a b", "a;rm -rf /", "main.tex", "../x", ""]) {
+  // The names users actually pick: a space and a dot were both refused until
+  // the command quoting existed, and a measured guest run compiles them.
+  eq("job names take spaces and dots", checkJob("Resume v0.2"), "Resume v0.2");
+  for (const bad of ["a/b", "a;rm -rf /", "main.tex", "-option", "a\nb", ""]) {
     let threw = null;
     try { checkJob(bad); } catch (err) { threw = err; }
-    check(`job name refused: ${JSON.stringify(bad)}`, threw instanceof Error);
+    check(`job name refused: ${JSON.stringify(bad) || "(empty)"}`, threw instanceof Error);
   }
 }
 

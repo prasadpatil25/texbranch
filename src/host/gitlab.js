@@ -3,8 +3,8 @@
 //
 // POST /projects/:id/repository/commits takes an actions array of
 // {action, file_path, content, encoding} and produces one commit. Blob and tree
-// endpoints exist read only. As with Forgejo, a sync costing eleven requests on
-// GitHub costs one here, and the constraint moves from request count to request
+// endpoints exist read only. As with Forgejo, a sync costing N+4 requests on
+// GitHub, N of them new chunks, costs one here, and the constraint moves from request count to request
 // body size.
 //
 // GitLab advertises its rate limits in response headers even unauthenticated,
@@ -24,7 +24,13 @@ export class GitLabHost extends Host {
   static get capabilities() {
     return {
       orphanCommit: false,
-      casRef: false,
+      // Not on the reference: the commits API has no expected-parent for an
+      // existing branch, and a stale commit is accepted. On the manifest: an
+      // update action carrying last_commit_id is refused with "The file has
+      // changed" when the file moved since, and every sync updates the
+      // manifest, so that one lock is a compare-and-swap on the machine. Both
+      // halves measured by src/analysis/cas-probe.mjs.
+      casRef: true,
       batchCommit: true,
       replaceTree: false,
       maxBodyBytes: 32 * 1024 * 1024
@@ -107,15 +113,26 @@ export class GitLabHost extends Host {
   }
 
   async history(branch, { limit = 100 } = {}) {
-    const list = await this.request(
-      "GET",
-      this.base(`/repository/commits?ref_name=${encodeURIComponent(branch)}&per_page=${limit}`)
-    );
-    return list.map((entry) => ({
-      commit: entry.id,
-      message: entry.message || entry.title || "",
-      when: entry.committed_date
-    }));
+    // The service caps a page at 100 and offsets pages by per_page, so the
+    // size stays fixed and the last page is trimmed. Asking for the whole
+    // limit in one request returned at most 100, and bisect asks for 200.
+    const perPage = Math.min(100, limit);
+    const out = [];
+    for (let page = 1; out.length < limit; page++) {
+      const list = await this.request(
+        "GET",
+        this.base(`/repository/commits?ref_name=${encodeURIComponent(branch)}&per_page=${perPage}&page=${page}`)
+      );
+      for (const entry of list || []) {
+        out.push({
+          commit: entry.id,
+          message: entry.message || entry.title || "",
+          when: entry.committed_date
+        });
+      }
+      if (!list || list.length < perPage) break;
+    }
+    return out.slice(0, limit);
   }
 
   async createRef(ref, commit) {
@@ -128,21 +145,47 @@ export class GitLabHost extends Host {
     return created.name || name;
   }
 
-  async readTree(ref) {
-    const entries = await this.request(
-      "GET", this.base(`/repository/tree?ref=${encodeURIComponent(ref)}&recursive=true&per_page=100`)
+  async createBranch(branch, commit) {
+    await this.request("POST", this.base("/repository/branches"), {
+      body: { branch, ref: commit }
+    });
+    return branch;
+  }
+
+  async deleteBranch(branch) {
+    await this.request(
+      "DELETE", this.base(`/repository/branches/${encodeURIComponent(branch)}`)
     );
-    return (entries || [])
-      .filter((entry) => entry.type === "blob")
-      .map((entry) => ({ path: entry.path, id: entry.id, size: 0 }));
+    return branch;
+  }
+
+  async readTree(ref) {
+    // The tree comes 100 entries a page, and a machine of a few hundred live
+    // chunks already needs several. GitHub answers the whole tree in one call;
+    // here the reference plus tree costs 1 + ceil(entries / 100) requests,
+    // which restore pays on every boot.
+    const out = [];
+    for (let page = 1; ; page++) {
+      const entries = await this.request(
+        "GET", this.base(`/repository/tree?ref=${encodeURIComponent(ref)}&recursive=true&per_page=100&page=${page}`)
+      );
+      for (const entry of entries || []) {
+        if (entry.type === "blob") out.push({ path: entry.path, id: entry.id, size: 0 });
+      }
+      if (!entries || entries.length < 100) break;
+    }
+    return out;
   }
 
   async readObject(id) {
-    const blob = await this.request("GET", this.base(`/repository/blobs/${id}`));
-    return fromBase64(blob.content);
+    // The JSON form of this endpoint returned 233,593 of a 262,144-byte chunk
+    // of random content, measured on the 1 GB machine, where the object under
+    // that id is intact (its git id is over the full content). The raw form
+    // serves the bytes as they are, and without the base64 inflation.
+    return this.request("GET", this.base(`/repository/blobs/${id}/raw`), { binary: true });
   }
 
-  async commit({ branch, message, files, parent = null, orphan = false, branchExists }) {
+  async commit({ branch, message, files, removed = [], parent = null, orphan = false, branchExists }) {
     const before = this.requestCount;
 
     if (orphan) {
@@ -152,34 +195,60 @@ export class GitLabHost extends Host {
       );
     }
 
-    // Only what actually has to move. Entries marked skipUpload exist so that
-    // GitHub's tree can name every live object; a batch commit inherits the
-    // previous tree and applies actions to it, so sending them here asks the
-    // host to create files that are already there. The consequence of the
-    // inheritance is that chunks dropped by compaction linger as files in the
-    // branch until it is rewritten, which costs storage rather than correctness:
-    // restore reads the manifest, and the manifest does not name them.
-    const toCommit = files.filter((file) => !file.skipUpload);
+    // Only what actually has to change. A batch commit inherits the previous
+    // tree and applies actions to it. Entries the engine marks create:false
+    // are already in that tree (they exist so that GitHub's tree can name
+    // every live object), and sending them would ask the host to create files
+    // that are there. Without a create flag, a file is sent unless skipUpload.
+    const toCommit = files.filter((file) => (file.create !== undefined ? file.create : !file.skipUpload));
+    // What the tree holds and the next manifest no longer names. Inheritance
+    // keeps it otherwise, and a tree of every object ever written makes the
+    // listing restore pays for grow with history: at sync 600 of the captured
+    // session, 46 pages where the live objects need 7.
+    const deletions = removed.map((r) => ({ action: "delete", file_path: r.path }));
 
-    const payload = {
-      branch,
-      commit_message: message,
-      actions: toCommit.map((file) => ({
-        action: file.replaces ? "update" : "create",
-        file_path: file.path,
-        content: toBase64(file.bytes),
-        encoding: "base64"
-      }))
-    };
-
-    const estimated = estimateBody(payload);
+    const toAction = (file) => ({
+      action: file.replaces ? "update" : "create",
+      file_path: file.path,
+      content: toBase64(file.bytes),
+      encoding: "base64",
+      // The one field this API offers that refuses a stale writer: "last known
+      // file commit id". The engine sends it on the manifest with every sync.
+      // cas-probe.mjs measured that it refuses a writer already stale on
+      // arrival, and contention-probe.mjs that it is checked before the commit
+      // is made, so two writers arriving together can both pass it.
+      ...(file.lastCommit ? { last_commit_id: file.lastCommit } : {})
+    });
+    const actions = toCommit.map(toAction);
     const limit = this.maxBodyBytes;
-    if (estimated > limit) {
+
+    // One commit when it fits, which is every sync the portability comparison
+    // measured. A sync larger than the ceiling becomes several: the objects
+    // go first, in commits that each fit, and the manifest goes last, so the
+    // branch's machine state changes only when everything it names is there.
+    // The manifest is the caller's last file, by the engine's convention.
+    const batches = [];
+    let current = [];
+    let size = 256;
+    for (const action of actions) {
+      const cost = action.content.length + action.file_path.length + 64;
+      if (current.length && size + cost > limit) { batches.push(current); current = []; size = 256; }
+      current.push(action);
+      size += cost;
+    }
+    if (current.length) batches.push(current);
+    // Deletions go with the manifest, in the last commit, so the tree never
+    // lacks an object the branch's current manifest names. They carry no
+    // content, so they do not move the batch boundary in any measured sync.
+    if (deletions.length) {
+      if (batches.length) batches[batches.length - 1].push(...deletions);
+      else batches.push(deletions);
+    }
+    if (batches.some((b) => b.length === 1 && estimateBody({ actions: b }) > limit)) {
       throw new Error(
-        `batch commit body is about ${(estimated / 1048576).toFixed(1)} MB, over the ` +
-        `${(limit / 1048576).toFixed(0)} MB ceiling we set for this host, which is ` +
-        `our own figure and not something the service told us. Split the sync into ` +
-        `several commits, or raise it to find out what the service really accepts.`
+        `a single object of about ${(estimateBody({ actions: batches.find((b) => b.length === 1) }) / 1048576).toFixed(1)} MB ` +
+        `is over the ${(limit / 1048576).toFixed(0)} MB ceiling we set for this host, which is our own ` +
+        `figure and not something the service told us; raise it to find out what the service accepts.`
       );
     }
 
@@ -188,6 +257,7 @@ export class GitLabHost extends Host {
     // only create or edit files when you are on a branch": at that moment the
     // target is exactly what does not exist.
     const exists = branchExists === undefined ? parent !== null : branchExists;
+    const payload = { branch, commit_message: message };
     if (exists) {
       // Nothing. start_sha and start_branch both mean "create this branch from
       // there", so naming either for a branch that already exists is refused
@@ -195,10 +265,11 @@ export class GitLabHost extends Host {
       // as a parent pin, which is what it is when the branch is being created
       // and not what it is afterwards.
       //
-      // The cost is real and belongs in the paper: on this host an ordinary sync
-      // carries no statement about the parent it expected, so the fast-forward
-      // check that phase P7 relies on has no equivalent here. Whether anything
-      // else supplies it is what src/analysis/cas-probe.mjs exists to settle.
+      // The cost is real and is in the paper: on this host a commit carries no
+      // statement about the parent it expected, so the fast-forward check that
+      // phase P7 relies on has no equivalent here. last_commit_id on the
+      // manifest supplies a narrower one, check-then-act, which loses updates
+      // to simultaneous writers (traces/contention-gitlab.json).
     } else {
       const project = await this.project();
       if (!project.empty) {
@@ -214,17 +285,27 @@ export class GitLabHost extends Host {
       // very first commit with the target branch named alone.
     }
 
-    const result = await this.governed(() =>
-      this.request("POST", this.base("/repository/commits"), { body: payload })
-    );
-    return { commit: result.id, requests: this.requestCount - before };
+    let result = null;
+    for (let i = 0; i < batches.length; i++) {
+      const body = {
+        ...payload,
+        actions: batches[i],
+        commit_message: batches.length === 1 ? message : `${message} (${i + 1}/${batches.length})`
+      };
+      // Only the first commit starts the branch; the rest are on it.
+      if (i > 0) delete body.start_branch;
+      result = await this.governed(() =>
+        this.request("POST", this.base("/repository/commits"), { body })
+      );
+    }
+    return { commit: result.id, requests: this.requestCount - before, commits: batches.length };
   }
 }
 
 function estimateBody(payload) {
   let total = 256;
   for (const action of payload.actions) {
-    total += action.content.length + action.file_path.length + 64;
+    total += (action.content || "").length + action.file_path.length + 64;
   }
   return total;
 }

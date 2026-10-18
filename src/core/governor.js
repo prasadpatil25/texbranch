@@ -1,24 +1,32 @@
 // Rate governor for write traffic.
 //
-// Encodes what the host actually enforces rather than what it documents. The
-// published ceilings of 80 per minute and 500 per hour never fired: 145 per
-// minute sustained passed cleanly and 841 writes completed inside one hourly
-// window. What does fire is a points system, five points per write against 900
-// per minute, so the real ceiling is 180 writes per minute. A sustained 541 per
-// minute was refused after 40 seconds with retry-after 60.
+// Encodes what the host was measured to enforce rather than what it documents.
+// The published ceilings of 80 per minute and 500 per hour never fired, nor did
+// the 180 a minute that a points system of five points a write against 900 a
+// minute implies: 536 a minute held for 40 seconds. Refusals came at 882 a
+// minute and above in one session and at 662 in another, each costing the
+// minute that retry-after names (traces/envelope-github*.log). The enforced
+// limit is not a fixed rate, and a client cannot see it before it fires.
 //
-// Two behaviours follow. We target 150 per minute, comfortably under 180. And
-// because the service applies backpressure before refusing (628 ms median under
-// sustained eight-way concurrency against 386 ms for the same concurrency in
-// short bursts), rising latency is treated as an early warning and concurrency
-// is reduced before a refusal arrives.
+// Two behaviours follow. We target 150 per minute, well under the lowest rate
+// any session refused. And rising latency is treated as an early warning, so
+// concurrency is reduced before a refusal arrives.
 
 const DEFAULTS = {
   ratePerMin: 150,
   concurrency: 8,
   minConcurrency: 1,
   backpressureRatio: 1.6,   // sustained median this much above baseline means slow down
-  sampleWindow: 12          // requests per latency sample
+  sampleWindow: 12,         // requests per latency sample
+  retries: 3,               // refusals honoured before a write gives up
+  // The bucket's capacity, which is the largest burst the governor lets
+  // through at concurrency. A bucket as deep as a minute's rate let each sync
+  // of a long history open at several hundred writes a minute, which the
+  // service's points system refuses, and each refusal costs its retry-after:
+  // measured on the 1 GB history, sustained throughput fell to a third of the
+  // configured rate. Twenty is under a tenth of a minute at the enforced
+  // ceiling, so a burst never looks like a sustained rate.
+  burst: 20
 };
 
 export class RateLimited extends Error {
@@ -34,23 +42,27 @@ export class Governor {
     const config = { ...DEFAULTS, ...options };
     this.ratePerMin = config.ratePerMin;
     this.concurrency = config.concurrency;
+    /** Where concurrency returns to once latency does. */
+    this.maxConcurrency = config.concurrency;
     this.minConcurrency = config.minConcurrency;
     this.backpressureRatio = config.backpressureRatio;
+    this.retries = config.retries;
+    this.burst = Math.min(config.burst, this.ratePerMin);
     this.sampleWindow = config.sampleWindow;
     this.onEvent = options.onEvent || (() => {});
 
-    this._tokens = this.ratePerMin;
+    this._tokens = this.burst;
     this._lastRefill = Date.now();
     this._latencies = [];
     this._baseline = null;
-    this.stats = { issued: 0, refused: 0, waitedMs: 0, backoffs: 0 };
+    this.stats = { issued: 0, refused: 0, waitedMs: 0, backoffs: 0, halvings: 0, recoveries: 0 };
   }
 
   _refill() {
     const now = Date.now();
     const elapsed = (now - this._lastRefill) / 60000;
     if (elapsed <= 0) return;
-    this._tokens = Math.min(this.ratePerMin, this._tokens + elapsed * this.ratePerMin);
+    this._tokens = Math.min(this.burst, this._tokens + elapsed * this.ratePerMin);
     this._lastRefill = now;
   }
 
@@ -80,6 +92,7 @@ export class Governor {
     }
     if (median > this._baseline * this.backpressureRatio && this.concurrency > this.minConcurrency) {
       this.concurrency = Math.max(this.minConcurrency, Math.floor(this.concurrency / 2));
+      this.stats.halvings++;
       this.onEvent({
         type: "backpressure",
         medianMs: Math.round(median),
@@ -88,6 +101,15 @@ export class Governor {
       });
     } else if (median < this._baseline * 1.1) {
       this._baseline = Math.min(this._baseline, median);
+      // Latency is back where it started, so the width can be too. Halving
+      // without this was a ratchet: one slow window cost the whole session
+      // its concurrency, and a wall clock measured through it measured the
+      // ratchet.
+      if (this.concurrency < this.maxConcurrency) {
+        this.concurrency = Math.min(this.maxConcurrency, this.concurrency * 2);
+        this.stats.recoveries++;
+        this.onEvent({ type: "recovered", medianMs: Math.round(median), concurrency: this.concurrency });
+      }
     }
   }
 
@@ -95,7 +117,7 @@ export class Governor {
    * Run one governed write. `fn` should throw RateLimited on a 403 or 429 so the
    * governor can honour retry-after rather than hammering.
    */
-  async write(fn, { retries = 3 } = {}) {
+  async write(fn, { retries = this.retries } = {}) {
     for (let attempt = 0; ; attempt++) {
       await this._takeToken();
       const started = Date.now();
@@ -123,8 +145,10 @@ export class Governor {
   }
 
   /**
-   * Run many governed writes, respecting the current concurrency. Concurrency
-   * is re-read between tasks so backpressure takes effect mid-batch.
+   * Run many governed writes, respecting the current concurrency. Each
+   * worker re-reads the width before taking a task, so a halving under
+   * backpressure retires workers mid-batch rather than after it; a recovery
+   * takes effect from the next batch, since workers are not added.
    */
   async all(taskFns) {
     const tasks = [...taskFns];
@@ -132,9 +156,11 @@ export class Governor {
     let next = 0;
     let failure = null;
 
-    const worker = async () => {
+    const worker = async (id) => {
       for (;;) {
         if (failure) return;
+        // Worker 0 never retires, so a batch always finishes.
+        if (id > 0 && id >= this.concurrency) return;
         const index = next++;
         if (index >= tasks.length) return;
         try {
@@ -147,7 +173,7 @@ export class Governor {
     };
 
     const workers = [];
-    for (let i = 0; i < Math.max(1, this.concurrency); i++) workers.push(worker());
+    for (let i = 0; i < Math.max(1, this.concurrency); i++) workers.push(worker(i));
     await Promise.all(workers);
     if (failure) throw failure;
     return results;

@@ -102,7 +102,7 @@ claims.
 | Restore cost is the live set plus three requests, constant in history | `node src/analysis/restore-scaling.mjs` | no |
 | Write amplification and the chunk-size trade-off | `node src/analysis/report.mjs traces/mke2fs-256mb.json` | no |
 | What a publish costs, and how it scales | `node src/analysis/publish-cost.mjs` | no |
-| Every invariant the design rests on (881 tests, 16 suites) | see below | no |
+| Every invariant the design rests on (1748 assertions, 26 suites) | see below | no |
 | GitHub costs 20x the requests and 13x the time of a batch-commit host | `node src/analysis/batch-commit.mjs github <owner/repo>` then `gitlab` | **yes** |
 | Whether a batch-commit host offers a compare-and-swap | `node src/analysis/cas-probe.mjs gitlab <owner/repo>` | **yes** |
 
@@ -121,12 +121,13 @@ disk, not a synthetic workload.
 for t in test test-engine test-device test-fs test-runner test-terminal \
          test-keyboard test-alpine test-sweep test-bisect test-nbd test-batch \
          test-net test-publish test-lease test-gateway test-idp test-device-flow \
-         test-fake-github; do
+         test-fake-github test-tex-compile test-tex-files test-tex-log \
+         test-tex-packages test-tex-parts test-tex-project test-tex-synctex; do
   node src/$t.mjs
 done
 ```
 
-1056 assertions. They need no network and no credentials. `test-nbd.mjs` speaks
+1748 assertions. They need no network and no credentials. `test-nbd.mjs` speaks
 the client half of the NBD protocol over a real socket, so the wire format and
 the server loop are exercised rather than mocked; the one hop that needs Linux
 is `nbd-client` binding the export to `/dev/nbd0`. `test-net.mjs` does the same
@@ -575,10 +576,11 @@ So a machine is held. The holder is recorded on `<branch>-lease`, and the thing
 that makes that a lock rather than a note is the host: a fast-forward-only
 reference update rejects a second writer who started from the same commit. That
 is the compare-and-swap `casRef` reports, and `cas-probe.mjs` is what established
-which hosts have it -- GitHub does, GitLab and Forgejo do not. Where it is
-absent the lease still records who holds a machine and still refuses the obvious
-collisions; it says `advisory` rather than implying a guarantee the host will not
-make.
+it -- on GitHub via the reference, on GitLab via the manifest's `last_commit_id`
+(a check-then-act lock, so two writers arriving together can both pass), and on
+Forgejo via the sha of the manifest blob each batch replaces. The lease still
+records who holds a machine and refuses the obvious collisions, and it stays the
+app-level hold on every host rather than a claim the host itself makes.
 
 It expires, because a browser tab can close without warning and a lock nobody can
 release is worse than none. Ten minutes by default, renewed every four while a

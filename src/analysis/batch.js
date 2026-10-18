@@ -95,12 +95,17 @@ export async function findCeiling({
   machine, device, chunkSize, from, cap, onStep = () => {}, random
 }) {
   let largestOk = 0;
+  // Every step, with the requests it took: a host that splits a sync over its
+  // body ceiling passes the step, and only the count shows it was split.
+  const steps = [];
   for (let n = from; n <= cap; n *= 2) {
     dirty(device, n, chunkSize, random);
     try {
       const result = await machine.sync({ message: `batch probe: ceiling ${n}` });
       largestOk = n;
-      onStep({ n, ok: true, seconds: result.seconds, wire: wireBytes(result.bytesUploaded) });
+      const step = { n, ok: true, requests: result.requests, seconds: result.seconds, wire: wireBytes(result.bytesUploaded) };
+      steps.push(step);
+      onStep(step);
     } catch (err) {
       // The size that was attempted, so the refusal can be classified rather
       // than assumed.
@@ -108,11 +113,12 @@ export async function findCeiling({
         n, status: err.status || null, message: err.message,
         wire: wireBytes(n * chunkSize)
       };
+      steps.push({ n, ok: false, ...refusal });
       onStep({ n, ok: false, ...refusal });
-      return { largestOk, refusal };
+      return { largestOk, refusal, steps };
     }
   }
-  return { largestOk, refusal: null };
+  return { largestOk, refusal: null, steps };
 }
 
 const median = (xs) => xs.slice().sort((a, b) => a - b)[Math.floor(xs.length / 2)];

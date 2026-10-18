@@ -23,7 +23,11 @@ src/device/       the five-operation device contract + memory.js and nbd.js
 src/guest/        driving a guest shell: runner, control (client), fs, alpine, net
 src/net/          the tab's TCP/IP stack and the allowlisted outbound gateway
 src/tex/          project.js (the project lane), files.js (workspace), compile,
-                  log, packages, profile (image geometry), synctex
+                  log, packages, profile (image geometry), synctex, editing
+                  (editor bookkeeping, scan diffs), maindoc (main document),
+                  viewer (PDF viewer layout, zoom, search), assist (completion,
+                  outline, word count, spellcheck exclusions), history (versions,
+                  line diffs)
 src/ui/           terminal renderer and keyboard mapping
 src/analysis/     measurement harnesses behind the paper's tables (some need tokens)
 app/tex.html+tex.js    the LaTeX app (the main thing being built)
@@ -48,7 +52,11 @@ paper/            the manuscript, gitignored, under review -- never publish or m
   is machine origins. The mass of the app is at `/app/tex.html`. The page must be
   served (it imports `../src` and `../vendor` by relative path); opening the HTML
   from disk will not work.
-- Syntax check an edited file: `node --check <file>`.
+- Syntax check an edited file: `node --check <file>`. For `app/*.js` that
+  proves nothing: with no `package.json`, Node 22 exits 0 on a `.js` file
+  that has ESM `import`s even when it does not parse (a `"\usepackage"`
+  string passed it). Check a copy renamed to `.mjs` instead. `src/` is
+  covered by the suites, which import it as ESM.
 - Rebuild the guest initramfs after editing `guest/init`: `node guest/build.mjs`.
 - Rebuild the TeX image after changing `spikes/tex/`:
   `node spikes/tex/prepare.mjs` (fetches packages, ~350 MB, gitignored) then
@@ -72,7 +80,7 @@ Get-ChildItem src/test*.mjs | ForEach-Object { node $_.FullName }   # all of the
 Each prints `N passed, 0 failed` and exits non-zero on failure. There is no
 shared test library: each file defines its own `check(name, ok, detail)` /
 `eq` / `same` helpers and a header comment saying why the suite exists. Follow
-that shape when adding one. Current state: 27 suites, 1810 assertions, no
+that shape when adding one. Current state: 32 suites, 2087 assertions, no
 network, no tokens (`test-fake-github.mjs` self-skips with a reason when there
 is no POSIX shell).
 

@@ -166,17 +166,29 @@ export function compilerSpec(name) {
 export const BIBTEX = "bibtex";
 
 /**
- * Job names are TeX's, not ours: alphanumerics, dashes and underscores only.
- * The compile chain interpolates one into a shell command line, so anything
- * else is refused here rather than escaped there.
+ * Job names are the user's to pick, with the few refusals nothing can carry.
+ *
+ * The chain builds a shell command per pass, per bibtex, per conversion, and
+ * interpolates the name into each; every one of those points passes the name
+ * through `quote` in files.js, so the shell story is quoting, not an alphabet.
+ * What remains refused is what no quoting fixes: a control character cannot
+ * ride the one console line a command travels on, a path separator would move
+ * the artifacts into a directory, a leading dash is an option to every engine,
+ * and a trailing .tex would double the extension the command adds. The old
+ * alphabet predates the quoting, and a measured guest run settled the rest:
+ * pdflatex, xelatex and bibtex all compiled "Resume v0.2.tex" from the shell
+ * with the name in single quotes, artifacts and all.
  */
 export function checkJob(job) {
-  if (!/^[A-Za-z0-9_-]+$/.test(job)) {
-    throw new Error(
-      `${JSON.stringify(job)} is not a job name. TeX takes letters, digits, ` +
-      `dashes and underscores; anything else would also be read by the shell ` +
-      `the compile runs under.`
-    );
+  const refuse = (why) => {
+    throw new Error(`${JSON.stringify(job)} is not a job name: ${why}.`);
+  };
+  if (!job || typeof job !== "string") refuse("a job name is required");
+  if (/[\u0000-\u001f\u007f]/.test(job)) {
+    refuse("a control character cannot ride the console line a command travels on");
   }
+  if (job.includes("/") || job.includes("\\")) refuse("a path separator is not part of a job name");
+  if (job.startsWith("-")) refuse("a leading dash would be read as an engine option");
+  if (/\.tex$/i.test(job)) refuse("the .tex extension is added by the command, not part of the name");
   return job;
 }

@@ -59,7 +59,7 @@ import { MOUNTPOINT, rc } from "../guest/fs.js";
 import { inside } from "../guest/alpine.js";
 import { parse as parseLog } from "./log.js";
 import { parseBytes as parseSynctex } from "./synctex.js";
-import { read, maybeRead, list, write, PROJECT_DIR, PROJECT_IN_CHROOT } from "./files.js";
+import { read, maybeRead, list, write, quote, PROJECT_DIR, PROJECT_IN_CHROOT } from "./files.js";
 import { labelsFromAux, xrefFile, targets as xrefTargets, dependencies as xrefDependencies } from "./xref.js";
 import { checkJob, compilerSpec, BIBTEX, DEFAULT_COMPILER } from "./profile.js";
 import { planInstall, texImports, texFonts } from "./packages.js";
@@ -113,8 +113,9 @@ export async function compile(run, emulator, {
   const installs = [];
 
   // stdout to /dev/null (header): the .log on the disk is what readLog reads.
+  // The job name is quoted: it is the user's, spaces and dots included.
   const runPass = () => inside(
-    run, `cd ${PROJECT_IN_CHROOT} && ${spec.command} ${job}.tex > /dev/null`, { timeoutMs }
+    run, `cd ${PROJECT_IN_CHROOT} && ${spec.command} ${quote(`${job}.tex`)} > /dev/null`, { timeoutMs }
   );
   const readLog = async () => parseLog(
     new TextDecoder().decode(await read(run, emulator, { path: `${job}.log` }))
@@ -162,14 +163,15 @@ export async function compile(run, emulator, {
 
   // One scan of the project's root .tex files serves both ends of the xref
   // scheme: who this compile depends on, and who is waiting for its labels.
+  // Root .tex documents only -- any name the user picked, since the reads are
+  // quoted like every other path -- and the xref-*.tex files are this module's
+  // own output and never carry probes.
   const projectSources = (() => {
     let pending = null;
     return () => (pending ??= (async () => {
       const sources = [];
       for (const file of await list(run, emulator)) {
-        // Root .tex documents only; the xref-*.tex files are this module's
-        // own output and never carry probes.
-        if (!/^[A-Za-z0-9_-]+\.tex$/.test(file) || file.startsWith("xref-")) continue;
+        if (file.includes("/") || !/\.tex$/i.test(file) || file.startsWith("xref-")) continue;
         const bytes = await maybeRead(run, emulator, { path: file });
         if (bytes) sources.push({ name: file.slice(0, -4), text: new TextDecoder().decode(bytes) });
       }
@@ -253,7 +255,7 @@ export async function compile(run, emulator, {
     // undefined citations -- there is nothing to gain by stopping here.
     if (pass === 1 && wantBibtex && await hasCitations(run, job)) {
       const bibStarted = Date.now();
-      const bib = await inside(run, `cd ${PROJECT_IN_CHROOT} && ${BIBTEX} ${job}`, { timeoutMs });
+      const bib = await inside(run, `cd ${PROJECT_IN_CHROOT} && ${BIBTEX} ${quote(job)}`, { timeoutMs });
       bibtex = { ran: true, code: bib.code, ms: Date.now() - bibStarted };
       onStep({ type: "bibtex", code: bib.code, ms: bibtex.ms });
     }
@@ -281,7 +283,7 @@ export async function compile(run, emulator, {
     if (dvi) {
       const convertStarted = Date.now();
       const converted = await inside(
-        run, `cd ${PROJECT_IN_CHROOT} && ${spec.pdfFrom} ${job}.dvi`, { timeoutMs }
+        run, `cd ${PROJECT_IN_CHROOT} && ${spec.pdfFrom} ${quote(`${job}.dvi`)}`, { timeoutMs }
       );
       convert = { ran: true, code: converted.code, ms: Date.now() - convertStarted };
       if (converted.code === 0) {
@@ -365,7 +367,8 @@ async function xrefFresh(run, dep) {
   const project = `${MOUNTPOINT}/${PROJECT_DIR}`;
   const { ok } = await rc(
     run,
-    `find ${project} -maxdepth 1 -name ${dep.file} -newer ${project}/${dep.job}.tex | grep -q .`
+    `find ${quote(project)} -maxdepth 1 -name ${quote(dep.file)}` +
+    ` -newer ${quote(`${project}/${dep.job}.tex`)} | grep -q .`
   );
   return ok;
 }
@@ -375,6 +378,6 @@ async function hasCitations(run, job) {
   // Outside the chroot, so the disk path: the aux file is one of the project's
   // own files, which both views see.
   const aux = `${MOUNTPOINT}/${PROJECT_DIR}/${job}.aux`;
-  const { ok } = await rc(run, `grep -q '^\\\\citation' ${aux} 2>/dev/null`);
+  const { ok } = await rc(run, `grep -q '^\\\\citation' ${quote(aux)} 2>/dev/null`);
   return ok;
 }

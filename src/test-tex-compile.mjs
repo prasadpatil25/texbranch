@@ -732,6 +732,51 @@ console.log("\nan index: makeindex after pass 1, and the pass it owes");
         guest.seen.filter((c) => /do test -f/.test(c)).length === 1);
 }
 
+console.log("\nan index whose input moves after a later pass is sorted again");
+{
+  // The digests the guest reports for job.idx, one per md5 probe: what pass 1
+  // wrote, then what pass 2 rewrote (page numbers shifted), then stable.
+  const sequence = ["a".repeat(32), "b".repeat(32), "b".repeat(32)];
+  let probes = 0;
+  const emulator = fakeEmulator({ "main.log": cleanLog, "main.pdf": new TextEncoder().encode("%PDF-1.5\n") });
+  const guest = scriptedGuest([
+    [/pdflatex/, ["", 0]],
+    [/^grep -q .*citation/, ["", 1]],
+    [/for e in bcf idx glo acn nlo; do test -f/, ["has:idx", 0]],
+    [/md5sum/, () => [`md5:idx:${sequence[Math.min(probes++, sequence.length - 1)]}  -`, 0]],
+    [/^test -f /, (cmd) => { const p = tested(cmd); return ["", p && emulator.assets[p] ? 0 : 1]; }]
+  ], emulator);
+  const steps = [];
+  const result = await compile(guest, emulator, { onStep: (e) => steps.push(e) });
+  eq("makeindex ran after pass 1 and again after pass 2",
+     result.tools.map((t) => t.tool), ["makeindex", "makeindex"]);
+  check("the rerun is announced with the input that moved",
+        steps.some((e) => e.type === "tool-rerun" && e.pass === 2 && e.inputs.join() === "idx"));
+  eq("and owes one more pass, after which the input is stable", result.passes.length, 3);
+}
+{
+  // Same bytes every pass: no rerun, the chain ends where it did before.
+  const { emulator, guest } = toolGuest("has:idx");
+  const steps = [];
+  const result = await compile(guest, emulator, { onStep: (e) => steps.push(e) });
+  eq("an unchanged (or unreported) input is not sorted twice", result.tools.length, 1);
+  check("no rerun is announced", !steps.some((e) => e.type === "tool-rerun"));
+}
+{
+  // An input that changes every pass cannot hold the chain past its ceiling.
+  let n = 0;
+  const emulator = fakeEmulator({ "main.log": cleanLog, "main.pdf": new TextEncoder().encode("%PDF-1.5\n") });
+  const guest = scriptedGuest([
+    [/pdflatex/, ["", 0]],
+    [/^grep -q .*citation/, ["", 1]],
+    [/for e in bcf idx glo acn nlo; do test -f/, ["has:idx", 0]],
+    [/md5sum/, () => [`md5:idx:${String(n++).padStart(32, "0")}  -`, 0]],
+    [/^test -f /, (cmd) => { const p = tested(cmd); return ["", p && emulator.assets[p] ? 0 : 1]; }]
+  ], emulator);
+  const result = await compile(guest, emulator, { maxPasses: 4 });
+  eq("a restless input stops at the pass ceiling", result.passes.length, 4);
+}
+
 console.log("\nno tool inputs: the chain is as it was");
 {
   const { emulator, guest } = toolGuest("");

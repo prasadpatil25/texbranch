@@ -22,11 +22,21 @@ const BLOCK_START =
 const LINE_REF = /^l\.(\d+)\s?(.*)$/;
 
 /** `Output written on main.pdf (12 pages, 276357 bytes).` and its empty cousin. */
-const OUTPUT_WRITTEN = /^Output written on \S+ \((\d+) pages?, (\d+) bytes?\)\./;
+// The name is quoted when it has a space -- `Output written on "Resume
+// v0.2.pdf" (1 page, ...)` -- and a bare \S+ missed the page count for it.
+const OUTPUT_WRITTEN = /^Output written on (?:"[^"]+"|\S+) \((\d+) pages?, (\d+) bytes?\)\./;
 const NO_PAGES = /^No pages of output\./;
 
 /** A file being opened. TeX Live writes ./rel/path; MiKTeX writes C:\abs\path. */
-const FILE_OPEN = /\(([^()\s]+\.(?:tex|sty|cls|bib|fd|cfg|def|clo|bst))\b/;
+// A name can hold spaces, and TeX Live 2024 writes it bare: the image's own
+// pdflatex logged `(./ch dir/my chapter.tex` (testdata/tex/spaced.log). A
+// match that stopped at whitespace never pushed that file, and its errors
+// were charged to whichever file had opened before it. So the name runs to
+// the first known extension that ends a word; a quoted name (MiKTeX's habit
+// for spaces) is taken whole.
+const EXT = "(?:tex|sty|cls|bib|fd|cfg|def|clo|bst)";
+const FILE_OPEN = new RegExp(`\\((?:"([^"]+\\.${EXT})"|([^()"\\n]*?\\.${EXT})(?=[\\s)]|$))`);
+const FILE_OPEN_ALL = new RegExp(FILE_OPEN.source, "g");
 
 /**
  * Parse a pdflatex (or bibtex) transcript.
@@ -71,6 +81,7 @@ export function parse(text) {
 
   for (let i = 0; i < lines.length; i++) {
     const line = lines[i];
+    const before = depth;
 
     let opens = 0, closes = 0;
     for (const ch of line) {
@@ -79,10 +90,20 @@ export function parse(text) {
     }
     depth += opens - closes;
 
-    const open = line.match(FILE_OPEN);
-    // TeX Live writes ./rel/path and MiKTeX bare or absolute; the ./ is cwd
-    // bookkeeping, not identity, so it goes.
-    if (open) stack.push({ file: open[1].replace(/^\.\//, ""), depth: depth - opens + 1 });
+    // Every file a line opens, each at the depth its own parenthesis opened
+    // at: `(./main.tex (./chapters/a.tex` is two files, the second inside the
+    // first. Pushing only the first charged the inner file's errors to the
+    // outer one. TeX Live writes ./rel/path and MiKTeX bare or absolute; the
+    // ./ is cwd bookkeeping, not identity, so it goes.
+    for (const open of line.matchAll(FILE_OPEN_ALL)) {
+      const head = line.slice(0, open.index);
+      let level = before;
+      for (const ch of head) {
+        if (ch === "(") level++;
+        else if (ch === ")") level--;
+      }
+      stack.push({ file: (open[1] ?? open[2]).replace(/^\.\//, ""), depth: level + 1 });
+    }
 
     // Pop in reverse order of depth, deepest first, so two files closed on one
     // line both come off.

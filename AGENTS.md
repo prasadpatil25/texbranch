@@ -231,6 +231,23 @@ reloads the page. A machine that is mid-session keeps its state on the branch,
 not in the tab, but the tab holds the only device -- closing it before syncing
 loses the dirty set by design (that is what Save is for).
 
+## Booting the page in a browser
+
+The suites never boot a machine, and two bugs reached a real tab because of it
+(a setTimeout called off its window; a token header fetch refused). After a
+change to `app/` or anything the page drives, run the smoke test:
+
+```
+node tools/smoke-tex.mjs          # in-memory GitHub (tools/fake-git-host.mjs)
+node tools/smoke-tex.mjs --real   # github.com: GITHUB_TOKEN + RRD_REPO=owner/repo
+```
+
+It serves the repo with Range support, boots the page in headless Chrome from
+the local TeX image, edits, waits for the autosave lanes, compiles, syncs and
+opens history, checking the branch after each step. `--real` uses a throwaway
+`opencode-smoke-*` branch and deletes it (and its `-lease`) at the end. It needs
+`spikes/tex/image/tex-disk.img` and Chrome (`CHROME` to override the path).
+
 ## Verifying against a real host
 
 Offline tests are the requirement for every change; real-host runs are how the

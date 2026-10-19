@@ -203,6 +203,34 @@ console.log("\nfont misses, which name a font and not a file");
   eq("a fontspec miss is recorded by name", fontspec.missingFiles, ["Inter"]);
 }
 
+// ------------------------------------------------------- names with spaces
+
+console.log("\nfile names with spaces, from the image's own pdflatex");
+{
+  // testdata/tex/spaced.log: TeX Live 2024 (the TeX image, run in a chroot)
+  // compiling "Resume v0.2.tex", which \input s "ch dir/my chapter.tex"
+  // with an undefined command on its line 2. TeX Live writes the opened
+  // names bare -- `(./ch dir/my chapter.tex` -- and the output line quoted.
+  const log = parse(readFileSync(new URL("./testdata/tex/spaced.log", import.meta.url), "utf8"));
+  eq("the error is charged to the chapter, spaces and all",
+     log.errors.map((e) => [e.file, e.line, e.message]),
+     [["ch dir/my chapter.tex", 2, "Undefined control sequence."]]);
+  eq("the quoted output line still gives the page count", log.pages, 1);
+  eq("and the size", log.outputBytes, 14803);
+}
+{
+  const quoted = parse('("C:\\Users\\me\\My Paper\\main file.tex"\n! Undefined control sequence.\nl.4 \\oops\n');
+  eq("a quoted name (MiKTeX) is taken whole", quoted.errors[0] && quoted.errors[0].file,
+     "C:\\Users\\me\\My Paper\\main file.tex");
+  const prose = parse("(./main.tex\nOverfull \\hbox (see the appendix) in paragraph\n! Undefined control sequence.\nl.9 \\x\n");
+  eq("a parenthesis in prose with no extension opens no file", prose.errors[0].file, "main.tex");
+  const two = parse("(./main.tex (./chapters/a b.tex\n! Undefined control sequence.\nl.3 \\y\n");
+  eq("two opens on one line: the inner file is the one being read",
+     two.errors[0].file, "chapters/a b.tex");
+  const closed = parse("(./main.tex (./a.tex) (./b.sty)\n! Undefined control sequence.\nl.5 \\z\n");
+  eq("and files closed on the same line come off again", closed.errors[0].file, "main.tex");
+}
+
 console.log(`\n${passed} passed, ${failed} failed`);
 if (failed) {
   console.log("failing: " + failures.join(", "));

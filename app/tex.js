@@ -15,7 +15,7 @@
 
 import { createHost } from "../src/host/index.js";
 import { Machine, ConflictError } from "../src/core/machine.js";
-import { Lease, holderName } from "../src/core/lease.js";
+import { Lease, LeaseKeeper, uniqueHolderName } from "../src/core/lease.js";
 import { V86Device, runnerFlush } from "../src/device/v86.js";
 import { Governor } from "../src/core/governor.js";
 import { Terminal } from "../src/ui/terminal.js";
@@ -23,7 +23,7 @@ import * as fsModule from "../src/guest/fs.js";
 import * as alpineModule from "../src/guest/alpine.js";
 import { makeRunner, serialize, exclusive, cancellable, CancelledError, MAX_LINE_BYTES } from "../src/guest/runner.js";
 import { bootOptions } from "./guest-image.js";
-import { publish } from "../src/core/publish.js";
+import { publish, escapeHtml } from "../src/core/publish.js";
 import { PROFILE, ROOTFS_URL, ROOTFS_NAME, IMAGE, baseGeometry, COMPILERS, DEFAULT_COMPILER, checkJob } from "../src/tex/profile.js";
 import * as texFiles from "../src/tex/files.js";
 import * as projectModule from "../src/tex/project.js";
@@ -36,6 +36,8 @@ import {
   countWords, nonProse, COMMANDS, ENVIRONMENTS
 } from "../src/tex/assist.js";
 import { labelsFromAux } from "../src/tex/xref.js";
+import { chktexCommand, parseChktex, REPORT_ON_DISK } from "../src/tex/lint.js";
+import { SyncPlanner } from "../src/tex/syncplan.js";
 import {
   isProjectVersion, versionChanges, lineDiff, hunks, diffStat
 } from "../src/tex/history.js";
@@ -69,7 +71,7 @@ pdfjs.GlobalWorkerOptions.workerSrc =
 
 /** After this long of quiet, the buffer is written to the disk. */
 const SAVE_DEBOUNCE_MS = 2000;
-/** And after this long of further quiet, the disk is committed to the branch. */
+/** And after this long of further quiet, the project lane commits (src/tex/syncplan.js). */
 const SYNC_DEBOUNCE_MS = 15000;
 
 /** TeX points per PDF big point. The two units differ by a factor of 72.27/72. */
@@ -81,7 +83,7 @@ const $ = (id) => document.getElementById(id);
 const toBytes = (text) => new TextEncoder().encode(text);
 const state = {
   host: null, device: null, machine: null, emulator: null, terminal: null,
-  governor: null, lease: null, renewing: null, bootFailed: false,
+  governor: null, lease: null, keeper: null, bootFailed: false,
   booted: false, chrootReady: false, provisioned: false,
   files: [], currentFile: null, dirty: false, compiling: false,
   saveTimer: null, syncTimer: null, syncQueue: Promise.resolve(),
@@ -91,6 +93,8 @@ const state = {
   // The last workspace scan (path -> size and mtime), the main document, and
   // whether the editor pane is showing a binary file's preview.
   scan: null, mainDoc: null, previewing: false,
+  // chktex's last report per file, and whether the machine has chktex at all.
+  lint: new Map(), chktex: undefined,
   // The running compile's stop token, a compile asked for while one ran, and
   // the last compile that wrote a PDF (shown when a later one writes none).
   compileToken: null, compileAgain: false, lastGood: null
@@ -178,7 +182,8 @@ $("connect").addEventListener("click", connectRepository);
  */
 $("boot").addEventListener("click", async () => {
   if (!state.host) { status("Connect first.", "bad"); return; }
-  enable(["boot", "connect"], false);
+  // The branch field names the machine from here on; it unlocks if boot fails.
+  enable(["boot", "connect", "branch"], false);
   const branch = $("branch").value.trim() || `tex-${Date.now().toString(36)}`;
   $("branch").value = branch;
   try { localStorage.setItem("tex.branch", branch); } catch { /* ignore */ }
@@ -276,7 +281,9 @@ $("boot").addEventListener("click", async () => {
     });
     await state.device.waitForDevice(30000);
 
-    state.lease = new Lease({ host: state.host, branch, holder: holderName() });
+    // A duplicated tab inherits its original's stored holder name; asking the
+    // other tabs first is what keeps the two from both "holding" the lease.
+    state.lease = new Lease({ host: state.host, branch, holder: await uniqueHolderName() });
     state.machine = new Machine({
       host: state.host, device: state.device, branch,
       cipher: null, governor: state.governor, lease: state.lease
@@ -326,7 +333,28 @@ $("boot").addEventListener("click", async () => {
           await state.lease.release().catch(() => {});
           return;
         }
-        state.renewing = setInterval(() => state.lease.renew().catch(() => {}), 4 * 60 * 1000);
+        state.keeper = new LeaseKeeper({
+          lease: state.lease,
+          onTrouble: (err, { expired }) => {
+            log(`lease renewal failed (${err.message}); retrying every 30 s` +
+                (expired ? " — the lease may have lapsed, so syncs are refused until it renews" : ""), "warn");
+            if (expired) status(`${branch}: the lease could not be renewed and may have lapsed. Retrying.`, "warn");
+          },
+          onRecovered: () => {
+            log("lease renewed again", "ok");
+            status(`Running, attached to ${branch}.`, "ok");
+          },
+          onLost: (err) => {
+            // Somebody else has the branch now. This tab keeps its machine
+            // running, but writing to the branch would be a second writer.
+            state.syncable = false;
+            clearTimeout(state.syncTimer);
+            log(`${err.message} — this tab no longer syncs; its edits stay on this machine only`, "bad");
+            status(`${branch} is held by ${err.holder || "another tab"} now. This tab no longer syncs. ` +
+                   "Switch branch, or reload once it is free, to work on it again.", "bad");
+          }
+        });
+        state.keeper.start();
         state.syncable = true;
         addEventListener("pagehide", () => {
           if (state.lease) state.lease.release().catch(() => {});
@@ -365,7 +393,7 @@ $("boot").addEventListener("click", async () => {
     // waits for them rather than running between their commands.
     bootHold = await guestLock.acquire();
     state.booted = true;
-    enable(["sync", "compile", "addFiles", "newFile", "mainDoc", "compiler", "autoCompile", "wordCount", "history", "switch"], true);
+    enable(["sync", "compile", "addFiles", "newFile", "mainDoc", "compiler", "autoCompile", "wordCount", "history", "lint", "switch"], true);
     $("termInput").disabled = false;
     termPlaceholder();
 
@@ -429,13 +457,13 @@ $("boot").addEventListener("click", async () => {
     bootHold?.();
     log("ERROR: " + err.message, "bad");
     status(err.message, "bad");
-    enable(["boot", "connect"], true);
+    enable(["boot", "connect", "branch"], true);
     // A boot that failed is not a machine, so it must not keep renewing the
     // lease as if it were. Left alone, a failed tab holds the branch for as
     // long as it stays open, and the next attempt -- here, after a reload, or
     // in another tab -- is refused by a lock on a machine nobody is running.
     state.bootFailed = true;
-    if (state.renewing) { clearInterval(state.renewing); state.renewing = null; }
+    if (state.keeper) { state.keeper.stop(); state.keeper = null; }
     if (state.lease) state.lease.release().catch(() => {});
   }
 });
@@ -862,6 +890,7 @@ const editorExtensions = [
   EditorView.updateListener.of((update) => {
     if (update.docChanged) {
       saveGate.edit();
+      planner.activity();
       state.dirty = true;
       $("savestate").textContent = "editing…";
       scheduleSave();
@@ -914,7 +943,12 @@ applyTheme();
 function scheduleSave() {
   clearTimeout(state.saveTimer);
   state.saveTimer = setTimeout(() => {
-    guestLock.run(saveNow).then((wrote) => { if (wrote) autoCompileAfterSave(); }).catch(report);
+    guestLock.run(async () => {
+      const wrote = await saveNow();
+      // The check reads what was just written, in the same hold of the guest.
+      if (wrote && lintOn()) await lintFile(state.currentFile).catch(() => {});
+      return wrote;
+    }).then((wrote) => { if (wrote) autoCompileAfterSave(); }).catch(report);
   }, SAVE_DEBOUNCE_MS);
 }
 
@@ -944,10 +978,29 @@ async function saveNow() {
   return true;
 }
 
+/**
+ * Something changed on the disk. The planner (src/tex/syncplan.js) commits
+ * the project lane after the short debounce and the machine lane once the
+ * page has been idle, or when the tab is hidden -- not both lanes after every
+ * pause in typing, which was two commits and a chroot remount each time.
+ */
 function scheduleSync() {
-  clearTimeout(state.syncTimer);
-  state.syncTimer = setTimeout(() => { doSync({ autosave: true }).catch(report); }, SYNC_DEBOUNCE_MS);
+  planner.changed();
 }
+
+const planner = new SyncPlanner({
+  projectDelayMs: SYNC_DEBOUNCE_MS,
+  // A tab that no longer holds the lease starts no syncs of its own; the
+  // Sync button still says why if pressed.
+  run: (kind) => { if (state.syncable) doSync({ autosave: true, lane: kind }).catch(report); },
+  branchExists: () => !!(state.machine && state.machine.head),
+  leaseVouched: () => !!(state.keeper && state.keeper.holds())
+});
+
+// The moment a tab is likeliest to be closed: settle the machine lane now.
+document.addEventListener("visibilitychange", () => {
+  if (document.visibilityState === "hidden" && state.syncable) planner.hidden();
+});
 
 function report(err) { log("ERROR: " + err.message, "bad"); status(err.message, "bad"); }
 
@@ -1396,6 +1449,7 @@ async function openFile(name) {
     state.dirty = false;
     $("savestate").textContent = name;
     applyDiagnostics();
+    if (lintOn() && !state.lint.has(name)) guestLock.run(() => lintFile(name)).catch(() => {});
   }
   renderOutline();
   termPlaceholder();
@@ -1703,6 +1757,54 @@ function showWordCount(totals, counted, missing) {
 }
 
 $("wordCount").addEventListener("click", () => { countProjectWords(); });
+
+// --- lint ------------------------------------------------------------------------
+
+/**
+ * chktex over the open file (src/tex/lint.js), opt-in like auto-compile: it
+ * is a guest command per save. Unlocked, like saveNow: callers hold the
+ * guest. The report is written in the chroot's /tmp and read off the disk,
+ * because the console's 400-character tail cannot carry it.
+ */
+let lintEnabled = false;
+try { lintEnabled = localStorage.getItem("tex.lint") === "1"; } catch { /* ignore */ }
+$("lint").checked = lintEnabled;
+function lintOn() { return lintEnabled && state.chktex !== false; }
+
+async function lintFile(path) {
+  if (!lintOn() || !path || !/\.tex$/i.test(path) || !state.booted) return;
+  if (!state.chrootReady) await ensureChroot();
+  if (state.chktex === undefined) {
+    const { ok } = await alpineModule.inside(guestRun, "command -v chktex >/dev/null");
+    state.chktex = ok;
+    if (!ok) {
+      $("lint").disabled = true;
+      $("lint").title = "This machine has no chktex.";
+      log("lint: this machine has no chktex, so there is nothing to check with", "warn");
+      return;
+    }
+  }
+  await alpineModule.inside(guestRun, `cd ${texFiles.PROJECT_IN_CHROOT} && ${chktexCommand(path)}`);
+  let items = [];
+  try {
+    items = parseChktex(new TextDecoder().decode(
+      await texFiles.readDiskFile(guestRun, state.emulator, { path: REPORT_ON_DISK })));
+  } catch { /* no report is no marks */ }
+  state.lint.set(path, items);
+  if (state.currentFile === path && !state.previewing) applyDiagnostics();
+}
+
+$("lint").addEventListener("change", () => {
+  lintEnabled = $("lint").checked;
+  try { localStorage.setItem("tex.lint", lintEnabled ? "1" : ""); } catch { /* ignore */ }
+  if (lintEnabled && state.currentFile) {
+    const file = state.currentFile;
+    guestLock.run(() => lintFile(file)).catch(report);
+  } else {
+    state.lint.clear();
+    applyDiagnostics();
+  }
+});
 
 $("spellcheck").checked = spellOn;
 $("spellcheck").addEventListener("change", () => {
@@ -2097,6 +2199,8 @@ async function runCompile() {
     release = await guestLock.acquire();
     if (token.requested) throw new CancelledError("compile");
     $("compilestate").textContent = "compiling…";
+    // A compile is work: the idle machine sync waits for it to finish.
+    planner.activity();
     if (state.dirty) await saveNow();
     if (!state.chrootReady) await ensureChroot();
     if (!state.provisioned) {
@@ -2180,6 +2284,10 @@ async function runCompile() {
           log(`${dep}this document uses biblatex with biber, and this machine has no biber, ` +
               "so its citations stay undefined. bibtex is here: " +
               "\\usepackage[backend=bibtex]{biblatex} compiles with it.", "warn");
+        }
+        if (e.type === "tool-rerun") {
+          log(`${dep}pass ${e.pass} changed the ${e.inputs.map((x) => `.${x}`).join(", ")} ` +
+              "the tools read, so they run again and one more pass follows");
         }
         if (e.type === "stale") {
           log(`${dep}${e.file} was not rewritten by this compile, so it is not shown as this compile's`, "warn");
@@ -2516,9 +2624,18 @@ function applyDiagnostics() {
         open: state.currentFile, main: diagnosticsState.main, files: state.files
       })
     : [];
-  view.dispatch(setDiagnostics(view.state, placed.map((d) => ({
-    ...rangeFor(d.line), severity: d.severity, message: d.message
-  }))));
+  // chktex's marks for this file, on the exact text they point at.
+  const lint = (lintOn() && state.lint.get(state.currentFile)) || [];
+  const doc = view.state.doc;
+  const lintRanges = lint.filter((d) => d.line <= doc.lines).map((d) => {
+    const line = doc.line(d.line);
+    const from = Math.min(line.from + d.column - 1, line.to);
+    return { from, to: Math.min(Math.max(from + d.length, from), line.to), severity: d.severity, message: d.message, source: "chktex" };
+  });
+  view.dispatch(setDiagnostics(view.state, [
+    ...placed.map((d) => ({ ...rangeFor(d.line), severity: d.severity, message: d.message })),
+    ...lintRanges
+  ]));
 }
 
 function showDiagnostics(logResult, job) {
@@ -3065,35 +3182,43 @@ async function commitProject({ message } = {}) {
 
 $("sync").addEventListener("click", () => doSync({}).catch(report));
 
-async function doSync({ autosave = false } = {}) {
+async function doSync({ autosave = false, lane = "full" } = {}) {
   // One sync at a time: the debounced autosave can be in flight when the Sync
   // button is pressed, and two syncs racing on one branch spend their conflict
   // replays on each other. Every caller joins the same queue, and the button
   // answers for the whole wait, not just for its own turn.
   if (!autosave) $("sync").disabled = true;
   const run = state.syncQueue.then(
-    () => doSyncOnce({ autosave }),
-    () => doSyncOnce({ autosave })
+    () => doSyncOnce({ autosave, lane }),
+    () => doSyncOnce({ autosave, lane })
   );
   state.syncQueue = run.catch(() => {});
   return run.finally(() => { if (!autosave) $("sync").disabled = false; });
 }
 
-async function doSyncOnce({ autosave = false } = {}) {
+async function doSyncOnce({ autosave = false, lane = "full" } = {}) {
   if (!state.machine) return;
   // The whole sync holds the guest: the unmount, the flush and the snapshot
   // must not have a compile pass or a terminal command between them.
   const release = await guestLock.acquire();
   try {
-    return await syncHeld({ autosave });
+    return await syncHeld({ autosave, lane });
   } finally {
     release();
   }
 }
 
-async function syncHeld({ autosave }) {
+async function syncHeld({ autosave, lane }) {
   if (state.dirty) await saveNow();
   clearTimeout(state.syncTimer);
+  // The fast lane: the document's files only. The planner chose it, but the
+  // guards are read again here -- the branch must exist (a project-only
+  // first commit has no manifest) and the lease must be vouched for (this
+  // lane does not read it). Either missing, it is a full sync after all.
+  if (lane === "project" && state.machine.head && state.keeper && state.keeper.holds()) {
+    await commitProject();
+    return { project: true };
+  }
   let result;
   try {
     await releaseChrootMounts();
@@ -3111,6 +3236,7 @@ async function syncHeld({ autosave }) {
     }
     // The machine is on the branch; put its document there too, as files.
     await commitProject();
+    planner.synced();
   } catch (err) {
     if (err instanceof ConflictError) {
       log("another writer moved the branch first; reload and reapply your edits", "bad");
@@ -3139,16 +3265,21 @@ $("publish").addEventListener("click", async () => {
   if (!state.lastResult || !state.lastResult.pdf) { status("Compile first.", "bad"); return; }
   $("publish").disabled = true;
   try {
-    const [owner, repo] = $("repo").value.trim().split("/");
-    const siteBranch = `${$("branch").value.trim()}-site`;
+    // The machine's branch, not the form's: the field stays editable after
+    // boot, and a site named from it would land beside some other branch.
+    const owner = state.host.owner;
+    const repo = state.host.repo;
+    const siteBranch = `${state.machine.branch}-site`;
     const job = state.lastResult.job || jobName();
+    // Everything interpolated is escaped: a job name may hold <, & or quotes.
     const index =
       "<!doctype html><meta charset=utf-8>" +
-      `<title>${job}</title>` +
+      `<title>${escapeHtml(job)}</title>` +
       "<body style=\"font:15px ui-monospace,monospace;max-width:64ch;margin:40px auto\">" +
-      `<h1>${job}</h1>` +
+      `<h1>${escapeHtml(job)}</h1>` +
       `<p><a href="./paper.pdf\">The compiled paper (PDF)</a></p>` +
-      `<p>Published from <code>${owner}/${repo}</code>, branch <code>${siteBranch}</code>.</p>` +
+      `<p>Published from <code>${escapeHtml(owner)}/${escapeHtml(repo)}</code>, ` +
+      `branch <code>${escapeHtml(siteBranch)}</code>.</p>` +
       "</body>";
     const result = await publish({
       host: state.host,

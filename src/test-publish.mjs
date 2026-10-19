@@ -8,7 +8,7 @@
 //
 // Run with: node src/test-publish.mjs
 
-import { publish, prepare, missingIndex } from "./core/publish.js";
+import { publish, prepare, missingIndex, escapeHtml } from "./core/publish.js";
 import { blobId } from "./core/objectid.js";
 
 let passed = 0, failed = 0;
@@ -289,6 +289,14 @@ console.log("\npublishing");
   check("and the refusal reaches the caller rather than being swallowed",
         /empty/i.test(failed || ""), failed);
   check("with the status it came with", /409/.test(failed || ""), failed);
+}
+
+console.log("\nescaping what goes into a published page");
+{
+  eq("markup characters are escaped", escapeHtml(`<script>alert("x")</script> & 'y'`),
+     "&lt;script&gt;alert(&quot;x&quot;)&lt;/script&gt; &amp; &#39;y&#39;");
+  eq("an ordinary job name is unchanged", escapeHtml("Resume v0.2"), "Resume v0.2");
+  eq("numbers become text", escapeHtml(42), "42");
 }
 
 console.log(`\n${passed} passed, ${failed} failed`);

@@ -220,6 +220,9 @@ export async function compile(run, emulator, {
   // citations; passes spent waiting for them are passes that change nothing.
   let citationsFinal = false;
   let rerun = false;
+  // The tool inputs pass 1 produced, and their digests when the tools read them.
+  let indexed = [];
+  let digests = new Map();
 
   for (let pass = 1; pass <= maxPasses; pass++) {
     rerun = false;
@@ -284,6 +287,23 @@ export async function compile(run, emulator, {
       tools.push(...outcome.tools);
       rerun = outcome.tools.some((t) => t.ran);
       if (outcome.citationsFinal) citationsFinal = true;
+      indexed = outcome.inputs;
+      if (indexed.length) digests = await inputDigests(run, job, indexed);
+    } else if (indexed.length) {
+      // A later pass can move what the tools read: page numbers shift once a
+      // table of contents or the index itself takes pages, and the .idx that
+      // makeindex sorted names the old pages. latexmk reruns a tool whose
+      // input changed; so does this. By content, not time -- every pass
+      // rewrites the .idx, mostly with the same bytes.
+      const now = await inputDigests(run, job, indexed);
+      const moved = indexed.filter((ext) => now.get(ext) && now.get(ext) !== digests.get(ext));
+      if (moved.length) {
+        onStep({ type: "tool-rerun", pass, inputs: moved });
+        const outcome = await runTools(run, job, { timeoutMs, onStep, only: new Set(moved) });
+        tools.push(...outcome.tools);
+        rerun = outcome.tools.some((t) => t.ran);
+        for (const ext of moved) digests.set(ext, now.get(ext));
+      }
     }
 
     if (!rerun && settled(log, { citationsFinal })) break;
@@ -452,17 +472,23 @@ function signatureIn(output) {
  * reported with the fix rather than left as undefined citations. biblatex's
  * `backend=bibtex` writes \citation lines and goes through the bibtex step.
  */
-async function runTools(run, job, { timeoutMs, onStep }) {
+async function runTools(run, job, { timeoutMs, onStep, only = null }) {
   // One probe for every input, and for biber. Markers come from variables so
-  // the echoed command (`has:$e`, `has:$b`) cannot read as an answer.
-  const probe = await inside(
-    run,
-    `cd ${PROJECT_IN_CHROOT} && j=${quote(job)}; for e in ${TOOL_INPUTS.join(" ")}; ` +
-    `do test -f "$j.$e" && echo "has:$e"; done; b=biber; command -v $b >/dev/null && echo "has:$b"`,
-    { timeoutMs }
-  );
-  const has = new Set([...String(probe.output).matchAll(/has:([a-z]+)/g)].map((m) => m[1]));
+  // the echoed command (`has:$e`, `has:$b`) cannot read as an answer. A
+  // rerun (`only`) names inputs already known to exist and skips the probe.
+  let has = only;
+  if (!has) {
+    const probe = await inside(
+      run,
+      `cd ${PROJECT_IN_CHROOT} && j=${quote(job)}; for e in ${TOOL_INPUTS.join(" ")}; ` +
+      `do test -f "$j.$e" && echo "has:$e"; done; b=biber; command -v $b >/dev/null && echo "has:$b"`,
+      { timeoutMs }
+    );
+    has = new Set([...String(probe.output).matchAll(/has:([a-z]+)/g)].map((m) => m[1]));
+  }
   const input = (ext) => has.has(ext);
+  // The inputs a tool actually read, which is what a later pass is compared on.
+  const inputs = [];
 
   const tools = [];
   let citationsFinal = false;
@@ -475,19 +501,41 @@ async function runTools(run, job, { timeoutMs, onStep }) {
   };
 
   if (input("bcf")) {
-    if (has.has("biber")) await tool("biber", `biber ${quote(job)}`);
+    if (has.has("biber") || only) { await tool("biber", `biber ${quote(job)}`); inputs.push("bcf"); }
     else {
       citationsFinal = true;
       tools.push({ tool: "biber", ran: false, missing: true, code: null, ms: 0 });
       onStep({ type: "tool-missing", tool: "biber" });
     }
   }
-  if (input("idx")) await tool("makeindex", `makeindex ${quote(`${job}.idx`)}`);
-  if (input("glo") || input("acn")) await tool("makeglossaries", `makeglossaries ${quote(job)}`);
+  if (input("idx")) { await tool("makeindex", `makeindex ${quote(`${job}.idx`)}`); inputs.push("idx"); }
+  if (input("glo") || input("acn")) {
+    await tool("makeglossaries", `makeglossaries ${quote(job)}`);
+    for (const ext of ["glo", "acn"]) if (input(ext)) inputs.push(ext);
+  }
   if (input("nlo")) {
     await tool("nomencl", `makeindex ${quote(`${job}.nlo`)} -s nomencl.ist -o ${quote(`${job}.nls`)}`);
+    inputs.push("nlo");
   }
-  return { tools, citationsFinal };
+  return { tools, citationsFinal, inputs };
+}
+
+/**
+ * The content digests of a job's tool inputs, by extension, from one guest
+ * command (busybox md5sum, outside the chroot). The marker's echo carries
+ * `md5:$e:$(` and cannot match the pattern; an input that is not there, or a
+ * guest that answers nothing, has no digest -- which never counts as change.
+ */
+async function inputDigests(run, job, exts) {
+  const project = `${MOUNTPOINT}/${PROJECT_DIR}`;
+  const { output } = await rc(
+    run,
+    `cd ${quote(project)} && j=${quote(job)}; for e in ${exts.join(" ")}; ` +
+    `do [ -f "$j.$e" ] && echo "md5:$e:$(md5sum < "$j.$e")"; done`
+  );
+  const digests = new Map();
+  for (const m of String(output).matchAll(/md5:([a-z]+):([0-9a-f]{32})/g)) digests.set(m[1], m[2]);
+  return digests;
 }
 
 /**

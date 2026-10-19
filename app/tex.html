@@ -510,7 +510,7 @@ pre.term .cur { background: var(--accent); color: var(--bg); }
       <span id="sidebarTitle">files</span>
       <span class="spacer"></span>
       <button id="newFile" disabled title="Create an empty file. A path with folders (chapters/intro.tex) creates them too.">New</button>
-      <button id="addFiles" disabled title="Add a folder of sources to the project: the tree is kept, so a paper's includes and figures arrive with their paths.">Add files</button>
+      <button id="addFiles" disabled title="Add a folder of sources to the project: the tree is kept, so a paper's includes and figures arrive with their paths.">Add</button>
       <input type="file" id="addFilesInput" webkitdirectory multiple hidden>
     </div>
     <div id="filetree"></div>
@@ -526,6 +526,9 @@ pre.term .cur { background: var(--accent); color: var(--bg); }
       <span>editor</span>
       <span class="spacer"></span>
       <span id="savestate" style="color:var(--ink-3)"></span>
+      <label for="lint" class="toggle" title="Check the open .tex file with the machine's chktex after each save: environment mismatches, quote and spacing slips. Marks show in the gutter; they are suggestions, not errors.">
+        <input type="checkbox" id="lint" disabled>lint
+      </label>
       <label for="spellcheck" class="toggle" title="The browser's own spellchecker over the prose. Commands, labels, citation keys, math and comments are left out of it.">
         <input type="checkbox" id="spellcheck">spell
       </label>

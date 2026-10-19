@@ -11,7 +11,7 @@
 //
 // Run with: node src/test-lease.mjs
 
-import { Lease, LeaseError, holderName, FILE } from "./core/lease.js";
+import { Lease, LeaseError, LeaseKeeper, holderName, uniqueHolderName, FILE, TTL_MS } from "./core/lease.js";
 
 let passed = 0, failed = 0;
 const failures = [];
@@ -315,6 +315,163 @@ console.log("\nwhat the engine does with one");
   await held.renew();
   const again = await mine.sync({ message: "renewed" });
   check("renewing lets it write again", !!again.commit);
+}
+
+// ------------------------------------------------------- keeping a lease
+
+/** A clock and timers the test advances by hand. */
+function fakeTime() {
+  let now = 0;
+  let timers = [];
+  return {
+    now: () => now,
+    setTimer: (fn, ms) => { const t = { fn, at: now + ms }; timers.push(t); return t; },
+    clearTimer: (t) => { timers = timers.filter((x) => x !== t); },
+    async advance(ms) {
+      const until = now + ms;
+      for (;;) {
+        timers.sort((a, b) => a.at - b.at);
+        const next = timers[0];
+        if (!next || next.at > until) break;
+        timers.shift();
+        now = next.at;
+        await next.fn();
+        await new Promise((r) => setTimeout(r, 0));
+      }
+      now = until;
+    },
+    pending: () => timers.length
+  };
+}
+
+console.log("\nkeeping a lease, and saying when it is not kept");
+{
+  const time = fakeTime();
+  const outcomes = [];
+  let answer = "ok";
+  const lease = { renewals: 0, async renew() {
+    this.renewals++;
+    if (answer === "down") throw Object.assign(new Error("fetch failed"), { status: 503 });
+    if (answer === "taken") throw new LeaseError("held by tab-other", { holder: "tab-other" });
+    return {};
+  } };
+  const keeper = new LeaseKeeper({
+    lease, now: time.now, setTimer: time.setTimer, clearTimer: time.clearTimer,
+    onLost: (err) => outcomes.push(["lost", err.holder]),
+    onTrouble: (err, info) => outcomes.push(["trouble", info.expired]),
+    onRecovered: () => outcomes.push(["recovered"])
+  });
+  keeper.start();
+  check("a lease just taken holds", keeper.holds());
+  await time.advance(4 * 60 * 1000);
+  eq("it is renewed on the 4-minute beat", lease.renewals, 1);
+
+  answer = "down";
+  await time.advance(4 * 60 * 1000);
+  eq("a failed renewal is reported, not swallowed", outcomes, [["trouble", false]]);
+  await time.advance(30 * 1000);
+  eq("and retried after 30 s, not at the next beat", lease.renewals, 3);
+  check("while the confirmation is recent, it still holds", keeper.holds());
+
+  // Down past the TTL: the lease may have lapsed. holds() stops vouching.
+  await time.advance(TTL_MS);
+  check("past the TTL it no longer holds", !keeper.holds());
+  check("and the trouble says expired", outcomes.some(([kind, expired]) => kind === "trouble" && expired));
+
+  answer = "ok";
+  await time.advance(30 * 1000);
+  check("a renewal that lands afterwards recovers it", outcomes.at(-1)[0] === "recovered" && keeper.holds());
+
+  answer = "taken";
+  await time.advance(4 * 60 * 1000);
+  eq("somebody else holding it is a loss, with their name", outcomes.at(-1), ["lost", "tab-other"]);
+  check("a lost lease holds nothing", !keeper.holds() && keeper.lost);
+  const after = lease.renewals;
+  await time.advance(60 * 60 * 1000);
+  eq("and is not renewed again", lease.renewals, after);
+  eq("no timer is left behind", time.pending(), 0);
+}
+
+console.log("\nthe keeper's default timers, called the way a browser allows");
+{
+  // A browser's setTimeout must be called with the window (or nothing) as
+  // `this`; stored as an option and called as this.setTimer() it throws
+  // "Illegal invocation" -- which a real tab hit at boot, after acquire,
+  // leaving the lease unrenewed and the tab unable to sync. Node does not
+  // check the receiver, so the check is put back here for the test.
+  const realSet = globalThis.setTimeout;
+  const realClear = globalThis.clearTimeout;
+  globalThis.setTimeout = function (fn, ms) {
+    if (this !== undefined && this !== globalThis) throw new TypeError("Illegal invocation");
+    return realSet(fn, ms);
+  };
+  globalThis.clearTimeout = function (t) {
+    if (this !== undefined && this !== globalThis) throw new TypeError("Illegal invocation");
+    return realClear(t);
+  };
+  let error = null;
+  try {
+    const keeper = new LeaseKeeper({ lease: { async renew() { return {}; } } });
+    keeper.start();
+    keeper.stop();
+  } catch (err) { error = err; }
+  finally { globalThis.setTimeout = realSet; globalThis.clearTimeout = realClear; }
+  check("start and stop with the default timers do not throw", error === null, error && error.message);
+}
+
+// ------------------------------------------------------- duplicated tabs
+
+/** A BroadcastChannel between tabs: a message reaches every other member. */
+function fakeBus() {
+  const members = [];
+  return {
+    join() {
+      const listeners = new Set();
+      const member = {
+        listeners,
+        addEventListener: (type, fn) => listeners.add(fn),
+        removeEventListener: (type, fn) => listeners.delete(fn),
+        postMessage: (data) => {
+          for (const other of members) {
+            if (other === member) continue;
+            setTimeout(() => { for (const fn of [...other.listeners]) fn({ data }); }, 1);
+          }
+        }
+      };
+      members.push(member);
+      return member;
+    },
+    leave(member) { members.splice(members.indexOf(member), 1); }
+  };
+}
+function fakeStorage(initial = {}) {
+  const map = new Map(Object.entries(initial));
+  return { getItem: (k) => (map.has(k) ? map.get(k) : null), setItem: (k, v) => map.set(k, v), map };
+}
+
+console.log("\none holder name per live tab");
+{
+  const bus = fakeBus();
+  const first = fakeStorage();
+  const original = await uniqueHolderName({ channel: bus.join(), storage: first, waitMs: 20 });
+  check("a first tab gets a name", /^tab-/.test(original));
+
+  // Duplicating a tab copies its sessionStorage, name included.
+  const copied = fakeStorage(Object.fromEntries(first.map));
+  check("the duplicate starts with the same stored name", copied.getItem("machine-holder") === original);
+  const duplicate = await uniqueHolderName({ channel: bus.join(), storage: copied, waitMs: 20 });
+  check("but the live original answers for it, so the duplicate takes another", duplicate !== original,
+        `${duplicate} vs ${original}`);
+  eq("and keeps that one for its own reloads", copied.getItem("machine-holder"), duplicate);
+
+  // A reload: the page that had the name is gone, so nobody answers.
+  const lone = fakeBus();
+  const reloaded = fakeStorage({ "machine-holder": "tab-abc123" });
+  eq("a reloaded tab keeps its name, so it can retake its own lease",
+     await uniqueHolderName({ channel: lone.join(), storage: reloaded, waitMs: 20 }), "tab-abc123");
+
+  eq("without a channel the stored name is used as before",
+     await uniqueHolderName({ channel: null, storage: fakeStorage({ "machine-holder": "tab-zzz" }) }), "tab-zzz");
 }
 
 console.log(`\n${passed} passed, ${failed} failed`);

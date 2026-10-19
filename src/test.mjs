@@ -1023,5 +1023,27 @@ console.log("\nhistory pages the way the service does");
   check("a branch where it was expected is forced", patch && patch.body.force === true, JSON.stringify(patch));
 }
 
+console.log("\na token the browser can put in a header");
+{
+  // Connect failed in a real tab with "Failed to execute 'fetch' on 'Window':
+  // ... String contains non ISO-8859-1 code point": the pasted token carried
+  // a character no header may hold. Every host sends the token in a header.
+  const token = "github_pat_11ABCDEFG0abcdefghij_KLMNOPqrstuvwxyz0123456789";
+  for (const [kind, Host] of [["github", GitHubHost], ["gitlab", GitLabHost], ["forgejo", ForgejoHost]]) {
+    const host = new Host({ token: `﻿ ${token}​ `, owner: "o", repo: "r" });
+    eq(`${kind}: clipboard debris at the edges and zero-width characters are dropped`, host.token, token);
+    const header = Object.values(host.authHeaders()).join(" ");
+    check(`${kind}: and the header is plain ISO-8859-1`, /^[\x20-\xFF]*$/.test(header));
+  }
+  let message = "";
+  try { new GitHubHost({ token: "github_pat_11ABC…", owner: "o", repo: "r" }); } catch (err) { message = err.message; }
+  check("a token cut short with an ellipsis is refused, naming the character",
+        /U\+2026/.test(message) && /position 17 of 17/.test(message), message);
+  check("and the message never repeats the token", !message.includes("github_pat_11ABC"));
+  let empty = "";
+  try { new GitHubHost({ token: "​  ", owner: "o", repo: "r" }); } catch (err) { empty = err.message; }
+  check("a token that is only debris is no token", /token is required/.test(empty), empty);
+}
+
 console.log(`\n${passed} passed, ${failed} failed`);
 if (failed) { console.log("failures: " + failures.join("; ")); process.exit(1); }

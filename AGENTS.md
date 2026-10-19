@@ -27,7 +27,7 @@ src/tex/          project.js (the project lane), files.js (workspace), compile,
                   (editor bookkeeping, scan diffs), maindoc (main document),
                   viewer (PDF viewer layout, zoom, search), assist (completion,
                   outline, word count, spellcheck exclusions), history (versions,
-                  line diffs)
+                  line diffs), lint (chktex), syncplan (which lane syncs when)
 src/ui/           terminal renderer and keyboard mapping
 src/analysis/     measurement harnesses behind the paper's tables (some need tokens)
 app/tex.html+tex.js    the LaTeX app (the main thing being built)
@@ -80,7 +80,7 @@ Get-ChildItem src/test*.mjs | ForEach-Object { node $_.FullName }   # all of the
 Each prints `N passed, 0 failed` and exits non-zero on failure. There is no
 shared test library: each file defines its own `check(name, ok, detail)` /
 `eq` / `same` helpers and a header comment saying why the suite exists. Follow
-that shape when adding one. Current state: 32 suites, 2087 assertions, no
+that shape when adding one. Current state: 34 suites, 2163 assertions, no
 network, no tokens (`test-fake-github.mjs` self-skips with a reason when there
 is no POSIX shell).
 
@@ -156,7 +156,12 @@ whose `ReplacingHost` is shaped like the host that ate branch 19.
   decides. Do not weaken this to "always follow the head": two machine writers
   would silently rebase and lose a device's writes.
 - A machine is held by a lease on `<branch>-lease` (`src/core/lease.js`); tabs
-  renew every 4 minutes, expiry is 10. `sync()` refuses without a lease when
+  renew every 4 minutes, expiry is 10. `LeaseKeeper` does the renewing: a
+  failure is retried every 30 s and reported, a `LeaseError` means the lease
+  is lost and the tab stops syncing. Holder names come from
+  `uniqueHolderName()`, which asks the other tabs over a BroadcastChannel: a
+  duplicated tab inherits its original's sessionStorage, name included, and
+  without the check both tabs held one lease. `sync()` refuses without a lease when
   one was given. Real branches (`18`, `19`, ...) may be held by a user's open
   tab; do not force-push or rewrite user branches casually.
 - GitHub's ref reads are eventually consistent: a resolve moments after a push
@@ -191,9 +196,13 @@ import from the machine"*). Adoption is gated on the branch **existing** -- a
 fresh branch must let the machine establish first, or the first commit would be
 project-only and the tree would be wrong from birth.
 
-Saving: compile writes into `/project` in the guest; Save (or the sync path)
-commits the project lane first, then the machine lane (`commitProject()` before
-`doSync`). `isBuildOutput()` in `src/tex/project.js` filters LaTeX build
+Saving: compile writes into `/project` in the guest. The two lanes sync at
+different speeds (`src/tex/syncplan.js`): an edit commits the project lane
+after 15 s; the machine lane follows after 2 minutes idle, when the tab is
+hidden, or on Sync/Switch -- a full sync runs machine then project. A
+project-only commit needs the branch to exist (`machine.head`; otherwise it
+would be born without a manifest) and the lease vouched for by the keeper
+(it does not read the lease itself); failing either, it is a full sync. `isBuildOutput()` in `src/tex/project.js` filters LaTeX build
 artifacts by suffix (compound extensions like `.synctex.gz`, `.run.xml`
 included). `pdfa.xmpi` is deliberately **not** filtered: it is generated once
 but is user-editable metadata and belongs in the history. `doSync` runs one at
@@ -270,5 +279,12 @@ to shrink them. Use a repo you do not mind filling with junk.
   adapters send `action: "delete"` for the `removed` list, riding with the
   manifest in the last commit so the tree never lacks a live object.
 - The boot "-site" publish lane and the machine lane must never share a ref.
+- No biber. Alpine v3.20 (the image and the vendored rootfs) has no biber for
+  x86, and v3.21's biber 2.20 needs biblatex 3.20 (v3.21 ships 3.19) and Perl
+  5.40 (the image has 5.38), so it cannot be added to the served extras
+  either. Documents that need it are detected and told to use
+  `backend=bibtex`. Getting it means moving the whole stack, rootfs included.
+- The image has no chktexrc. chktex runs on built-in defaults, so three of its
+  checks that misfire on correct LaTeX are switched off (`src/tex/lint.js`).
 - `spikes/tex/image/` (including `image.json` and `parts/`) is gitignored; a
   deployment that serves the TeX app needs those files present beside the page.

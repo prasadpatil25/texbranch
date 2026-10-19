@@ -14,6 +14,37 @@
 
 import { RateLimited } from "../core/governor.js";
 
+/** Characters a clipboard adds that are never part of a token: zero-width ones and the BOM. */
+const INVISIBLE = /[​-‍⁠﻿]/g;
+
+/**
+ * A token as the hosts need it in a header, or an error that says what is
+ * wrong with it.
+ *
+ * Every host sends the token in a request header, and a browser refuses any
+ * header holding a character outside ISO-8859-1 -- with "Failed to execute
+ * 'fetch' on 'Window': ... String contains non ISO-8859-1 code point", which
+ * names neither the field nor the character. A token copied from a web page
+ * or a chat can carry a zero-width space, a byte-order mark or a no-break
+ * space at an edge; those are removed. GitHub, GitLab and Forgejo tokens are
+ * printable ASCII, so anything else left is refused here, by position and
+ * code point -- never by echoing the token, which is a secret.
+ */
+export function cleanToken(token) {
+  const cleaned = String(token).replace(INVISIBLE, "").replace(/^[\s ]+|[\s ]+$/g, "");
+  if (!cleaned) throw new Error("a token is required");
+  const bad = cleaned.search(/[^\x21-\x7E]/);
+  if (bad !== -1) {
+    const code = cleaned.codePointAt(bad).toString(16).toUpperCase().padStart(4, "0");
+    throw new Error(
+      `the token has a character no token contains (U+${code}, at position ${bad + 1} of ${cleaned.length}). ` +
+      `It was probably copied with formatting or cut short with an ellipsis: copy it again from the host's ` +
+      `token page and paste it as plain text.`
+    );
+  }
+  return cleaned;
+}
+
 /**
  * @typedef {Object} FileWrite
  * @property {string} path
@@ -53,7 +84,7 @@ export class Host {
   constructor({ token, owner, repo, endpoint, governor, maxBodyBytes, bypassCache = "reads" }) {
     if (!token) throw new Error("a token is required");
     if (!owner || !repo) throw new Error("owner and repo are required");
-    this.token = token;
+    this.token = cleanToken(token);
     this.owner = owner;
     this.repo = repo;
     this.endpoint = endpoint || this.constructor.defaultEndpoint;

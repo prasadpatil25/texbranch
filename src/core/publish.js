@@ -187,3 +187,15 @@ export function missingIndex(files) {
       `publishing from one directory further down would put it at the root`
     : `there is no ${INDEX}, so opening the site's root will not show a page`;
 }
+
+/**
+ * Text made safe to place in HTML, as content or as a quoted attribute. The
+ * TeX page builds its site's index.html from the job name and the
+ * repository, and a job name may be anything checkJob allows -- `<`, `&`
+ * and quotes included -- so it is escaped rather than trusted to be a word.
+ */
+export function escapeHtml(text) {
+  return String(text).replace(/[&<>"']/g, (ch) => ({
+    "&": "&amp;", "<": "&lt;", ">": "&gt;", "\"": "&quot;", "'": "&#39;"
+  })[ch]);
+}

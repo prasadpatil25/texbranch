@@ -73,3 +73,8 @@ texs/**/*.synctex.gz
 texs/**/*.fdb_latexmk
 texs/**/*.blg
 texs/**/*.out
+
+# Credentials. The root .env holds host tokens; it was tracked once, and two
+# pushed commits still carry it. Tokens come from the environment only.
+.env
+.env.*

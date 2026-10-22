@@ -22,10 +22,11 @@
 // The TeX distribution is served from the same static origin as everything
 // else, out of the spike's prepared cache. That cache is gitignored -- it is
 // 350 MB of downloads -- and regenerateable with `node spikes/tex/prepare.mjs`,
-// which is also what the page tells a user when the manifest 404s. The
-// repository index and the archives it names -- the packages a built image
-// does not carry -- are served the same way, out of spikes/tex/repo and
-// spikes/tex/extras.
+// which is also what the page tells a user when the manifest 404s. Missing
+// packages come from the TeX Live 2026 mirror: `node spikes/tex/tlnet.mjs`
+// writes spikes/tex/tlnet/ (index, local tlpdb, owner map, and ~1 GB of
+// containers), and the image builder bakes all of it. A machine built before
+// the mirror keeps its own APK index on disk; no older APK index is served.
 
 /** Geometry and memory for a machine that will hold a TeX distribution. */
 export const PROFILE = {
@@ -37,18 +38,18 @@ export const PROFILE = {
   /** What a warm pdflatex pass needs; the default 128 MB will not hold it. */
   ramMb: 1024,
   /** Identity recorded in the manifest, like any other base. */
-  base: "alpine-3.20.10-minirootfs",
+  base: "alpine-3.24.0-minirootfs",
   /** Served from the spike's prepared artifacts, which prepare.mjs refreshes. */
   manifestUrl: "../spikes/tex/manifest.json",
   packagesUrl: "../spikes/tex/packages/",
-  /** What refresh-repo.mjs regenerates: the repository index, and the archives it names. */
-  repoIndexUrl: "../spikes/tex/repo/",
-  repoPackagesUrl: "../spikes/tex/extras/"
+  /** The TeX Live index tlnet.mjs writes; its containers are beside it. */
+  tlnetIndexUrl: "../spikes/tex/tlnet/",
+  tlnetPackagesUrl: "../spikes/tex/tlnet/archive/"
 };
 
 /** The rootfs the machine starts from, and the name it takes in the 9p share. */
-export const ROOTFS_URL = "../vendor/alpine/alpine-minirootfs-3.20.10-x86.tar.gz";
-export const ROOTFS_NAME = "alpine-minirootfs-3.20.10-x86.tar.gz";
+export const ROOTFS_URL = "../vendor/alpine/alpine-minirootfs-3.24.0-x86.tar.gz";
+export const ROOTFS_NAME = "alpine-minirootfs-3.24.0-x86.tar.gz";
 
 /**
  * Which TeX a job needs is decided by the spike's coverage pass, not by hand:
@@ -63,8 +64,8 @@ export const TEX_PACKAGES_MANIFEST = "../spikes/tex/manifest.json";
  *
  * Built by spikes/tex/build-image.mjs, which boots the same emulator headless,
  * puts Alpine and the prepared TeX package set on a disk exactly as the page
- * does, and bakes the rest of the distribution into the apk repository on it,
- * so a fresh machine compiles without an install. 2560 MiB, larger than
+ * does, and bakes the rest of the distribution into the TeX Live repository on
+ * it, so a fresh machine compiles without an install. 2560 MiB, larger than
  * PROFILE.diskMb, because an image-backed machine reaches its disk through
  * v86's streamed buffer rather than one ArrayBuffer, and the ~2 GiB buffer
  * ceiling that bounds PROFILE.diskMb does not apply to it.
@@ -72,8 +73,51 @@ export const TEX_PACKAGES_MANIFEST = "../spikes/tex/manifest.json";
 export const IMAGE = {
   url: "../spikes/tex/image/tex-disk.img",
   /** What the disk is, written by the build beside it: digest, build time, files. */
-  meta: "../spikes/tex/image/image.json"
+  meta: "../spikes/tex/image/image.json",
+  /**
+   * The install index the build baked onto the disk, also written beside it.
+   * image.json's `index` records their digests, so a page can take these
+   * instead of copying the disk's own through the share.
+   */
+  ownerMap: "../spikes/tex/image/owner.map",
+  repo: "../spikes/tex/image/repo.json",
+  /**
+   * The same disk as zstd parts (spikes/tex/pack-image.mjs), named the way
+   * v86's use_parts reads them: `tex-disk-<start>-<end>.zst` beside this.
+   * Booted from only when image.json's `parts` names this build's digest.
+   */
+  parts: "../spikes/tex/image/parts/tex-disk.zst",
+  /**
+   * A machine saved at its shell prompt (spikes/tex/boot-state.mjs), which the
+   * page restores in place of booting the kernel when bootState() says the
+   * record is this page's to restore.
+   */
+  state: "../spikes/tex/image/boot-state.zst",
+  /** The v86 build the page runs, to compare with the state's record. */
+  v86Version: "../vendor/v86/VERSION"
 };
+
+/**
+ * Whether the saved machine in image.json's `state` can be restored here.
+ *
+ * The state is the whole machine, so what it must match is the emulator
+ * restoring it, not the files on disk: the same v86 build (its dump format is
+ * versioned, and a mismatch fails inside v86's init where the page cannot
+ * recover), the same memory, the same disk geometry -- and only for a disk
+ * that is the served image, since a blank disk has another size and its own
+ * boot. The file must be served at the size recorded, because v86 would
+ * retry a missing one forever.
+ *
+ * @param {Object|null} record image.json's `state`
+ * @param {{version: string|null, ramMb: number, diskBytes: number, onImage: boolean, servedBytes: number|null}} here
+ * @returns {boolean}
+ */
+export function bootState(record, { version, ramMb, diskBytes, onImage, servedBytes }) {
+  if (!record || typeof record !== "object" || !onImage) return false;
+  if (!version || record.v86 !== version) return false;
+  if (record.memoryMb !== ramMb || record.diskBytes !== diskBytes) return false;
+  return Number.isInteger(record.bytes) && record.bytes > 0 && servedBytes === record.bytes;
+}
 
 /**
  * Where a machine's disk comes from: its own manifest if the branch exists,

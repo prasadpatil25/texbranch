@@ -59,7 +59,7 @@ import { MOUNTPOINT, rc } from "../guest/fs.js";
 import { inside } from "../guest/alpine.js";
 import { parse as parseLog } from "./log.js";
 import { parseBytes as parseSynctex } from "./synctex.js";
-import { read, maybeRead, list, write, quote, PROJECT_DIR, PROJECT_IN_CHROOT } from "./files.js";
+import { read, maybeRead, list, write, quote, importLines, PROJECT_DIR, PROJECT_IN_CHROOT } from "./files.js";
 import { labelsFromAux, xrefFile, targets as xrefTargets, dependencies as xrefDependencies } from "./xref.js";
 import { checkJob, compilerSpec, BIBTEX, DEFAULT_COMPILER } from "./profile.js";
 import { planInstall, texImports, texFonts } from "./packages.js";
@@ -82,6 +82,10 @@ import { planInstall, texImports, texFonts } from "./packages.js";
  *   package; null (the default) leaves a missing file an error, as before
  * @param {boolean} [options.buildDependencies] set false on the nested compile
  *   of another document, which must not chase the mutual relationship back
+ * @param {string|null} [options.format] a preamble format for this job, as the
+ *   chroot path without .fmt (src/tex/preamble.js), which every pass loads
+ *   instead of reading the preamble; a pass that fails with it is run again
+ *   without it, and the format is reported rejected when that one succeeds
  * @param {(event: Object) => void} [options.onStep]
  * @returns {Promise<{
  *   job: string,
@@ -96,12 +100,14 @@ import { planInstall, texImports, texFonts } from "./packages.js";
  *   dvi: Uint8Array|null,
  *   synctex: Object|null,
  *   converged: boolean,
+ *   format: {used: boolean, rejected: boolean},
  *   totalMs: number
  * }>}
  */
 export async function compile(run, emulator, {
   job = "main", compiler = DEFAULT_COMPILER, maxPasses = 4, wantBibtex = true,
-  onStep = () => {}, timeoutMs = 900000, autoInstall = null, buildDependencies = true
+  onStep = () => {}, timeoutMs = 900000, autoInstall = null, buildDependencies = true,
+  format = null
 } = {}) {
   // The name is the user's; the command it selects is looked up, not built
   // from the name, so an unknown one is refused before the shell sees it.
@@ -113,9 +119,16 @@ export async function compile(run, emulator, {
   const installs = [];
 
   // stdout to /dev/null (header): the .log on the disk is what readLog reads.
-  // The job name is quoted: it is the user's, spaces and dots included.
+  // The job name is quoted: it is the user's, spaces and dots included. A
+  // preamble format, while it is trusted, rides every pass.
+  let preamble = format;
+  const formatOutcome = { used: false, rejected: false };
   const runPass = () => inside(
-    run, `cd ${PROJECT_IN_CHROOT} && ${spec.command} ${quote(`${job}.tex`)} > /dev/null`, { timeoutMs }
+    run,
+    `cd ${PROJECT_IN_CHROOT} && ${spec.command}` +
+    (preamble ? ` -fmt=${quote(preamble)}` : "") +
+    ` ${quote(`${job}.tex`)} > /dev/null`,
+    { timeoutMs }
   );
   const readLog = async () => parseLog(
     new TextDecoder().decode(await read(run, emulator, { path: `${job}.log` }))
@@ -143,22 +156,50 @@ export async function compile(run, emulator, {
     return record.added.length > 0;
   };
 
-  // The imports the document declares, and the font families it names, before
-  // the first pass: a head start, not the authority. What the document pulls
-  // in transitively is only visible to pdflatex, and the log loop below is
-  // what sees it. Fonts matter most under LuaLaTeX and XeLaTeX: a family that
-  // is not on the disk makes the engine rebuild its font database mid-pass
-  // looking for it, and pays that again if the install only lands afterwards.
+  // A root source read before the passes is read once: the import plan and
+  // the xref scan below both want the document's own text, and each read is
+  // three guest round trips. Sources do not change during a compile (the
+  // xref files the chain writes are not sources).
+  const sourceReads = new Map();
+  const readSource = (path) => {
+    if (!sourceReads.has(path)) sourceReads.set(path, maybeRead(run, emulator, { path }));
+    return sourceReads.get(path);
+  };
+
+  // The project's file list, read once: the import plan wants the names of
+  // the packages and classes the project ships, and the xref scan below wants
+  // its root documents.
+  let listing = null;
+  const projectList = () => (listing ??= list(run, emulator));
+
+  // The imports the project declares, and the font families it names, before
+  // the first pass: a head start, not the authority. What packages pull in
+  // transitively is only visible to pdflatex, and the log loop below is what
+  // sees it. Every source is scanned, not only the main document: an import
+  // in an \input chapter or a shipped class used to surface one failed pass
+  // at a time (TeX in nonstop mode stops at the first missing file), and the
+  // fourth was past the retry limit. The main document is still read whole,
+  // for an import or a font whose braces span lines. A name the project ships
+  // itself -- altacv.cls beside the résumé -- is the project's, and is not
+  // installed over it. Fonts matter most under LuaLaTeX and XeLaTeX: a family
+  // that is not on the disk makes the engine rebuild its font database
+  // mid-pass looking for it, and pays that again if the install only lands
+  // afterwards.
   if (autoInstall) {
-    const source = await maybeRead(run, emulator, { path: `${job}.tex` });
-    if (source) {
-      const text = new TextDecoder().decode(source);
-      const plan = planInstall({
-        map: autoInstall.map, imports: texImports(text), fonts: texFonts(text),
-        installable: autoInstall.installable
-      });
-      if (plan.packages.length) await install(plan, 0);
-    }
+    const source = await readSource(`${job}.tex`);
+    const text = (source ? new TextDecoder().decode(source) : "") + "\n" +
+      await importLines(run, emulator);
+    const shipped = new Set((await projectList())
+      .map((file) => file.split("/").pop())
+      .filter((name) => /\.(sty|cls)$/i.test(name))
+      .map((name) => name.replace(/\.(sty|cls)$/i, "")));
+    const plan = planInstall({
+      map: autoInstall.map,
+      imports: texImports(text).filter((name) => !shipped.has(name)),
+      fonts: texFonts(text),
+      installable: autoInstall.installable
+    });
+    if (plan.packages.length) await install(plan, 0);
   }
 
   // One scan of the project's root .tex files serves both ends of the xref
@@ -170,9 +211,9 @@ export async function compile(run, emulator, {
     let pending = null;
     return () => (pending ??= (async () => {
       const sources = [];
-      for (const file of await list(run, emulator)) {
+      for (const file of await projectList()) {
         if (file.includes("/") || !/\.tex$/i.test(file) || file.startsWith("xref-")) continue;
-        const bytes = await maybeRead(run, emulator, { path: file });
+        const bytes = await readSource(file);
         if (bytes) sources.push({ name: file.slice(0, -4), text: new TextDecoder().decode(bytes) });
       }
       return sources;
@@ -234,6 +275,24 @@ export async function compile(run, emulator, {
       );
     }
     log = await readLog();
+
+    // A pass that failed while loading the preamble from a format is run
+    // again the ordinary way. If that one is clean, the format was the
+    // problem -- a package that does not survive a dump -- and the caller
+    // hears it is rejected; if not, the error is the document's own. The rest
+    // of the compile goes on without the format either way.
+    if (preamble) {
+      formatOutcome.used = true;
+      if (log.errors.length) {
+        preamble = null;
+        result = await runPass();
+        log = await readLog();
+        if (!log.errors.length) {
+          formatOutcome.rejected = true;
+          onStep({ type: "format-rejected", pass, format });
+        }
+      }
+    }
 
     // A missing file gets the install-and-retry treatment before its block is
     // taken as final. Bounded twice over: by the round limit, and by what was
@@ -397,6 +456,7 @@ export async function compile(run, emulator, {
     tools,
     stale,
     converged: settled(log),
+    format: formatOutcome,
     totalMs
   };
 }

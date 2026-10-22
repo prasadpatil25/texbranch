@@ -545,6 +545,11 @@ pre.term .cur { background: var(--accent); color: var(--bg); }
       <button id="compile" class="primary" disabled title="Ctrl+Enter in the editor">Compile</button>
       <label for="mainDoc" style="color:var(--ink-3);font-size:11px">main</label>
       <select id="mainDoc" disabled title="The main document: what Compile builds, whichever file is open. Only .tex files at the project root can be one; the choice is kept per branch in this browser."></select>
+      <label for="engineKind" style="color:var(--ink-3);font-size:11px">engine</label>
+      <select id="engineKind" disabled title="Where the compile runs: the machine's own LaTeX over the guest, or a WASM engine in this tab. Under WASM, pdfLaTeX runs BusyTeX (the first compile downloads about 650 MB) and XeLaTeX runs Tectonic; the machine's disk still holds the project either way.">
+        <option value="machine" selected>machine</option>
+        <option value="wasm">WASM</option>
+      </select>
       <label for="compiler" style="color:var(--ink-3);font-size:11px">compiler</label>
       <select id="compiler" disabled title="The engine the compile runs, under the names Overleaf offers. LaTeX writes a DVI (turned into a PDF when the machine can); XeLaTeX and LuaLaTeX are greyed out when this machine does not carry them.">
         <option value="pdflatex" selected>pdfLaTeX</option>

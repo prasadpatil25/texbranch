@@ -227,6 +227,10 @@ export async function addLocal(run, {
 /** Where staged packages live inside the distribution. */
 export const CACHE = "/var/cache/packages";
 
+/** Where tlmgr's repository and package containers live. */
+export const TL_CACHE = "/var/cache/tlnet";
+export const TL_ARCHIVE = "/var/cache/tlnet/archive";
+
 /**
  * Copy a package from the transfer share into the distribution's cache.
  *
@@ -422,7 +426,7 @@ export async function installFromRepo(run, {
     output += registered.output;
     if (!registered.ok) {
       const maps = await inside(
-        run, "updmap-sys --syncwithtrees && updmap-sys", { mountpoint, timeoutMs: 5400000 }
+        run, "yes 2>/dev/null | updmap-sys --syncwithtrees && updmap-sys", { mountpoint, timeoutMs: 5400000 }
       );
       output += maps.output;
       if (!maps.ok) {
@@ -434,6 +438,127 @@ export async function installFromRepo(run, {
   const after = await installed(run, { names: wanted, mountpoint });
   const added = after.filter((p) => !before.includes(p));
   return { added, output };
+}
+
+/**
+ * Install packages with the official TeX Live manager.
+ *
+ * The machine's TeX tree is Alpine's, but it carries the tlmgr script, the
+ * TeXLive Perl modules and a generated local tlpdb; /var/cache/tlnet holds
+ * the repository tlpdb, its checksum and the package containers. tlmgr is
+ * therefore the same program a TeX Live installation runs, reading the same
+ * official archive, with no network and no second package database.
+ *
+ * Two flags are load-bearing. --no-depends-at-all keeps tlmgr from pulling
+ * the .ARCH binary packages (the machine's engines are Alpine's musl builds,
+ * not TL's glibc ones); the caller closes over the dependencies in repo.json
+ * instead. --no-execute-actions suppresses the package's addMap hooks and
+ * tlmgr's own updmap run: a fresh map database on this emulator is an hour,
+ * while appending the new fragment is seconds. mktexlsr and the map fast
+ * path are then done here, the same way installFromRepo does them.
+ *
+ * @param {Map<string, {file: string, deps?: string[], tl?: boolean, maps?: boolean, mapFiles?: string[]}>} options.repo repo.json, as a Map
+ * @param {(missing: string[]) => Promise<void>} [options.beforeInstall] called
+ *   with exactly the packages tlmgr is about to install, once the installed
+ *   ones are known: where the caller makes sure their containers are on the
+ *   disk, so nothing is fetched for a package that is already there
+ * @returns {Promise<{added: string[], present: string[], output: string}>} what
+ *   was installed now, and what the machine's TeX Live database already held --
+ *   neither installed again nor followed by mktexlsr
+ */
+export async function installFromTl(run, {
+  names, repo, mountpoint = MOUNTPOINT, timeoutMs = 1800000, maxPerCall = 10,
+  beforeInstall = null
+} = {}) {
+  if (!names || !names.length) throw new Error("no packages given");
+  if (!(repo instanceof Map) || !repo.size) throw new Error("no repository index given");
+
+  const wanted = [];
+  const seen = new Set();
+  const queue = [...names];
+  while (queue.length) {
+    const name = queue.shift();
+    if (seen.has(name)) continue;
+    if (!/^[a-z0-9][a-z0-9+._-]*$/.test(name)) {
+      throw new Error(`${JSON.stringify(name)} is not a package name`);
+    }
+    const entry = repo.get(name);
+    if (!entry) throw new Error(`${name} is not in this machine's repository`);
+    if (!entry.tl) throw new Error(`${name} is not a TeX Live package`);
+    seen.add(name);
+    wanted.push(name);
+    for (const dep of entry.deps || []) queue.push(dep);
+  }
+
+  // What the machine's TeX Live database already holds is not installed again.
+  // The owner map keeps naming a package after it has landed, so without this
+  // every compile of a document importing one reran tlmgr and mktexlsr for
+  // nothing: measured on the TeX image, 63 s to be told "package already
+  // present: fontawesome5", after a first install of 96 s.
+  const present = new Set(await installedTl(run, { names: wanted, mountpoint }));
+  const missing = wanted.filter((name) => !present.has(name));
+  if (!missing.length) return { added: [], present: [...present], output: "" };
+  if (beforeInstall) await beforeInstall(missing);
+
+  let output = "";
+  for (let at = 0; at < missing.length; at += maxPerCall) {
+    const batch = missing.slice(at, at + maxPerCall);
+    // Alpine's texlive package has tlmgr but not installer/config.guess, which
+    // tlmgr runs before an action to name the platform. A normal TL install
+    // gets it from install-tl; this machine has one platform and the local
+    // tlpdb already names it. Older images do not carry the file, so the
+    // install creates it when absent rather than making the image layout a
+    // prerequisite for tlmgr working.
+    const result = await inside(
+      run,
+      "export PATH=/usr/share/bin/i386-linux:/usr/bin:/bin; " +
+      "test -x /usr/share/tlpkg/installer/config.guess || " +
+      "{ mkdir -p /usr/share/tlpkg/installer && " +
+      "printf '#!/bin/sh\\necho i386-pc-linux-gnu\\n' > /usr/share/tlpkg/installer/config.guess && " +
+      "chmod +x /usr/share/tlpkg/installer/config.guess; }; " +
+      "/usr/share/bin/i386-linux/tlmgr --no-execute-actions install " +
+      `--repository ${TL_CACHE} --no-depends-at-all ${batch.join(" ")}`,
+      { mountpoint, timeoutMs }
+    );
+    output += result.output;
+    if (!result.ok) {
+      throw new MountError(UNKNOWN, `tlmgr could not install ${batch.join(", ")}.`, result.output);
+    }
+  }
+
+  const refresh = await inside(
+    run, "export PATH=/usr/share/bin/i386-linux:/usr/bin:/bin; mktexlsr",
+    { mountpoint, timeoutMs: 900000 }
+  );
+  output += refresh.output;
+  if (!refresh.ok) {
+    throw new MountError(UNKNOWN, "mktexlsr after the install failed.", refresh.output);
+  }
+
+  const withMaps = missing.filter((name) => repo.get(name).maps);
+  if (withMaps.length) {
+    const fragments = [];
+    for (const name of withMaps) {
+      for (const path of repo.get(name).mapFiles || []) {
+        fragments.push({ path, base: path.slice(path.lastIndexOf("/") + 1) });
+      }
+    }
+    const registered = fragments.length
+      ? await inside(run, registerMaps(fragments), { mountpoint, timeoutMs: 300000 })
+      : { ok: false, output: "" };
+    output += registered.output;
+    if (!registered.ok) {
+      const maps = await inside(
+        run, "yes 2>/dev/null | updmap-sys --syncwithtrees && updmap-sys", { mountpoint, timeoutMs: 5400000 }
+      );
+      output += maps.output;
+      if (!maps.ok) {
+        throw new MountError(UNKNOWN, "updmap-sys after the install failed.", maps.output);
+      }
+    }
+  }
+
+  return { added: missing, present: [...present], output };
 }
 
 /**
@@ -462,11 +587,16 @@ export async function ensureTexmfFontconfig(run, { mountpoint = MOUNTPOINT } = {
     "<dir>/usr/share/texmf-dist/fonts/truetype</dir>",
     "</fontconfig>"
   ];
+  // Written only when absent: the image builder bakes this file (and the
+  // caches fc-cache builds from it), and rewriting identical bytes on every
+  // session's first XeLaTeX compile dirtied a block for the next sync.
+  const conf = "/etc/fonts/conf.d/09-texlive.conf";
   const result = await inside(
     run,
-    "mkdir -p /etc/fonts/conf.d && printf '%s\\n' " +
+    `grep -qF '${lines[3]}' ${conf} 2>/dev/null || ` +
+    "{ mkdir -p /etc/fonts/conf.d && printf '%s\\n' " +
     lines.map((line) => `'${line}'`).join(" ") +
-    " > /etc/fonts/conf.d/09-texlive.conf",
+    ` > ${conf}; }`,
     { mountpoint }
   );
   if (!result.ok) {
@@ -475,6 +605,53 @@ export async function ensureTexmfFontconfig(run, { mountpoint = MOUNTPOINT } = {
     );
   }
   return { conf: "/etc/fonts/conf.d/09-texlive.conf" };
+}
+
+/** The chroot directory the warm-up runs in, under a tmpfs of its own. */
+const WARM_DIR = "run";
+
+/**
+ * Run an engine once, on a one-line document, so the first compile a user
+ * asks for is not the engine's first run in this machine.
+ *
+ * Measured on the TeX image, a cold pass of the starter document took 2-2.5
+ * times a warm one (4.1-7.1 s against 1.7-3.0 s, the host's load moving
+ * both), and almost none of the difference is the disk: with every chunk the
+ * pass reads already in v86's cache it was still 7.1 s against 3.0 s, and
+ * reading its inputs with `cat` beforehand bought under a second. What is
+ * cold is execution -- the emulator compiles hot guest code as it first runs,
+ * and the guest faults the engine in -- so only running the engine warms it.
+ *
+ * Nothing it writes reaches the disk: the document and its outputs live in a
+ * tmpfs mounted over the chroot's /run for the length of the run, taken down
+ * afterwards even when the run fails or is interrupted. A machine with no
+ * /run (none has been seen) is not warmed. `cleanup` is the runner the mount
+ * and unmount use: a caller that makes the run itself stoppable passes its
+ * plain runner here, so a Stop cannot also stop the unmount.
+ *
+ * @returns {Promise<{ran: boolean, code?: number, ms?: number}>}
+ */
+export async function warmEngine(run, {
+  mountpoint = MOUNTPOINT, command = "pdflatex -interaction=nonstopmode -synctex=1",
+  timeoutMs = 300000, cleanup = run
+} = {}) {
+  const target = `${mountpoint}/${WARM_DIR}`;
+  const mounted = await rc(cleanup, `test -d ${target} && mount -t tmpfs -o size=32m tmpfs ${target} 2>&1`);
+  if (!mounted.ok) return { ran: false };
+  const started = Date.now();
+  try {
+    // printf's %s prints its arguments as they are, backslashes included,
+    // which is what lets a LaTeX document ride a shell line.
+    const result = await inside(
+      run,
+      `cd /${WARM_DIR} && printf '%s\\n' '\\documentclass{article}' '\\begin{document}' ` +
+      `'Hello, paper.' '\\end{document}' > warm.tex && ${command} warm.tex > /dev/null`,
+      { mountpoint, timeoutMs }
+    );
+    return { ran: true, code: result.code, ms: Date.now() - started };
+  } finally {
+    await rc(cleanup, `umount ${target} 2>&1`);
+  }
 }
 
 /** What the map-registering script prints when it wants the full rebuild. */
@@ -548,6 +725,85 @@ export async function installed(run, { names, mountpoint = MOUNTPOINT } = {}) {
 }
 
 /**
+ * Which of the given TeX Live containers are already in the machine's
+ * repository (TL_ARCHIVE), as a set of file names.
+ *
+ * The image used to carry all 1548 of them, 1.1 GB of a 2.5 GB disk with
+ * about 300 MB left free; it now carries none, and a container is fetched
+ * from the app's origin the first time a package needs it, then stays on the
+ * disk. This is how an install tells the two apart. One short command per
+ * batch: each name that is there comes back as a `has:` marker from a shell
+ * variable, so the echoed command cannot read as an answer, and batches are
+ * sized for the console's 400-character tail.
+ *
+ * @returns {Promise<Set<string>>}
+ */
+export async function archivesPresent(run, files, { mountpoint = MOUNTPOINT, dir = TL_ARCHIVE } = {}) {
+  const found = new Set();
+  const safe = files.filter((file) => /^[A-Za-z0-9][A-Za-z0-9+._-]*$/.test(file));
+  const batches = [];
+  let batch = [];
+  let length = 0;
+  for (const file of safe) {
+    if (batch.length && length + file.length + 6 > 300) { batches.push(batch); batch = []; length = 0; }
+    batch.push(file);
+    length += file.length + 6;
+  }
+  if (batch.length) batches.push(batch);
+  for (const group of batches) {
+    const { output } = await rc(
+      run,
+      `cd ${mountpoint}${dir} 2>/dev/null && for f in ${group.join(" ")}; do [ -s "$f" ] && echo "has:$f"; done; :`
+    );
+    for (const match of String(output).matchAll(/has:([A-Za-z0-9][A-Za-z0-9+._-]*)/g)) {
+      if (group.includes(match[1])) found.add(match[1]);
+    }
+  }
+  return found;
+}
+
+/** The local TeX Live database tlmgr records its installs in, inside the chroot. */
+export const TL_LOCAL_DB = "/usr/share/tlpkg/texlive.tlpdb";
+
+/**
+ * Which of the given TeX Live packages the machine's local tlpdb holds.
+ *
+ * tlmgr writes a `name <package>` block there for every package it installs,
+ * so the database is the record of what landed, whatever installed it. Asked
+ * by name, like installed() asks apk's, so the answer stays short; batches are
+ * sized by length because only the last 400 characters of a command's output
+ * come back. A machine without the file (built before the mirror) holds
+ * nothing by this measure, and its installs go ahead as they always did.
+ *
+ * @returns {Promise<string[]>} the names that are installed
+ */
+export async function installedTl(run, { names, mountpoint = MOUNTPOINT, db = TL_LOCAL_DB } = {}) {
+  if (!names || !names.length) return [];
+  const asked = new Set(names);
+  const found = new Set();
+  const batches = [];
+  let batch = [];
+  let length = 0;
+  for (const name of names) {
+    if (batch.length && length + name.length + 6 > 300) { batches.push(batch); batch = []; length = 0; }
+    batch.push(name);
+    length += name.length + 6;
+  }
+  if (batch.length) batches.push(batch);
+  for (const group of batches) {
+    const pattern = group.map((name) => name.replace(/[.+]/g, "\\$&")).join("|");
+    const result = await inside(
+      run, `grep -E "^name (${pattern})$" ${db} 2>/dev/null || true`, { mountpoint }
+    );
+    for (const line of result.output.split(/\r?\n/)) {
+      const match = line.trim().match(/^name ([a-z0-9][a-z0-9+._-]*)$/i);
+      if (match && asked.has(match[1])) found.add(match[1]);
+    }
+  }
+  return names.filter((name) => found.has(name));
+}
+
+/**
  * Everything needed to go from a formatted disk to a usable Alpine: unpack,
  * mount what a chroot needs, and point apk somewhere that exists.
  */
@@ -565,7 +821,12 @@ export async function bootstrap(run, {
 
   await prepare(run, { mountpoint });
   onStep({ type: "prepared" });
-  await useLocalRepository(run, { mountpoint });
+  // Once, when the distribution is unpacked: the file is on the disk from then
+  // on. Rewriting it on every boot dirtied a chunk per session, and on the
+  // prebuilt image it undid the builder's choice of no repository line (its
+  // installs name files), bringing back apk's warning about a directory with
+  // no index.
+  if (!already) await useLocalRepository(run, { mountpoint });
 
   const check = await inside(run, "apk --version", { mountpoint });
   if (!check.ok) {

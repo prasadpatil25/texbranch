@@ -107,6 +107,46 @@ console.log("\nputting a file on the disk");
   check("the share file is deleted after the copy", !!rm);
 }
 
+console.log("\nthe share cleaned up by the emulator itself");
+{
+  // v86's share is its own in-memory filesystem, and fs9p.DeleteNode unlinks
+  // a file there without a guest round trip -- one less per read and write.
+  const emulator = fakeEmulator();
+  const deleted = [];
+  emulator.fs9p = { DeleteNode: (name) => { deleted.push(name); emulator.files.delete(name); } };
+  const guest = scriptedGuest([
+    [/^mkdir .* && cp /, ""],
+    [/^test -f /, ["", 0]],
+    [/^cp '\/disk\/project\/main\.tex' '\/mnt\//, (cmd) => {
+      emulator.files.set(shareNameOf(cmd), new TextEncoder().encode("text"));
+      return ["", 0];
+    }]
+  ], emulator);
+  await write(guest, emulator, { path: "main.tex", bytes: new Uint8Array([1]) });
+  const bytes = await read(guest, emulator, { path: "main.tex" });
+  eq("the read still returns the bytes", new TextDecoder().decode(bytes), "text");
+  check("no rm crossed the console", !guest.seen.some((c) => c.startsWith("rm -f")), JSON.stringify(guest.seen));
+  eq("the emulator deleted both share files, by their share names", deleted.length, 2);
+  check("and the share is empty again", emulator.files.size === 0, [...emulator.files.keys()].join(", "));
+}
+{
+  // A share mounted somewhere other than the emulator's root is the guest's.
+  const emulator = fakeEmulator();
+  emulator.fs9p = { DeleteNode: () => { throw new Error("must not be used"); } };
+  const guest = scriptedGuest([[/^mkdir .* && cp /, ""]], emulator);
+  await write(guest, emulator, { path: "main.tex", bytes: new Uint8Array([1]), transfer: "/elsewhere" });
+  check("a share mounted elsewhere is cleaned up by the guest",
+        guest.seen.some((c) => c.startsWith("rm -f '/elsewhere/")));
+}
+{
+  const emulator = fakeEmulator();
+  emulator.fs9p = { DeleteNode: () => { throw new Error("gone"); } };
+  const guest = scriptedGuest([[/^mkdir .* && cp /, ""]], emulator);
+  await write(guest, emulator, { path: "main.tex", bytes: new Uint8Array([1]) });
+  check("an emulator that fails to delete hands the job back to the guest",
+        guest.seen.some((c) => c.startsWith("rm -f '/mnt/")));
+}
+
 console.log("\na subdirectory the disk has not seen");
 {
   const emulator = fakeEmulator();

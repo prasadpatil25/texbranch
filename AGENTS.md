@@ -19,7 +19,8 @@ src/core/         sync engine: machine.js (the protocol), chunker, manifest,
                   objectid, governor (rate limiting), lease, publish, bisect, crypto
 src/host/         adapter.js (the Host contract + capabilities), github.js,
                   gitlab.js, forgejo.js, device-flow.js, index.js (createHost)
-src/device/       the five-operation device contract + memory.js and nbd.js
+src/device/       the five-operation device contract + memory.js and nbd.js;
+                  prefetch.js (fetching the image's first reads ahead)
 src/guest/        driving a guest shell: runner, control (client), fs, alpine, net
 src/net/          the tab's TCP/IP stack and the allowlisted outbound gateway
 src/tex/          project.js (the project lane), files.js (workspace), compile,
@@ -27,7 +28,9 @@ src/tex/          project.js (the project lane), files.js (workspace), compile,
                   (editor bookkeeping, scan diffs), maindoc (main document),
                   viewer (PDF viewer layout, zoom, search), assist (completion,
                   outline, word count, spellcheck exclusions), history (versions,
-                  line diffs), lint (chktex), syncplan (which lane syncs when)
+                  line diffs), lint (chktex), syncplan (which lane syncs when),
+                  wasm (Tectonic XeLaTeX), busytex (BusyTeX pdfLaTeX),
+                  preamble (a document's preamble dumped as a format)
 src/ui/           terminal renderer and keyboard mapping
 src/analysis/     measurement harnesses behind the paper's tables (some need tokens)
 app/tex.html+tex.js    the LaTeX app (the main thing being built)
@@ -35,11 +38,19 @@ app/index.html+app.js  the older general app (blank Alpine machine, Serve/Repo p
 app/idp.js        test identity provider: public signing key, do not trust
 net-sw.js         service worker that serves a machine; at root so it can claim root
 guest/            kernel + initramfs sources (init, build.mjs) for the machines
-spikes/tex/       TeX image pipeline: prepare.mjs, build-image.mjs, pack-image.mjs
+spikes/tex/       TeX image pipeline: prepare.mjs, tlnet.mjs (the TeX Live 2026
+                  mirror index/local tlpdb/archives), build-image.mjs,
+                  warm-image.mjs (records the image's first reads),
+                  boot-state.mjs (the machine saved at its prompt),
+                  pack-image.mjs (the image as zstd parts, booted when current); busytex.mjs
+                  fetches the BusyTeX packs; busytex-extra/ holds the two LPPL
+                  files, extras/ the APKs for the font pack
 texs/             sample documents baked into the TeX image's /project
 tools/            bridge.mjs (loopback reach into a machine), fake-github.mjs
 traces/, spikes/*.csv   captured measurements; do not regenerate casually
-vendor/           redistributed third-party material; see NOTICE, keep licenses
+vendor/           redistributed third-party material; see NOTICE, keep licenses;
+                  vendor/tex-wasm/ is the WASM TeX engine and its offline
+                  assets (bundle, packs, fonts), see its NOTICE
 paper/            the manuscript, gitignored, under review -- never publish or move it
 ```
 
@@ -59,10 +70,25 @@ paper/            the manuscript, gitignored, under review -- never publish or m
   covered by the suites, which import it as ESM.
 - Rebuild the guest initramfs after editing `guest/init`: `node guest/build.mjs`.
 - Rebuild the TeX image after changing `spikes/tex/`:
-  `node spikes/tex/prepare.mjs` (fetches packages, ~350 MB, gitignored) then
-  `node spikes/tex/build-image.mjs`; `node spikes/tex/pack-image.mjs` writes
-  `spikes/tex/image/parts/` and updates `image.json` (both gitignored but
-  required to serve the image; the page falls back to the raw file without them).
+  `node spikes/tex/prepare.mjs` (fetches the 3.24 APKs, ~350 MB, gitignored),
+  `node spikes/tex/tlnet.mjs` (fetches the TeX Live 2026 mirror, ~1 GB,
+  gitignored; `--dry-run` and `--reuse` help), then
+  `node spikes/tex/build-image.mjs`. The build bakes the mirror's tlpdb,
+  local tlpdb, owner map and repo index (not its containers, which the page
+  fetches from `spikes/tex/tlnet/archive/` on first use), so a missing TL
+  package installs with `tlmgr` and no internet. It ends with three steps,
+  each also runnable alone after a rebuild: recording what a boot and first
+  compile read (`warm-image.mjs`), saving the machine at its prompt
+  (`boot-state.mjs`, writes `boot-state.zst`), and packing the image into zstd
+  parts (`pack-image.mjs`, writes `image/parts/`). image.json carries all
+  three records plus the index digests, and the page uses each only when it
+  names this build.
+- Build the BusyTeX assets: `node spikes/tex/busytex.mjs` downloads 498 MB and
+  unpacks 637 MB beside the image (gitignored), verifies the pinned SHA-256,
+  copies the two LPPL extras and builds `busytex/extra/texmf.tar.gz` (Lato and
+  Font Awesome 5) from the tracked `spikes/tex/extras/*.apk`. The page's WASM
+  pdfLaTeX lane needs them; a checkout with the TeX image can still run every
+  other lane without them.
 - Tokens are read from the environment only, never from arguments. Nothing loads
   the root `.env` automatically. Its `GITHUB_TOKEN` has been stale in the past;
   for GitHub work prefer `gh auth token` (see "Verifying against a real host").
@@ -80,9 +106,9 @@ Get-ChildItem src/test*.mjs | ForEach-Object { node $_.FullName }   # all of the
 Each prints `N passed, 0 failed` and exits non-zero on failure. There is no
 shared test library: each file defines its own `check(name, ok, detail)` /
 `eq` / `same` helpers and a header comment saying why the suite exists. Follow
-that shape when adding one. Current state: 34 suites, 2163 assertions, no
+that shape when adding one. Current state: 38 suites, 2423 assertions, no
 network, no tokens (`test-fake-github.mjs` self-skips with a reason when there
-is no POSIX shell).
+is no POSIX shell; `test-tex-wasm.mjs` reads the vendored archives from disk).
 
 Rules that keep the suites meaningful:
 
@@ -226,6 +252,102 @@ The guest has `rrd` (a shell script over wget, baked onto the TeX disk) for
 site to `<branch>-site` as ordinary files, a separate lane again, never the
 machine's ref.
 
+Missing packages are installed from the TeX Live 2026 mirror:
+`autoInstaller()` (`app/tex.js`) resolves the missing file through `owner.map`,
+and `installFromTl()` (`src/guest/alpine.js`) runs `tlmgr --no-execute-actions
+install --repository /var/cache/tlnet --no-depends-at-all`, then `mktexlsr`.
+The image bakes the mirror's index (tlpdb, local tlpdb, owner map, repo.json)
+but not its 1548 containers: they were 1.1 GB of a 2.5 GB disk with ~300 MB
+left free, and already `.tar.xz`. Right before tlmgr runs, its
+`beforeInstall` hook hands the page exactly the packages being installed;
+`archivesPresent()` asks the guest which containers are on the disk, and the
+rest are fetched from `spikes/tex/tlnet/archive/` on the app's origin (no
+internet), staged into `/var/cache/tlnet/archive`, and kept there. A machine
+from an image that baked them finds them all present.
+`tlmgr` needs `/usr/share/tlpkg/installer/config.guess`, which the Alpine
+`texlive` APK omits; the image builder and `installFromTl` plant the 33-byte
+`i386-pc-linux-gnu` stub. A package that carries map fragments gets them
+appended to the installed `pdftex.map` in place; only a lookup failure pays for
+`yes 2>/dev/null | updmap-sys --syncwithtrees && updmap-sys`.
+
+Two stages find what to install (`src/tex/compile.js`). Before the first pass,
+the imports and font families of the whole project -- every `.tex`, `.sty` and
+`.cls` at any depth, scanned by one guest grep (`importLines()` in
+`src/tex/files.js`), plus the main document read whole -- are planned and
+installed, minus any package or class the project ships itself (a résumé's own
+`altacv.cls` is not replaced by TeX Live's). After each pass, a `File ... not
+found` in the log is installed and the pass rerun, up to 3 rounds; that catches
+what packages pull in transitively. Scanning only the main document used to
+leave an `\input` chapter's import to the log loop, one failed pass per
+package, since nonstop TeX stops at the first missing file.
+
+**Nothing already installed is installed again.** `installFromTl()` asks the
+local tlpdb (`/usr/share/tlpkg/texlive.tlpdb`, `installedTl()`) first and runs
+tlmgr and `mktexlsr` only for what is missing; `added` lists only those. The
+owner map keeps naming a package after it lands, so before this every compile
+of a document importing fontawesome5 spent 63 s on tlmgr being told "package
+already present" (first install 96 s); measured after: 0.1 s, and a whole
+second compile 4.3 s.
+
+The engine menu (machine/WASM, `#engineKind`) picks where a compile runs.
+WASM has two lanes: pdfLaTeX runs BusyTeX (`src/tex/busytex.js`), XeLaTeX runs
+Tectonic (`src/tex/wasm.js`). Tectonic is loaded once per session from
+`vendor/tex-wasm/` (engine, bundle, 10 packs, and an addons archive of fonts
+and packages from the TeX image and the tracked Lato APK -- all offline).
+BusyTeX's engine, worker and TL2026 data packs live beside the TeX image in
+`spikes/tex/image/busytex/` (gitignored, 636 MB; `node spikes/tex/busytex.mjs`
+builds them). Those packs omit collection-publishers, collection-science and
+Lato from collection-fontsextra, so `IEEEtran.cls` and `algorithm2e.sty` are
+layered in from `spikes/tex/busytex-extra/`, and Lato (plus the machine's Font
+Awesome 5, which the packs do carry) from the tracked TeX image APKs in a
+generated `extra/texmf.tar.gz`; a project's own copy wins. The machine still holds
+the project; both WASM lanes read and write files through the same 9p share
+helpers as the VM chain, so the viewer, lanes and history do not know which
+engine ran. Four Tectonic behaviours are load-bearing and easy to break: it
+honors `pdftex.map` (and dies on an entry whose `.enc` is missing, which is why
+`map-extra.map` -- T1 psnfss rows, xy-pic rows -- is appended to the bundle's
+map and `t1-wgl4.enc`/`8r.enc` ship in the addons); the map must never name
+`ptmrc8t`/`ptmbc8t` themselves -- they are small-caps virtual fonts, and a
+physical row under the VF name silently renders lowercase (measured on fqdoa
+against the machine's PDF; map the raw constituent `ptmr8r`-family with
+`8r.enc` instead, as the image's own updmap map does); addons must not
+overwrite bundle files (first file wins, project files are added last); and a
+failed compile poisons a reused engine, so every pack is loaded before the
+first compile. It truncates a jobname at the last dot, so dots become
+underscores and outputs are written back under the project's name.
+
+Tectonic's fontconfig cannot see the virtual filesystem, so a font named by
+family (`\setmainfont{Lato}`) fails unless it is mapped: `fontspec.cfg` in the
+addons maps Lato to the shipped TTF files, and the project's own copy of a file
+still wins because project files are added last. The addons also carry
+extsizes, pdfx/xmpincl and their dependencies, with two load-time patches:
+pdfx gets the constant creation date it otherwise only gets with shell escape,
+and it loads xmpincl at top level because current kernels refuse a package in a
+group. `psdextra.def` must be the version matching the bundle's hyperref -- a
+stale one is a hard error -- so `src/test-tex-wasm.mjs` compares them.
+
+No shell-escape under WASM. Tectonic has no biber; BusyTeX ships the biber
+assets but this lane sends `biber: false`, so a `backend=biber` project falls
+back to bibtex8 and prints undefined citations. Neither WASM lane builds xref,
+so \Sref/\Mref projects print ?? there. `tools/smoke-tex.mjs --busytex`
+compiles through Tectonic, BusyTeX and the machine; `--resume` adds the
+`texs/resume` document and compiles it through the machine, BusyTeX and
+Tectonic, which needs Lato and Font Awesome 5 in both WASM lanes.
+
+Compiling fqdoa through Tectonic and the machine (the parity check the SC fix
+came from) shows the remaining gap is the engine core, not the assets: same
+page count, same fonts, same text; but Tectonic's XeTeX-core microtype uses
+the xetex def while the machine's pdfTeX uses the pdftex def, so a rare line
+breaks differently and long documents can shift pagination in the last few
+pages (fqdoa: pages 11-13 by ~6 lines); there is also a constant ~0.09pt
+page-origin offset and ligature glyphs are absent from xdv-written ToUnicode
+maps, so text extraction without visual loss drops "ffi" and friends. Do not
+chase these with map or package pins -- microtype 3.1a vs 3.2d was measured to
+change nothing. BusyTeX is pdfTeX, so it has none of that gap: on fqdoa it
+matches the machine page for page (13/13 identical extracted text, identical
+line counts and column bounds, sampled glyph positions 0.00 pt apart; the PDF
+is 730,242 B against the machine's 734,518 B).
+
 Dev loop: there is no HMR. After changing anything under `app/`, the user
 reloads the page. A machine that is mid-session keeps its state on the branch,
 not in the tab, but the tab holds the only device -- closing it before syncing
@@ -238,15 +360,151 @@ The suites never boot a machine, and two bugs reached a real tab because of it
 change to `app/` or anything the page drives, run the smoke test:
 
 ```
-node tools/smoke-tex.mjs          # in-memory GitHub (tools/fake-git-host.mjs)
-node tools/smoke-tex.mjs --real   # github.com: GITHUB_TOKEN + RRD_REPO=owner/repo
+node tools/smoke-tex.mjs            # in-memory GitHub (tools/fake-git-host.mjs)
+node tools/smoke-tex.mjs --real     # github.com: GITHUB_TOKEN + RRD_REPO=owner/repo
+node tools/smoke-tex.mjs --busytex  # the above, plus the BusyTeX pdfLaTeX lane
+node tools/smoke-tex.mjs --resume   # the above, plus the Lato/Font Awesome resume
+node tools/smoke-tex.mjs --install  # plus tlmgr installing fontawesome5 from the mirror
 ```
 
 It serves the repo with Range support, boots the page in headless Chrome from
-the local TeX image, edits, waits for the autosave lanes, compiles, syncs and
-opens history, checking the branch after each step. `--real` uses a throwaway
+the local TeX image, edits, waits for the autosave lanes, compiles through the
+machine and Tectonic, syncs and opens history, checking the branch after each
+step. `--busytex` adds a BusyTeX compile (about 650 MB of packs, loaded in the tab);
+it needs `node spikes/tex/busytex.mjs` to have run. `--resume` implies
+`--busytex` and also uploads `texs/resume` and compiles it. `--real` uses a throwaway
 `opencode-smoke-*` branch and deletes it (and its `-lease`) at the end. It needs
 `spikes/tex/image/tex-disk.img` and Chrome (`CHROME` to override the path).
+It ends with a `timings` block -- boot click-to-running, the first and second
+machine compile click-to-PDF beside the chain's own total and pass times, and
+the Tectonic compile. Those are the numbers a boot or compile change is judged
+by; the host's load moves them by tens of percent, so compare runs made on a
+quiet machine, not one with an image build running.
+
+## Boot and compile time
+
+Measured, so do not undo these without measuring again:
+
+- **The runner wakes on output.** `makeRunner({ onOutput })` is told when the
+  console moves; polling is only the fallback. A guest round trip was 126 ms
+  at the old 120 ms poll and is ~40 ms now, and boot and a compile each make
+  dozens. The page wires it through `consoleWatchers` in `app/tex.js`.
+- **A command is finished when its marker line and the prompt after it have
+  arrived** (`ended()` in `src/guest/fs.js`; the same rule in `runnerFlush`).
+  Read as soon as output lands, `/rc=\d/` matched `rc=1` while the `27` of a
+  127 was still on the wire, and returning before the prompt let it land in
+  front of the next command's echo, which `stripEcho` then could not remove.
+  Terminal-panel commands run in a chroot subshell, so a user's `PS1` never
+  reaches the outer shell whose `~% ` prompt this waits for.
+- **The disk mounts `noatime`.** Under relatime the first read of a file last
+  read a day ago rewrites its inode; on an image older than a day every
+  compile dirtied an inode block per TeX file it opened, all uploaded by the
+  next sync (smoke syncs went from 7 chunks to 4-5).
+- **Boot does not rewrite `/etc/apk/repositories`** on an installed disk
+  (`bootstrap()`); a repeat `ensureChroot()` only remounts proc/sys/dev.
+- **`guest/init` has no `sleep 1`.** `loglevel=1` keeps kernel chatter off the
+  console; three boots sat at a clean prompt for 3 s afterwards.
+- **The install index** comes from `owner.map`/`repo.json` beside the image when
+  `image.json`'s `index` digests match them (`diskIndex()`), is parsed once
+  when the served TeX Live index is identical, and loads in the background as
+  soon as boot finishes (`autoInstaller()` caches the promise). It used to be
+  4.7 s inside the first compile: 4.5 MB copied through the share, then the
+  same bytes fetched and parsed again.
+- **The engine is warmed after boot** (`alpine.warmEngine`, `warmEngine()` in
+  the page): one pass of a one-line document in a tmpfs over the chroot's
+  `/run`, so nothing reaches the disk. A cold pass is 2-2.5x a warm one, and the
+  difference is execution (v86 compiling the guest's hot code, page faults),
+  not I/O: with every chunk pre-cached the cold pass was still 7.1 s against
+  3.0 s, and `cat`-ing its inputs first saved under a second. A compile or a
+  terminal command stops the warm-up (`stopWarmup()`) instead of waiting.
+- **The image's first reads are prefetched.** `spikes/tex/warm-image.mjs`
+  (run at the end of `build-image.mjs`) records which chunks a boot and a
+  first compile read -- 145 chunks, 36 MB, 138 sequential requests -- into
+  `image.json` as `warm`. The page fetches them in four parallel range
+  streams while the kernel boots and hands them to v86's
+  `buffer.handle_read`, which never overwrites a cached block, so hydration
+  and guest writes always win (`src/device/prefetch.js`,
+  `src/test-prefetch.mjs`). Locally this saves little; at 40 ms of latency it
+  is over 5 s of the first compile.
+- **The image bakes `09-texlive.conf` and runs `fc-cache -s`**, so the first
+  XeLaTeX/LuaLaTeX compile neither scans ~20 MB of TeX fonts nor writes caches
+  onto the user's disk; `ensureTexmfFontconfig()` writes only when absent.
+
+- **Share files are dropped by the emulator.** After the guest copies into or
+  out of `/mnt`, `dropShare()` (`src/tex/files.js`) unlinks the file through
+  v86's `fs9p.DeleteNode` rather than a guest `rm` -- one round trip less per
+  read, write, list and scan. Share names are unique per call; an emulator
+  without `fs9p` (the suites' fakes) gets the `rm` as before.
+
+- **Earlier passes are not run in draft mode -- measured and rejected.** One
+  warm pdflatex pass, best of two, on the new image: fqdoa 148.1 s full,
+  147.6 s without SyncTeX, 138.4 s with `-draftmode` and no SyncTeX (7%); the
+  journal sample 28.3 s full with ±15% run-to-run noise, draft mode's best 10%.
+  The chain cannot know a pass is the last until it has run, and guessing
+  wrong costs a whole extra pass, so a saving under 10% never pays for the
+  risk. `spikes/tex/compile-cost.mjs` prices the same variants.
+- **The TeX tree is not trimmed for start-up -- measured and rejected.** Every
+  engine, bibtex or makeindex process pays ~0.4 s of kpathsea start-up, but
+  `kpsewhich -var-value TEXMFDIST` (no index search) costs the same as a real
+  lookup and `ls-R` is 688 KB: the cost is the process and `texmf.cnf`, not
+  the size of the tree.
+- **The preamble is dumped as a format and loaded instead of read**
+  (`src/tex/preamble.js`, `buildPreamble()`/`usablePreamble()` in the page,
+  `format` in `compile()`). On fqdoa the preamble was 32.0 s of a 121.0 s
+  pass; mylatexformat (in the image) dumps it once in 38.7 s, and a pass that
+  loads it ran 87.5-92.2 s with the same 13 pages. Rules that keep it safe:
+  pdflatex and latex only (XeTeX cannot dump fontspec's fonts); job names
+  TeX would split are skipped; the format lives in a tmpfs over the chroot's
+  `/run`, never on the disk, so it never rides a sync and is rebuilt once per
+  session; it is built in the background after a clean compile (stoppable,
+  like the warm-up), never inside one; it is used only while the preamble's
+  text, the compiler and every project file the dump read (`-recorder`,
+  size + nanosecond mtime, one md5 in the guest) are unchanged; and a pass
+  that fails with it is rerun without it -- clean then means the format is
+  dropped and that preamble is never dumped again this session.
+
+- **A boot on the image restores a saved machine instead of booting the
+  kernel** (`spikes/tex/boot-state.mjs`, `bootState()` in `src/tex/profile.js`,
+  `fromState` in the page). The kernel was 4.4 s of wall clock in Node and
+  5-11 s in Chrome, and none of it depends on the branch: the guest does not
+  touch `/dev/sda` before the page mounts it. v86 saves memory sparsely, so a
+  1 GiB machine at its prompt is ~50 MB of state, 24 MB as zstd, and restores
+  to a working prompt in 0.7 s (cold boot on the same host: 7.8 s). Rules:
+  restored only when image.json's `state` names this page's v86 build
+  (`vendor/v86/VERSION`; a dump-format mismatch is fatal inside v86's init),
+  memory and disk size, on the served image, and the file is served at its
+  recorded size (v86 retries a missing file forever); the page then sets the
+  guest clock (`date -s @now` -- it reads the save otherwise) and writes fresh
+  bytes into `/dev/urandom`. v86 restores inside its own init, in the turn that
+  builds the disk, so hydration and the prefetch -- which the restore's
+  `set_state` would wipe from the block cache -- always come after it. The
+  builder proves the state restores (prompt, clock, 9p share) before writing it.
+- **The image is served as zstd parts** when image.json's `parts` names this
+  build's digest (`pack-image.mjs`, run at the end of the build; `use_parts`
+  in the page). **Every part-file read goes through `guardPartReads()`**
+  (`src/device/v86.js`): libv86's part-file buffer copies a fetched part into
+  its answer *before* `handle_read` keeps the written blocks, so a part holding
+  some writes but not cached whole was read back with the image's bytes --
+  hydration's 256 KB chunks in 1 MB parts, and blocks ext2 allocates without
+  reading, both hit it. Shown on real libv86 (`Aa`): unguarded, a read of a
+  written block returned the image's bytes; guarded, the write. Do not remove
+  the guard without that check. The prefetch reads through the buffer's own
+  `get()`, so it works for raw and part-file buffers alike. Two more things
+  about parts, both measured: **v86 splits the part URL at the first dot that
+  reaches the end** (`/\.[^\.]+(\.zst)?$/`, leftmost match), so the relative
+  `../spikes/...` URL became `.-0-262144./spikes/...` -- every part 404'd,
+  v86 retried forever, and the BIOS's first disk read never returned (Node
+  hid it: the probe used a dot-free absolute path). The page hands v86 a
+  path-absolute URL and uses parts only when `.zst` is its only dot. And
+  parts are 256 KiB, the page's chunk size: the warm set costs 11.0 MB of zstd
+  as 256 KiB parts, 22.1 MB as 1 MiB parts, 32.3 MB as raw ranges.
+
+What was left before the saved state was the kernel itself. `initcall_debug`
+puts `populate_rootfs` (the initramfs gunzip) at ~1 s and `serial8250_init` at
+~0.25 s as the largest initcalls; an uncompressed initramfs and
+`8250.nr_uarts=1` measured within the host's noise and were not adopted, and
+with the saved state they only matter to a blank-disk boot. Boots that took
+6-7 s longer in Node all coincided with other heavy work on the host.
 
 ## Verifying against a real host
 
@@ -296,12 +554,24 @@ to shrink them. Use a repo you do not mind filling with junk.
   adapters send `action: "delete"` for the `removed` list, riding with the
   manifest in the last commit so the tree never lacks a live object.
 - The boot "-site" publish lane and the machine lane must never share a ref.
-- No biber. Alpine v3.20 (the image and the vendored rootfs) has no biber for
-  x86, and v3.21's biber 2.20 needs biblatex 3.20 (v3.21 ships 3.19) and Perl
-  5.40 (the image has 5.38), so it cannot be added to the served extras
-  either. Documents that need it are detected and told to use
-  `backend=bibtex`. Getting it means moving the whole stack, rootfs included.
+- No biber. The prepared Alpine 3.24 image and its rootfs ship no biber
+  package for x86, so it cannot be installed from the baked mirror either.
+  Documents that need it are detected and told to use `backend=bibtex`.
+  Getting it means adding biber (and its Perl dependencies) to the image.
+- The BusyTeX lane ships biber assets but does not wire them (`biber: false`),
+  so a biblatex `backend=biber` project under WASM pdfLaTeX falls back to
+  bibtex8 and prints undefined citations. Xref is VM-only under both WASM
+  lanes.
 - The image has no chktexrc. chktex runs on built-in defaults, so three of its
   checks that misfire on correct LaTeX are switched off (`src/tex/lint.js`).
-- `spikes/tex/image/` (including `image.json` and `parts/`) is gitignored; a
-  deployment that serves the TeX app needs those files present beside the page.
+- `spikes/tex/image/` (including `image.json`, `parts/`, `boot-state.zst`,
+  `busytex/` and `busytex-assets.tar.gz`) and `spikes/tex/tlnet/` are
+  gitignored; a deployment that serves the TeX app needs them present beside
+  the page -- `tlnet/archive/` above all, since the image no longer carries the
+  containers a package install needs. Rebuilding the image without rerunning
+  `boot-state.mjs` and `pack-image.mjs` is safe: their records name the old
+  build's digest or size, and the page falls back to booting the raw image.
+- The served APK index under `spikes/tex/repo/` is gone. Do not reintroduce a
+  second runtime index beside the TeX Live mirror: a machine built before the
+  mirror keeps its own baked APK index, and merging an old index only offers
+  stale packages.

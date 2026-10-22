@@ -89,6 +89,8 @@ export class V86Device {
       return true;
     }
 
+    guardPartReads(buffer);
+
     const original = buffer.set.bind(buffer);
     buffer.set = (offset, data, callback) => {
       if (this.capturing) this._record(offset, data.length);
@@ -231,6 +233,40 @@ export class V86Device {
       }
     });
   }
+}
+
+/**
+ * Make a part-file buffer's reads see the blocks written into it.
+ *
+ * v86 streams an image split into compressed parts (`use_parts`, the buffer
+ * libv86 calls `Aa`) and, when a read misses the cache, fetches the parts it
+ * spans. Its completion copies each fetched part into the answer and only
+ * then calls handle_read, the step that keeps blocks already written in the
+ * cache -- so a part holding some written blocks but not cached whole is read
+ * back with the image's original bytes in place of the writes. Hydration
+ * writes 256 KB branch chunks into 1 MB parts, and ext2 writes newly
+ * allocated blocks it never read: both are that case, and the guest would
+ * read its own writes back as the base image's. The raw-file buffer (`za`)
+ * calls handle_read before answering and is unaffected.
+ *
+ * The guard answers a cache hit exactly as before, and after a miss answers
+ * from the cache too: once the parts are in, handle_read has cached every
+ * block they hold, writes kept, so the cache is the truth. Applied only to a
+ * buffer that streams parts (it has a `basename`); vendor/ is not patched.
+ *
+ * @returns {boolean} whether the buffer was guarded
+ */
+export function guardPartReads(buffer) {
+  if (!buffer || buffer.__partReadsGuarded) return false;
+  if (typeof buffer.basename !== "string" || typeof buffer.get_from_cache !== "function") return false;
+  const get = buffer.get.bind(buffer);
+  buffer.get = (offset, length, callback, options) => {
+    const hit = buffer.get_from_cache(offset, length);
+    if (hit) return callback(hit);
+    return get(offset, length, (data) => callback(buffer.get_from_cache(offset, length) || data), options);
+  };
+  buffer.__partReadsGuarded = true;
+  return true;
 }
 
 /**
@@ -386,7 +422,9 @@ function sleep(ms) {
 export function runnerFlush(run, { command = "sync", timeoutMs = 60000 } = {}) {
   return async function flush() {
     const output = await run(`${command}; echo flushed=$?`, {
-      timeoutMs, until: (tail) => /flushed=\d/.test(tail)
+      // The whole status and the prompt after it (ended() in src/guest/fs.js):
+      // `flushed=1` can be a prefix of a longer status still arriving.
+      timeoutMs, until: (tail) => /flushed=\d+\r?\n/.test(tail) && /\n[^\r\n]{0,24}[#$%>]\s*$/.test(tail)
     });
     const status = output.match(/flushed=(\d+)/);
     if (!status || status[1] !== "0") {

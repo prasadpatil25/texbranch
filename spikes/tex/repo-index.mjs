@@ -1,15 +1,12 @@
-// The repository index pieces build-image.mjs and refresh-repo.mjs share:
-// the owner map -- which package ships which resource file, by basename --
-// and repo.json -- each member's file, the members it depends on, and the
-// font map fragments it carries. build-image.mjs bakes both into the disk
-// image; refresh-repo.mjs regenerates them beside extras/ so the page can
-// fetch a fresh copy at runtime and install packages a built image does not
-// carry. The definitions live here so the two cannot drift.
+// The owner map tlnet.mjs writes and build-image.mjs bakes: which package
+// ships which resource file, by basename. It is built from the archives' own
+// file lists, so it is a fact about the set rather than a table someone
+// maintains.
 
 import { existsSync } from "node:fs";
 import { join } from "node:path";
 
-import { dependencyTokens, tarEntries } from "./prepare.mjs";
+import { tarEntries } from "./prepare.mjs";
 
 // Extensions that name a TeX resource a document can ask for. What pdflatex
 // reports as missing -- and what an import resolves to -- is one of the first
@@ -72,29 +69,4 @@ export async function ownerMap(prepared, extras, { packageDir, extraDir }) {
     .sort(([a], [b]) => a.localeCompare(b))
     .map(([base, pkgs]) => `${base} ${[...pkgs].sort().join(" ")}`);
   return { text: lines.join("\n") + "\n", maps, mapFiles };
-}
-
-/**
- * The repository index a compile reads, repo.json: each package's file name,
- * the packages in the repository it depends on, and which font map fragments
- * it ships, by guest path -- an install suppresses apk's own triggers (they
- * regenerate the entire map database unconditionally, which is an hour on
- * this emulator), so whoever installs registers the fragments by hand when it
- * can and falls back to a rebuild when it cannot. The rest of a member's
- * dependencies are installed on the disk, and apk resolves them against the
- * installed database when handed the file. extras is sorted by P first, so
- * the JSON's key order is stable.
- */
-export function repoIndexFrom(extras, maps, mapFiles) {
-  const extraNames = new Set(extras.map((p) => p.P));
-  const repoIndex = {};
-  for (const pkg of extras) {
-    repoIndex[pkg.P] = {
-      file: `${pkg.P}-${pkg.V}.apk`,
-      deps: dependencyTokens(pkg.D).filter((token) => extraNames.has(token)),
-      maps: maps.has(pkg.P),
-      mapFiles: [...(mapFiles.get(pkg.P) || [])].sort()
-    };
-  }
-  return repoIndex;
 }

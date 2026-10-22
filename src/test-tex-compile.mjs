@@ -83,6 +83,18 @@ function scriptedGuest(replies, emulator) {
     // over the asset its path names, and a cp from the share lands in the
     // assets under its project path.
     const argv = words(bare);
+    // The import scan: find's sources through grep, matching lines into the
+    // share, the way importLines() in src/tex/files.js asks for them.
+    if (argv[0] === "find" && argv.includes("-exec") && argv.includes("grep") && argv.includes(">")) {
+      const share = argv[argv.indexOf(">") + 1].slice("/mnt/".length);
+      const pattern = new RegExp(argv[argv.indexOf("-hE") + 1].replace(/^\\\\/, "\\\\"));
+      const lines = Object.entries(emulator.assets)
+        .filter(([name]) => /\.(tex|sty|cls)$/.test(name))
+        .flatMap(([, bytes]) => new TextDecoder().decode(bytes).split("\n"))
+        .filter((line) => pattern.test(line));
+      emulator.files.set(share, new TextEncoder().encode(lines.join("\n")));
+      return `${echoed}\nrc=0`;
+    }
     if (argv[0] === "find" && argv[1] === "/disk/project" && argv.includes(">")) {
       const share = argv[argv.indexOf(">") + 1].slice("/mnt/".length);
       emulator.files.set(share, new TextEncoder().encode(Object.keys(emulator.assets).join("\n")));
@@ -553,6 +565,127 @@ console.log("\nimports the document declares are installed before the first pass
   eq("and the pass itself needed no retries", result.passes[0].attempts, 1);
   check("an installed event was emitted", steps.some((e) => e.type === "installed"));
   eq("pdflatex ran exactly once", guest.seen.filter((c) => c.includes("pdflatex")).length, 1);
+  // The import plan and the xref scan both read the document; three guest
+  // round trips each, so the second reuses the first.
+  eq("and the document was copied out once, for the plan and the xref scan alike",
+     guest.seen.filter((c) => /^cp '\/disk\/project\/main\.tex'/.test(c)).length, 1);
+}
+
+console.log("\na preamble format rides every pass");
+{
+  const emulator = fakeEmulator({ "main.tex": new TextEncoder().encode("\\documentclass{article}\n"),
+    "main.log": cleanLog, "main.pdf": new Uint8Array([1]) });
+  const guest = scriptedGuest([
+    [/pdflatex/, ["", 0]],
+    [/^grep -q .*citation/, ["", 1]],
+    [/^test -f /, (cmd) => { const p = tested(cmd); return ["", p && emulator.assets[p] ? 0 : 1]; }]
+  ], emulator);
+  const result = await compile(guest, emulator, { format: "/run/rrd-fmt/pre-1" });
+  const pass = guest.seen.find((c) => c.includes("pdflatex"));
+  check("the pass loads the format", pass.includes(`-fmt='\\''/run/rrd-fmt/pre-1'\\''`), pass);
+  eq("and the result says it was used and kept", result.format, { used: true, rejected: false });
+}
+{
+  // A package that does not survive a dump: the pass with the format fails,
+  // the same pass without it is clean. The format is what was wrong.
+  let withFormat = 0;
+  const emulator = fakeEmulator({ "main.tex": new TextEncoder().encode("\\documentclass{article}\n"),
+    "main.pdf": new Uint8Array([1]) });
+  emulator.assets["main.log"] = cleanLog;
+  const guest = scriptedGuest([
+    [/pdflatex/, (cmd) => {
+      const fmt = cmd.includes("-fmt=");
+      if (fmt) withFormat++;
+      emulator.assets["main.log"] = fmt ? errLog : cleanLog;
+      return ["", fmt ? 1 : 0];
+    }],
+    [/^grep -q .*citation/, ["", 1]],
+    [/^test -f /, (cmd) => { const p = tested(cmd); return ["", p && emulator.assets[p] ? 0 : 1]; }]
+  ], emulator);
+  const steps = [];
+  const result = await compile(guest, emulator, { format: "/run/rrd-fmt/pre-1", onStep: (e) => steps.push(e) });
+  eq("the failing pass is run again without the format", guest.seen.filter((c) => c.includes("pdflatex")).length, 2);
+  eq("the format was tried once", withFormat, 1);
+  eq("and is reported rejected", result.format, { used: true, rejected: true });
+  eq("so the compile is clean", result.log.errors.length, 0);
+  check("with an event saying so", steps.some((e) => e.type === "format-rejected"));
+}
+{
+  // The document's own error fails with or without the format: not the format's fault.
+  const emulator = fakeEmulator({ "main.tex": new TextEncoder().encode("\\documentclass{article}\n"),
+    "main.log": errLog, "main.pdf": new Uint8Array([1]) });
+  const guest = scriptedGuest([
+    [/pdflatex/, ["", 1]],
+    [/^grep -q .*citation/, ["", 1]],
+    [/^test -f /, (cmd) => { const p = tested(cmd); return ["", p && emulator.assets[p] ? 0 : 1]; }]
+  ], emulator);
+  const result = await compile(guest, emulator, { format: "/run/rrd-fmt/pre-1" });
+  eq("an error that stays without the format does not reject it", result.format, { used: true, rejected: false });
+  check("and is still reported", result.log.errors.length > 0);
+}
+{
+  const emulator = fakeEmulator({ "main.tex": new TextEncoder().encode("\\documentclass{article}\n"),
+    "main.log": cleanLog, "main.pdf": new Uint8Array([1]) });
+  const guest = scriptedGuest([
+    [/pdflatex/, ["", 0]], [/^grep -q .*citation/, ["", 1]],
+    [/^test -f /, (cmd) => { const p = tested(cmd); return ["", p && emulator.assets[p] ? 0 : 1]; }]
+  ], emulator);
+  const result = await compile(guest, emulator, {});
+  check("without one, no pass names a format", !guest.seen.some((c) => c.includes("-fmt=")));
+  eq("and none is reported", result.format, { used: false, rejected: false });
+}
+
+console.log("\nimports anywhere in the project are installed before the first pass");
+{
+  // A chapter's import used to surface only when a pass died on it -- one per
+  // failed pass, since nonstop TeX stops at the first missing file.
+  const emulator = fakeEmulator({
+    "main.tex": new TextEncoder().encode("\\documentclass{article}\n\\input{chapters/one}\n"),
+    "chapters/one.tex": new TextEncoder().encode("\\usepackage{tikz-cd}\n% \\usepackage{commented}\n"),
+    "local.sty": new TextEncoder().encode("\\RequirePackage[dvipsnames]{xcolor}\n"),
+    "main.log": cleanLog,
+    "main.pdf": new Uint8Array([1])
+  });
+  const guest = scriptedGuest([
+    [/pdflatex/, ["", 0]],
+    [/^grep -q .*citation/, ["", 1]],
+    [/^test -f /, (cmd) => { const p = tested(cmd); return ["", p && emulator.assets[p] ? 0 : 1]; }]
+  ], emulator);
+  const calls = [];
+  const result = await compile(guest, emulator, {
+    autoInstall: {
+      map: parseOwnerMap("tikz-cd.sty tikz-cd\nxcolor.sty xcolor\ncommented.sty commented\n"),
+      install: async (names) => { calls.push(names); return { added: names }; }
+    }
+  });
+  eq("the chapter's import and the shipped package's are planned together, before pass 1",
+     calls, [["tikz-cd", "xcolor"]]);
+  check("a commented-out import is not installed", !calls.flat().includes("commented"));
+  eq("so one pass settles it", result.passes.length, 1);
+  eq("the scan is one guest command", guest.seen.filter((c) => /-exec grep -hE/.test(c)).length, 1);
+}
+{
+  // A project that ships its own class keeps it: altacv.cls beside the résumé
+  // is the document's, and installing the TeX Live one over it was ~90 s.
+  const emulator = fakeEmulator({
+    "main.tex": new TextEncoder().encode("\\documentclass{altacv}\n\\usepackage{paracol}\n"),
+    "altacv.cls": new TextEncoder().encode("\\RequirePackage{paracol}\n"),
+    "main.log": cleanLog,
+    "main.pdf": new Uint8Array([1])
+  });
+  const guest = scriptedGuest([
+    [/pdflatex/, ["", 0]],
+    [/^grep -q .*citation/, ["", 1]],
+    [/^test -f /, (cmd) => { const p = tested(cmd); return ["", p && emulator.assets[p] ? 0 : 1]; }]
+  ], emulator);
+  const calls = [];
+  await compile(guest, emulator, {
+    autoInstall: {
+      map: parseOwnerMap("altacv.cls altacv\nparacol.sty paracol\n"),
+      install: async (names) => { calls.push(names); return { added: names }; }
+    }
+  });
+  eq("the class the project ships is not installed; what it imports is", calls, [["paracol"]]);
 }
 
 console.log("\na file the log reports missing is installed and the pass is run again");

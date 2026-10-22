@@ -9,7 +9,7 @@
 // Run with: node src/test-tex-packages.mjs
 
 import { parseOwnerMap, texImports, texFonts, planInstall, mergeInstallIndex, packagesToFetch } from "./tex/packages.js";
-import { baseGeometry, IMAGE, PROFILE } from "./tex/profile.js";
+import { baseGeometry, bootState, IMAGE, PROFILE } from "./tex/profile.js";
 
 let passed = 0, failed = 0;
 const failures = [];
@@ -310,6 +310,25 @@ console.log("\nthe disk's origin is decided once and then remembered");
      baseGeometry({ imageBytes: 2684354560, imageId: "sha-b" }).baseId, "sha-b");
   eq("an unreadable identity is unknown, not matching",
      baseGeometry({ imageBytes: 2684354560 }).baseId, null);
+}
+
+console.log("\nrestoring the image's saved machine instead of booting");
+{
+  // A saved machine is the whole machine: it has to be restored by the v86
+  // build that saved it (a mismatch is fatal inside v86's init), into the
+  // same memory and disk geometry, and only over the served image.
+  const record = { v86: "v86 version: 0.5.445+gb0d8f2c", memoryMb: PROFILE.ramMb, diskBytes: 2684354560, bytes: 24054491 };
+  const here = { version: record.v86, ramMb: PROFILE.ramMb, diskBytes: 2684354560, onImage: true, servedBytes: 24054491 };
+  check("a record that is this page's is restored", bootState(record, here));
+  check("not by another v86 build", !bootState(record, { ...here, version: "v86 version: 0.5.400" }));
+  check("nor when the build cannot be read", !bootState(record, { ...here, version: null }));
+  check("not into other memory", !bootState(record, { ...here, ramMb: 512 }));
+  check("not over another disk geometry", !bootState(record, { ...here, diskBytes: 1792 * 1048576 }));
+  check("not on a blank disk or another base", !bootState(record, { ...here, onImage: false }));
+  // v86 retries a missing file forever, so a state not served whole is not tried.
+  check("not when the file is not served", !bootState(record, { ...here, servedBytes: null }));
+  check("nor served at another size", !bootState(record, { ...here, servedBytes: 1000 }));
+  check("and never without a record", !bootState(null, here) && !bootState(undefined, here));
 }
 
 console.log(`\n${passed} passed, ${failed} failed`);

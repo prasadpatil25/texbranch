@@ -3,7 +3,7 @@
 // The guest installs with `apk add --no-network`, so everything has to be
 // handed to it: the runtime (texlive), the texmf trees the paper's packages
 // live in, and the whole dependency closure down to shared libraries. This
-// resolves that closure against Alpine's v3.20 indexes on the host, downloads
+// resolves that closure against Alpine's v3.24 indexes on the host, downloads
 // the .apk files, and verifies -- by reading every archive's file list -- that
 // the files the paper actually opens are all in the set. Verifying here costs
 // a minute; discovering a missing .sty inside the emulated guest costs twenty.
@@ -20,7 +20,7 @@ const HERE = dirname(fileURLToPath(import.meta.url));
 const ROOT = join(HERE, "..", "..");
 const INDEX_DIR = join(HERE, "index");
 const PACKAGE_DIR = join(HERE, "packages");
-export const RELEASE = "v3.20";
+export const RELEASE = "v3.24";
 export const ARCH = "x86";
 const CDN = `https://dl-cdn.alpinelinux.org/alpine/${RELEASE}`;
 
@@ -56,7 +56,10 @@ const SEEDS = [
   "texmf-dist-fontsrecommended",
   "texmf-dist-mathscience",
   "texmf-dist-xetex",
-  "texmf-dist-luatex"
+  "texmf-dist-luatex",
+  // tlmgr unpacks its .tar.xz package containers with the system xz. The
+  // runtime's texlive package does not depend on it, so it is named here.
+  "xz"
 ];
 
 // Extensions that name a TeX resource rather than project-local output. The
@@ -350,7 +353,7 @@ async function main() {
 
   // What the minirootfs already has, including its provides. /bin/sh and
   // so:libc.musl-x86.so.1 resolve here and never become downloads.
-  const rootfs = join(ROOT, "vendor", "alpine", "alpine-minirootfs-3.20.10-x86.tar.gz");
+  const rootfs = join(ROOT, "vendor", "alpine", "alpine-minirootfs-3.24.0-x86.tar.gz");
   const installed = await tarFileText(rootfs, "lib/apk/db/installed");
   if (!installed) throw new Error("no lib/apk/db/installed in the minirootfs");
   const base = { names: new Map(), provides: new Set() };

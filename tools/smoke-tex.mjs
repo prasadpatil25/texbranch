@@ -18,6 +18,17 @@
 //                                            the environment; a throwaway
 //                                            opencode-smoke-* branch, deleted
 //                                            at the end with its -lease
+//   node tools/smoke-tex.mjs --busytex       also compile the same project
+//                                            with BusyTeX pdfLaTeX; needs
+//                                            spikes/tex/image/busytex/ from
+//                                            node spikes/tex/busytex.mjs
+//   node tools/smoke-tex.mjs --resume        the above, then upload
+//                                            texs/resume and compile it; the
+//                                            check for Lato and Font Awesome 5
+//   node tools/smoke-tex.mjs --install       also compile a document whose
+//                                            package is absent from the image,
+//                                            so tlmgr installs it from the
+//                                            baked TeX Live mirror
 //
 // Needs spikes/tex/image/tex-disk.img (the page boots from it) and Chrome
 // (CHROME, or the default install path). The token is typed into the page
@@ -38,6 +49,9 @@ import { createFakeGitHost } from "./fake-git-host.mjs";
 const ROOT = normalize(join(dirname(fileURLToPath(import.meta.url)), ".."));
 const REAL = process.argv.includes("--real");
 const KEEP = process.argv.includes("--keep");
+const RESUME = process.argv.includes("--resume");
+const INSTALL = process.argv.includes("--install");
+const BUSYTEX = RESUME || process.argv.includes("--busytex");
 const PORT = Number(process.env.SMOKE_PORT || 8017);
 const CDP_PORT = Number(process.env.SMOKE_CDP_PORT || 9337);
 const CHROME = process.env.CHROME ||
@@ -56,6 +70,10 @@ if (!existsSync(join(ROOT, "spikes/tex/image/tex-disk.img"))) {
   process.exit(2);
 }
 if (!CHROME) { console.error("no Chrome found; set CHROME"); process.exit(2); }
+if (BUSYTEX && !existsSync(join(ROOT, "spikes/tex/image/busytex/busytex.wasm"))) {
+  console.error("--busytex needs spikes/tex/image/busytex/; run node spikes/tex/busytex.mjs");
+  process.exit(2);
+}
 
 let owner = "smoke";
 let repo = "rrd";
@@ -89,7 +107,7 @@ function smokeScript() {
     js = js.replace(create,
       "state.host = createHost(kind, { token, owner, repo, governor: state.governor, endpoint: `${location.origin}/__github` });");
   }
-  return js + "\nwindow.__smoke = { view, state, viewer, historyView, planner };\n";
+  return js + "\nwindow.__smoke = { view, state, viewer, historyView, planner, texFiles, guestRun, refreshFiles, setMain, wasmCompiler };\n";
 }
 
 // Static files with Range and HEAD, the way serve.py serves them: v86 streams
@@ -190,15 +208,31 @@ async function echoLog() {
   shownLog = lines.length;
 }
 
-async function waitFor(label, expression, timeoutMs) {
+async function waitFor(label, expression, timeoutMs, pollMs = 1000) {
   const deadline = Date.now() + timeoutMs;
   for (;;) {
     await echoLog();
     const value = await page(expression).catch(() => null);
     if (value) return value;
     if (Date.now() > deadline) throw new Error(`timed out after ${Math.round(timeoutMs / 1000)} s waiting for ${label}`);
-    await sleep(1000);
+    await sleep(pollMs);
   }
+}
+
+// How long the steps a user waits on took, wall clock from the click, polled
+// at 100 ms: the numbers boot and compile changes are judged by. Printed at
+// the end beside the compile chain's own account of the engine's share.
+const timings = [];
+async function timed(label, click, expression, timeoutMs) {
+  const started = Date.now();
+  await page(click);
+  const value = await waitFor(label, expression, timeoutMs, 100);
+  timings.push({ label, ms: Date.now() - started });
+  return value;
+}
+async function noteEngine() {
+  timings[timings.length - 1].engine = await page(`(() => { const r = __smoke.state.lastResult;
+    return r ? { totalMs: r.totalMs, passes: (r.passes || []).map((p) => p.ms) } : null; })()`);
 }
 
 /** The branch as the host has it: paths, commit messages, and a file reader. */
@@ -255,13 +289,25 @@ async function run() {
   if (connected !== true) return;
 
   console.log("\nboot (the machine starts in the browser; minutes, not seconds)");
-  await page(`document.getElementById("boot").click()`);
-  const booted = await waitFor("the machine to run",
+  const booted = await timed("boot: click to running", `document.getElementById("boot").click()`,
     `(__smoke.state.booted && /^Running/.test(document.getElementById("status").textContent)) || (document.getElementById("status").className.includes("bad") && "bad:" + document.getElementById("status").textContent)`,
     15 * MIN);
   record("boots from the image to a running machine", booted === true, String(booted));
   if (booted !== true) return;
   record("the lease is held and syncing is on", await page(`__smoke.state.syncable && !!__smoke.state.keeper && __smoke.state.keeper.holds()`));
+  // An image built with a saved machine (spikes/tex/boot-state.mjs) is
+  // restored, not booted; its clock reads the save until the page sets it.
+  const imageRecord = JSON.parse(readFileSync(join(ROOT, "spikes/tex/image/image.json"), "utf8"));
+  if (imageRecord.state) {
+    record("the machine is restored from the image's saved state",
+      await page(`[...document.querySelectorAll("#log > div")].some((d) => /restored from the image's saved machine/.test(d.textContent))`));
+    const skew = await page(`(async () => {
+      const out = await __smoke.guestRun("date +%s; echo rc=$?", { until: (t) => /rc=\\d+\\n/.test(t) && /~% $/.test(t) });
+      const seconds = Number((out.match(/^(\\d{9,})$/m) || [])[1]);
+      return Math.abs(seconds - Date.now() / 1000);
+    })()`);
+    record("with the guest's clock set to now", skew < 10, `${skew} s off`);
+  }
   record("a starter main.tex is open as the main document",
     await page(`__smoke.state.currentFile === "main.tex" && __smoke.state.mainDoc === "main.tex"`));
 
@@ -288,19 +334,196 @@ async function run() {
   record("and the machine lane is still owed, for later", await page(`__smoke.planner.machineOwed`));
 
   console.log("\ncompile");
-  await page(`document.getElementById("compile").click()`);
-  await waitFor("the compile to start", `__smoke.state.compiling`, MIN).catch(() => {});
-  await waitFor("the compile to finish", `!__smoke.state.compiling && !!__smoke.state.lastResult`, 15 * MIN);
+  // Done means drawn: the click-to-PDF a user waits through, viewer included.
+  const shown = `!__smoke.state.compiling && !!__smoke.state.lastResult && __smoke.viewer.pages.length > 0`;
+  await timed("first machine compile: click to PDF", `document.getElementById("compile").click()`, shown, 15 * MIN);
+  await noteEngine();
+  await timed("second machine compile: click to PDF",
+    `__smoke.state.lastResult = null; document.getElementById("compile").click()`, shown, 15 * MIN);
+  await noteEngine();
   const compiled = await page(`(() => { const r = __smoke.state.lastResult;
     return { pdf: !!r.pdf, pages: r.log.pages, errors: r.log.errors.length, shown: __smoke.viewer.pages.length }; })()`);
   record("the compile writes a PDF", compiled.pdf, JSON.stringify(compiled));
   record("with no errors", compiled.errors === 0, JSON.stringify(compiled));
   record("and the viewer shows its pages", compiled.shown >= 1 && compiled.shown === compiled.pages, JSON.stringify(compiled));
 
+  // Left alone after a clean compile, the page dumps the preamble as a format
+  // in the background (src/tex/preamble.js); the compile after that loads it.
+  // The compiles above follow each other too closely for the dump to finish:
+  // each one stops it, which is the other half of the behaviour.
+  console.log("\npreamble format");
+  const dumped = await waitFor("the preamble dump",
+    `[...document.querySelectorAll("#log > div")].some((d) => /preamble of main\\.tex is a format now/.test(d.textContent)) ||
+     ([...document.querySelectorAll("#log > div")].some((d) => /preamble .* could not be dumped|preamble dump did not run/.test(d.textContent)) && "refused")`,
+    3 * MIN);
+  record("the preamble is dumped as a format once the machine is idle", dumped === true, String(dumped));
+  await timed("machine compile with the preamble format: click to PDF",
+    `__smoke.state.lastResult = null; document.getElementById("compile").click()`, shown, 15 * MIN);
+  await noteEngine();
+  const formatted = await page(`(() => { const r = __smoke.state.lastResult;
+    return { format: r.format, pdf: !!r.pdf, pages: r.log.pages, errors: r.log.errors.length }; })()`);
+  record("the next compile loads it", !!formatted.format && formatted.format.used && !formatted.format.rejected,
+    JSON.stringify(formatted));
+  record("and writes the same document", formatted.pdf && formatted.errors === 0 && formatted.pages === compiled.pages,
+    JSON.stringify(formatted));
+
+  if (INSTALL) {
+    console.log("\nTeX Live auto-install (fontawesome5, absent from the image)");
+    const source = "\\documentclass{article}\n\\usepackage{fontawesome5}\n" +
+      "\\begin{document}\n\\faIcon{star}\n\\end{document}\n";
+    const seeded = await page(`(async () => {
+      const bytes = new TextEncoder().encode(${JSON.stringify(source)});
+      await __smoke.texFiles.write(__smoke.guestRun, __smoke.state.emulator, {
+        path: "tl-install.tex", bytes
+      });
+      if (__smoke.state.project) __smoke.state.project.dirty.mark("tl-install.tex");
+      await __smoke.refreshFiles();
+      __smoke.setMain("tl-install.tex", { remember: false });
+      return true;
+    })()`);
+    record("the missing-package document is on the project", seeded === true, String(seeded));
+
+    await page(`__smoke.state.lastResult = null; document.getElementById("compile").click()`);
+    await waitFor("the auto-install compile to start", `__smoke.state.compiling`, MIN).catch(() => {});
+    const installedDone = await waitFor("the auto-install compile to finish",
+      `!__smoke.state.compiling && !!__smoke.state.lastResult &&
+       __smoke.state.lastResult.job === "tl-install"`, 30 * MIN);
+    record("the compile finishes", installedDone === true, String(installedDone));
+    const installed = await page(`(() => { const r = __smoke.state.lastResult;
+      return { pdf: !!r.pdf, errors: r.log.errors.length, job: r.job,
+        installs: (r.installs || []).map((i) => ({ packages: i.packages, added: i.added })) };
+    })()`);
+    record("tlmgr installs the package the document imports",
+      installed.installs.some((i) => (i.added || []).includes("fontawesome5")),
+      JSON.stringify(installed));
+    record("and the retried compile writes a PDF with no errors",
+      installed.pdf && installed.errors === 0, JSON.stringify(installed));
+    await page(`__smoke.setMain("main.tex", { remember: false }); __smoke.refreshFiles()`);
+  }
+
+  // The other lane: the same project, compiled by the WASM engine in the tab.
+  // This is where the vendored assets are actually fetched over HTTP (the
+  // suite reads them from disk), decoded in the browser, and driven through
+  // the page's own engine switch.
+  console.log("\ncompile with the WASM engine (Tectonic XeLaTeX)");
+  await page(`(() => {
+    const s = document.getElementById("engineKind");
+    s.value = "wasm"; s.dispatchEvent(new Event("change"));
+    const c = document.getElementById("compiler");
+    c.value = "xelatex"; c.dispatchEvent(new Event("change"));
+  })()`);
+  const wasmDone = await timed("Tectonic compile: click to result", `document.getElementById("compile").click()`,
+    `!__smoke.state.compiling && __smoke.state.lastResult && __smoke.state.lastResult.compiler === "wasm" && __smoke.state.lastResult.backend !== "busytex"`, 10 * MIN);
+  record("the WASM engine compiles the project", wasmDone === true, String(wasmDone));
+  const wasm = await page(`(() => { const r = __smoke.state.lastResult;
+    return { compiler: r.compiler, backend: r.backend, pdf: !!r.pdf, pages: r.log.pages, errors: r.log.errors.length, shown: __smoke.viewer.pages.length }; })()`);
+  record("writes a PDF with no errors", wasm.pdf && wasm.errors === 0, JSON.stringify(wasm));
+  record("and the viewer shows its pages", wasm.shown >= 1 && wasm.shown === wasm.pages, JSON.stringify(wasm));
+  if (BUSYTEX) {
+    console.log("\ncompile with the WASM engine (BusyTeX pdfLaTeX)");
+    await page(`(() => {
+      const c = document.getElementById("compiler");
+      c.value = "pdflatex"; c.dispatchEvent(new Event("change"));
+    })()`);
+    await page(`document.getElementById("compile").click()`);
+    const busyDone = await waitFor("the BusyTeX compile to finish",
+      `!__smoke.state.compiling && __smoke.state.lastResult && __smoke.state.lastResult.backend === "busytex"`, 20 * MIN);
+    record("BusyTeX compiles the project", busyDone === true, String(busyDone));
+    const busy = await page(`(() => { const r = __smoke.state.lastResult;
+      return { backend: r.backend, engine: r.engine, pdf: !!r.pdf, pages: r.log.pages, errors: r.log.errors.length, shown: __smoke.viewer.pages.length }; })()`);
+    record("writes a PDF with no errors", busy.pdf && busy.errors === 0, JSON.stringify(busy));
+    record("and the viewer shows its pages", busy.shown >= 1 && busy.shown === busy.pages, JSON.stringify(busy));
+  }
+
+  if (RESUME) {
+    console.log("\nresume: Lato and Font Awesome 5 from the extra pack");
+    const seeded = await page(`(async () => {
+      const names = ["Prasad_Patil_Resume_altacv.tex", "altacv.cls"];
+      for (const name of names) {
+        const response = await fetch("/texs/resume/" + encodeURIComponent(name));
+        if (!response.ok) throw new Error(name + " answered HTTP " + response.status);
+        await __smoke.texFiles.write(__smoke.guestRun, __smoke.state.emulator, {
+          path: name, bytes: new Uint8Array(await response.arrayBuffer())
+        });
+        if (__smoke.state.project) __smoke.state.project.dirty.mark(name);
+      }
+      await __smoke.refreshFiles();
+      __smoke.setMain("Prasad_Patil_Resume_altacv.tex", { remember: false });
+      return true;
+    })()`);
+    record("the resume and its class are on the project", seeded === true, String(seeded));
+
+    await page(`__smoke.state.lastResult = null; document.getElementById("compile").click()`);
+    await waitFor("the resume compile to start", `__smoke.state.compiling`, MIN).catch(() => {});
+    const resumeDone = await waitFor("the resume compile to finish",
+      `!__smoke.state.compiling && __smoke.state.lastResult &&
+       __smoke.state.lastResult.backend === "busytex" &&
+       __smoke.state.lastResult.job === "Prasad_Patil_Resume_altacv"`,
+      20 * MIN);
+    record("BusyTeX compiles the resume", resumeDone === true, String(resumeDone));
+    const resume = await page(`(() => { const r = __smoke.state.lastResult;
+      return { job: r.job, backend: r.backend, pdf: !!r.pdf, pages: r.log.pages,
+        errors: r.log.errors.length, shown: __smoke.viewer.pages.length };
+    })()`);
+    record("with Lato and Font Awesome 5 available", resume.pdf && resume.errors === 0, JSON.stringify(resume));
+    record("and the viewer shows its pages", resume.shown >= 1 && resume.shown === resume.pages, JSON.stringify(resume));
+    const fonts = await page(`(() => {
+      const bytes = __smoke.state.lastResult.pdf;
+      let text = "";
+      for (let at = 0; at < bytes.length; at += 8192) {
+        text += String.fromCharCode(...bytes.subarray(at, at + 8192));
+      }
+      return [...text.matchAll(/\\/BaseFont\\s*\\/([^\\s\\/\\[\\]<>]+)/g)].map((m) => m[1]);
+    })()`);
+    record("the PDF embeds Lato", fonts.some((name) => /lato/i.test(name)), fonts.join(", "));
+
+    console.log("\nresume with Tectonic XeLaTeX");
+    await page(`(() => {
+      const c = document.getElementById("compiler");
+      c.value = "xelatex"; c.dispatchEvent(new Event("change"));
+    })()`);
+    await page(`__smoke.state.lastResult = null; document.getElementById("compile").click()`);
+    await waitFor("the XeLaTeX resume compile to start", `__smoke.state.compiling`, MIN).catch(() => {});
+    const xetexDone = await waitFor("the XeLaTeX resume compile to finish",
+      `!__smoke.state.compiling && __smoke.state.lastResult &&
+       __smoke.state.lastResult.backend !== "busytex" &&
+       __smoke.state.lastResult.job === "Prasad_Patil_Resume_altacv"`,
+      20 * MIN);
+    record("Tectonic compiles the resume under XeLaTeX", xetexDone === true, String(xetexDone));
+    const xetex = await page(`(() => { const r = __smoke.state.lastResult;
+      return { compiler: r.compiler, backend: r.backend, pdf: !!r.pdf, pages: r.log.pages,
+        errors: r.log.errors.length, messages: r.log.errors.map((e) => e.message),
+        contexts: r.log.errors.map((e) => e.context), shown: __smoke.viewer.pages.length };
+    })()`);
+    record("with no errors", xetex.pdf && xetex.errors === 0, JSON.stringify(xetex));
+    if (xetex.errors) {
+      const raw = await page(`__smoke.wasmCompiler._engine ? __smoke.wasmCompiler._engine.log() : ""`);
+      console.log(raw.split(/\r?\n/).filter((line) => /Version mismatch|hyperref|psdextra|hxetex|pdfx|afterpage|CreationDate|ifmtarg/i.test(line)).join("\n"));
+    }
+    record("and the viewer shows its pages", xetex.shown >= 1 && xetex.shown === xetex.pages, JSON.stringify(xetex));
+    const xfonts = await page(`(() => {
+      const bytes = __smoke.state.lastResult.pdf;
+      let text = "";
+      for (let at = 0; at < bytes.length; at += 8192) {
+        text += String.fromCharCode(...bytes.subarray(at, at + 8192));
+      }
+      return [...text.matchAll(/\\/BaseFont\\s*\\/([^\\s\\/\\[\\]<>]+)/g)].map((m) => m[1]);
+    })()`);
+    record("with Lato and Font Awesome 5", xfonts.some((name) => /lato/i.test(name)) &&
+      xfonts.some((name) => /fontawesome/i.test(name)), xfonts.join(", "));
+  }
+  await page(`(() => {
+    const s = document.getElementById("engineKind");
+    s.value = "machine"; s.dispatchEvent(new Event("change"));
+  })()`);
+
   console.log("\nsync: the machine lane, on request");
   const machineBefore = machineCommits(await branchState(branch));
   await page(`document.getElementById("sync").click()`);
-  await waitFor("the sync", `/^(Synced to|Nothing to sync)/.test(document.getElementById("status").textContent)`, 8 * MIN);
+  // The status is written before the project lane's follow-up commit and
+  // planner.synced(); wait for the whole sync, or the assertion below races it.
+  await waitFor("the sync",
+    `/^(Synced to|Nothing to sync)/.test(document.getElementById("status").textContent) && !__smoke.planner.machineOwed`, 8 * MIN);
   const synced = await branchState(branch);
   record("Sync commits the machine lane", machineCommits(synced) > machineBefore, `${machineCommits(synced)} vs ${machineBefore}`);
   record("and nothing is owed after it", await page(`!__smoke.planner.machineOwed`));
@@ -332,6 +555,16 @@ try {
   console.log(`\n  FAIL  ${err.message}`);
 }
 for (const error of pageErrors) record("no uncaught error in the page", false, error);
+
+if (timings.length) {
+  console.log("\ntimings");
+  for (const { label, ms, engine } of timings) {
+    const share = engine
+      ? `   (chain ${(engine.totalMs / 1000).toFixed(1)} s, passes ${engine.passes.map((m) => (m / 1000).toFixed(1)).join(" + ")} s)`
+      : "";
+    console.log(`  ${(ms / 1000).toFixed(1).padStart(6)} s  ${label}${share}`);
+  }
+}
 
 // ------------------------------------------------------------------- cleanup
 

@@ -97,6 +97,29 @@ async function readBack(emulator, share) {
 }
 
 /**
+ * Take a file out of the share once the guest or the browser is done with it.
+ *
+ * The share is the emulator's own in-memory filesystem, so the browser can
+ * unlink the file there itself (v86's fs9p.DeleteNode) instead of asking the
+ * guest for an `rm`: one guest round trip less on every read, write, list
+ * and scan, which a compile makes about eight of. Safe because every share
+ * name is unique to its call and the guest has closed the file by now; the
+ * kernel's 9p client keeps no dentry for it that a later lookup could trust.
+ * An emulator without it -- the suites' fakes, a share mounted elsewhere --
+ * gets the guest's rm, as before.
+ */
+async function dropShare(run, emulator, share, transfer) {
+  const fs9p = emulator && emulator.fs9p;
+  if (transfer === TRANSFER && fs9p && typeof fs9p.DeleteNode === "function") {
+    try {
+      fs9p.DeleteNode(share);
+      return;
+    } catch { /* the guest can still remove it */ }
+  }
+  await rc(run, `rm -f ${quote(`${transfer}/${share}`)}`);
+}
+
+/**
  * Put a file on the disk, from bytes the browser holds.
  *
  * @param {Function} run the guest runner
@@ -129,7 +152,7 @@ export async function write(run, emulator, {
   } finally {
     // The share is memory; leaving a copy there would outlive its usefulness
     // and confuse the next operation that lists it.
-    await rc(run, `rm -f ${quote(`${transfer}/${share}`)}`);
+    await dropShare(run, emulator, share, transfer);
   }
   return { path, bytes: bytes.length };
 }
@@ -159,7 +182,7 @@ export async function read(run, emulator, {
   try {
     return await readBack(emulator, share);
   } finally {
-    await rc(run, `rm -f ${quote(`${transfer}/${share}`)}`);
+    await dropShare(run, emulator, share, transfer);
   }
 }
 
@@ -198,7 +221,7 @@ export async function readDiskFile(run, emulator, {
   try {
     return await readBack(emulator, share);
   } finally {
-    await rc(run, `rm -f ${quote(`${transfer}/${share}`)}`);
+    await dropShare(run, emulator, share, transfer);
   }
 }
 
@@ -230,7 +253,7 @@ export async function list(run, emulator, {
   await rc(run, `mkdir -p ${quote(root)}`);
   const { ok, output } = await rc(run, `find ${quote(root)} -type f > ${quote(`${transfer}/${share}`)} 2>&1`);
   if (!ok) {
-    await rc(run, `rm -f ${quote(`${transfer}/${share}`)}`);
+    await dropShare(run, emulator, share, transfer);
     throw new MountError(UNKNOWN, `listing the project failed.`, output);
   }
 
@@ -243,7 +266,53 @@ export async function list(run, emulator, {
       .map((line) => line.startsWith(`${root}/`) ? line.slice(root.length + 1) : line)
       .sort();
   } finally {
-    await rc(run, `rm -f ${quote(`${transfer}/${share}`)}`);
+    await dropShare(run, emulator, share, transfer);
+  }
+}
+
+/**
+ * The commands whose lines say what a source imports or which font it names:
+ * what texImports and texFonts in src/tex/packages.js read. A line, not a
+ * command: the scan below is grep, and what matters is that the line comes back.
+ */
+const IMPORT_LINE = "\\\\(usepackage|RequirePackage|documentclass|setmainfont|setsansfont|" +
+  "setmonofont|setmathfont|newfontfamily|newfontface|fontspec)";
+
+/**
+ * Every line in the project's sources -- .tex, .sty and .cls, at any depth --
+ * that imports a package or names a font, as one text.
+ *
+ * The compile chain plans its installs from these before the first pass. The
+ * main document alone was not enough: a \usepackage in an \input chapter, or
+ * a class the project ships that loads more, was only found when a pass died
+ * on it, and in nonstop mode TeX stops at the first missing file, so each one
+ * cost a failed pass and the third was past the retry limit. One guest
+ * command and one share read, whatever the project's size; a line a command
+ * spills past is still read in full from the main document by the caller.
+ *
+ * A head start, never the authority: any failure returns "" and the log loop
+ * finds what is missing as before.
+ *
+ * @returns {Promise<string>}
+ */
+export async function importLines(run, emulator, {
+  mountpoint = MOUNTPOINT, transfer = TRANSFER
+} = {}) {
+  const root = `${mountpoint}/${PROJECT_DIR}`;
+  const share = shareName("imports");
+  try {
+    // grep exits 1 when nothing matches; the status is not the answer, the
+    // share file is, so the line ends in `:` and an empty file means none.
+    await rc(
+      run,
+      `find ${quote(root)} -type f \\( -name '*.tex' -o -name '*.sty' -o -name '*.cls' \\) ` +
+      `-exec grep -hE ${quote(IMPORT_LINE)} {} + > ${quote(`${transfer}/${share}`)} 2>/dev/null; :`
+    );
+    return new TextDecoder().decode(await readBack(emulator, share));
+  } catch {
+    return "";
+  } finally {
+    await dropShare(run, emulator, share, transfer).catch(() => {});
   }
 }
 
@@ -283,13 +352,13 @@ export async function scan(run, emulator, {
     `find ${quote(root)} -type f -exec stat -c '%s %y %n' {} + > ${quote(`${transfer}/${share}`)} 2>&1`
   );
   if (!ok) {
-    await rc(run, `rm -f ${quote(`${transfer}/${share}`)}`);
+    await dropShare(run, emulator, share, transfer);
     throw new MountError(UNKNOWN, `scanning the project failed.`, output);
   }
   try {
     return parseScan(new TextDecoder().decode(await readBack(emulator, share)), root);
   } finally {
-    await rc(run, `rm -f ${quote(`${transfer}/${share}`)}`);
+    await dropShare(run, emulator, share, transfer);
   }
 }
 

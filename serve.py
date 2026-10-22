@@ -75,6 +75,12 @@ ARGS = [a for i, a in enumerate(ARGV) if not a.startswith("--") and i not in _ta
 PORTS = [int(a) for a in ARGS] or [8000, 8001]
 
 
+# BusyTeX's packs are a pinned release (spikes/tex/busytex.mjs verifies the
+# SHA-256), so a reload should not re-download 606 MB. Everything else stays
+# no-store: the app and the image are edited in place during development.
+CACHEABLE = ("/spikes/tex/image/busytex/",)
+
+
 class RangeHandler(http.server.SimpleHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
 
@@ -90,7 +96,8 @@ class RangeHandler(http.server.SimpleHTTPRequestHandler):
 
     def end_headers(self):
         self.send_header("Accept-Ranges", "bytes")
-        self.send_header("Cache-Control", "no-store")
+        self.send_header("Cache-Control",
+                         "public, max-age=86400" if self.path.startswith(CACHEABLE) else "no-store")
         super().end_headers()
 
     def send_head(self):

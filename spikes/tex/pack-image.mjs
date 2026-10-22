@@ -20,12 +20,15 @@
 // dozen bytes each.
 //
 // The parts sit in image/parts/ beside the image, and the record the page
-// already reads -- image.json -- gains a `parts` entry describing them. The
-// page boots the compressed stream when the image is the branch's base and
-// the record says the parts are there, and falls back to the raw file
-// otherwise, so the raw image can stay served while the parts are adopted.
+// already reads -- image.json -- gains a `parts` entry describing them,
+// including the digest of the image they were packed from. The page boots
+// from the parts (v86's `use_parts`) only when that digest is the record's
+// own: a rebuilt image whose parts were not repacked boots from the raw file,
+// never from another build's parts. Reads through a part-file buffer go
+// through guardPartReads (src/device/v86.js), which keeps written blocks
+// visible where libv86's own part reads would answer with the image's bytes.
 //
-// Run from anywhere:  node spikes/tex/pack-image.mjs [--chunk 1048576]
+// Run from anywhere:  node spikes/tex/pack-image.mjs [--chunk 262144]
 // Reads spikes/tex/image/tex-disk.img (refusing when image.json does not
 // describe it), writes spikes/tex/image/parts/, and updates image.json. A
 // rerun over an unchanged image skips the chunks it already wrote.
@@ -38,13 +41,22 @@ import { basename, dirname, extname, join } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { zstdCompressSync } from "node:zlib";
 
+import { PROFILE } from "../../src/tex/profile.js";
+
 const HERE = dirname(fileURLToPath(import.meta.url));
 const IMAGE_PATH = join(HERE, "image", "tex-disk.img");
 const PARTS_DIR = join(HERE, "image", "parts");
 const META_PATH = join(HERE, "image", "image.json");
 
-/** The chunk size the page boots with; what v86's fixed_chunk_size must be. */
-export const PART_CHUNK = 1024 * 1024;
+/**
+ * The part size, which the page passes to v86 as fixed_chunk_size: the
+ * page's own chunk size, 256 KiB. Measured on the image, the 129 chunks a
+ * boot and a first compile read cost 11.0 MB of zstd as 256 KiB parts and
+ * 22.1 MB as 1 MiB parts -- a bigger part drags in neighbours nobody reads
+ * (70 MB raw for the same set) -- against 32.3 MB as raw ranges. The whole
+ * image is 818.8 MB in 10240 files against 798.6 MB in 2560.
+ */
+export const PART_CHUNK = PROFILE.chunkSize;
 
 /**
  * Split an image into zstd chunks and record them beside it.
@@ -53,8 +65,7 @@ export const PART_CHUNK = 1024 * 1024;
  * @param {string} options.source the raw disk image
  * @param {string} options.outDir where the chunk files go
  * @param {string} [options.metaPath] the record to update; refused when it
- *   does not describe `source`, because that record is what lets the page
- *   trust the parts
+ *   does not describe `source`, because that record ties the parts to a disk
  * @param {number} [options.chunkSize]
  * @param {(step: Object) => void} [options.onStep]
  * @returns {{base: string, chunkSize: number, bytes: number, files: number,
@@ -70,8 +81,8 @@ export function packImage({
   const bytes = statSync(source).size;
   const sourceMtime = statSync(source).mtimeMs;
 
-  // image.json is the page's reason to trust the parts, so it has to be in
-  // hand and about this image before any of them are written.
+  // image.json is what ties the parts to an image, so it has to be in hand
+  // and about this disk before any of them are written.
   if (!existsSync(metaPath)) {
     throw new Error(
       `no ${metaPath}; the parts are only usable beside a record that ` +
@@ -134,7 +145,9 @@ export function packImage({
     }
   }
 
-  meta.parts = { chunkSize, files: chunks, bytes, compressedBytes };
+  // The digest ties the parts to the build they were cut from; the page
+  // boots from them only when it is the record's own.
+  meta.parts = { chunkSize, files: chunks, bytes, compressedBytes, sha256: meta.sha256 };
   writeFileSync(metaPath, JSON.stringify(meta, null, 2) + "\n");
 
   return { base, chunkSize, bytes, files: chunks, compressedBytes, written, skipped };
@@ -161,7 +174,7 @@ async function main() {
     `${mb(result.compressedBytes)} MB zstd (${(result.bytes / result.compressedBytes).toFixed(2)}x), ` +
     `${result.written} written, ${result.skipped} skipped in ${secs} s`
   );
-  console.log(`  recorded in ${META_PATH}, served from ${PARTS_DIR}`);
+  console.log(`  recorded in ${META_PATH}, chunks in ${PARTS_DIR}`);
 }
 
 if (import.meta.url === pathToFileURL(process.argv[1] || "").href) {

@@ -17,6 +17,7 @@ import { createHost } from "../src/host/index.js";
 import { Machine, ConflictError } from "../src/core/machine.js";
 import { Lease, LeaseKeeper, uniqueHolderName } from "../src/core/lease.js";
 import { V86Device, runnerFlush } from "../src/device/v86.js";
+import { prefetchRanges, prefetch } from "../src/device/prefetch.js";
 import { Governor } from "../src/core/governor.js";
 import { Terminal } from "../src/ui/terminal.js";
 import * as fsModule from "../src/guest/fs.js";
@@ -24,11 +25,14 @@ import * as alpineModule from "../src/guest/alpine.js";
 import { makeRunner, serialize, exclusive, cancellable, CancelledError, MAX_LINE_BYTES } from "../src/guest/runner.js";
 import { bootOptions } from "./guest-image.js";
 import { publish, escapeHtml } from "../src/core/publish.js";
-import { PROFILE, ROOTFS_URL, ROOTFS_NAME, IMAGE, baseGeometry, COMPILERS, DEFAULT_COMPILER, checkJob } from "../src/tex/profile.js";
+import { PROFILE, ROOTFS_URL, ROOTFS_NAME, IMAGE, baseGeometry, bootState, COMPILERS, DEFAULT_COMPILER, checkJob } from "../src/tex/profile.js";
 import * as texFiles from "../src/tex/files.js";
 import * as projectModule from "../src/tex/project.js";
 import { compile } from "../src/tex/compile.js";
-import { parseOwnerMap, mergeInstallIndex, packagesToFetch } from "../src/tex/packages.js";
+import * as preambleModule from "../src/tex/preamble.js";
+import { wasmCompiler } from "../src/tex/wasm.js";
+import { busytexCompiler } from "../src/tex/busytex.js";
+import { parseOwnerMap, mergeInstallIndex } from "../src/tex/packages.js";
 import * as manifestModule from "../src/core/manifest.js";
 import { toPdfPoint, fromPdfPoint, toPoints, SP_PER_POINT, tagForFile } from "../src/tex/synctex.js";
 import {
@@ -84,11 +88,14 @@ const toBytes = (text) => new TextEncoder().encode(text);
 const state = {
   host: null, device: null, machine: null, emulator: null, terminal: null,
   governor: null, lease: null, keeper: null, bootFailed: false,
-  booted: false, chrootReady: false, provisioned: false,
+  booted: false, chrootReady: false, chrootChecked: false, provisioned: false,
   files: [], currentFile: null, dirty: false, compiling: false,
   saveTimer: null, syncTimer: null, syncQueue: Promise.resolve(),
   lastResult: null, synctexDoc: null,
-  imagePackages: undefined, engines: null, fontconfigReady: false,
+  imagePackages: undefined, imageMeta: null, warmToken: null,
+  // The preamble format the machine holds for one job (src/tex/preamble.js),
+  // and the preambles a dump or a pass refused, by compiler and text.
+  preamble: null, preambleRefused: new Set(), engines: null, fontconfigReady: false,
   project: null, syncable: false,
   // The last workspace scan (path -> size and mtime), the main document, and
   // whether the editor pane is showing a binary file's preview.
@@ -97,7 +104,7 @@ const state = {
   lint: new Map(), chktex: undefined,
   // The running compile's stop token, a compile asked for while one ran, and
   // the last compile that wrote a PDF (shown when a later one writes none).
-  compileToken: null, compileAgain: false, lastGood: null
+  compileToken: null, compileBackend: null, compileAgain: false, lastGood: null
 };
 
 // --- small comforts -----------------------------------------------------------
@@ -119,6 +126,58 @@ function status(text, kind = "idle") {
 
 function enable(ids, on) { for (const id of ids) $(id).disabled = !on; }
 
+// The compiler menu has two shapes: the machine's four Overleaf names, and the
+// two engines the tab can run for WASM (BusyTeX pdfLaTeX and Tectonic XeLaTeX).
+// They are separate settings, so switching engines does not overwrite the
+// other lane's choice.
+const MACHINE_COMPILERS = Object.keys(COMPILERS).map((value) => ({
+  value,
+  label: { pdflatex: "pdfLaTeX", latex: "LaTeX (DVI)", xelatex: "XeLaTeX", lualatex: "LuaLaTeX" }[value] || value
+}));
+const WASM_COMPILERS = [
+  { value: "pdflatex", label: "pdfLaTeX (BusyTeX)" },
+  { value: "xelatex", label: "XeLaTeX (Tectonic)" }
+];
+const compilerChoices = (kind) => kind === "wasm" ? WASM_COMPILERS : MACHINE_COMPILERS;
+const compilerKey = (kind) => kind === "wasm" ? "tex.compilerWasm" : "tex.compiler";
+let compilerLane = null;
+
+function storedCompiler(kind) {
+  const fallback = kind === "wasm" ? "pdflatex" : DEFAULT_COMPILER;
+  try {
+    const value = localStorage.getItem(compilerKey(kind));
+    return compilerChoices(kind).some((choice) => choice.value === value) ? value : fallback;
+  } catch {
+    return fallback;
+  }
+}
+
+/** Rebuild the menu for one lane, keeping its own remembered choice. */
+function showCompiler(kind) {
+  const select = $("compiler");
+  const choices = compilerChoices(kind);
+  const value = compilerLane === kind && choices.some((choice) => choice.value === select.value)
+    ? select.value
+    : storedCompiler(kind);
+  select.replaceChildren(...choices.map(({ value, label }) => {
+    const option = document.createElement("option");
+    option.value = value;
+    option.textContent = label;
+    return option;
+  }));
+  select.value = value;
+  // The machine probe knows which of its four engines exist; rebuilding the
+  // menu for a lane must not forget that and re-enable a missing one.
+  if (kind === "machine" && state.engines) {
+    for (const option of select.options) {
+      option.disabled = !state.engines.has(option.value);
+      option.title = option.disabled ? `${option.value} is not installed on this machine` : "";
+    }
+    if (select.selectedOptions[0]?.disabled) select.value = DEFAULT_COMPILER;
+  }
+  compilerLane = kind;
+}
+
 // --- connection ----------------------------------------------------------------
 
 try {
@@ -130,6 +189,7 @@ try {
   if (savedBranch) $("branch").value = savedBranch;
   const savedCompiler = localStorage.getItem("tex.compiler");
   if (savedCompiler && COMPILERS[savedCompiler]) $("compiler").value = savedCompiler;
+  if (localStorage.getItem("tex.engineKind") === "wasm") $("engineKind").value = "wasm";
 } catch { /* storage may be unavailable */ }
 
 // The compiler is a setting, persisted the way the branch is, and read fresh
@@ -137,10 +197,40 @@ try {
 // to the default for anything outside its safe list.
 $("compiler").addEventListener("change", () => {
   const value = $("compiler").value;
-  try { localStorage.setItem("tex.compiler", value); } catch { /* ignore */ }
+  try { localStorage.setItem(compilerKey(engineKind()), value); } catch { /* ignore */ }
   const label = $("compiler").selectedOptions[0].textContent;
   log(`compiler set to ${label}; the next compile uses it`);
   status(`Compiler: ${label}.`, "idle");
+});
+
+// Where the compile runs, per browser like the compiler: the machine's own
+// LaTeX over the guest, or a WASM engine in this tab. WASM has two backends,
+// chosen by the compiler menu: BusyTeX is the machine's pdfLaTeX behaviour
+// (microtype expansion included), Tectonic is XeLaTeX. The menu is rebuilt
+// per lane so neither choice overwrites the other.
+function engineKind() {
+  return $("engineKind").value === "wasm" ? "wasm" : "machine";
+}
+
+function applyEngineKind() {
+  if (!state.booted) return;
+  const wasm = engineKind() === "wasm";
+  showCompiler(wasm ? "wasm" : "machine");
+  $("compiler").disabled = false;
+  $("compiler").title = wasm
+    ? "pdfLaTeX runs BusyTeX, which downloads about 650 MB on its first compile; XeLaTeX runs Tectonic. DVI and LuaLaTeX are machine-only for now."
+    : "The engine the compile runs, under the names Overleaf offers. LaTeX writes a DVI (turned into a PDF when the machine can); XeLaTeX and LuaLaTeX are greyed out when this machine does not carry them.";
+}
+
+$("engineKind").addEventListener("change", () => {
+  try { localStorage.setItem("tex.engineKind", engineKind()); } catch { /* ignore */ }
+  applyEngineKind();
+  if (engineKind() === "wasm") {
+    log("engine set to WASM: pdfLaTeX runs BusyTeX in this tab, XeLaTeX runs Tectonic; the machine's compilers are not used");
+  } else {
+    log(`engine set to the machine: compiles run ${$("compiler").value} inside the guest`);
+  }
+  status(`Engine: ${$("engineKind").selectedOptions[0].textContent}.`, "idle");
 });
 
 async function connectRepository() {
@@ -191,6 +281,7 @@ $("boot").addEventListener("click", async () => {
   let bootHold = null;
   try {
     state.imagePackages = undefined;
+    state.imageMeta = null;
     // The branch's readable copy of the sources: `index` is what the branch's
     // project/ tree held at the last pull or commit, `dirty` the workspace
     // paths this session has saved and not yet pushed.
@@ -203,12 +294,22 @@ $("boot").addEventListener("click", async () => {
     // Either way the disk's origin is settled before the emulator is built:
     // a machine cannot change its base later without its chunks hydrating
     // onto the wrong disk.
+    //
+    // The image's length and record are asked for at once with the branch,
+    // not after it: three round trips that each waited on the one before, and
+    // a branch on the image needs all three.
+    const imageHead = headLength(IMAGE.url);
+    const imageRecord = servedImageMeta();
     const peeked = await peekManifest(branch);
     const existingManifest = peeked ? peeked.manifest : null;
     let imageBytes = null;
     let imageId = null;
+    let imageMeta = null;
     if (existingManifest) {
-      if (!existingManifest.baseIsBlank && (await headLength(existingManifest.base)) === null) {
+      const reachable = existingManifest.base === IMAGE.url
+        ? await imageHead
+        : existingManifest.baseIsBlank ? 0 : await headLength(existingManifest.base);
+      if (!existingManifest.baseIsBlank && reachable === null) {
         throw new Error(
           `this machine is built on ${existingManifest.base}, which is not ` +
           `reachable from here; without it the disk would boot with holes.`
@@ -220,15 +321,17 @@ $("boot").addEventListener("click", async () => {
       // branch, and an unread served identity refuses -- so the same build
       // could never be booted twice.
       if (!existingManifest.baseIsBlank && existingManifest.base === IMAGE.url) {
-        imageId = await servedImageId();
+        imageMeta = await imageRecord;
+        imageId = imageMeta ? imageMeta.sha256 : null;
       }
     } else {
-      imageBytes = await headLength(IMAGE.url);
+      imageBytes = await imageHead;
       if (imageBytes === null) {
         log(`no prebuilt TeX image at ${IMAGE.url}; booting a blank disk, and ` +
             `Install TeX will be needed`, "warn");
       } else {
-        imageId = await servedImageId();
+        imageMeta = await imageRecord;
+        imageId = imageMeta ? imageMeta.sha256 : null;
       }
     }
     const geometry = baseGeometry({ existing: existingManifest, imageBytes, imageId });
@@ -259,14 +362,57 @@ $("boot").addEventListener("click", async () => {
         url: geometry.base, size: diskSize,
         async: true, fixed_chunk_size: PROFILE.chunkSize
       };
+      // The same image as zstd parts, when pack-image.mjs packed them from
+      // this very build (the record names the digest it read): the TeX tree
+      // a boot and a compile read compresses ~2-3x over the wire. The base
+      // the branch records stays the image itself -- parts are a transport,
+      // not a different disk -- and a part-file buffer is read through
+      // guardPartReads (src/device/v86.js), which keeps writes visible.
+      //
+      // v86 names each part by splitting this URL at the first dot that
+      // reaches the end (its pattern is /\.[^\.]+(\.zst)?$/, and the leftmost
+      // match wins), so "../spikes/..." became ".-0-262144./spikes/...zst" and
+      // every part 404'd -- which v86 retries forever, and the BIOS's first
+      // read of the disk never returned. A dotted host does the same. So the
+      // URL handed over is path-absolute, and parts are used only when
+      // ".zst" is the only dot in it.
+      const parts = imageMeta && imageMeta.parts;
+      const partsPath = new URL(IMAGE.parts, location.href).pathname;
+      if (geometry.base === IMAGE.url && parts && parts.sha256 === imageMeta.sha256 &&
+          parts.bytes === diskSize && Number.isInteger(parts.chunkSize) && parts.chunkSize > 0 &&
+          partsPath.indexOf(".") === partsPath.length - ".zst".length) {
+        hda = {
+          url: partsPath, size: diskSize,
+          async: true, use_parts: true, fixed_chunk_size: parts.chunkSize
+        };
+      }
     }
 
-    state.emulator = new V86({
-      ...bootOptions({}),
-      memory_size: PROFILE.ramMb * 1024 * 1024,
-      hda
+    // A machine saved at its prompt, restored in place of the kernel's boot
+    // (spikes/tex/boot-state.mjs; 0.7 s to a working prompt against 7.8 s
+    // booting, measured in Node) when its record is this page's: same v86,
+    // memory and disk, on the served image. The kernel and initramfs are not
+    // fetched then; the state carries them. v86 restores inside its own init,
+    // in the same turn that builds the disk, so the device -- and with it
+    // hydration and the prefetch below -- only appears after the restore,
+    // which would otherwise reset the blocks they wrote.
+    const fromState = bootState(imageMeta && imageMeta.state, {
+      version: imageMeta && imageMeta.state ? await servedV86Version() : null,
+      ramMb: PROFILE.ramMb, diskBytes: diskSize,
+      onImage: !geometry.baseIsBlank && geometry.base === IMAGE.url,
+      servedBytes: imageMeta && imageMeta.state ? await headLength(IMAGE.state) : null
     });
+    const options = { ...bootOptions({}), memory_size: PROFILE.ramMb * 1024 * 1024, hda };
+    if (fromState) {
+      options.initial_state = { url: IMAGE.state };
+      delete options.bzimage;
+      delete options.initrd;
+    }
+    state.emulator = new V86(options);
     wireSerial();
+    // The restored shell printed its prompt before it was saved; a newline
+    // asks it for a fresh one, which is what waitForPrompt watches for.
+    if (fromState) state.emulator.add_listener("emulator-loaded", () => state.emulator.serial0_send("\n"));
     // From here to the shell prompt, completed console lines are also kept as
     // the boot log, so the kernel's story survives the shell's noise.
     startBootLog();
@@ -280,6 +426,30 @@ $("boot").addEventListener("click", async () => {
       onEvent: (e) => log(`device ${e.type}: ${e.path}`)
     });
     await state.device.waitForDevice(30000);
+
+    // What a boot and a first compile read from the image, fetched now, in
+    // parallel, while the kernel boots without touching the disk -- rather
+    // than one chunk at a time with the guest waiting on each
+    // (src/device/prefetch.js). A hint from the image's record; without one,
+    // or on a disk not streamed from the image, v86 fetches on demand as ever.
+    if (!geometry.baseIsBlank && geometry.base === IMAGE.url && imageMeta && imageMeta.warm) {
+      const { chunks, chunkSize } = imageMeta.warm;
+      const ranges = prefetchRanges(Array.isArray(chunks) ? chunks : [], chunkSize, { size: diskSize });
+      const started = performance.now();
+      // Four streams: a browser keeps six connections per origin, and v86's
+      // own fetches -- the guest waiting on a chunk this set lacks -- must
+      // not queue behind the prefetch.
+      prefetch(state.device.buffer, ranges, { concurrency: 4 }).then(
+        ({ bytes }) => {
+          if (bytes) {
+            log(`read ${(bytes / 1048576).toFixed(1)} MB of the image ahead of the guest ` +
+                `in ${((performance.now() - started) / 1000).toFixed(1)} s` +
+                (hda.use_parts ? " (as zstd parts)" : ""));
+          }
+        },
+        () => { /* a hint; v86 fetches whatever this did not */ }
+      );
+    }
 
     // A duplicated tab inherits its original's stored holder name; asking the
     // other tabs first is what keeps the two from both "holding" the lease.
@@ -318,6 +488,9 @@ $("boot").addEventListener("click", async () => {
         );
       }
     }
+    // The record of the image this disk is, once that is settled; the install
+    // index trusts the files served beside the image only on its say-so.
+    state.imageMeta = !geometry.baseIsBlank && geometry.base === IMAGE.url && imageId ? imageMeta : null;
 
     // The lease is one write on the branch; the restore is many reads of it.
     // Neither waits on the other, so both start now. The restore is the long
@@ -380,7 +553,15 @@ $("boot").addEventListener("click", async () => {
 
     state.device.start();
     await waitForPrompt(180000);
-    log("shell is up");
+    log(fromState ? "shell is up, restored from the image's saved machine" : "shell is up");
+    // A restored machine's clock reads the moment it was saved -- \today and
+    // a PDF's dates would come from it -- and its random pool is the same in
+    // every session. Both are put right before anything else runs.
+    if (fromState) {
+      const seed = [...crypto.getRandomValues(new Uint8Array(32))].map((b) => b.toString(16).padStart(2, "0")).join("");
+      await fsModule.rc(guestRun,
+        `date -s @${Math.floor(Date.now() / 1000)} >/dev/null 2>&1; printf '%s' ${seed} > /dev/urandom`);
+    }
     stopBootLog();
     await captureDmesg();
 
@@ -393,7 +574,8 @@ $("boot").addEventListener("click", async () => {
     // waits for them rather than running between their commands.
     bootHold = await guestLock.acquire();
     state.booted = true;
-    enable(["sync", "compile", "addFiles", "newFile", "mainDoc", "compiler", "autoCompile", "wordCount", "history", "lint", "switch"], true);
+    enable(["sync", "compile", "addFiles", "newFile", "mainDoc", "engineKind", "compiler", "autoCompile", "wordCount", "history", "lint", "switch"], true);
+    applyEngineKind();
     $("termInput").disabled = false;
     termPlaceholder();
 
@@ -453,6 +635,14 @@ $("boot").addEventListener("click", async () => {
     status(existing
       ? `Running, attached to ${branch}.`
       : `Running. ${branch} is created by the first sync.`, "ok");
+    // The install index loads now, not inside the first compile. On the image
+    // it is two fetches and a parse; otherwise its reads queue behind nothing,
+    // the guest being idle once boot is done. It never rejects. Then the
+    // engine's first run, which the first compile would otherwise pay for.
+    if (state.provisioned) {
+      autoInstaller();
+      warmEngine();
+    }
   } catch (err) {
     bootHold?.();
     log("ERROR: " + err.message, "bad");
@@ -558,18 +748,26 @@ async function headLength(url) {
 }
 
 /**
- * The identity of the served image, from the record build-image.mjs writes
- * beside it. The length says a disk is there; the digest says which disk,
- * which is the part hydration needs: chunks belong to the build they were
- * written against. Null when the record cannot be read, which the caller
- * treats as "cannot verify" rather than "matches".
+ * The record build-image.mjs writes beside the served image, whose sha256 is
+ * the image's identity. The length says a disk is there; the digest says
+ * which disk, which is the part hydration needs: chunks belong to the build
+ * they were written against. Null when the record cannot be read or names no
+ * digest, which the caller treats as "cannot verify" rather than "matches".
  */
-async function servedImageId() {
+/** The v86 build this page runs (vendor/v86/VERSION), or null. */
+async function servedV86Version() {
+  try {
+    const response = await fetch(new URL(IMAGE.v86Version, location.href));
+    return response.ok ? (await response.text()).trim() : null;
+  } catch { return null; }
+}
+
+async function servedImageMeta() {
   try {
     const response = await fetch(new URL(IMAGE.meta, location.href));
     if (!response.ok) return null;
     const meta = await response.json();
-    return typeof meta.sha256 === "string" && meta.sha256 ? meta.sha256 : null;
+    return typeof meta.sha256 === "string" && meta.sha256 ? meta : null;
   } catch { return null; }
 }
 
@@ -580,7 +778,10 @@ function wireSerial() {
   // The Boot log tab is a second reader on the same byte stream: the terminal
   // resolves the escapes and hands over each completed line.
   state.terminal.onLine = (text) => { if (panel.bootCapturing) appendBootLog(text); };
-  state.emulator.add_listener("serial0-output-byte", (byte) => state.terminal.writeByte(byte));
+  state.emulator.add_listener("serial0-output-byte", (byte) => {
+    state.terminal.writeByte(byte);
+    for (const wake of consoleWatchers) wake();
+  });
 }
 
 function waitForPrompt(timeoutMs) {
@@ -589,15 +790,20 @@ function waitForPrompt(timeoutMs) {
     (function poll() {
       if (state.terminal && fsModule.atPrompt(state.terminal.tail)) return resolve();
       if (Date.now() > deadline) return reject(new Error("no shell prompt appeared"));
-      setTimeout(poll, 150);
+      setTimeout(poll, 50);
     })();
   });
 }
+
+// Who wants to hear that the console moved: the runner, which otherwise
+// sleeps out its poll interval after a command has already finished.
+const consoleWatchers = new Set();
 
 // One command at a time: a debounced save and a compile both wait on markers
 // from the same console, and two runs in flight would each be satisfied by the
 // other's marker.
 const guestRun = serialize(makeRunner({
+  onOutput: (wake) => { consoleWatchers.add(wake); return () => consoleWatchers.delete(wake); },
   send: (text) => {
     if (!state.emulator || !state.terminal) throw new Error("no guest is running");
     state.emulator.serial0_send(text);
@@ -616,10 +822,128 @@ const guestLock = exclusive();
  * The chroot mounts (proc, sys, dev) are kernel state, not disk state. Sync
  * takes them down, and the next compile needs them back; this puts them back,
  * idempotently, and is also what a fresh session calls before its first use.
+ *
+ * The first call is the whole bootstrap: is a distribution there, which, does
+ * apk run inside it. Later ones only remount -- a sync took the mounts down,
+ * not the distribution -- which spared every compile after a sync the release
+ * check and a chroot spawn for an `apk --version` nobody reads.
  */
 async function ensureChroot() {
-  await alpineModule.bootstrap(guestRun, { name: ROOTFS_NAME });
+  if (state.chrootChecked) await alpineModule.prepare(guestRun);
+  else await alpineModule.bootstrap(guestRun, { name: ROOTFS_NAME });
+  state.chrootChecked = true;
   state.chrootReady = true;
+}
+
+/**
+ * The engine's first run in this machine, spent while nobody waits on it
+ * (alpineModule.warmEngine: a cold pass was 2-2.5 times a warm one, and the
+ * difference is execution, not the disk). Once per boot, with the compiler
+ * the menu names. It holds the guest like any operation, so a sync cannot
+ * take the chroot's mounts down under it; and a compile or a terminal command
+ * asked for meanwhile stops it rather than waiting it out (stopWarmup): the
+ * stop lands as Ctrl+C, the tmpfs comes down, and what had warmed by then
+ * stays warm.
+ */
+async function warmEngine() {
+  if (engineKind() === "wasm" || !state.provisioned) return;
+  const token = { requested: false };
+  state.warmToken = token;
+  let release = null;
+  try {
+    release = await guestLock.acquire();
+    if (token.requested) return;
+    if (!state.chrootReady) await ensureChroot();
+    const compiler = COMPILERS[$("compiler").value] ? $("compiler").value : DEFAULT_COMPILER;
+    if (state.engines && !state.engines.has(compiler)) return;
+    const { ran, code, ms } = await alpineModule.warmEngine(cancellable(guestRun, token), {
+      command: COMPILERS[compiler].command, cleanup: guestRun
+    });
+    if (ran && code === 0) log(`${compiler} warmed up in ${(ms / 1000).toFixed(1)} s; the first compile runs warm`);
+  } catch (err) {
+    if (!err.cancelled) log(`the engine warm-up did not run: ${err.message}`, "warn");
+  } finally {
+    release?.();
+    if (state.warmToken === token) state.warmToken = null;
+  }
+}
+
+/**
+ * A user is waiting for the guest: background work -- the engine warm-up,
+ * a preamble dump -- gives way. Both share the one token.
+ */
+function stopWarmup() {
+  if (state.warmToken) state.warmToken.requested = true;
+}
+
+/**
+ * Dump a job's preamble into a format, in the background after a compile
+ * (src/tex/preamble.js): on fqdoa the preamble was 32 s of a 121 s pass, and
+ * every pass that loads the format skips it. Like the warm-up it holds the
+ * guest, so no save or sync changes a source between the dump reading it and
+ * the signature recording it, and a compile or a terminal command stops it.
+ * A preamble that cannot be dumped is not tried again this session.
+ */
+async function buildPreamble({ job, compiler }) {
+  if (engineKind() === "wasm" || !preambleModule.formatEligible({ job, compiler })) return;
+  const token = { requested: false };
+  state.warmToken = token;
+  let release = null;
+  try {
+    release = await guestLock.acquire();
+    if (token.requested) return;
+    if (!state.chrootReady) await ensureChroot();
+    const source = await texFiles.read(guestRun, state.emulator, { path: `${job}.tex` });
+    const text = preambleModule.preambleOf(new TextDecoder().decode(source));
+    const key = `${compiler}\n${text}`;
+    if (!text || state.preambleRefused.has(key)) return;
+    const held = state.preamble;
+    if (held && held.job === job && held.compiler === compiler && held.text === text) return;
+    // One format at a time: the tmpfs is memory, and a changed preamble's old
+    // dump is never loaded again.
+    if (held) {
+      state.preamble = null;
+      await alpineModule.inside(guestRun, `rm -f ${held.path}.*`).catch(() => {});
+    }
+    const name = `pre-${Date.now().toString(36)}`;
+    const built = await preambleModule.buildFormat(cancellable(guestRun, token), state.emulator, {
+      job, compiler, name, cleanup: guestRun
+    });
+    if (!built.ok) {
+      state.preambleRefused.add(key);
+      log(`the preamble of ${job}.tex could not be dumped as a format; compiles read it as before`, "warn");
+      return;
+    }
+    const signature = await preambleModule.inputSignature(guestRun, built.inputs);
+    if (!signature) return;
+    state.preamble = { job, compiler, text, path: built.path, inputs: built.inputs, signature };
+    log(`the preamble of ${job}.tex is a format now (${(built.ms / 1000).toFixed(1)} s); ` +
+        "later passes load it instead of reading the preamble", "ok");
+  } catch (err) {
+    if (!err.cancelled) log(`the preamble dump did not run: ${err.message}`, "warn");
+  } finally {
+    release?.();
+    if (state.warmToken === token) state.warmToken = null;
+  }
+}
+
+/**
+ * The format a compile of this job can load, or null. Only the one built from
+ * this job's present preamble, for this compiler, with every project file the
+ * dump read unchanged, and still in its tmpfs. Called with the guest held.
+ */
+async function usablePreamble(job, compiler) {
+  const held = state.preamble;
+  if (!held || held.job !== job || held.compiler !== compiler) return null;
+  try {
+    const source = await texFiles.read(guestRun, state.emulator, { path: `${job}.tex` });
+    if (preambleModule.preambleOf(new TextDecoder().decode(source)) !== held.text) return null;
+    if (await preambleModule.inputSignature(guestRun, held.inputs) !== held.signature) return null;
+    if (!await preambleModule.formatPresent(guestRun, held.path)) return null;
+    return held.path;
+  } catch {
+    return null;
+  }
 }
 
 async function hasTexlive() {
@@ -736,13 +1060,13 @@ async function fetchArrayBuffer(url) {
   const response = await fetch(url);
   if (!response.ok) {
     const hint =
-      /spikes\/tex\/extras\//.test(url)
-        ? "That archive is built, not committed as such: run node spikes/tex/make-apk.mjs " +
-          "and then node spikes/tex/refresh-repo.mjs."
-        : /spikes\/tex\/repo\//.test(url)
-          ? "The served repository index is generated: run node spikes/tex/refresh-repo.mjs."
+      /spikes\/tex\/tlnet\/archive\//.test(url)
+        ? "The TeX Live archive cache is generated: run node spikes/tex/tlnet.mjs."
+        : /spikes\/tex\/tlnet\//.test(url)
+          ? "The TeX Live index and archive cache are generated: run node spikes/tex/tlnet.mjs."
           : /spikes\/tex/.test(url)
-            ? "The TeX packages live in spikes/tex, which is generated: run node spikes/tex/prepare.mjs."
+            ? "The TeX packages live in spikes/tex, which is generated: run node spikes/tex/prepare.mjs " +
+              "or node spikes/tex/tlnet.mjs."
             : "";
     throw new Error(`${url} came back as HTTP ${response.status}. ` + hint);
   }
@@ -2151,6 +2475,11 @@ function stopCompile() {
   if (!token || token.requested) return;
   token.requested = true;
   state.compileAgain = false;
+  // BusyTeX is one synchronous call inside its worker: the token cannot reach
+  // it, so stopping means terminating the worker (the next compile reloads it
+  // from the HTTP cache). The backend is the one this compile started with;
+  // changing the menus mid-compile must not point Stop at another engine.
+  if (state.compileBackend === "busytex") busytexCompiler.stop();
   $("compile").disabled = true;
   $("compile").textContent = "Stopping…";
   $("compilestate").textContent = "stopping…";
@@ -2192,9 +2521,13 @@ async function runCompile() {
   state.compileToken = token;
   compileButton(true);
   let release = null;
+  // The job a preamble dump is owed for, once this compile lets go.
+  let dumpAfter = null;
   try {
     // A sync or a terminal command may hold the guest; the compile waits its
-    // turn rather than running passes between their commands.
+    // turn rather than running passes between their commands. The warm-up
+    // is not worth a wait: it stops.
+    stopWarmup();
     if (guestLock.busy) $("compilestate").textContent = "waiting for the machine…";
     release = await guestLock.acquire();
     if (token.requested) throw new CancelledError("compile");
@@ -2202,20 +2535,29 @@ async function runCompile() {
     // A compile is work: the idle machine sync waits for it to finish.
     planner.activity();
     if (state.dirty) await saveNow();
-    if (!state.chrootReady) await ensureChroot();
-    if (!state.provisioned) {
+    const wasm = engineKind() === "wasm";
+    // The WASM engine needs the project, not the guest's tools: no chroot, no
+    // distribution probe, no fontconfig. The machine still holds the files, so
+    // the boot above and the save stay.
+    if (!wasm && !state.chrootReady) await ensureChroot();
+    if (!wasm && !state.provisioned) {
       const ready = await hasTexlive();
       if (!ready) throw new Error("this machine has no TeX yet — press Install TeX");
       state.provisioned = true;
     }
-    if (!state.engines) await probeCompilers();
+    if (!wasm && !state.engines) await probeCompilers();
 
     clearTimeout(state.syncTimer);
 
     const compiler = $("compiler").value;
+    const backend = wasm ? (compiler === "pdflatex" ? "busytex" : compiler === "xelatex" ? "tectonic" : null) : "machine";
+    if (wasm && !backend) throw new Error(
+      `the WASM engine does not run ${compiler}; choose pdfLaTeX (BusyTeX) or XeLaTeX (Tectonic)`
+    );
+    state.compileBackend = backend;
     const job = jobName();
     if (job !== "main") log(`compiling ${job}.tex, the main document`, "ok");
-    if (compiler !== DEFAULT_COMPILER) {
+    if (!wasm && compiler !== DEFAULT_COMPILER) {
       log(`the compiler menu selects ${compiler}; it runs instead of pdflatex`);
     }
 
@@ -2224,7 +2566,7 @@ async function runCompile() {
     // enough; the write is idempotent either way. It is written for lualatex
     // too: luaotfload keeps its own database of what was on disk at bake
     // time, and the registration is what its fontconfig-backed lookups read.
-    if ((compiler === "xelatex" || compiler === "lualatex") && !state.fontconfigReady) {
+    if (!wasm && (compiler === "xelatex" || compiler === "lualatex") && !state.fontconfigReady) {
       try {
         await alpineModule.ensureTexmfFontconfig(guestRun);
         state.fontconfigReady = true;
@@ -2234,10 +2576,58 @@ async function runCompile() {
     }
 
     // The compile's own runner: a Stop reaches its commands and nobody else's.
-    const result = await compile(cancellable(guestRun, token), state.emulator, {
+    // The WASM engine gets the same runner and emulator, so a Stop lands
+    // between the share's file reads even though the engine run itself is one
+    // synchronous call it cannot interrupt.
+    let result;
+    // A preamble format this job can load, checked against the sources now.
+    const format = wasm ? null : await usablePreamble(job, compiler);
+    if (wasm && backend === "busytex") {
+      result = await busytexCompiler.compile(cancellable(guestRun, token), state.emulator, {
+        job,
+        compiler,
+        onStep: (e) => {
+          if (e.type === "asset") {
+            const mb = (bytes) => `${(bytes / 1048576).toFixed(0)} MB`;
+            $("compilestate").textContent = `BusyTeX ${e.percent}%.`;
+            log(`BusyTeX assets: ${e.percent}% (${mb(e.loaded)} of ${mb(e.total)})`);
+          }
+          if (e.type === "engine") {
+            $("compilestate").textContent = "compiling.";
+            log(`BusyTeX ready: ${e.driver}, ${e.files} project files`);
+          }
+          if (e.type === "extras") {
+            log(`BusyTeX layers in ${e.packages.join(", ")} from the TeX image to match the machine's TL2024 set`);
+          }
+          if (e.type === "pass") {
+            log(`compile: ${e.ms} ms, ${e.errors
+              ? `${e.errors} error${e.errors > 1 ? "s" : ""}`
+              : "no errors"}`);
+          }
+        }
+      });
+    } else if (wasm) {
+      result = await wasmCompiler.compile(cancellable(guestRun, token), state.emulator, {
+        job,
+        onStep: (e) => {
+          if (e.type === "engine") {
+            log(`WASM engine ready: ${e.files} files in its namespace, loaded once per session`);
+          }
+          if (e.type === "engine-missing") {
+            log(`the WASM engine has no file for ${e.files.join(", ")}`, "warn");
+          }
+          if (e.type === "pass") {
+            log(`compile: ${e.ms} ms, ${e.errors
+              ? `${e.errors} error${e.errors > 1 ? "s" : ""}`
+              : "no errors"}`);
+          }
+        }
+      });
+    } else result = await compile(cancellable(guestRun, token), state.emulator, {
       job,
       compiler,
       autoInstall: await autoInstaller(),
+      format,
       onStep: (e) => {
         // Steps of a nested compile -- the other document of a cross-reference
         // pair -- name that document on every line, so the console never
@@ -2296,6 +2686,18 @@ async function runCompile() {
     });
 
     state.lastResult = result;
+
+    // The preamble format, judged by this compile: one that made a pass fail
+    // is dropped and its preamble not dumped again; a clean compile that did
+    // not have one asks for it, for next time.
+    if (result.format && result.format.rejected) {
+      state.preambleRefused.add(`${compiler}\n${state.preamble.text}`);
+      state.preamble = null;
+      log("the preamble format made a pass fail and was dropped; compiles read the preamble as before", "warn");
+    } else if (backend === "machine" && !result.format?.used && !result.log.errors.length &&
+               preambleModule.formatEligible({ job, compiler })) {
+      dumpAfter = { job, compiler };
+    }
     showDiagnostics(result.log, result.job);
     showPasses(result);
 
@@ -2373,11 +2775,15 @@ async function runCompile() {
     release?.();
     state.compiling = false;
     state.compileToken = null;
+    state.compileBackend = null;
     compileButton(false);
     // Edits saved while this compile ran asked for one more.
     if (state.compileAgain) {
       state.compileAgain = false;
       if ($("autoCompile").checked) setTimeout(() => runCompile(), 0);
+    } else if (dumpAfter) {
+      // The next compile's preamble, dumped while nobody waits on it.
+      buildPreamble(dumpAfter);
     }
   }
 }
@@ -2425,88 +2831,167 @@ $("downloadPdf").addEventListener("click", () => {
  * Two files bake this in beside the machine's package repository: owner.map
  * says which package ships which resource file, and repo.json says each
  * package's file name and the packages here it depends on. Both are written
- * by the image builder, so installing from the repository needs no network.
- * The page also fetches the repository index served beside it -- spikes/tex/
- * repo/, refresh-repo.mjs -- and merges it over the baked one: a package
- * added to extras/ after the image was built (a font make-apk.mjs packed) is
- * then installable too, its archive fetched from the same static origin and
- * staged onto the disk before apk runs. A machine built the old way -- a
- * blank disk, or one provisioned before images existed -- has no baked index
- * and the served one alone is enough; when there is neither, a missing file
- * is the error it always was.
+ * by the image builder, which also bakes the TeX Live 2026 containers, so
+ * installing a missing TL package needs no network. The page also fetches the
+ * TeX Live index served beside it (spikes/tex/tlnet/, written by tlnet.mjs)
+ * and merges it over the baked one: a package added to the served index after
+ * the image was built is still installable, its container fetched from the
+ * same static origin and staged onto the disk before tlmgr runs. A machine
+ * built before the mirror has an APK index instead; those entries install
+ * through apk, and their files are already on its disk. When there is no
+ * index at all, a missing file is the error it always was.
+ *
+ * Loading it used to be most of a first compile's overhead: 4.7 s before the
+ * first pass, measured in the smoke run, to copy the 4.5 MB owner map off the
+ * disk through the share and then fetch and parse the served copy -- which
+ * was the same bytes. Now the baked copy comes from beside the image when
+ * image.json vouches for it (diskIndex), an identical served index is not
+ * parsed a second time, and boot starts the load as soon as the machine is
+ * up, so a compile usually finds it done.
  */
-async function autoInstaller() {
-  if (state.imagePackages !== undefined) return state.imagePackages;
-  state.imagePackages = null;
+function autoInstaller() {
+  // The promise, not its value: a compile that starts while boot's load is in
+  // flight waits for it, where a flag set at the start would have handed that
+  // compile no installer at all.
+  state.imagePackages ??= loadInstaller();
+  return state.imagePackages;
+}
+
+async function loadInstaller() {
   try {
-    const dir = alpineModule.CACHE.replace(/^\//, "");
-    const read = async (name) =>
-      new TextDecoder().decode(await texFiles.readDiskFile(guestRun, state.emulator, { path: `${dir}/${name}` }));
-    let disk = null;
-    try {
-      disk = {
-        map: parseOwnerMap(await read("owner.map")),
-        repo: new Map(Object.entries(JSON.parse(await read("repo.json"))))
-      };
-    } catch {
-      // Nothing baked beside this machine's image; the served index may still
-      // carry everything.
-    }
-    const served = await servedIndex();
+    const [diskText, servedText] = await Promise.all([diskIndex(), servedIndex()]);
+    const parse = (text) => {
+      if (!text) return null;
+      try {
+        return { map: parseOwnerMap(text.owner), repo: new Map(Object.entries(JSON.parse(text.repo))) };
+      } catch { return null; }
+    };
+    // Nothing baked beside this machine's image leaves disk null; the served
+    // TeX Live index may still carry everything. A served index that is the
+    // baked one adds nothing to the merge.
+    const disk = parse(diskText);
+    const same = !!disk && !!servedText &&
+      servedText.owner === diskText.owner && servedText.repo === diskText.repo;
+    const served = same ? null : parse(servedText);
     const { map, repo, staged } = mergeInstallIndex(disk, served);
     if (map.size && repo.size) {
       log(`the machine carries ${repo.size} installable packages and ${map.size} package-file mappings`);
       const beyond = [...repo.keys()].filter((name) => !staged.has(name));
       if (beyond.length) {
-        log(`the served repository adds ${beyond.length === 1 ? "a package" : "packages"} ` +
+        log(`the served TeX Live index adds ${beyond.length === 1 ? "a package" : "packages"} ` +
             `the machine does not carry yet: ${beyond.join(", ")}`);
       }
-      state.imagePackages = {
+      // Containers known to be on the disk: learned from the guest, never
+      // assumed from the index, which lists what can be installed.
+      const onDisk = new Set();
+      return {
         map,
         maxRounds: 3,
         installable: new Set(repo.keys()),
         install: async (names) => {
-          // The bytes a staged install lacks: fetched from the app's own
-          // origin, written into the 9p share, and copied onto the disk the
-          // same way provisioning stages its packages. A staged package stays
-          // staged: the file is on the disk from here on, whether or not the
-          // apk run after it succeeds.
-          for (const name of packagesToFetch(names, repo, staged)) {
-            const entry = repo.get(name);
-            const bytes = await fetchArrayBuffer(PROFILE.repoPackagesUrl + entry.file);
-            await state.emulator.create_file(entry.file, new Uint8Array(bytes));
-            await alpineModule.stage(guestRun, { name: entry.file });
-            staged.add(name);
-            log(`fetched ${entry.file} from the served repository (${(bytes.byteLength / 1048576).toFixed(1)} MB)`);
+          // The containers tlmgr is about to need, once the installed packages
+          // are known (installFromTl's beforeInstall): what the disk already
+          // has is used, the rest fetched from the app's own origin, written
+          // into the 9p share and copied onto the disk, where it stays. The
+          // image carries no containers since the mirror came off it (1.1 GB
+          // of a disk with ~300 MB free); a machine built before that has
+          // them all, and the check finds them. A machine's baked APK entries
+          // are on its disk by definition and are never fetched.
+          const fetchMissing = async (missing) => {
+            const wanted = missing.filter((name) => !onDisk.has(name));
+            const present = await alpineModule.archivesPresent(guestRun, wanted.map((name) => repo.get(name).file));
+            for (const name of wanted) {
+              const entry = repo.get(name);
+              if (present.has(entry.file)) { onDisk.add(name); continue; }
+              const bytes = await fetchArrayBuffer(PROFILE.tlnetPackagesUrl + entry.file);
+              await state.emulator.create_file(entry.file, new Uint8Array(bytes));
+              await alpineModule.stage(guestRun, { name: entry.file, dir: alpineModule.TL_ARCHIVE });
+              onDisk.add(name);
+              log(`fetched ${entry.file} from the TeX Live mirror (${(bytes.byteLength / 1048576).toFixed(1)} MB)`);
+            }
+          };
+          const tl = names.filter((name) => repo.get(name)?.tl);
+          const apk = names.filter((name) => !repo.get(name)?.tl);
+          const added = [];
+          let output = "";
+          if (tl.length) {
+            const result = await alpineModule.installFromTl(guestRun, { names: tl, repo, beforeInstall: fetchMissing });
+            added.push(...result.added);
+            output += result.output;
           }
-          return alpineModule.installFromRepo(guestRun, { names, repo });
+          if (apk.length) {
+            const result = await alpineModule.installFromRepo(guestRun, { names: apk, repo });
+            added.push(...result.added);
+            output += result.output;
+          }
+          return { added, output };
         }
       };
     }
   } catch {
     // No repository to install from; compile exactly as before.
   }
-  return state.imagePackages;
+  return null;
 }
 
 /**
- * The repository index served beside the app, or null where there is none.
- * Missing files are not an error: a deployment without the spike's artifacts
- * compiles exactly as it did before this existed.
+ * The install index baked onto this machine's disk, as text: owner.map and
+ * repo.json from /var/cache/packages, or null for a machine without them.
+ *
+ * A machine running on the served image carries the copies the builder wrote
+ * beside that image, byte for byte, and image.json records their digests. A
+ * fetch that matches them is the disk's index without the guest -- 4.5 MB
+ * through the share is seconds of a first compile. Anything else -- an image
+ * built before the digests, a copy beside the image that a half-finished
+ * rebuild replaced, a page without SubtleCrypto -- reads the disk, as before.
+ */
+async function diskIndex() {
+  const baked = state.imageMeta && state.imageMeta.index;
+  if (baked) {
+    try {
+      const [owner, repo] = await Promise.all([
+        verifiedText(IMAGE.ownerMap, baked.ownerMap), verifiedText(IMAGE.repo, baked.repo)
+      ]);
+      if (owner !== null && repo !== null) return { owner, repo };
+    } catch { /* read the disk instead */ }
+  }
+  try {
+    const dir = alpineModule.CACHE.replace(/^\//, "");
+    const read = async (name) =>
+      new TextDecoder().decode(await texFiles.readDiskFile(guestRun, state.emulator, { path: `${dir}/${name}` }));
+    return { owner: await read("owner.map"), repo: await read("repo.json") };
+  } catch {
+    return null;
+  }
+}
+
+/** A served file's text when its SHA-256 is the one given, else null. */
+async function verifiedText(url, sha256) {
+  if (typeof sha256 !== "string" || !sha256) return null;
+  const response = await fetch(new URL(url, location.href));
+  if (!response.ok) return null;
+  const bytes = new Uint8Array(await response.arrayBuffer());
+  const digest = new Uint8Array(await crypto.subtle.digest("SHA-256", bytes));
+  const hex = [...digest].map((b) => b.toString(16).padStart(2, "0")).join("");
+  return hex === sha256 ? new TextDecoder().decode(bytes) : null;
+}
+
+/**
+ * The TeX Live index served beside the app, as text, or null where there is
+ * none. Missing files are not an error: a deployment without the spike's
+ * artifacts compiles exactly as it did before this existed. Text, so the
+ * caller can tell an index identical to the baked one before parsing it.
  */
 async function servedIndex() {
   try {
     const get = async (name) => {
-      const response = await fetch(PROFILE.repoIndexUrl + name);
+      const response = await fetch(PROFILE.tlnetIndexUrl + name);
       if (!response.ok) return null;
       return await response.text();
     };
     const [ownerText, repoText] = await Promise.all([get("owner.map"), get("repo.json")]);
     if (!ownerText || !repoText) return null;
-    return {
-      map: parseOwnerMap(ownerText),
-      repo: new Map(Object.entries(JSON.parse(repoText)))
-    };
+    return { owner: ownerText, repo: repoText };
   } catch {
     return null;
   }
@@ -3429,7 +3914,7 @@ async function captureDmesg() {
   const name = `dmesg-${Date.now().toString(36)}.txt`;
   try {
     await guestRun(`dmesg > /mnt/${name} 2>&1; echo rc=$?`,
-      { until: (tail) => /rc=\d/.test(tail), timeoutMs: 30000 });
+      { until: fsModule.ended, timeoutMs: 30000 });
     const bytes = await state.emulator.read_file(name);
     const text = new TextDecoder().decode(bytes).trimEnd();
     if (text) {
@@ -3438,7 +3923,7 @@ async function captureDmesg() {
       for (const line of text.split(/\r?\n/)) appendBootLog(line);
     }
     await guestRun(`rm -f /mnt/${name}; echo rc=$?`,
-      { until: (tail) => /rc=\d/.test(tail), timeoutMs: 30000 });
+      { until: fsModule.ended, timeoutMs: 30000 });
   } catch { /* a convenience, not a promise */ }
 }
 
@@ -3513,6 +3998,7 @@ async function runTerminalCommand(line) {
   try {
     // A compile or a sync may hold the guest. Until this command has the
     // turn, Ctrl+C must not go down the console: it would interrupt theirs.
+    stopWarmup();
     if (guestLock.busy) $("termInput").placeholder = "waiting for the machine…";
     release = await guestLock.acquire();
     termRunning = true;
@@ -3525,7 +4011,7 @@ async function runTerminalCommand(line) {
     // So completion is the marker or, only after an interrupt, the prompt.
     const output = await guestRun(wire, {
       timeoutMs: 10 * 60 * 1000,
-      until: (tail) => /rc=\d/.test(tail) || (termInterrupted && fsModule.atPrompt(tail))
+      until: (tail) => fsModule.ended(tail) || (termInterrupted && fsModule.atPrompt(tail))
     });
     const exits = output.match(/rc=(\d+)/g);
     const code = exits ? Number(exits[exits.length - 1].slice(3)) : null;

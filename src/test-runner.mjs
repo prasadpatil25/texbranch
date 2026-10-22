@@ -374,5 +374,80 @@ console.log("\nstopping a command on request");
         /did not finish|did not return/.test(message) && Date.now() - started < 5000, message);
 }
 
+// ------------------------------------------------------------ waking on output
+
+console.log("\nnoticing a command the moment it finishes");
+{
+  // The poll interval was the whole cost of a round trip on the TeX image
+  // (126 ms for `true` at 120 ms polls). With onOutput the runner looks as
+  // soon as the console moves, so a poll interval far longer than the test
+  // must not be what decides when the command returns.
+  const guest = dribblingGuest({ reply: "rc=0\r\n~% ", perTick: 4 });
+  const watchers = new Set();
+  const run = makeRunner({
+    send: guest.send, tail: guest.tail, reset: guest.reset, pollMs: 60000,
+    onOutput: (wake) => { watchers.add(wake); return () => watchers.delete(wake); }
+  });
+  const started = Date.now();
+  const pending = rc(run, "true");
+  const timer = setInterval(() => {
+    const more = guest.tick();
+    for (const wake of watchers) wake();
+    if (!more) clearInterval(timer);
+  }, 1);
+  const result = await pending;
+  clearInterval(timer);
+  eq("the status comes back", result.code, 0);
+  check("long before the poll interval", Date.now() - started < 5000, `${Date.now() - started} ms`);
+}
+{
+  // Without a subscription the poll is still what finishes the wait.
+  const guest = dribblingGuest({ reply: "rc=0\r\n~% ", perTick: 50 });
+  const run = makeRunner({ send: guest.send, tail: guest.tail, reset: guest.reset, pollMs: 1 });
+  const pending = rc(run, "true");
+  guest.drain();
+  eq("a runner with no onOutput still finishes by polling", (await pending).code, 0);
+}
+
+console.log("\nthe marker is the whole status and the prompt after it");
+{
+  // Read the moment output arrives, `rc=1` is a complete match while the `27`
+  // of rc=127 is still on the wire -- a missing engine read as exit 1.
+  const { ended } = await import("./guest/fs.js");
+  check("a status still arriving is not finished", !ended("x; echo rc=$?\nrc=1"));
+  check("nor is a whole status before its prompt", !ended("x; echo rc=$?\nrc=127\n"));
+  check("the status and the prompt are", ended("x; echo rc=$?\nrc=127\n~% "));
+  check("over a console that keeps its carriage returns too", ended("x; echo rc=$?\r\nrc=0\r\n~% "));
+  check("the echoed rc=$? alone never is", !ended("x; echo rc=$?\n~% "));
+
+  const guest = dribblingGuest({ reply: "rc=127\r\n~% ", perTick: 1 });
+  const watchers = new Set();
+  const run = makeRunner({
+    send: guest.send, tail: guest.tail, reset: guest.reset, pollMs: 60000,
+    onOutput: (wake) => { watchers.add(wake); return () => watchers.delete(wake); }
+  });
+  const pending = rc(run, "pdflatex x.tex");
+  const timer = setInterval(() => {
+    const more = guest.tick();
+    for (const wake of watchers) wake();
+    if (!more) clearInterval(timer);
+  }, 1);
+  const result = await pending;
+  clearInterval(timer);
+  eq("a byte-at-a-time console reports the whole status", result.code, 127);
+}
+{
+  let sent = "";
+  const run = async (command, options) => {
+    sent = command;
+    const partial = "sync; echo flushed=$?\nflushed=1";
+    check("a flush status still arriving is not finished", !options.until(partial));
+    check("a whole one with its prompt is", options.until("sync; echo flushed=$?\nflushed=0\n~% "));
+    return "flushed=0\n~% ";
+  };
+  await runnerFlush(run)();
+  eq("the flush command is unchanged", sent, "sync; echo flushed=$?");
+}
+
 console.log(`\n${passed} passed, ${failed} failed`);
 if (failed) { console.log("failures: " + failures.join("; ")); process.exit(1); }

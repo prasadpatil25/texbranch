@@ -1,25 +1,26 @@
 // Turning a document's imports, and the files the log says are missing, into
 // package names the machine can install.
 //
-// The prebuilt image carries the rest of the TeX distribution as a local apk
-// repository and, beside it, an owner map: one line per TeX resource file, its
-// basename and the packages that ship it. spikes/tex/build-image.mjs writes it
-// from the archives' own file lists, so it is a fact about the set rather than
-// a table someone maintains. Two inputs feed the plan. The names a document
-// imports directly -- \usepackage, \RequirePackage, \documentclass -- can be
-// installed before the first pass. The files the log reports missing --
+// The prebuilt image carries the rest of the TeX distribution as a local
+// package repository and, beside it, an owner map: one line per TeX resource
+// file, its basename and the packages that ship it. spikes/tex/build-image.mjs
+// writes it from the archives' own file lists, so it is a fact about the set
+// rather than a table someone maintains. Two inputs feed the plan. The names a
+// document imports directly -- \usepackage, \RequirePackage, \documentclass --
+// can be installed before the first pass. The files the log reports missing --
 // `File `foo.sty' not found`, and the font families a XeTeX or LuaLaTeX run
 // names -- cover everything an import pulls in
 // transitively, which is why they are the authority and the imports are only
 // a head start.
 //
 // The map baked beside the image is not the only one. The page also fetches
-// the repository index served beside the app -- spikes/tex/repo/, written by
-// refresh-repo.mjs -- and merges it over the baked one, so packages added to
-// the repository after the image was built are installable without rebuilding
-// it. mergeInstallIndex and packagesToFetch below are that half: the merge,
-// and the list of packages whose bytes an install must fetch from the same
-// origin before apk can run.
+// the TeX Live index served beside the app -- spikes/tex/tlnet/, written by
+// tlnet.mjs -- and merges it over the baked one, so packages added to the
+// mirror after the image was built are installable without rebuilding it.
+// mergeInstallIndex and packagesToFetch below are that half: the merge, and
+// the list of packages whose containers an install must fetch from the same
+// origin before tlmgr can run. A machine built before the mirror keeps its
+// baked APK index; those entries are already staged on its disk.
 //
 // Fonts a XeTeX or LuaLaTeX document names are a third input, read from the
 // source like imports are. They cannot wait for a log to name them: a run
@@ -216,21 +217,22 @@ export function planInstall({ map, imports = [], fonts = [], missingFiles = [], 
 }
 
 /**
- * Merge the repository index served beside the app over the one baked into
- * the machine's disk.
+ * Merge the TeX Live index served beside the app over the one baked into the
+ * machine's disk.
  *
  * Per package the served entry wins -- it is the fresher one, and it covers
- * what a later make-apk.mjs added to extras/. The owner map merges by
- * basename instead: the disk's owners keep their order and the served copy
- * only adds owners a line did not already name, because a new package can
- * share a basename with an old one without displacing it, and planInstall's
- * own order is the one it has been resolving against. staged is the set of
- * package names whose bytes the machine already carries, so an install knows
- * what still has to be fetched. Either input may be null: a machine with no
- * baked repository, or a deployment where the served index 404s.
+ * what tlnet.mjs added to the mirror after the image was built. The owner map
+ * merges by basename instead: the disk's owners keep their order and the
+ * served copy only adds owners a line did not already name, because a new
+ * package can share a basename with an old one without displacing it, and
+ * planInstall's own order is the one it has been resolving against. staged is
+ * the set of package names whose bytes the machine already carries, so an
+ * install knows what still has to be fetched. Either input may be null: a
+ * machine with no baked repository, or a deployment where the served index
+ * 404s.
  *
  * @param {{map: Map, repo: Map}|null} disk from the disk's owner.map and repo.json
- * @param {{map: Map, repo: Map}|null} served from spikes/tex/repo/
+ * @param {{map: Map, repo: Map}|null} served from spikes/tex/tlnet/
  * @returns {{map: Map<string, string[]>, repo: Map, staged: Set<string>}}
  */
 export function mergeInstallIndex(disk, served) {

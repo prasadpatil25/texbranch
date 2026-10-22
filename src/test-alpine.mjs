@@ -8,7 +8,8 @@
 
 import {
   isInstalled, release, unpack, prepare, release_, inside,
-  useLocalRepository, addLocal, installFromRepo, installed, bootstrap, stage, installPackages, RELEASE
+  useLocalRepository, addLocal, installFromRepo, installFromTl, installed, bootstrap, stage,
+  installPackages, warmEngine, ensureTexmfFontconfig, installedTl, archivesPresent, RELEASE, TL_CACHE, TL_ARCHIVE, TL_LOCAL_DB
 } from "./guest/alpine.js";
 import { MountError, MISSING, UNKNOWN } from "./guest/fs.js";
 
@@ -248,6 +249,59 @@ console.log("\npreparing a chroot");
   const sent = guest.seen.find((c) => c.startsWith("chroot"));
   check("single quotes are re-quoted rather than breaking the command",
         sent.includes(`'\\''hello world'\\''`), sent);
+}
+
+// ---------------------------------------------------------- engine warm-up
+
+console.log("\nwarming the engine up");
+{
+  const guest = scriptedGuest([[/pdflatex/, ["", 0]]]);
+  const result = await warmEngine(guest);
+  check("it ran", result.ran && result.code === 0, JSON.stringify(result));
+  const mount = guest.seen.findIndex((c) => /mount -t tmpfs .* \/disk\/run/.test(c));
+  const pass = guest.seen.findIndex((c) => c.startsWith("chroot") && c.includes("pdflatex"));
+  const umount = guest.seen.findIndex((c) => /^umount \/disk\/run/.test(c));
+  check("in a tmpfs over the chroot's /run, mounted first and taken down after",
+        mount >= 0 && pass > mount && umount > pass, JSON.stringify(guest.seen));
+  check("the document is written and compiled inside that tmpfs, never on the disk",
+        /cd \/run && printf .*> warm\.tex && pdflatex/.test(guest.seen[pass]), guest.seen[pass]);
+  check("the engine's chatter does not cross the console", /warm\.tex > \/dev\/null/.test(guest.seen[pass]));
+}
+{
+  const guest = scriptedGuest([[/mount -t tmpfs/, ["", 1]]]);
+  const result = await warmEngine(guest);
+  check("a machine without /run is not warmed", result.ran === false);
+  check("and nothing runs or unmounts", !guest.seen.some((c) => c.startsWith("chroot") || c.startsWith("umount")));
+}
+{
+  // Stopped part way: the run's runner refuses, the cleanup runner still
+  // takes the tmpfs down -- a Stop must not leave it mounted.
+  const guest = scriptedGuest([]);
+  const stopped = async (command, options) => {
+    if (command.startsWith("chroot")) { const e = new Error("stopped"); e.cancelled = true; throw e; }
+    return guest(command, options);
+  };
+  let error = null;
+  try { await warmEngine(stopped, { cleanup: guest }); } catch (err) { error = err; }
+  check("a stopped warm-up reports the stop", error && error.cancelled);
+  check("and still unmounts through the cleanup runner", guest.seen.some((c) => /^umount \/disk\/run/.test(c)));
+}
+{
+  const guest = scriptedGuest([[/xelatex/, ["", 0]]]);
+  await warmEngine(guest, { command: "xelatex -interaction=nonstopmode -synctex=1" });
+  check("the engine is the caller's", guest.seen.some((c) => c.includes("&& xelatex -interaction")));
+}
+
+console.log("\nregistering the TeX fonts with fontconfig");
+{
+  const guest = scriptedGuest([]);
+  await ensureTexmfFontconfig(guest);
+  const sent = guest.seen.find((c) => c.startsWith("chroot"));
+  // The image bakes the file; rewriting the same bytes every session dirtied
+  // a block for the next sync to upload.
+  check("the file is written only when it does not already name the tree",
+        /grep -qF .*fonts\/opentype.*\/09-texlive\.conf 2>\/dev\/null \|\| \{ mkdir -p/.test(sent), sent);
+  check("and names both font directories", /fonts\/opentype/.test(sent) && /fonts\/truetype/.test(sent));
 }
 
 // ----------------------------------------------------------------- apk
@@ -630,6 +684,216 @@ console.log("\nfrom a formatted disk to a working apk");
         err instanceof MountError);
   check("and the guest's own complaint is surfaced",
         /Exec format error/.test(err.message), err.message);
+}
+
+// ------------------------------------------------------------ tlmgr
+console.log("\na TeX Live package already installed is not installed again");
+{
+  // The owner map keeps naming a package after it lands, so every compile of
+  // a document importing it asked again: 63 s of tlmgr and mktexlsr on the
+  // TeX image to hear "package already present", after a first install of 96 s.
+  const repo = new Map([
+    ["fontawesome5", { file: "fontawesome5.tar.xz", deps: [], tl: true, maps: true,
+      mapFiles: ["usr/share/texmf-dist/fonts/map/dvips/fontawesome5/fontawesome5.map"] }]
+  ]);
+  const guest = scriptedGuest([
+    [/grep -E "\^name \(fontawesome5\)\$" \/usr\/share\/tlpkg\/texlive\.tlpdb/, ["name fontawesome5", 0]]
+  ]);
+  const result = await installFromTl(guest, { names: ["fontawesome5"], repo });
+  eq("nothing is reported installed", result.added, []);
+  eq("and the package is reported present", result.present, ["fontawesome5"]);
+  check("tlmgr never ran", !guest.seen.some((c) => c.includes("tlmgr")), JSON.stringify(guest.seen));
+  check("nor mktexlsr, nor the map registration",
+        !guest.seen.some((c) => c.includes("mktexlsr") || c.includes("pdftex.map")), JSON.stringify(guest.seen));
+  check("the question is asked of the local tlpdb, inside the chroot",
+        guest.seen.some((c) => c.startsWith("chroot") && c.includes(TL_LOCAL_DB)));
+}
+{
+  // A package with a dependency already there: only the missing one is named.
+  const repo = new Map([
+    ["a", { file: "a.tar.xz", deps: ["b"], tl: true }],
+    ["b", { file: "b.tar.xz", deps: [], tl: true }]
+  ]);
+  const guest = scriptedGuest([
+    [/grep -E "\^name /, ["name b", 0]],
+    [/tlmgr --no-execute-actions install/, ["", 0]],
+    [/mktexlsr/, ["", 0]]
+  ]);
+  const result = await installFromTl(guest, { names: ["a"], repo });
+  const install = guest.seen.find((c) => c.includes("tlmgr"));
+  eq("what is installed is what was missing", result.added, ["a"]);
+  eq("and what was there is reported as such", result.present, ["b"]);
+  check("tlmgr is handed only the missing package",
+        /--no-depends-at-all a\b/.test(install) && !/\bb\b/.test(install.split("--no-depends-at-all")[1]), install);
+  check("and mktexlsr still follows a real install", guest.seen.some((c) => c.includes("mktexlsr")));
+}
+{
+  // Package names carry dots and pluses; in the pattern they are literal.
+  const guest = scriptedGuest([[/grep -E/, ["name l3backend.dev\nname c++prog", 0]]]);
+  const found = await installedTl(guest, { names: ["l3backend.dev", "c++prog", "other"] });
+  eq("the installed names come back, in the asked order", found, ["l3backend.dev", "c++prog"]);
+  const grep = guest.seen.find((c) => c.includes("grep -E"));
+  check("a dot and a plus are escaped in the pattern",
+        grep.includes("l3backend\\.dev") && grep.includes("c\\+\\+prog"), grep);
+}
+{
+  // The answer has to fit the console's 400-character tail.
+  const names = Array.from({ length: 40 }, (_, i) => `package-number-${i}`);
+  const guest = scriptedGuest([[/grep -E/, ["", 0]]]);
+  await installedTl(guest, { names });
+  const greps = guest.seen.filter((c) => c.includes("grep -E"));
+  check("a long list is asked in several short questions", greps.length > 1, `${greps.length} greps`);
+  check("every name is asked once",
+        names.every((n) => greps.filter((g) => g.includes(`${n})`) || g.includes(`${n}|`)).length === 1));
+  eq("nothing asked, nothing sent", await installedTl(scriptedGuest([]), { names: [] }), []);
+}
+
+console.log("\nfetching containers only for what tlmgr will install");
+{
+  // The image no longer carries the containers; the caller fetches what the
+  // install needs. beforeInstall is told exactly that: the missing packages,
+  // after the installed ones are known, before tlmgr runs.
+  const repo = new Map([
+    ["a", { file: "a.tar.xz", deps: ["b"], tl: true }],
+    ["b", { file: "b.tar.xz", deps: [], tl: true }]
+  ]);
+  const order = [];
+  const guest = scriptedGuest([
+    [/grep -E "\^name /, () => { order.push("asked"); return ["name b", 0]; }],
+    [/tlmgr --no-execute-actions install/, () => { order.push("tlmgr"); return ["", 0]; }],
+    [/mktexlsr/, ["", 0]]
+  ]);
+  let handed = null;
+  await installFromTl(guest, { names: ["a"], repo, beforeInstall: async (missing) => { handed = missing; order.push("fetch"); } });
+  eq("the hook is handed only the package that is missing", handed, ["a"]);
+  eq("after the database is asked and before tlmgr runs", order, ["asked", "fetch", "tlmgr"]);
+}
+{
+  const repo = new Map([["a", { file: "a.tar.xz", deps: [], tl: true }]]);
+  const guest = scriptedGuest([[/grep -E "\^name /, ["name a", 0]]]);
+  let called = false;
+  await installFromTl(guest, { names: ["a"], repo, beforeInstall: async () => { called = true; } });
+  check("nothing installed means nothing fetched", !called);
+}
+{
+  const guest = scriptedGuest([[/for f in /, ["has:a.tar.xz\nhas:c++x.tar.xz", 0]]]);
+  const present = await archivesPresent(guest, ["a.tar.xz", "b.tar.xz", "c++x.tar.xz", "bad name.tar.xz"]);
+  eq("the containers on the disk come back by file name", [...present].sort(), ["a.tar.xz", "c++x.tar.xz"]);
+  const sent = guest.seen[0];
+  check("asked in the machine's TeX Live repository", sent.startsWith(`cd /disk${TL_ARCHIVE} `), sent);
+  check("with the marker made from a shell variable, so the echo cannot answer", sent.includes('echo "has:$f"'), sent);
+  check("and a name a shell would split is never sent", !sent.includes("bad name"), sent);
+}
+{
+  const files = Array.from({ length: 40 }, (_, i) => `texlive-package-number-${i}.tar.xz`);
+  const guest = scriptedGuest([[/for f in /, ["", 0]]]);
+  await archivesPresent(guest, files);
+  check("a long list is asked in batches that fit the console's tail", guest.seen.length > 1, `${guest.seen.length}`);
+}
+
+console.log("\ninstalling from the TeX Live mirror with tlmgr");
+{
+  // tlmgr names packages, not files, and the caller has already closed over
+  // the dependencies so --no-depends-at-all cannot pull a .ARCH package.
+  const repo = new Map([
+    ["paracol", { file: "paracol.tar.xz", deps: [], tl: true, maps: false, mapFiles: [] }]
+  ]);
+  const guest = scriptedGuest([
+    [/tlmgr --no-execute-actions install/, ["", 0]],
+    [/mktexlsr/, ["", 0]]
+  ]);
+  const result = await installFromTl(guest, { names: ["paracol"], repo });
+
+  eq("the requested package is what appeared", result.added, ["paracol"]);
+  const install = guest.seen.find((c) => c.includes("tlmgr"));
+  check("tlmgr is the installer", Boolean(install), JSON.stringify(guest.seen));
+  check("it runs with the action hook suppressed, so no updmap is generated",
+        install.includes("--no-execute-actions"), install);
+  check("it refuses the binary .ARCH packages",
+        install.includes("--no-depends-at-all"), install);
+  check("it reads the local repository",
+        install.includes(`--repository ${TL_CACHE}`), install);
+  check("it installs by package name, not by file name",
+        !install.includes(".tar.xz") && install.includes("paracol"), install);
+  check("it supplies the config.guess stub Alpine's texlive omits",
+        install.includes("/usr/share/tlpkg/installer/config.guess") &&
+        install.includes("i386-pc-linux-gnu"), install);
+  check("mktexlsr runs after the unpack", guest.seen.some((c) => c.includes("mktexlsr")),
+        JSON.stringify(guest.seen));
+  eq("the archive directory is where the page stages containers", TL_ARCHIVE,
+     "/var/cache/tlnet/archive");
+}
+{
+  // A dependency in the mirror is one invocation with the requested package:
+  // the same closure installFromRepo applies to apk, with the order reversed
+  // so the names a caller asked for lead.
+  const repo = new Map([
+    ["a", { file: "a.tar.xz", deps: ["b"], tl: true }],
+    ["b", { file: "b.tar.xz", deps: [], tl: true }]
+  ]);
+  const guest = scriptedGuest([
+    [/tlmgr --no-execute-actions install/, ["", 0]],
+    [/mktexlsr/, ["", 0]]
+  ]);
+  await installFromTl(guest, { names: ["a"], repo });
+  const adds = guest.seen.filter((c) => c.includes("tlmgr"));
+  eq("one invocation", adds.length, 1);
+  check("the requested package and its dependency are both named",
+        /\ba\b/.test(adds[0]) && /\bb\b/.test(adds[0]), adds[0]);
+}
+{
+  // A map-carrying package takes the same fast path the apk repository uses:
+  // append the fragment to pdftex.map instead of rebuilding it for an hour.
+  const repo = new Map([
+    ["font", {
+      file: "font.tar.xz", deps: [], tl: true, maps: true,
+      mapFiles: ["usr/share/texmf-dist/fonts/map/dvips/font/font.map"]
+    }]
+  ]);
+  const guest = scriptedGuest([
+    [/tlmgr --no-execute-actions install/, ["", 0]],
+    [/mktexlsr/, ["", 0]],
+    [/kpsewhich pdftex.map/, ["/usr/share/texmf-var/fonts/map/pdftex/updmap/pdftex.map", 0]]
+  ]);
+  await installFromTl(guest, { names: ["font"], repo });
+  const register = guest.seen.find((c) => c.includes("kpsewhich pdftex.map"));
+  check("the fragment is registered in place", Boolean(register), JSON.stringify(guest.seen));
+  check("with its Map line", register.includes("Map font.map"), register);
+  check("and no full updmap rebuild", !guest.seen.some((c) => c.includes("updmap-sys")),
+        JSON.stringify(guest.seen));
+}
+{
+  const repo = new Map([
+    ["paracol", { file: "paracol.tar.xz", deps: [], tl: true }]
+  ]);
+  const guest = scriptedGuest([
+    [/tlmgr --no-execute-actions install/, ["TLPDB: cannot find package paracol", 1]]
+  ]);
+  let err = null;
+  try { await installFromTl(guest, { names: ["paracol"], repo }); } catch (e) { err = e; }
+  check("a tlmgr failure is a MountError", err instanceof MountError);
+  check("with tlmgr's own words kept", err && /cannot find package/.test(err.output), err && err.output);
+  check("and no mktexlsr runs after it", !guest.seen.some((c) => c.includes("mktexlsr")));
+}
+{
+  const repo = new Map([
+    ["apk-only", { file: "apk-only.apk", deps: [] }],
+    ["tl", { file: "tl.tar.xz", deps: [], tl: true }]
+  ]);
+  const guest = scriptedGuest([]);
+  const refusals = [
+    ["an empty request", { names: [], repo }],
+    ["no repository index", { names: ["tl"] }],
+    ["an unknown name", { names: ["missing"], repo }],
+    ["a malformed name", { names: ["not a name!"], repo }],
+    ["an apk entry", { names: ["apk-only"], repo }]
+  ];
+  for (const [label, options] of refusals) {
+    let err = null;
+    try { await installFromTl(guest, options); } catch (e) { err = e; }
+    check(`refused before anything ran: ${label}`, err instanceof Error, String(err));
+  }
+  eq("nothing was sent for any refusal", guest.seen, []);
 }
 
 console.log(`\n${passed} passed, ${failed} failed`);

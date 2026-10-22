@@ -45,10 +45,27 @@ export const MAX_LINE_BYTES = 900;
  * @param {() => void} [options.reset] forget output from before this command
  * @param {RegExp} [options.prompt]
  * @param {number} [options.pollMs]
+ * @param {(wake: () => void) => () => void} [options.onOutput] subscribe to
+ *   console output, returning an unsubscribe. With it a command is noticed
+ *   the moment its marker arrives, and the poll is only the fallback for
+ *   deadlines and cancellation. Measured on the TeX image: a `true` round
+ *   trip cost 126 ms polled at 120 ms, nearly all of it the sleep, and boot
+ *   and a compile each make dozens of round trips.
  */
-export function makeRunner({ send, tail, reset, prompt, pollMs = 120 }) {
+export function makeRunner({ send, tail, reset, prompt, pollMs = 120, onOutput = null }) {
   if (typeof send !== "function") throw new Error("send is required");
   if (typeof tail !== "function") throw new Error("tail is required");
+
+  // The waiter currently sleeping, woken early by output. Output arriving
+  // between checks coalesces: one wake per turn of the event loop, not per
+  // byte, because the waiter is gone once it has been woken.
+  let waiter = null;
+  if (onOutput) onOutput(() => { const wake = waiter; waiter = null; wake?.(); });
+  const pause = () => new Promise((resolve) => {
+    const timer = setTimeout(done, pollMs);
+    function done() { clearTimeout(timer); waiter = null; resolve(); }
+    waiter = done;
+  });
 
   return async function run(command, options = {}) {
     const { timeoutMs = 300000, until = null } =
@@ -93,7 +110,7 @@ export function makeRunner({ send, tail, reset, prompt, pollMs = 120 }) {
       if (Date.now() > deadline) {
         throw new Error(`the guest did not finish within ${timeoutMs}ms: ${command}`);
       }
-      await new Promise((resolve) => setTimeout(resolve, pollMs));
+      await pause();
     }
     return tail();
   };

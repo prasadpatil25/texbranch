@@ -118,6 +118,77 @@ export function references(text) {
 }
 
 /**
+ * The document whose labels a reader's probe stands for, or null.
+ *
+ * The candidates are the document the probe names, if there is one, and the
+ * documents that point back at the reader. One candidate is the answer. When
+ * there are more, the reader's own source decides: the keys it asks for
+ * through the namespace's macro (\Mref{sec:loop} reads xr@M@sec:loop) are
+ * labels some candidate defines, and the candidate that defines the most of
+ * them is the one. Names alone got it wrong: beside the texs/rrd pair, a
+ * project's main.tex -- the starter a new project begins with, or a document
+ * of the user's own -- took the supplement's "main", the supplement was
+ * built against labels it never asks for, the main text's compile wrote it
+ * nothing, and every \Mref printed ??. With no key to go by (a macro this
+ * cannot read, labels only in files a document reads in), the document the
+ * probe names wins, then a document that points back and has labels, as
+ * before. Both directions of the scheme ask this one question (targets(),
+ * dependencies()), so what a compile writes is what its reader waits for.
+ */
+function resolve(sources, reader, probe) {
+  const named = sources.find((s) => s.name === probe && s.name !== reader);
+  const back = sources.filter((s) => s.name !== reader && references(s.text).some((r) => r.probe === reader));
+  const candidates = [...new Set([named, ...back].filter(Boolean))];
+  if (candidates.length <= 1) return candidates.length ? candidates[0].name : null;
+  const self = sources.find((s) => s.name === reader);
+  const ref = references(self.text).find((r) => r.probe === probe);
+  const wanted = requestedKeys(self.text, ref && ref.prefix);
+  if (wanted.size) {
+    const scored = candidates.map((c) => ({ c, n: [...definedLabels(c.text)].filter((key) => wanted.has(key)).length }));
+    const best = Math.max(...scored.map((s) => s.n));
+    const top = scored.filter((s) => s.n === best).map((s) => s.c);
+    if (best > 0) return (top.includes(named) ? named : top[0]).name;
+  }
+  if (named && (back.length !== 1 || carriesLabels(named.text))) return named.name;
+  return back.length === 1 ? back[0].name : null;
+}
+
+/** A source without its comments: a % not escaped ends the line's code. */
+function code(text) {
+  return String(text).split("\n").map((line) => line.replace(/(^|[^\\])%.*$/, "$1")).join("\n");
+}
+
+/** Whether a source can define labels: its own \label, or a file it reads in. */
+function carriesLabels(text) {
+  return /\\(label|input|include|subfile|import|subimport)\b/.test(code(text));
+}
+
+/** The labels a source defines itself. */
+function definedLabels(text) {
+  return new Set([...code(text).matchAll(/\\label\s*\{([^}]+)\}/g)].map((m) => m[1].trim()));
+}
+
+/**
+ * The keys a source asks for through a namespace: the macros whose
+ * definition reads xr@<prefix>@#1 (\newcommand{\Mref}[1]{...xr@M@#1...},
+ * one line, as both texs/rrd documents write it), and every argument the
+ * source hands them.
+ */
+function requestedKeys(text, prefix) {
+  const keys = new Set();
+  if (!prefix || !SAFE_NAME.test(prefix)) return keys;
+  const source = code(text);
+  const definition = new RegExp(
+    `\\\\(?:(?:re)?newcommand|providecommand|DeclareRobustCommand)\\*?\\s*\\{?\\\\([A-Za-z]+)\\}?[^\\n]*xr@${prefix}@#1|` +
+    `\\\\def\\s*\\\\([A-Za-z]+)[^\\n]*xr@${prefix}@#1`, "g");
+  for (const match of source.matchAll(definition)) {
+    const macro = match[1] || match[2];
+    for (const use of source.matchAll(new RegExp(`\\\\${macro}\\s*\\{([^}]+)\\}`, "g"))) keys.add(use[1].trim());
+  }
+  return keys;
+}
+
+/**
  * The xref files a compile of `job` should write: every file in the project
  * whose reader exists and whose content would come from this document.
  *
@@ -126,17 +197,12 @@ export function references(text) {
  * @returns {Array<{file: string, prefix: string, reader: string}>}
  */
 export function targets(sources, job) {
-  const names = new Set(sources.map((s) => s.name));
-  const self = sources.find((s) => s.name === job);
-  const selfProbes = self ? references(self.text).map((r) => r.probe) : [];
   const out = [];
   const seen = new Set();
   for (const source of sources) {
     if (source.name === job) continue;
     for (const ref of references(source.text)) {
-      const pointsHere = ref.probe === job ||
-        (!names.has(ref.probe) && selfProbes.includes(source.name));
-      if (!pointsHere || !ref.prefix) continue;
+      if (!ref.prefix || resolve(sources, source.name, ref.probe) !== job) continue;
       const file = `xref-${ref.probe}.tex`;
       if (seen.has(file)) continue;
       seen.add(file);
@@ -147,9 +213,8 @@ export function targets(sources, job) {
 }
 
 /**
- * The documents whose labels `job` needs before it can be right, as the
- * probes it reads that name a file -- or, resolving "main", the document that
- * points back at it.
+ * The documents whose labels `job` needs before it can be right: what each
+ * of its probes resolves to (resolve()).
  *
  * @param {Array<{name: string, text: string}>} sources the project's root .tex files
  * @param {string} job the compiled document, without .tex
@@ -158,22 +223,11 @@ export function targets(sources, job) {
 export function dependencies(sources, job) {
   const self = sources.find((s) => s.name === job);
   if (!self) return [];
-  const names = new Set(sources.map((s) => s.name));
   const out = [];
   const seen = new Set();
   for (const ref of references(self.text)) {
-    let dependency = null;
-    if (names.has(ref.probe)) {
-      dependency = ref.probe;
-    } else {
-      // A probe naming no file is the pair's other document, identified by the
-      // fact that it points back at this one.
-      const back = sources.filter(
-        (s) => s.name !== job && references(s.text).some((r) => r.probe === job)
-      );
-      if (back.length === 1) dependency = back[0].name;
-    }
-    if (dependency === job || !dependency || seen.has(dependency)) continue;
+    const dependency = resolve(sources, job, ref.probe);
+    if (!dependency || seen.has(dependency)) continue;
     seen.add(dependency);
     out.push({ job: dependency, file: `xref-${ref.probe}.tex` });
   }

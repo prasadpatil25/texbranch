@@ -876,7 +876,7 @@ console.log("\nan index whose input moves after a later pass is sorted again");
     [/pdflatex/, ["", 0]],
     [/^grep -q .*citation/, ["", 1]],
     [/for e in bcf idx glo acn nlo; do test -f/, ["has:idx", 0]],
-    [/md5sum/, () => [`md5:idx:${sequence[Math.min(probes++, sequence.length - 1)]}  -`, 0]],
+    [/do \[ -f/, () => [`md5:idx:${sequence[Math.min(probes++, sequence.length - 1)]}  -`, 0]],
     [/^test -f /, (cmd) => { const p = tested(cmd); return ["", p && emulator.assets[p] ? 0 : 1]; }]
   ], emulator);
   const steps = [];
@@ -903,11 +903,127 @@ console.log("\nan index whose input moves after a later pass is sorted again");
     [/pdflatex/, ["", 0]],
     [/^grep -q .*citation/, ["", 1]],
     [/for e in bcf idx glo acn nlo; do test -f/, ["has:idx", 0]],
-    [/md5sum/, () => [`md5:idx:${String(n++).padStart(32, "0")}  -`, 0]],
+    [/do \[ -f/, () => [`md5:idx:${String(n++).padStart(32, "0")}  -`, 0]],
     [/^test -f /, (cmd) => { const p = tested(cmd); return ["", p && emulator.assets[p] ? 0 : 1]; }]
   ], emulator);
   const result = await compile(guest, emulator, { maxPasses: 4 });
   eq("a restless input stops at the pass ceiling", result.passes.length, 4);
+}
+
+console.log("\na tool that rewrites the output pass 1 already read owes no pass");
+{
+  // `before(cmd)` answers a tool's command, which digests the outputs it is
+  // about to rewrite (md5sum's own `<digest>  main.ind` lines); `after(cmd)`
+  // the digest command after the tools, which names the outputs in its list
+  // (`for e in idx ind;`); `inputs` the per-pass input digests (`for e in idx;`).
+  const d = (c) => c.repeat(32);
+  const digestGuest = (probe, before, after, inputs = () => `md5:idx:${d("a")}  -`) => {
+    const emulator = fakeEmulator({ "main.log": cleanLog, "main.pdf": new TextEncoder().encode("%PDF-1.5\n") });
+    const guest = scriptedGuest([
+      [/pdflatex/, ["", 0]],
+      [/^grep -q .*citation/, ["", 1]],
+      [/for e in bcf idx glo acn nlo; do test -f/, [probe, 0]],
+      [/\{ md5sum /, (cmd) => [before(cmd), 0]],
+      [/for e in [a-z ]*(ind|gls|acr|nls|bbl);/, (cmd) => [after(cmd), 0]],
+      [/do \[ -f/, () => [inputs(), 0]],
+      [/^test -f /, (cmd) => { const p = tested(cmd); return ["", p && emulator.assets[p] ? 0 : 1]; }]
+    ], emulator);
+    return { emulator, guest };
+  };
+
+  {
+    const { emulator, guest } = digestGuest(
+      "has:idx",
+      () => `${d("1")}  main.ind`,
+      () => `md5:idx:${d("a")}  -\nmd5:ind:${d("1")}  -`
+    );
+    const steps = [];
+    const result = await compile(guest, emulator, { onStep: (e) => steps.push(e) });
+    eq("an unchanged .ind ends the compile after pass 1", result.passes.length, 1);
+    eq("makeindex still ran", result.tools.map((t) => [t.tool, t.ran]), [["makeindex", true]]);
+    check("and a step says why no pass followed",
+          steps.some((e) => e.type === "tool-unchanged" && e.tools.join() === "makeindex" && e.outputs.join() === "ind"));
+    const makeindex = guest.seen.find((c) => c.includes("makeindex"));
+    check("makeindex's own command digests the .ind before rewriting it",
+          /\{ md5sum '\\''main\.ind'\\'' 2>\/dev\/null; makeindex '\\''main\.idx'\\''; \}/.test(makeindex), makeindex);
+    eq("so no round trip is added: one digest command after the tools, as before",
+       guest.seen.filter((c) => /md5sum/.test(c) && !c.includes("makeindex")).length, 1);
+    check("and every console line stayed short", guest.seen.every((c) => c.length < 200));
+  }
+  {
+    const { emulator, guest } = digestGuest(
+      "has:idx",
+      () => `${d("1")}  main.ind`,
+      () => `md5:idx:${d("a")}  -\nmd5:ind:${d("2")}  -`
+    );
+    const steps = [];
+    const result = await compile(guest, emulator, { onStep: (e) => steps.push(e) });
+    eq("a .ind that moved owes the pass", result.passes.length, 2);
+    check("and nothing claims it was unchanged", !steps.some((e) => e.type === "tool-unchanged"));
+  }
+  {
+    // The first compile: no .ind yet, so whatever makeindex writes is new.
+    const { emulator, guest } = digestGuest("has:idx", () => "", () => `md5:idx:${d("a")}  -\nmd5:ind:${d("1")}  -`);
+    const result = await compile(guest, emulator, {});
+    eq("a .ind the previous compile did not leave owes the pass", result.passes.length, 2);
+  }
+  {
+    // A tool that writes nothing leaves nothing to compare, which counts as moved.
+    const { emulator, guest } = digestGuest("has:idx", () => `${d("1")}  main.ind`, () => `md5:idx:${d("a")}  -`);
+    const result = await compile(guest, emulator, {});
+    eq("an output with no digest afterwards owes the pass", result.passes.length, 2);
+  }
+  {
+    // Two outputs, one of them moved: the pass is owed.
+    const { emulator, guest } = digestGuest(
+      "has:glo\nhas:acn",
+      () => `${d("1")}  main.gls\n${d("2")}  main.acr`,
+      () => `md5:gls:${d("1")}  -\nmd5:acr:${d("3")}  -`
+    );
+    const result = await compile(guest, emulator, {});
+    eq("makeglossaries owes the pass when the .acr moved, though the .gls did not", result.passes.length, 2);
+    check("and digests both before it runs",
+          guest.seen.some((c) => c.includes("md5sum '\\''main.gls'\\'' '\\''main.acr'\\''") && c.includes("makeglossaries")));
+  }
+  {
+    const { emulator, guest } = digestGuest(
+      "has:glo\nhas:nlo",
+      (cmd) => cmd.includes("makeglossaries") ? `${d("1")}  main.gls` : `${d("2")}  main.nls`,
+      () => `md5:gls:${d("1")}  -\nmd5:nls:${d("2")}  -`
+    );
+    const result = await compile(guest, emulator, {});
+    eq("glossaries and a nomenclature that both stand still owe nothing", result.passes.length, 1);
+    eq("both tools ran", result.tools.map((t) => t.tool), ["makeglossaries", "nomencl"]);
+  }
+  {
+    // A job name with a space: md5sum's line carries it whole.
+    const { emulator, guest } = digestGuest(
+      "has:idx",
+      () => `${d("1")}  my paper.ind`,
+      () => `md5:idx:${d("a")}  -\nmd5:ind:${d("1")}  -`
+    );
+    emulator.assets["my paper.log"] = cleanLog;
+    const result = await compile(guest, emulator, { job: "my paper" });
+    eq("a job name with a space is read off md5sum's line", result.passes.length, 1);
+  }
+  {
+    // The index input moves on pass 2 (page numbers shifted) and makeindex
+    // sorts it again -- into the .ind it wrote after pass 1. The page already
+    // carries that .ind, so the rerun owes nothing; before, it cost pass 3.
+    let runs = 0;
+    let probes = 0;
+    const { emulator, guest } = digestGuest(
+      "has:idx",
+      () => (runs++ ? `${d("1")}  main.ind` : ""),
+      (cmd) => /for e in idx ind;/.test(cmd) ? `md5:idx:${probes ? d("b") : d("a")}  -\nmd5:ind:${d("1")}  -` : "",
+      () => { probes++; return `md5:idx:${d("b")}  -`; }
+    );
+    const steps = [];
+    const result = await compile(guest, emulator, { onStep: (e) => steps.push(e) });
+    eq("makeindex ran after pass 1 and again after pass 2", result.tools.map((t) => t.tool), ["makeindex", "makeindex"]);
+    check("the rerun was announced", steps.some((e) => e.type === "tool-rerun" && e.pass === 2));
+    eq("and its unchanged .ind ended the compile there", result.passes.length, 2);
+  }
 }
 
 console.log("\nno tool inputs: the chain is as it was");

@@ -78,10 +78,12 @@ export class Machine {
    *   encrypted machine whose manifest carries no MAC, as one written before
    *   manifests were authenticated does; its next sync adds one
    */
-  constructor({ host, device, branch, cipher, governor, lease, onEvent, acceptUnauthenticatedManifest = false }) {
+  constructor({ host, device, branch, cipher, governor, lease, onEvent, cache = null, acceptUnauthenticatedManifest = false }) {
     this.acceptUnauthenticatedManifest = acceptUnauthenticatedManifest;
     this._carried = [];
     this.host = host;
+    /** This browser's copy of chunk objects (src/core/objectcache.js), or null. */
+    this.cache = cache;
     this.device = device;
     this.branch = branch;
     this.lease = lease || null;
@@ -266,11 +268,24 @@ export class Machine {
       );
     }
     let applied = 0;
+    let cached = 0;
     const inFlight = new Map();
+    // This browser's copy first (src/core/objectcache.js): a hit is already
+    // checked against its id, and costs no request. What the host sends is
+    // kept once the chunk has passed verifyChunk below.
+    const fromHost = new Set();
     const fetchObject = (id) => {
-      if (!inFlight.has(id)) inFlight.set(id, this.host.readObject(id));
+      if (!inFlight.has(id)) {
+        inFlight.set(id, (async () => {
+          const hit = this.cache ? await this.cache.get(id) : null;
+          if (hit) { cached++; return hit; }
+          fromHost.add(id);
+          return this.host.readObject(id);
+        })());
+      }
       return inFlight.get(id);
     };
+    const kept = new Set();
     let next = 0;
     const worker = async () => {
       for (;;) {
@@ -280,12 +295,13 @@ export class Machine {
         const id = this.manifest.chunks[String(index)];
         const stored = await fetchObject(id);
         await verifyChunk(stored, this.manifest, index, id, manifestModule.requiresDigests(this.manifest));
+        if (this.cache && fromHost.has(id) && !kept.has(id)) { kept.add(id); this.cache.put(id, stored); }
         const plaintext = await this.cipher.decrypt(stored, positionAad(this.manifest.encryption, index));
         const { offset, length } = chunkExtent(index, this.chunkSize, this.manifest.diskSize);
         await this.device.writeRaw(offset, plaintext.subarray(0, length));
         this._stale.delete(index);
         applied++;
-        onProgress({ applied, total: wanted.length + absent.length });
+        onProgress({ applied, total: wanted.length + absent.length, cached });
       }
     };
     const width = Math.max(1, Math.min(Math.floor(concurrency) || 1, wanted.length || 1));
@@ -295,7 +311,13 @@ export class Machine {
       await this.device.writeRaw(offset, new Uint8Array(length));
       this._stale.delete(index);
       applied++;
-      onProgress({ applied, total: wanted.length + absent.length });
+      onProgress({ applied, total: wanted.length + absent.length, cached });
+    }
+    // What this machine uses is what the cache keeps longest. Not awaited: the
+    // bookkeeping must not hold the boot that is waiting on this hydration.
+    if (this.cache) {
+      const used = [...inFlight.keys()];
+      this.cache.touch(used).then(() => this.cache.trim());
     }
 
     if (!indices) {
@@ -308,8 +330,8 @@ export class Machine {
       this._conflict = null;
       this._hydrated = true;
     }
-    this.onEvent({ type: "hydrated", chunks: applied, partial: !!indices });
-    return { chunks: applied };
+    this.onEvent({ type: "hydrated", chunks: applied, cached, partial: !!indices });
+    return { chunks: applied, cached, fetched: fromHost.size };
   }
 
   /**
@@ -732,6 +754,13 @@ export class Machine {
       this._manifestDigest = manifestDigest;
       for (const chunk of fresh) this.known.add(chunk.id);
       this.known.add(this._manifestObjectId);
+      // The chunks this sync wrote are this browser's copy too; with the rest
+      // kept by the hydration and the syncs before it, the next boot of the
+      // branch here has nothing to fetch. Only now that the host took them,
+      // and not awaited: a sync is not slowed by bookkeeping.
+      if (this.cache && prepared.length) {
+        Promise.all(prepared.map((chunk) => this.cache.put(chunk.id, chunk.bytes))).then(() => this.cache.trim());
+      }
       return committed;
     } catch (err) {
       // GitHub says 422 or "not a fast forward"; GitLab's per-file lock says

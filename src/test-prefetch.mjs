@@ -121,5 +121,29 @@ console.log("\nreading into the cache");
   eq("nothing to read, nothing read", await prefetch(streamedBuffer(), []), { fetched: 0, bytes: 0 });
 }
 
+console.log("\nnot the chunks the branch will hydrate");
+{
+  // The manifest keys its chunks by index as strings, so that is what boot hands over.
+  const skip = { chunks: ["1", "2"], chunkSize: 1024 };
+  eq("a chunk the branch rewrote is not fetched, and its neighbours no longer merge across it",
+     prefetchRanges([0, 1, 2, 3], 1024, { skip }), [{ offset: 0, length: 1024 }, { offset: 3072, length: 1024 }]);
+  eq("a branch that rewrote the whole warm set leaves nothing to prefetch",
+     prefetchRanges([1, 2], 1024, { skip }), []);
+  // Cut at different sizes: a warm chunk twice the manifest's goes only when
+  // both of its halves are the branch's.
+  eq("a warm chunk the branch covers whole is dropped",
+     prefetchRanges([0, 1], 2048, { skip: { chunks: [0, 1], chunkSize: 1024 } }), [{ offset: 2048, length: 2048 }]);
+  eq("one it covers in part is still fetched, for the part it does not",
+     prefetchRanges([0], 2048, { skip: { chunks: [0], chunkSize: 1024 } }), [{ offset: 0, length: 2048 }]);
+  eq("smaller warm chunks inside one rewritten chunk are all dropped",
+     prefetchRanges([0, 1, 2, 3, 4], 512, { skip: { chunks: [0], chunkSize: 2048 } }), [{ offset: 2048, length: 512 }]);
+  eq("a clipped last chunk is judged by what is left of it",
+     prefetchRanges([2], 1024, { size: 2560, skip: { chunks: [2], chunkSize: 1024 } }), []);
+  eq("an empty manifest skips nothing", prefetchRanges([0, 1], 1024, { skip: { chunks: [], chunkSize: 1024 } }),
+     [{ offset: 0, length: 2048 }]);
+  eq("and a skip without a chunk size is ignored", prefetchRanges([0], 1024, { skip: { chunks: [0], chunkSize: 0 } }),
+     [{ offset: 0, length: 1024 }]);
+}
+
 console.log(`\n${passed} passed, ${failed} failed`);
 if (failed) { console.log("failures: " + failures.join("; ")); process.exit(1); }

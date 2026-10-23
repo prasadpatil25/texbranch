@@ -17,6 +17,10 @@
 
 import { PROJECT_PREFIX } from "./project.js";
 
+// Read here by the history panel's restore; it lives with pull(), which reads
+// the same way.
+export { readBlobs } from "./project.js";
+
 /**
  * Whether a commit is a version of the document: the project lane's commits
  * say "project: ..." (saves, the first import, restores). The machine lane's

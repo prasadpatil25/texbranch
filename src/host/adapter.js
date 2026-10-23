@@ -96,6 +96,8 @@ export class Host {
     if (!["reads", "all", "none"].includes(bypassCache)) throw new Error(`bypassCache must be reads, all or none, not ${bypassCache}`);
     this.bypassCache = bypassCache;
     this.requestCount = 0;
+    /** The first pause before asking again; each later one is longer by as much. */
+    this.retryDelayMs = 2000;
   }
 
   static get defaultEndpoint() {
@@ -138,7 +140,11 @@ export class Host {
    */
   async commit() { throw new Error("not implemented"); }
 
-  /** @returns {Promise<{commit: string, tree: string}|null>} null if the branch is absent */
+  /**
+   * @returns {Promise<{commit: string, tree: string, message?: string}|null>} null if
+   *   the branch is absent. `message` is the head commit's, which every host's
+   *   answer already carries; boot's pull reads it to tell which lane wrote last.
+   */
   async resolveRef() { throw new Error("not implemented"); }
 
   /** @returns {Promise<Array<{path: string, id: string, size: number}>>} */
@@ -204,13 +210,22 @@ export class Host {
         response = await fetch(url, init);
       } catch (err) {
         // A connection dropped mid-request is not an answer at all. On a
-        // content-addressed write it is safe to ask again.
-        if (!retryOn5xx || attempt >= 4) throw err;
-        await new Promise((r) => setTimeout(r, 2000 * attempt));
+        // content-addressed write it is safe to ask again, and on a read it
+        // always is: a read changes nothing. Reads were not retried, and the
+        // first request of an idle sync is a read -- the ref -- on whatever
+        // connection the browser kept from minutes ago, which a network that
+        // closed it meanwhile answers with nothing. One such read failed the
+        // whole sync as a bare "Failed to fetch". A write that is not
+        // content-addressed (a commit, a ref update, a lease) still is not
+        // asked again: no answer may mean it landed.
+        if (!(retryOn5xx || method === "GET") || attempt >= 4) {
+          throw unanswered(err, method, url);
+        }
+        await new Promise((r) => setTimeout(r, this.retryDelayMs * attempt));
         continue;
       }
       if (response.status < 500 || !retryOn5xx || attempt >= 4) break;
-      await new Promise((r) => setTimeout(r, 2000 * attempt));
+      await new Promise((r) => setTimeout(r, this.retryDelayMs * attempt));
     }
 
     // 429 is a refusal to be waited out. 403 is one only when the service
@@ -251,6 +266,23 @@ export class Host {
   governedAll(fns) {
     return this.governor ? this.governor.all(fns) : Promise.all(fns.map((f) => f()));
   }
+}
+
+/**
+ * A request that got no response, said as one. The browser's own words are
+ * "Failed to fetch" whatever the request was; this names the method, the path
+ * (never the token, which travels in a header) and the host, and keeps the
+ * original as the cause. `network` marks it, so a caller can tell "the host
+ * said no" from "nothing came back".
+ */
+function unanswered(err, method, url) {
+  let where = url;
+  try { const u = new URL(url); where = `${u.host}${u.pathname}`; } catch { /* a relative URL stays as it is */ }
+  const wrapped = new Error(`${method} ${where} got no response (${err && err.message || err}): ` +
+    "the network or the host dropped the connection");
+  wrapped.network = true;
+  wrapped.cause = err;
+  return wrapped;
 }
 
 /**

@@ -21,12 +21,13 @@
 //
 // Run with: node src/test-tex-project.mjs
 
-import { commit, pull, isBuildOutput } from "./tex/project.js";
+import { commit, pull, isBuildOutput, recordBase, baseText, newOnDisk, BASE_PATH } from "./tex/project.js";
 import { Machine } from "./core/machine.js";
 import { MemoryDevice } from "./device/memory.js";
 import { blobId, objectPath } from "./core/objectid.js";
 import { Governor } from "./core/governor.js";
 import * as manifestModule from "./core/manifest.js";
+import { tar, untar } from "./tex/archive.js";
 
 let passed = 0, failed = 0;
 const failures = [];
@@ -85,7 +86,9 @@ class ReplacingHost {
       head = this.previousHeads.get(branch);
     }
     this.requestCount += head ? 2 : 1;
-    return head ? { commit: head, tree: this.commits.get(head).tree } : null;
+    // The commit read that finds the tree carries the message too, on every
+    // real host; boot's pull reads it to tell which lane wrote last.
+    return head ? { commit: head, tree: this.commits.get(head).tree, message: this.commits.get(head).message } : null;
   }
 
   async readCommit(id) {
@@ -246,13 +249,36 @@ function fakeEmulator() {
 function guestOnDisk(emulator) {
   const disk = new Map();
   const removed = [];
+  const seen = [];
+  const shareOf = (path) => path.slice(path.lastIndexOf("/") + 1);
   const run = async (command) => {
     const bare = command.replace(/; echo rc=\$\?$/, "");
+    seen.push(bare);
     // The file helpers quote every path -- project file names carry spaces --
     // and the guest's shell strips those quotes before cp or rm sees a word.
     // No name in these fixtures contains a literal quote, so removing them is
     // exactly what the real shell does.
     const plain = bare.replace(/'/g, "");
+    // files.readMany(): the named files that are on the disk, tarred into the
+    // share (busybox ran the same command; see that function).
+    const out = plain.match(/^tar -c --no-recursion -f (\S+) -C (\S+) -T (\S+) 2>\/dev\/null; true$/);
+    if (out) {
+      const names = new TextDecoder().decode(emulator.files.get(shareOf(out[3]))).split("\n").filter(Boolean);
+      const present = names.filter((name) => disk.has(`${out[2]}/${name}`));
+      emulator.files.set(shareOf(out[1]), tar(present.map((name) => ({ path: name, bytes: disk.get(`${out[2]}/${name}`) }))));
+      return "rc=0";
+    }
+    // files.apply(): its script, line by line -- the unpack and the deletions.
+    const script = plain.match(/^sh (\S+) 2>&1$/);
+    if (script) {
+      for (const line of new TextDecoder().decode(emulator.files.get(shareOf(script[1]))).replace(/'/g, "").split("\n")) {
+        const unpack = line.match(/^tar -x -m -o -f (\S+) -C (\S+)$/);
+        if (unpack) for (const [path, bytes] of untar(emulator.files.get(shareOf(unpack[1])))) disk.set(`${unpack[2]}/${path}`, bytes);
+        const gone = line.match(/^rm -f (\S+)$/);
+        if (gone) { removed.push(gone[1]); disk.delete(gone[1]); }
+      }
+      return "rc=0";
+    }
     const cp = plain.match(/^mkdir -p .+ && cp (\S+) (\S+) 2>&1$/);
     if (cp) {
       const share = cp[1].slice(cp[1].lastIndexOf("/") + 1);
@@ -272,6 +298,7 @@ function guestOnDisk(emulator) {
   };
   run.disk = disk;
   run.removed = removed;
+  run.seen = seen;
   return run;
 }
 
@@ -554,6 +581,285 @@ console.log("\npull: the branch is the source of truth");
   const third = await pull(guest, emulator, host, { branch: "19", have: withStale });
   eq("a tracked path the tree no longer names is removed", third.removed, ["c.tex"]);
   eq("and the delete went through the guest", guest.removed, ["/disk/project/c.tex"]);
+}
+
+console.log("\npull at boot: when the machine lane wrote last, the disk is the newer copy");
+{
+  // The timeline that lost an edit: a full sync commits the machine lane --
+  // whose disk holds the edit -- and its project commit then fails (a dropped
+  // connection), and the tab closes before the retry. project/ is a version
+  // behind the disk. The next boot used to overwrite the disk with it.
+  const host = new ReplacingHost();
+  const emulator = fakeEmulator();
+  const guest = guestOnDisk(emulator);
+  const v1 = enc.encode("\\documentclass{article} first\n");
+  const v2 = enc.encode("\\documentclass{article} the edit\n");
+  const chapter = enc.encode("a chapter\n");
+  const projectCommit = await commit(host, {
+    branch: "21", index: new Map(),
+    writes: [{ path: "main.tex", bytes: v1 }, { path: "ch.tex", bytes: chapter }]
+  });
+  // The machine lane's commit carries project/ as it found it.
+  const carried = (await host.readTree((await host.resolveRef("21")).tree)).map((e) => ({ path: e.path, bytes: new Uint8Array(0), id: e.id, skipUpload: true }));
+  const manifestId = await blobId(MANIFEST_BYTES);
+  await host.commit({
+    branch: "21", message: "sync 2: 3 chunks", parent: projectCommit.commit, branchExists: true,
+    files: [...carried, { path: MANIFEST, bytes: MANIFEST_BYTES, id: manifestId }]
+  });
+  guest.disk.set("/disk/project/main.tex", v2);          // the edit, on the disk the machine committed
+  // ch.tex was deleted in the terminal before that sync: absent from the disk.
+  const ref = await host.resolveRef("21");
+  eq("the head is the machine lane's", ref.message, "sync 2: 3 chunks");
+  const attached = { ref, entries: await host.readTree(ref.tree) };
+
+  const before = host.requestCount;
+  const steps = [];
+  const pulled = await pull(guest, emulator, host, { branch: "21", attached, onStep: (e) => steps.push(e) });
+  same("the disk keeps the edit", guest.disk.get("/disk/project/main.tex"), v2);
+  check("and the deletion", !guest.disk.has("/disk/project/ch.tex"));
+  eq("both are handed back as kept, for the project lane to commit", [...pulled.kept].sort(), ["ch.tex", "main.tex"]);
+  eq("nothing is applied over them", pulled.applied, []);
+  eq("and nothing is fetched to do it", host.requestCount - before, 0);
+  eq("a step names each", steps.filter((e) => e.type === "pull-kept").map((e) => e.path).sort(), ["ch.tex", "main.tex"]);
+  eq("the index is still the tree's, so the next commit sees what changed", pulled.index.get("main.tex"), await blobId(v1));
+
+  // The project lane writes last: project/ is the newer, and the tree wins.
+  const later = await commit(host, { branch: "21", index: pulled.index, writes: [{ path: "main.tex", bytes: enc.encode("newer still\n") }] });
+  const ref2 = await host.resolveRef("21");
+  check("now the head is a project commit", /^project:/.test(ref2.message), ref2.message);
+  const again = await pull(guest, emulator, host, { branch: "21", attached: { ref: ref2, entries: await host.readTree(ref2.tree) } });
+  eq("a project head puts the tree's files on the disk, as it always did", [...again.applied].sort(), ["ch.tex", "main.tex"]);
+  eq("and keeps nothing", again.kept, []);
+  same("main.tex is the project lane's", guest.disk.get("/disk/project/main.tex"), enc.encode("newer still\n"));
+  check("ch.tex is back", !!guest.disk.get("/disk/project/ch.tex"));
+  check("(the later commit landed)", !!later.commit);
+
+  // A host that does not say what the head's message is gets the old rule.
+  guest.disk.set("/disk/project/main.tex", v2);
+  const quiet = { ref: { commit: ref.commit, tree: ref.tree }, entries: attached.entries };
+  const old = await pull(guest, emulator, host, { branch: "21", attached: quiet });
+  eq("without a message the tree wins", [old.applied.includes("main.tex"), old.kept], [true, []]);
+}
+
+console.log("\npull at boot: the disk's record tells an edit made here from one made on the branch");
+{
+  // Every head that was not a project commit used to count as the machine
+  // lane's, so the disk was taken as the newer copy -- and a GitHub web edit,
+  // or this tab's idle sync carrying one, then had the disk's older copy kept
+  // and committed over it. The record the page writes just before each
+  // machine capture (recordBase) is the base that tells the two apart.
+  const DISK = "/disk/project/";
+  const RECORD = `/disk/${BASE_PATH}`;
+  const manifestId = await blobId(MANIFEST_BYTES);
+  const v1 = enc.encode("main, as committed\n");
+  const ch1 = enc.encode("a chapter, as committed\n");
+  const appendix = enc.encode("an appendix\n");
+  const web = enc.encode("main, as edited on github.com\n");
+  const mainHere = enc.encode("main, as edited in this tab\n");
+  const chHere = enc.encode("a chapter, as edited in this tab\n");
+  const headOf = async (host) => {
+    const ref = await host.resolveRef("22");
+    return { ref, entries: await host.readTree(ref.tree) };
+  };
+  // A commit over the branch as it stands, with some project files replaced
+  // (bytes) or removed (null): a web edit, or the machine lane carrying the
+  // project as it found it.
+  const commitOver = async (host, message, changes = new Map()) => {
+    const { ref, entries } = await headOf(host);
+    const files = entries
+      .filter((e) => e.path !== MANIFEST && !changes.has(e.path.slice("project/".length)))
+      .map((e) => ({ path: e.path, bytes: new Uint8Array(0), id: e.id, skipUpload: true }));
+    for (const [path, bytes] of changes) {
+      if (bytes) files.push({ path: `project/${path}`, bytes, id: await blobId(bytes) });
+    }
+    files.push({ path: MANIFEST, bytes: MANIFEST_BYTES, id: manifestId });
+    await host.commit({ branch: "22", message, parent: ref.commit, branchExists: true, files });
+  };
+  // The session before: a project commit, the record the page writes before
+  // the machine sync, and that sync, which captured the disk as it stood.
+  const session = async () => {
+    const host = new ReplacingHost();
+    const emulator = fakeEmulator();
+    const guest = guestOnDisk(emulator);
+    const writes = [{ path: "main.tex", bytes: v1 }, { path: "ch.tex", bytes: ch1 }, { path: "appendix.tex", bytes: appendix }];
+    const committed = await commit(host, { branch: "22", index: new Map(), writes });
+    for (const { path, bytes } of writes) guest.disk.set(DISK + path, bytes);
+    const recorded = await recordBase(guest, emulator, committed.index);
+    await commitOver(host, "sync 2: 4 chunks");
+    return { host, emulator, guest, recorded, index: committed.index };
+  };
+
+  {
+    const { host, emulator, guest, recorded, index } = await session();
+    eq("the record lands outside the project, as the index's text", new TextDecoder().decode(guest.disk.get(RECORD)), baseText(index));
+    eq("and is that text", recorded, baseText(index));
+    // A disk captured before records were kept: the head's message decides,
+    // and a web edit's is not the machine lane's.
+    guest.disk.delete(RECORD);
+    await commitOver(host, "Update main.tex", new Map([["main.tex", web]]));
+    const pulled = await pull(guest, emulator, host, { branch: "22", attached: await headOf(host) });
+    same("no record: a web edit at the head reaches the disk", guest.disk.get(DISK + "main.tex"), web);
+    eq("and the disk's older copy is not kept against it", pulled.kept, []);
+    eq("the pull reports no record", pulled.base, null);
+  }
+  {
+    const { host, emulator, guest, recorded, index } = await session();
+    await commitOver(host, "Update main.tex", new Map([["main.tex", web]]));
+    // This tab never saw the web edit. Its next machine sync records the
+    // same index (no write) and carries the web edit's tree, as the machine
+    // lane does; the disk it captures has the tab's own edit of ch.tex.
+    guest.disk.set(DISK + "ch.tex", chHere);
+    const before = guest.seen.length;
+    eq("a record that says the same is not written again",
+       await recordBase(guest, emulator, index, { previous: recorded }), recorded);
+    eq("(no guest command for it)", guest.seen.length - before, 0);
+    await commitOver(host, "autosave");
+    const mark = guest.seen.length;
+    const pulled = await pull(guest, emulator, host, { branch: "22", attached: await headOf(host) });
+    same("under the machine lane's head, the web edit reaches the disk", guest.disk.get(DISK + "main.tex"), web);
+    same("and the disk's own edit is kept", guest.disk.get(DISK + "ch.tex"), chHere);
+    eq("kept: only the disk's edit", pulled.kept, ["ch.tex"]);
+    eq("applied: only the web edit", pulled.applied, ["main.tex"]);
+    eq("no conflict", pulled.conflicts, []);
+    eq("the record is read in the files' own command: one read, one write",
+       guest.seen.slice(mark).filter((c) => !c.startsWith("rm -f '/mnt/")).length, 2);
+  }
+  {
+    const { host, emulator, guest } = await session();
+    await commitOver(host, "Update main.tex", new Map([["main.tex", web]]));
+    guest.disk.set(DISK + "main.tex", mainHere);
+    await commitOver(host, "autosave");
+    const pulled = await pull(guest, emulator, host, { branch: "22", attached: await headOf(host) });
+    same("changed on both sides: the disk's copy stays (the branch's is in its history)",
+         guest.disk.get(DISK + "main.tex"), mainHere);
+    eq("kept, for the next commit", pulled.kept, ["main.tex"]);
+    eq("and named a conflict", pulled.conflicts, ["main.tex"]);
+  }
+  {
+    const { host, emulator, guest } = await session();
+    await commitOver(host, "Update main.tex", new Map([["main.tex", web]]));
+    guest.disk.delete(DISK + "main.tex");
+    await commitOver(host, "autosave");
+    const pulled = await pull(guest, emulator, host, { branch: "22", attached: await headOf(host) });
+    same("deleted here and edited there: the edit comes back", guest.disk.get(DISK + "main.tex"), web);
+    eq("(nothing kept)", pulled.kept, []);
+  }
+  {
+    const { host, emulator, guest } = await session();
+    await commitOver(host, "Delete two files", new Map([["appendix.tex", null], ["ch.tex", null]]));
+    guest.disk.set(DISK + "ch.tex", chHere);
+    const pulled = await pull(guest, emulator, host, { branch: "22", attached: await headOf(host) });
+    check("removed on the branch and untouched here: removed from the disk", !guest.disk.has(DISK + "appendix.tex"));
+    eq("and reported removed", pulled.removed, ["appendix.tex"]);
+    same("removed there but edited here: the disk's copy stays", guest.disk.get(DISK + "ch.tex"), chHere);
+    eq("kept as a conflict", [pulled.kept, pulled.conflicts], [["ch.tex"], ["ch.tex"]]);
+  }
+  {
+    const { host, emulator, guest, index } = await session();
+    // The project lane read this disk after the machine captured it, so a
+    // project head is the newer copy however the record reads.
+    guest.disk.set(DISK + "main.tex", mainHere);
+    // Edited before it was deleted: the capture has the edit, the project
+    // lane the deletion, which is the later of the two.
+    guest.disk.set(DISK + "appendix.tex", enc.encode("an appendix, edited before it was deleted\n"));
+    const later = await commit(host, { branch: "22", index, removes: ["appendix.tex"], writes: [{ path: "ch.tex", bytes: chHere }] });
+    check("(a project commit is the head)", !!later.commit);
+    const pulled = await pull(guest, emulator, host, { branch: "22", attached: await headOf(host) });
+    same("a project head's files win", guest.disk.get(DISK + "ch.tex"), chHere);
+    same("including over a disk edit the record would call newer", guest.disk.get(DISK + "main.tex"), v1);
+    check("and its removal reaches the disk", !guest.disk.has(DISK + "appendix.tex"));
+    eq("(nothing kept)", pulled.kept, []);
+  }
+  {
+    const { host, emulator, guest } = await session();
+    guest.disk.set(RECORD, enc.encode("{ not json"));
+    await commitOver(host, "Update main.tex", new Map([["main.tex", web]]));
+    const pulled = await pull(guest, emulator, host, { branch: "22", attached: await headOf(host) });
+    eq("a record that does not parse is no record", pulled.base, null);
+    same("(and the tree wins under a head that is not the machine lane's)", guest.disk.get(DISK + "main.tex"), web);
+  }
+
+  console.log("\npull at boot: a file made on this disk since it last matched the branch is owed to it");
+  // The timeline that lost a new file: it was saved, the full sync's machine
+  // commit captured it, the project commit failed, and the tab closed. The
+  // next boot's first scan is a baseline that marks nothing, and only a
+  // commit to an empty index sends the whole workspace, so nothing ever
+  // sent it. newOnDisk() names it from the record.
+  const listed = ["appendix.tex", "ch.tex", "ch2.tex", "main.tex"];
+  {
+    const { host, emulator, guest } = await session();
+    guest.disk.set(DISK + "ch2.tex", enc.encode("a new chapter\n"));
+    await commitOver(host, "sync 3: 2 chunks");
+    const pulled = await pull(guest, emulator, host, { branch: "22", attached: await headOf(host) });
+    eq("the new file is owed to the branch", newOnDisk(pulled, listed), ["ch2.tex"]);
+    eq("(and nothing else moved)", [pulled.applied, pulled.kept], [[], []]);
+  }
+  {
+    const { host, emulator, guest, index } = await session();
+    guest.disk.set(DISK + "ch2.tex", enc.encode("a new chapter\n"));
+    await commitOver(host, "Update main.tex", new Map([["main.tex", web]]));
+    const pulled = await pull(guest, emulator, host, { branch: "22", attached: await headOf(host) });
+    eq("under any head but a project commit", newOnDisk(pulled, listed), ["ch2.tex"]);
+    // A file the branch added is the tree's, not new here; a file the record
+    // names is the disk's own, dropped or not.
+    const plusTree = { ...pulled, index: new Map([...pulled.index, ["ch2.tex", "x"]]) };
+    eq("not one the tree names", newOnDisk(plusTree, listed), []);
+    const plusRecord = { ...pulled, base: new Map([...pulled.base, ["ch2.tex", "x"]]) };
+    eq("nor one the record names", newOnDisk(plusRecord, listed), []);
+    await commit(host, { branch: "22", index, writes: [{ path: "ch.tex", bytes: chHere }] });
+    const underProject = await pull(guest, emulator, host, { branch: "22", attached: await headOf(host) });
+    eq("not under a project head: the project lane read this disk later, and did not commit it",
+       newOnDisk(underProject, listed), []);
+    guest.disk.delete(RECORD);
+    await commitOver(host, "autosave");
+    const unrecorded = await pull(guest, emulator, host, { branch: "22", attached: await headOf(host) });
+    eq("and not without a record, where it could as well be one the branch deleted", newOnDisk(unrecorded, listed), []);
+  }
+}
+
+console.log("\npull at boot: what the disk already holds is not fetched again");
+{
+  // Boot pulls right after hydration, with no `have`: the disk holds the
+  // files the same commits wrote. Only a file whose bytes differ, or that is
+  // missing, may cost a request.
+  const host = new ReplacingHost();
+  const emulator = fakeEmulator();
+  const guest = guestOnDisk(emulator);
+  const files = Array.from({ length: 12 }, (_, i) => ({ path: `ch/sec${i}.tex`, bytes: enc.encode(`section ${i}\n`) }));
+  files.push({ path: "my paper.tex", bytes: enc.encode("\\documentclass{article}\n") });
+  await commit(host, { branch: "20", index: new Map(), writes: files });
+  for (const f of files) guest.disk.set(`/disk/project/${f.path}`, f.bytes);
+  const ref = await host.resolveRef("20");
+  const attached = { ref, entries: await host.readTree(ref.tree) };
+
+  let before = host.requestCount;
+  let mark = guest.seen.length;
+  const steps = [];
+  const clean = await pull(guest, emulator, host, { branch: "20", attached, onStep: (e) => steps.push(e) });
+  eq("a disk that matches the tree costs no request", host.requestCount - before, 0);
+  eq("and applies nothing", clean.applied, []);
+  eq("one guest command reads the thirteen files back", guest.seen.slice(mark).filter((c) => !c.startsWith("rm -f '/mnt/")).length, 1);
+  eq("and no step claims a pull", steps.filter((e) => e.type === "pull").length, 0);
+  eq("the index is still the whole tree", clean.index.size, 13);
+
+  // One file edited on the disk after its commit, one gone from it.
+  guest.disk.set("/disk/project/ch/sec3.tex", enc.encode("an edit the branch does not have\n"));
+  guest.disk.delete("/disk/project/my paper.tex");
+  before = host.requestCount;
+  mark = guest.seen.length;
+  const repaired = await pull(guest, emulator, host, { branch: "20", attached });
+  eq("only the changed and the missing file are fetched", host.requestCount - before, 2);
+  eq("and applied", [...repaired.applied].sort(), ["ch/sec3.tex", "my paper.tex"]);
+  same("the tree's bytes are back", guest.disk.get("/disk/project/ch/sec3.tex"), files[3].bytes);
+  same("including under a name with a space", guest.disk.get("/disk/project/my paper.tex"), files[12].bytes);
+  eq("two guest commands: the read, then one write for both",
+     guest.seen.slice(mark).filter((c) => !c.startsWith("rm -f '/mnt/")).length, 2);
+
+  // A `have` that vouches for a file still skips it without reading the disk.
+  mark = guest.seen.length;
+  await pull(guest, emulator, host, { branch: "20", attached, have: clean.index });
+  eq("a pull whose `have` names every file touches the guest not at all",
+     guest.seen.slice(mark).filter((c) => !c.startsWith("rm -f '/mnt/")).length, 0);
 }
 
 // ----------------------------------- the mirror: a machine sync keeps the project

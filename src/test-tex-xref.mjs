@@ -124,6 +124,79 @@ console.log("\ncompiling a document reads the other one's numbers first");
      []);
 }
 
+console.log("\nthe pair beside a starter main.tex");
+{
+  // A new project begins with a starter main.tex; the pair uploaded beside it
+  // left the supplement's "main" naming the starter, and every \Mref printed ??.
+  const starter = { name: "main", text: "\\documentclass{article}\n\\begin{document}\nHello.\n\\end{document}\n" };
+  const sources = [starter, source("repo-as-root-disk"), source("supplement")];
+  eq("the supplement still waits for the main text, not the starter",
+     dependencies(sources, "supplement"), [{ job: "repo-as-root-disk", file: "xref-main.tex" }]);
+  eq("and the main text's compile writes the supplement's file",
+     targets(sources, "repo-as-root-disk"), [{ file: "xref-main.tex", prefix: "M", reader: "supplement" }]);
+  eq("the starter's compile writes nothing for it", targets(sources, "main"), []);
+  eq("the other direction is as it was",
+     dependencies(sources, "repo-as-root-disk"), [{ job: "supplement", file: "xref-supplement.tex" }]);
+  // A starter that grew labels is still not the main text when its labels
+  // are not the ones the supplement asks for.
+  const grown = { name: "main", text: "\\documentclass{article}\n\\begin{document}\n\\section{A}\\label{sec:a}\n\\end{document}\n" };
+  eq("a main.tex whose labels are not the ones asked for does not take the probe",
+     dependencies([grown, source("repo-as-root-disk"), source("supplement")], "supplement"),
+     [{ job: "repo-as-root-disk", file: "xref-main.tex" }]);
+  // With no label to go by -- its labels live in the chapters it reads in --
+  // the document the probe names is still the one.
+  const chapters = { name: "main", text: "\\documentclass{book}\n\\begin{document}\n\\input{ch1}\n\\end{document}\n" };
+  const other = { name: "other", text: "\\@ifundefined{xr@O@#1}{}{}\\InputIfFileExists{xref-reader.tex}{}{}" };
+  const reader = { name: "reader", text: "\\newcommand{\\Mref}[1]{xr@M@#1}\\InputIfFileExists{xref-main.tex}{}{}\\Mref{ch:one}" };
+  eq("with no label to go by, a main.tex that reads its labels in is the one",
+     dependencies([chapters, other, reader], "reader"), [{ job: "main", file: "xref-main.tex" }]);
+  const commented = { name: "main", text: "\\documentclass{article}\n% \\label{old}\n\\begin{document}x\\end{document}\n" };
+  eq("a commented-out \\label is not one",
+     dependencies([commented, source("repo-as-root-disk"), source("supplement")], "supplement"),
+     [{ job: "repo-as-root-disk", file: "xref-main.tex" }]);
+}
+
+console.log("\nthe pair beside a main.tex of the user's own");
+{
+  // A real document with labels of its own, none of which the supplement asks
+  // for: the names said main.tex, and every \Mref printed ?? all the same.
+  const theirs = { name: "main", text:
+    "\\documentclass{article}\n\\begin{document}\n\\section{Intro}\\label{sec:intro}\n\\input{chapter}\n\\end{document}\n" };
+  const sources = [theirs, source("repo-as-root-disk"), source("supplement")];
+  eq("the supplement waits for the document that defines what it asks for",
+     dependencies(sources, "supplement"), [{ job: "repo-as-root-disk", file: "xref-main.tex" }]);
+  eq("which writes its file", targets(sources, "repo-as-root-disk"), [{ file: "xref-main.tex", prefix: "M", reader: "supplement" }]);
+  eq("and main.tex writes it nothing", targets(sources, "main"), []);
+  // The other way round: a main.tex that does define the labels asked for is
+  // the main text, whoever else points back.
+  const real = { name: "main", text: "\\documentclass{article}\n\\begin{document}\n\\section{L}\\label{sec:loop}\\label{sec:tier}\n\\end{document}\n" };
+  const decoy = { name: "draft", text: "\\@ifundefined{xr@Q@#1}{}{}\\InputIfFileExists{xref-supplement.tex}{}{}\n\\label{sec:other}" };
+  const readerSource = { name: "supplement", text: "\\newcommand{\\Mref}[1]{\\@ifundefined{xr@M@#1}{??}{\\@nameuse{xr@M@#1}}}\n" +
+    "\\InputIfFileExists{xref-main.tex}{}{}\n\\begin{document}\\Mref{sec:loop} \\Mref{sec:tier}\\end{document}" };
+  eq("a main.tex that defines the keys is the one",
+     dependencies([real, decoy, readerSource], "supplement"), [{ job: "main", file: "xref-main.tex" }]);
+  eq("keys a comment mentions are not asked for",
+     dependencies([{ name: "main", text: "\\label{sec:x}" }, { name: "paper", text: "\\InputIfFileExists{xref-notes.tex}{}{}\\label{sec:y}" },
+       { name: "notes", text: "% \\Mref{sec:x}\n\\newcommand{\\Mref}[1]{xr@M@#1}\\InputIfFileExists{xref-main.tex}{}{}\\Mref{sec:y}" }], "notes"),
+     [{ job: "paper", file: "xref-main.tex" }]);
+}
+
+console.log("\na one-way reference is the named document's, whoever else points back");
+{
+  // notes reads appendix's numbers; draft reads notes'. appendix does not
+  // point back, and still is what notes' probe names.
+  const sources = [
+    { name: "appendix", text: "\\documentclass{article}\\begin{document}\\section{X}\\label{sec:x}\\end{document}" },
+    { name: "notes", text: "\\@ifundefined{xr@A@#1}{}{}\\InputIfFileExists{xref-appendix.tex}{}{}" },
+    { name: "draft", text: "\\@ifundefined{xr@N@#1}{}{}\\InputIfFileExists{xref-notes.tex}{}{}" }
+  ];
+  eq("notes waits for appendix", dependencies(sources, "notes"), [{ job: "appendix", file: "xref-appendix.tex" }]);
+  eq("appendix's compile writes notes' file", targets(sources, "appendix"),
+     [{ file: "xref-appendix.tex", prefix: "A", reader: "notes" }]);
+  eq("and notes' compile writes draft's", targets(sources, "notes"),
+     [{ file: "xref-notes.tex", prefix: "N", reader: "draft" }]);
+}
+
 console.log(`\n${passed} passed, ${failed} failed`);
 if (failed) {
   console.log("failing: " + failures.join(", "));

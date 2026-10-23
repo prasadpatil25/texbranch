@@ -97,6 +97,13 @@ if (objectCache && navigator.storage && navigator.storage.estimate) {
     if (quota) objectCache.maxBytes = Math.min(2 * 1024 ** 3, Math.floor(quota / 4));
   }, () => { /* the default budget stands */ });
 }
+// Preamble formats worth bringing back, kept between sessions so a session's
+// first compile skips the preamble too (src/tex/preamble.js formatStore).
+const formatStore = preambleModule.idbFormatStore();
+// A dump quicker than this is redone rather than kept: bringing one back
+// costs a few seconds (a signature over everything it read, its gzip through
+// the share, the inflate), and the preamble it spares is most of the dump.
+const KEEP_FORMAT_MS = 8000;
 
 const state = {
   host: null, device: null, machine: null, emulator: null, terminal: null,
@@ -107,8 +114,9 @@ const state = {
   lastResult: null, synctexDoc: null,
   imagePackages: undefined, imageMeta: null, warmToken: null,
   // The preamble format the machine holds for one job (src/tex/preamble.js),
-  // and the preambles a dump or a pass refused, by compiler and text.
-  preamble: null, preambleRefused: new Set(), engines: null, fontconfigReady: false,
+  // and the preambles a dump or a pass refused, by compiler and text; and the
+  // stock formats' uncompressed copies, by compiler (plainBase()).
+  preamble: null, preambleRefused: new Set(), baseFormats: new Map(), engines: null, fontconfigReady: false,
   project: null, syncable: false,
   // The last workspace scan (path -> size and mtime), the main document, and
   // whether the editor pane is showing a binary file's preview.
@@ -993,12 +1001,35 @@ async function warmEngine() {
       command: COMPILERS[compiler].command, cleanup: guestRun
     });
     if (ran && code === 0) log(`${compiler} warmed up in ${(ms / 1000).toFixed(1)} s; the first compile runs warm`);
+    await ensureBase(compiler, cancellable(guestRun, token));
   } catch (err) {
     if (!err.cancelled) log(`the engine warm-up did not run: ${err.message}`, "warn");
   } finally {
     release?.();
     if (state.warmToken === token) state.warmToken = null;
   }
+}
+
+/**
+ * The stock format for a compiler, copied uncompressed into memory once a
+ * session (src/tex/preamble.js plainBase(): a third of every pass's start-up
+ * was inflating it). Background work, run with the warm-up's token.
+ */
+async function ensureBase(compiler, run) {
+  if (state.baseFormats.has(compiler) || !Object.hasOwn(preambleModule.FORMAT_ENGINES, compiler)) return;
+  const base = await preambleModule.plainBase(run, { compiler });
+  if (base) state.baseFormats.set(compiler, base);
+}
+
+/** The uncompressed stock format a compile can load, or null. Called with the guest held. */
+async function usableBase(compiler) {
+  const base = state.baseFormats.get(compiler);
+  if (!base) return null;
+  try {
+    if (await preambleModule.baseUsable(guestRun, base)) return base.path;
+  } catch { /* the stock format, compressed, as before */ }
+  state.baseFormats.delete(compiler);
+  return null;
 }
 
 /**
@@ -1026,12 +1057,23 @@ async function buildPreamble({ job, compiler }) {
     release = await guestLock.acquire();
     if (token.requested) return;
     if (!state.chrootReady) await ensureChroot();
+    await ensureBase(compiler, cancellable(guestRun, token));
     const source = await texFiles.read(guestRun, state.emulator, { path: `${job}.tex` });
     const text = preambleModule.preambleOf(new TextDecoder().decode(source));
     const key = `${compiler}\n${text}`;
     if (!text || state.preambleRefused.has(key)) return;
+    // A preamble whose format failed a pass in an earlier session fails the
+    // same way now (src/tex/preamble.js): not dumped again.
+    const kept = formatStore ? await formatStore.get(formatKey(job, compiler)).catch(() => null) : null;
+    if (kept && kept.refused && kept.text === text) {
+      state.preambleRefused.add(key);
+      return;
+    }
     const held = state.preamble;
-    if (held && held.job === job && held.compiler === compiler && held.text === text) return;
+    // Held and still good: nothing to do. A file the preamble reads that
+    // changed since (a macros file, the project's own class) is a new dump.
+    if (held && held.job === job && held.compiler === compiler && held.text === text &&
+        await preambleModule.inputSignature(guestRun, held.inputs) === held.signature) return;
     // One format at a time: the tmpfs is memory, and a changed preamble's old
     // dump is never loaded again.
     if (held) {
@@ -1049,7 +1091,12 @@ async function buildPreamble({ job, compiler }) {
     }
     const signature = await preambleModule.inputSignature(guestRun, built.inputs);
     if (!signature) return;
-    state.preamble = { job, compiler, text, path: built.path, inputs: built.inputs, signature };
+    // `kept`: whether the browser has it, which waits for a compile to have
+    // loaded it cleanly (keepPreamble()).
+    state.preamble = {
+      job, compiler, text, path: built.path, inputs: built.inputs, signature,
+      files: built.files, ms: built.ms, kept: false
+    };
     log(`the preamble of ${job}.tex is a format now (${(built.ms / 1000).toFixed(1)} s); ` +
         "later passes load it instead of reading the preamble", "ok");
   } catch (err) {
@@ -1063,19 +1110,94 @@ async function buildPreamble({ job, compiler }) {
 /**
  * The format a compile of this job can load, or null. Only the one built from
  * this job's present preamble, for this compiler, with every project file the
- * dump read unchanged, and still in its tmpfs. Called with the guest held.
+ * dump read unchanged, and still in its tmpfs -- or, when this session has
+ * none, one this browser kept from an earlier session (restorePreamble()).
+ * Called with the guest held.
  */
 async function usablePreamble(job, compiler) {
-  const held = state.preamble;
-  if (!held || held.job !== job || held.compiler !== compiler) return null;
   try {
     const source = await texFiles.read(guestRun, state.emulator, { path: `${job}.tex` });
-    if (preambleModule.preambleOf(new TextDecoder().decode(source)) !== held.text) return null;
-    if (await preambleModule.inputSignature(guestRun, held.inputs) !== held.signature) return null;
-    if (!await preambleModule.formatPresent(guestRun, held.path)) return null;
-    return held.path;
+    const text = preambleModule.preambleOf(new TextDecoder().decode(source));
+    if (!text || state.preambleRefused.has(`${compiler}\n${text}`)) return null;
+    const held = state.preamble;
+    if (held && held.job === job && held.compiler === compiler && held.text === text &&
+        await preambleModule.formatPresent(guestRun, held.path)) {
+      return await preambleModule.inputSignature(guestRun, held.inputs) === held.signature ? held.path : null;
+    }
+    const restored = await restorePreamble(job, compiler, text);
+    return restored ? restored.path : null;
   } catch {
     return null;
+  }
+}
+
+/** A document's key among the kept formats: host, repository, branch, job and compiler. */
+function formatKey(job, compiler) {
+  const host = state.host;
+  return `${host.endpoint}/${host.owner}/${host.repo}#${state.machine.branch}\n${job}\n${compiler}`;
+}
+
+/**
+ * Bring back the format an earlier session dumped for this preamble, when
+ * this browser kept it and everything its dump read is unchanged on this
+ * machine (src/tex/preamble.js restoreFormat()). It then is this session's.
+ */
+async function restorePreamble(job, compiler, text) {
+  if (!formatStore || !state.host || !state.machine) return null;
+  const key = formatKey(job, compiler);
+  let record = null;
+  try { record = await formatStore.get(key); } catch { return null; }
+  if (!record || record.refused || record.text !== text) return null;
+  const name = `pre-${Date.now().toString(36)}`;
+  const restored = await preambleModule.restoreFormat(guestRun, state.emulator, record, { name });
+  if (!restored.ok) {
+    if (restored.stale) {
+      formatStore.delete(key).catch(() => {});
+      log(`the preamble format this browser kept for ${job}.tex no longer matches the files it was built from; ` +
+          "it is dumped again after this compile");
+    }
+    return null;
+  }
+  const signature = await preambleModule.inputSignature(guestRun, record.inputs);
+  if (!signature) return null;
+  if (state.preamble) await alpineModule.inside(guestRun, `rm -f ${state.preamble.path}.*`).catch(() => {});
+  state.preamble = {
+    job, compiler, text, path: restored.path, inputs: record.inputs, signature,
+    files: record.files, ms: record.ms, kept: true
+  };
+  log(`the preamble format of ${job}.tex is back from an earlier session (${(restored.ms / 1000).toFixed(1)} s); ` +
+      "this compile loads it", "ok");
+  return state.preamble;
+}
+
+/**
+ * Keep this session's format in the browser for later ones, once a compile
+ * has loaded it cleanly -- a format kept before that could be one that fails
+ * every pass, brought back to fail again -- and when its dump took long
+ * enough to be worth bringing back (KEEP_FORMAT_MS). Either way its gzip
+ * leaves the tmpfs. In the background after the compile, holding the guest
+ * for the second or so the gzip takes to cross the share.
+ */
+async function keepPreamble({ job, compiler }) {
+  const held = state.preamble;
+  if (!held || held.kept || held.job !== job || held.compiler !== compiler) return;
+  let release = null;
+  try {
+    release = await guestLock.acquire();
+    if (state.preamble !== held || held.kept) return;
+    held.kept = true;
+    const bytes = await preambleModule.compressedFormat(guestRun, state.emulator, held.path.split("/").pop());
+    if (!formatStore || !bytes || held.ms < KEEP_FORMAT_MS) return;
+    const signature = await preambleModule.filesSignature(guestRun, state.emulator, held.files);
+    if (!signature) return;
+    await formatStore.put({
+      key: formatKey(job, compiler), text: held.text, inputs: held.inputs, files: held.files,
+      signature, bytes, ms: held.ms, savedAt: Date.now()
+    });
+    log(`the preamble format of ${job}.tex is kept in this browser (${(bytes.length / 1048576).toFixed(1)} MB), ` +
+        "so a later session's first compile loads it too");
+  } catch { /* a hint: the next session dumps again */ } finally {
+    release?.();
   }
 }
 
@@ -2678,8 +2800,10 @@ async function runCompile() {
   state.compileToken = token;
   compileButton(true);
   let release = null;
-  // The job a preamble dump is owed for, once this compile lets go.
+  // The job a preamble dump is owed for, once this compile lets go; or the
+  // job whose format this compile loaded cleanly, for the browser to keep.
   let dumpAfter = null;
+  let keepAfter = null;
   try {
     // A sync or a terminal command may hold the guest; the compile waits its
     // turn rather than running passes between their commands. The warm-up
@@ -2737,8 +2861,10 @@ async function runCompile() {
     // between the share's file reads even though the engine run itself is one
     // synchronous call it cannot interrupt.
     let result;
-    // A preamble format this job can load, checked against the sources now.
+    // A preamble format this job can load, checked against the sources now;
+    // without one, the stock format's uncompressed copy.
     const format = wasm ? null : await usablePreamble(job, compiler);
+    const baseFormat = wasm || format ? null : await usableBase(compiler);
     if (wasm && backend === "busytex") {
       result = await busytexCompiler.compile(cancellable(guestRun, token), state.emulator, {
         job,
@@ -2781,6 +2907,7 @@ async function runCompile() {
       compiler,
       autoInstall: await autoInstaller(),
       format,
+      baseFormat,
       onStep: (e) => {
         // Steps of a nested compile -- the other document of a cross-reference
         // pair -- name that document on every line, so the console never
@@ -2849,10 +2976,16 @@ async function runCompile() {
     // not have one asks for it, for next time.
     if (result.format && result.format.rejected) {
       state.preambleRefused.add(`${compiler}\n${state.preamble.text}`);
+      // Remembered past this session: the same preamble fails the same way.
+      if (formatStore) {
+        formatStore.put({ key: formatKey(job, compiler), text: state.preamble.text, refused: true, savedAt: Date.now() })
+          .catch(() => {});
+      }
       state.preamble = null;
       log("the preamble format made a pass fail and was dropped; compiles read the preamble as before", "warn");
-    } else if (backend === "machine" && !result.format?.used && !result.log.errors.length &&
-               preambleModule.formatEligible({ job, compiler })) {
+    } else if (result.format?.used) {
+      if (!result.log.errors.length) keepAfter = { job, compiler };
+    } else if (backend === "machine" && !result.log.errors.length && preambleModule.formatEligible({ job, compiler })) {
       dumpAfter = { job, compiler };
     }
     showDiagnostics(result.log, result.job);
@@ -2941,6 +3074,8 @@ async function runCompile() {
     } else if (dumpAfter) {
       // The next compile's preamble, dumped while nobody waits on it.
       buildPreamble(dumpAfter);
+    } else if (keepAfter) {
+      keepPreamble(keepAfter);
     }
   }
 }

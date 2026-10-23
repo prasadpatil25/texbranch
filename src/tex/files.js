@@ -218,6 +218,42 @@ export async function apply(run, emulator, {
 }
 
 /**
+ * Run a shell script outside the chroot, its words quoted, and hand back what
+ * it printed -- through the share, not the console. The console's tail keeps
+ * 400 characters, and a command's answer read from there loses its start to
+ * whatever the command printed after it: the digests a tool's command took
+ * before running it came back empty for makeglossaries and biber every time,
+ * pushed out by their own banners. The script travels through the share too,
+ * so it is not held to the console's line either. A script that left no
+ * answer at all printed nothing, as far as its caller can tell: these are
+ * questions whose callers treat no answer as the old behaviour. `input`,
+ * when given, is the script's stdin, through the share as well -- a list of
+ * any length.
+ *
+ * @returns {Promise<string>}
+ */
+export async function scriptOutput(run, emulator, script, args = [], { input = null, transfer = TRANSFER } = {}) {
+  const file = shareName("script");
+  const out = shareName("out");
+  const stdin = input ? shareName("in") : null;
+  await emulator.create_file(file, new TextEncoder().encode(script));
+  if (stdin) await emulator.create_file(stdin, input);
+  try {
+    await rc(run, `sh ${quote(`${transfer}/${file}`)} ${args.map(quote).join(" ")}` +
+      `${stdin ? ` < ${quote(`${transfer}/${stdin}`)}` : ""} > ${quote(`${transfer}/${out}`)} 2>/dev/null; true`);
+    try {
+      return new TextDecoder().decode(await readBack(emulator, out));
+    } catch {
+      return "";
+    }
+  } finally {
+    await dropShare(run, emulator, file, transfer);
+    if (stdin) await dropShare(run, emulator, stdin, transfer);
+    await dropShare(run, emulator, out, transfer);
+  }
+}
+
+/**
  * Read many project files off the disk in one guest command.
  *
  * The reading half of apply(), for the same reason: each file read through

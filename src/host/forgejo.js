@@ -83,7 +83,7 @@ export class ForgejoHost extends Host {
   async resolveRef(branch) {
     try {
       const info = await this.request("GET", this.base(`/branches/${branch}`));
-      return { commit: info.commit.id, tree: info.commit.id };
+      return { commit: info.commit.id, tree: info.commit.id, message: info.commit.message };
     } catch (err) {
       if (err.status === 404) return null;
       throw err;

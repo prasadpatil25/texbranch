@@ -8,10 +8,11 @@
 //
 // Run with: node src/test-tex-files.mjs
 
-import { write, read, maybeRead, readDiskFile, list, remove, safePath, PROJECT_DIR } from "./tex/files.js";
+import { write, read, maybeRead, readDiskFile, list, remove, apply, safePath, PROJECT_DIR } from "./tex/files.js";
 import { MountError, MISSING, UNKNOWN } from "./guest/fs.js";
 import { PROFILE, checkJob } from "./tex/profile.js";
 import { readFileSync } from "node:fs";
+import { tar, untar } from "./tex/archive.js";
 
 let passed = 0, failed = 0;
 const failures = [];
@@ -417,6 +418,116 @@ console.log("\nthe machine profile");
     try { checkJob(bad); } catch (err) { threw = err; }
     check(`job name refused: ${JSON.stringify(bad) || "(empty)"}`, threw instanceof Error);
   }
+}
+
+console.log("\nmany writes and removals in one command");
+// A guest that runs apply()'s script against an in-memory disk: it reads
+// the script out of the share and carries out the line shapes the script is
+// made of -- the unpack through untar(), the archive's reader -- so what is
+// checked is the disk afterwards, not text. The real guest's busybox ran the
+// same scripts (long and UTF-8 names, overwrites, -m's nanosecond mtime).
+const words = (line) => [...line.matchAll(/'((?:[^']|'\\'')*)'/g)].map((m) => m[1].replace(/'\\''/g, "'"));
+const applyGuest = (disk, emulator, { failOn = null } = {}) => scriptedGuest([
+  [/^sh '\/mnt\/apply-/, (cmd) => {
+    const script = new TextDecoder().decode(emulator.files.get(shareNameOf(cmd)));
+    for (const line of script.split("\n").filter(Boolean)) {
+      if (line === "set -e" || line.startsWith("mkdir -p ")) continue;
+      const tarred = line.match(/^tar -x -m -o -f '\/mnt\/([^']+)' -C ('.*')$/);
+      if (tarred) {
+        const [root] = words(tarred[2]);
+        for (const [path, bytes] of untar(emulator.files.get(tarred[1]))) {
+          if (failOn && path.includes(failOn)) return [`tar: can't open '${path}': Read-only file system`, 1];
+          disk.set(`${root}/${path}`, bytes);
+        }
+      } else if (line.startsWith("rm -f ")) disk.delete(words(line)[0]);
+      else return [`sh: unknown line ${line}`, 2];
+    }
+    return "";
+  }],
+  [/^rm -f '\/mnt\//, (cmd) => { emulator.files.delete(shareNameOf(cmd)); return ""; }]
+], emulator);
+const enc = (s) => new TextEncoder().encode(s);
+
+{
+  const disk = new Map([
+    ["/disk/project/main.tex", enc("old")],
+    ["/disk/project/gone.tex", enc("x")],
+    ["/disk/project/ch/old.tex", enc("y")]
+  ]);
+  const emulator = fakeEmulator();
+  const guest = applyGuest(disk, emulator);
+  const result = await apply(guest, emulator, {
+    writes: [
+      { path: "main.tex", bytes: enc("restored") },
+      { path: "ch/intro.tex", bytes: enc("chapter") },
+      { path: "it's a file.tex", bytes: enc("quoted") },
+      { path: "empty.tex", bytes: new Uint8Array(0) }
+    ],
+    removes: ["gone.tex", "ch/old.tex"]
+  });
+  eq("it reports what it did", result, { written: 4, removed: 2 });
+  const work = guest.seen.filter((c) => !c.startsWith("rm -f '/mnt/"));
+  eq("one guest command for six changes", work.length, 1);
+  eq("the files have the version's bytes",
+     ["main.tex", "ch/intro.tex", "it's a file.tex"].map((p) => new TextDecoder().decode(disk.get(`/disk/project/${p}`))),
+     ["restored", "chapter", "quoted"]);
+  check("an empty file arrives through the archive",
+        disk.get("/disk/project/empty.tex")?.length === 0);
+  check("the removed files are gone", !disk.has("/disk/project/gone.tex") && !disk.has("/disk/project/ch/old.tex"));
+  eq("and the share holds nothing afterwards", [...emulator.files.keys()], []);
+  check("the console only saw short commands", guest.seen.every((c) => c.length < 200));
+}
+{
+  const emulator = fakeEmulator();
+  const guest = applyGuest(new Map(), emulator, { failOn: "b.tex" });
+  let error = null;
+  try {
+    await apply(guest, emulator, { writes: [
+      { path: "a.tex", bytes: new TextEncoder().encode("a") },
+      { path: "b.tex", bytes: new TextEncoder().encode("b") }
+    ] });
+  } catch (err) { error = err; }
+  check("a failing script is a MountError", error instanceof MountError && error.reason === UNKNOWN, error && error.message);
+  check("that carries the guest's words", error && /Read-only file system/.test(error.output || error.message), error && error.output);
+  eq("and its shares are dropped all the same", [...emulator.files.keys()], []);
+}
+{
+  const emulator = fakeEmulator();
+  const guest = applyGuest(new Map(), emulator);
+  let error = null;
+  try {
+    await apply(guest, emulator, { writes: [{ path: "ok.tex", bytes: new Uint8Array([1]) }], removes: ["../escape"] });
+  } catch (err) { error = err; }
+  check("a path leaving the project is refused", error instanceof Error, error && error.message);
+  eq("before the guest or the share is touched", [guest.seen.length, emulator.files.size], [0, 0]);
+  eq("and nothing to do is no command at all", [await apply(guest, emulator, {}), guest.seen.length], [{ written: 0, removed: 0 }, 0]);
+}
+
+console.log("\nthe archive apply() unpacks");
+{
+  const long = "deep/" + "x".repeat(120) + "/" + "y".repeat(120) + "/long.tex";
+  const files = [
+    { path: "main.tex", bytes: enc("hello") },
+    { path: "ch/intro.tex", bytes: enc("a".repeat(513)) },
+    { path: long, bytes: enc("long") },
+    { path: "résumé ü.tex", bytes: enc("utf8") },
+    { path: "empty.tex", bytes: new Uint8Array(0) }
+  ];
+  const archive = tar(files, { mtime: 1700000000 });
+  eq("it is whole 512-byte blocks", archive.length % 512, 0);
+  const back = untar(archive);
+  eq("every file reads back under its path", [...back.keys()], files.map((f) => f.path));
+  check("with its bytes", files.every((f) => new TextDecoder().decode(back.get(f.path)) === new TextDecoder().decode(f.bytes)));
+  // A header's checksum is the sum of its bytes with the checksum field as
+  // spaces; busybox refuses an entry whose sum is wrong.
+  const header = archive.subarray(0, 512);
+  let sum = 0;
+  header.forEach((b, i) => { sum += i >= 148 && i < 156 ? 32 : b; });
+  eq("the header checksum is right", parseInt(new TextDecoder().decode(header.subarray(148, 154)), 8), sum);
+  eq("and the mode is 0644", new TextDecoder().decode(header.subarray(100, 107)), "0000644");
+  eq("the given mtime is in the header", parseInt(new TextDecoder().decode(header.subarray(136, 147)), 8), 1700000000);
+  check("a path over 100 bytes rides a GNU long-name entry",
+        new TextDecoder().decode(archive).includes("././@LongLink") && long.length > 100);
 }
 
 console.log(`\n${passed} passed, ${failed} failed`);

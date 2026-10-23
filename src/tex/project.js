@@ -59,6 +59,28 @@ import * as files from "./files.js";
 /** Where project files sit in the branch. */
 export const PROJECT_PREFIX = "project/";
 
+/**
+ * The disk's record of the project files it last matched on the branch
+ * (path -> blob id), relative to the disk, outside the project so no scan or
+ * commit sees it. The page writes it just before each machine sync captures
+ * the disk (recordBase), so the record on any machine commit describes that
+ * capture: the branch's project/ as this disk last knew it. A boot's pull()
+ * reads it back as the base of a three-way comparison -- the disk's copy,
+ * the tree's, and the record's -- which is what tells a file changed on this
+ * disk from one changed on the branch since. The commit message alone could
+ * not: any head that is not a project commit was taken to mean the machine
+ * lane wrote last and the disk is newer, and a GitHub web edit, or a merge,
+ * then had the disk's older copy kept and committed over it.
+ */
+export const BASE_PATH = "var/lib/rrd/project-base.json";
+
+/**
+ * The machine lane's own messages, as src/core/machine.js and the page write
+ * them: what a boot falls back on for a disk with no record (one captured
+ * before records were kept).
+ */
+const MACHINE_MESSAGE = /^(autosave$|sync \d+: |create machine on |compaction: )/;
+
 const EMPTY = new Uint8Array(0);
 
 /**
@@ -146,6 +168,35 @@ async function foreignEntries(host, ref, prefix) {
 }
 
 /**
+ * Blobs read from the host up to `concurrency` at a time.
+ *
+ * pull() and the history panel's restore both used to read them one after
+ * another, each a full request to the host, so a project of thirty files
+ * waited out thirty round trips in a row. Blob reads are independent and are not writes, so they are not
+ * governed; eight is what hydration reads at (src/core/machine.js). An id
+ * already in `cache` is not read again, and every read lands in it. The
+ * first failure rejects, as the sequential loop did.
+ *
+ * @param {string[]} ids
+ * @param {(id: string) => Promise<Uint8Array>} read
+ * @param {{cache?: Map<string, Uint8Array>, concurrency?: number}} [options]
+ * @returns {Promise<Map<string, Uint8Array>>} id -> bytes, for every id
+ */
+export async function readBlobs(ids, read, { cache = new Map(), concurrency = 8 } = {}) {
+  const wanted = [...new Set(ids)].filter((id) => !cache.has(id));
+  let next = 0;
+  const worker = async () => {
+    while (next < wanted.length) {
+      const id = wanted[next++];
+      cache.set(id, await read(id));
+    }
+  };
+  const width = Math.max(1, Math.min(concurrency, wanted.length));
+  await Promise.all(Array.from({ length: width }, worker));
+  return new Map(ids.map((id) => [id, cache.get(id)]));
+}
+
+/**
  * Bring the workspace up to the branch.
  *
  * `have` is the caller's record of what the workspace already contains
@@ -169,7 +220,12 @@ async function foreignEntries(host, ref, prefix) {
  *   are immutable, so an entry a few seconds stale names the version the branch
  *   held when the disk was restored from it, which is what this pull mirrors.
  * @param {(event: Object) => void} [options.onStep]
- * @returns {Promise<{head: string|null, index: Map<string, string>, applied: string[], removed: string[]}>}
+ * @returns {Promise<{head: string|null, index: Map<string, string>, applied: string[], removed: string[],
+ *   kept: string[], conflicts: string[], base: Map<string, string>|null, projectHead: boolean}>}
+ *   `kept`: paths the disk holds newer than the tree (see below), for the
+ *   caller to mark dirty; `conflicts`: those of them the branch changed too;
+ *   `base`: the disk's record as read (BASE_PATH), null for none;
+ *   `projectHead`: the head is a project commit (newOnDisk() reads both)
  */
 export async function pull(run, emulator, host, {
   branch, prefix = PROJECT_PREFIX, have = new Map(), attached = null,
@@ -179,28 +235,183 @@ export async function pull(run, emulator, host, {
   const index = attached
     ? indexFromEntries(attached.entries, prefix)
     : await treeIndex(host, ref, prefix);
-  const applied = [];
-  const removed = [];
-
-  for (const [path, id] of index) {
-    if (have.get(path) === id) continue;
-    const bytes = await host.readObject(id);
-    await files.write(run, emulator, { path, bytes, mountpoint, transfer });
-    applied.push(path);
-    onStep({ type: "pull", path, bytes: bytes.length });
+  // What `have` does not vouch for is usually on the disk already: boot
+  // pulls right after hydration put back the machine the same commits
+  // wrote, so the workspace holds these very files. Boot passes no `have`,
+  // and this loop used to fetch every file from the host, one request after
+  // another, and write each with its own guest command -- seconds a boot for
+  // a project of tens of files, to write bytes that were already there. So
+  // the disk's copies are read in one command (files.readDiskMany) and
+  // hashed here, and only a file whose git blob id differs from the tree's --
+  // or that is missing -- is fetched (eight at a time) and written (one
+  // apply() for all), where the tree's copy is the newer (below).
+  //
+  // Where they disagree, either copy can be the newer. A full sync commits
+  // the machine lane and then the project lane, and the project commit can
+  // fail (a dropped connection) with the tab closed before its retry, or
+  // the files can change in the terminal, where the editor never sees them:
+  // then the disk holds the newest edit, and overwriting it threw that edit
+  // away. But the branch moves without this disk too -- a GitHub web edit, a
+  // merge -- and keeping the disk's copy then reverted that edit. Which one
+  // moved is what the disk's record (BASE_PATH) says, file by file:
+  //
+  //   - a project commit at the head: the project lane read this disk after
+  //     its capture, so the tree is the newer, as it always was;
+  //   - the tree still has the id the record does: the branch has not
+  //     touched the file since, and the disk's copy is the newer -- kept,
+  //     and handed back for the caller to mark dirty, so the next project
+  //     commit brings project/ up to it; a file the disk no longer has is
+  //     kept absent, and that commit removes it;
+  //   - the disk still has the id the record does: the branch changed it,
+  //     this disk did not, and the tree's copy is written -- also where the
+  //     disk dropped a file the branch changed, since the content is what
+  //     cannot come back;
+  //   - both changed: kept as the disk has it, and named in `conflicts`.
+  //     The branch's copy stays in its history; the disk's is nowhere else.
+  //
+  // A file the record names and the tree no longer does was removed on the
+  // branch: deleted here too if the disk's copy is the one the branch had,
+  // otherwise a conflict as above. Under a project head it goes either way:
+  // the project lane removes only what it found gone from this disk after
+  // the capture, and a copy left behind would read as new (newOnDisk()).
+  // A disk with no record -- captured before records were kept -- falls back
+  // on the head's message: the machine lane's own (MACHINE_MESSAGE) keeps
+  // the disk's copies, anything else lets the tree win, and so does a host
+  // that reports no message.
+  const message = ref && typeof ref.message === "string" ? ref.message : null;
+  const projectHead = message !== null && /^project:/.test(message);
+  const machineHead = message !== null && MACHINE_MESSAGE.test(message);
+  const onDisk = (path) => `${files.PROJECT_DIR}/${files.safePath(path)}`;
+  const wanted = [...index].filter(([path, id]) => have.get(path) !== id);
+  // The record travels in the files' own command. A pull whose `have`
+  // vouches for every file reads neither: `have` is the caller's account of
+  // the disk, newer than any record on it.
+  let found = new Map();
+  let base = null;
+  if (wanted.length || !have.size) {
+    found = await files.readDiskMany(run, emulator, [...wanted.map(([path]) => onDisk(path)), BASE_PATH],
+                                     { mountpoint, transfer });
+    base = parseBase(found.get(BASE_PATH));
   }
+  const dropped = base ? [...base.keys()].filter((path) => !index.has(path) && !have.has(path)) : [];
+  if (dropped.length) {
+    for (const [path, bytes] of await files.readDiskMany(run, emulator, dropped.map(onDisk), { mountpoint, transfer })) {
+      found.set(path, bytes);
+    }
+  }
+  const diskId = async (path) => {
+    const bytes = found.get(onDisk(path));
+    return bytes ? blobId(bytes) : null;
+  };
+
+  const stale = [];
+  const kept = [];
+  const conflicts = [];
+  for (const [path, id] of wanted) {
+    const here = await diskId(path);
+    if (here === id) continue;
+    let side;
+    if (projectHead) side = "tree";
+    else if (!base) side = machineHead ? "disk" : "tree";
+    else {
+      const then = base.has(path) ? base.get(path) : null;
+      if (id === then) side = "disk";
+      else if (here === then || here === null) side = "tree";
+      else side = "both";
+    }
+    if (side === "tree") { stale.push([path, id]); continue; }
+    kept.push(path);
+    if (side === "both") conflicts.push(path);
+  }
+  const blobs = await readBlobs(stale.map(([, id]) => id), (id) => host.readObject(id));
 
   // A tracked path the tree no longer names was removed by some writer; the
   // workspace copy is a stale file. Untracked paths are not touched: engine
   // outputs live in the same directory and were never the branch's.
-  for (const path of have.keys()) {
-    if (index.has(path)) continue;
-    await files.remove(run, { path, mountpoint });
-    removed.push(path);
-    onStep({ type: "pull-removed", path });
+  const removed = [...have.keys()].filter((path) => !index.has(path));
+  for (const path of dropped) {
+    const here = await diskId(path);
+    if (here === null) continue;
+    if (projectHead || here === base.get(path)) removed.push(path);
+    else { kept.push(path); conflicts.push(path); }
   }
 
-  return { head: ref ? ref.commit : null, index, applied, removed };
+  await files.apply(run, emulator, {
+    writes: stale.map(([path, id]) => ({ path, bytes: blobs.get(id) })),
+    removes: removed, mountpoint, transfer
+  });
+  const applied = stale.map(([path]) => path);
+  for (const [path, id] of stale) onStep({ type: "pull", path, bytes: blobs.get(id).length });
+  for (const path of removed) onStep({ type: "pull-removed", path });
+  for (const path of kept) onStep({ type: "pull-kept", path, conflict: conflicts.includes(path) });
+
+  return { head: ref ? ref.commit : null, index, applied, removed, kept, conflicts, base, projectHead };
+}
+
+/**
+ * The files a boot finds on the disk that neither the tree nor the disk's
+ * record names: made on this disk since it last matched the branch -- saved
+ * before a project commit that never landed, or made behind the editor --
+ * and so owed to the project lane. Nothing else would send them: the first
+ * scan of a session is a baseline that marks nothing, and only the first
+ * commit to an empty index sends the whole workspace. Only with a record,
+ * and only under a head the project lane did not write: without a record, a
+ * file the tree lacks could as well be one the branch deleted; under a
+ * project head, the project lane read this disk after its capture, and a
+ * file it did not commit is most likely one deleted since.
+ *
+ * @param {Object} pulled what pull() returned
+ * @param {string[]} paths the disk's files as the page tracks them, build
+ *   outputs and compiled PDFs already left out
+ * @returns {string[]}
+ */
+export function newOnDisk(pulled, paths) {
+  if (!pulled.base || pulled.projectHead) return [];
+  return paths.filter((path) => !pulled.index.has(path) && !pulled.base.has(path));
+}
+
+/**
+ * Write the disk's record (BASE_PATH): `index` is the branch's project/ as
+ * this session last knew it -- from the boot's pull or the last project
+ * commit -- and the page writes it just before a machine sync captures the
+ * disk, so the capture and its record agree. One guest command, and none
+ * when the record already says the same (`previous`, the text last read or
+ * written). A record that fails to land leaves the older one, which can
+ * make the next boot call a file changed on both sides; that keeps the
+ * disk's copy, so the failure costs a warning, not an edit.
+ *
+ * @returns {Promise<string>} the record's text, for the next call's `previous`
+ */
+export async function recordBase(run, emulator, index, { previous = null, mountpoint, transfer } = {}) {
+  const text = baseText(index);
+  if (text === previous) return text;
+  await files.writeDiskFile(run, emulator, {
+    path: BASE_PATH, bytes: new TextEncoder().encode(text), mountpoint, transfer
+  });
+  return text;
+}
+
+/** A record's text: the same index always gives the same bytes. */
+export function baseText(index) {
+  const sorted = [...index].sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0));
+  return JSON.stringify({ version: 1, index: Object.fromEntries(sorted) });
+}
+
+/** A record read back, or null for none -- or one this code cannot read. */
+function parseBase(bytes) {
+  if (!bytes) return null;
+  try {
+    const record = JSON.parse(new TextDecoder().decode(bytes));
+    if (!record || record.version !== 1 || !record.index || typeof record.index !== "object") return null;
+    const index = new Map();
+    for (const [path, id] of Object.entries(record.index)) {
+      try { files.safePath(path); } catch { continue; }
+      if (typeof id === "string") index.set(path, id);
+    }
+    return index;
+  } catch {
+    return null;
+  }
 }
 
 /**

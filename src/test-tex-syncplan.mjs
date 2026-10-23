@@ -162,5 +162,24 @@ console.log("\nstopping");
   eq("a stopped planner starts nothing", t.runs, []);
 }
 
+console.log("\na sync that failed is tried again after the next idle stretch");
+{
+  // The idle machine sync fails -- the network dropped its first read, say.
+  // Nothing is lost, but it used to wait for the user to type or compile.
+  const t = planned();
+  t.planner.changed();
+  t.advance(PROJECT_DELAY_MS + MACHINE_IDLE_MS);
+  eq("the idle sync ran", t.runs.at(-1)[0], "full");
+  const failedAt = t.at();
+  t.planner.failed();
+  t.advance(MACHINE_IDLE_MS);
+  eq("after a failure it runs again an idle stretch later", t.runs.at(-1), ["full", failedAt + MACHINE_IDLE_MS]);
+  t.planner.synced();
+  t.planner.failed();
+  t.advance(10 * MACHINE_IDLE_MS);
+  eq("once a sync has landed, a stray failure owes nothing", t.runs.length, 3);
+  eq("and leaves no timer", t.pending(), 0);
+}
+
 console.log(`\n${passed} passed, ${failed} failed`);
 if (failed) { console.log("failures: " + failures.join("; ")); process.exit(1); }

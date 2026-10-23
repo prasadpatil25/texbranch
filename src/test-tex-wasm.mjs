@@ -18,6 +18,7 @@ import { readFileSync, existsSync } from "node:fs";
 import { gunzipSync } from "node:zlib";
 import { fileURLToPath } from "node:url";
 import { WasmCompiler, untar, mergeMap, engineJob, ASSETS } from "./tex/wasm.js";
+import { readProject } from "./tex/files.js";
 
 let passed = 0, failed = 0;
 const failures = [];
@@ -49,9 +50,21 @@ function fakeEmulator() {
 }
 
 /**
+ * What `stat -c '%s %y'` would say of a file on the memory disk. The fake has
+ * no clock, so a hash of the bytes stands in for the nanosecond mtime: a
+ * rewrite moves it, as a real write would.
+ */
+function stamp(bytes) {
+  let h = 0;
+  for (const b of bytes) h = (h * 31 + b) >>> 0;
+  return `${bytes.length} 2026-10-22 12:00:00.${String(h).padStart(10, "0").slice(-9)} +0000`;
+}
+
+/**
  * A guest that keeps its disk in memory and answers the exact command shapes
- * src/tex/files.js builds: find into the share, test -f, cp in and out, rm.
- * Anything else is a test bug and throws rather than answering rc=0.
+ * src/tex/files.js builds: find into the share (bare, or through stat),
+ * test -f, cp in and out, rm. Anything else is a test bug and throws rather
+ * than answering rc=0.
  */
 function memoryGuest(disk, emulator) {
   const seen = [];
@@ -67,6 +80,15 @@ function memoryGuest(disk, emulator) {
       const listing = [...disk.keys()]
         .filter((file) => file.startsWith(`${root}/`))
         .sort()
+        .join("\n");
+      await emulator.create_file(target.replace("/mnt/", ""), new TextEncoder().encode(listing));
+      return reply(0);
+    }
+    if (/^find '.*' -type f -exec stat -c /.test(bare)) {
+      const [root, , target] = paths;
+      const listing = [...disk.entries()]
+        .filter(([file]) => file.startsWith(`${root}/`) && !file.endsWith("/.")) // -type f: a directory marker is not a file
+        .map(([file, bytes]) => `${stamp(bytes)} ${file}`)
         .join("\n");
       await emulator.create_file(target.replace("/mnt/", ""), new TextEncoder().encode(listing));
       return reply(0);
@@ -217,8 +239,11 @@ console.log("\ncompiling a project through the guest share");
   // The catalogue compiles: the plain-article path must not need a pack, but
   // the engine instance is shared, so a second run proves reuse is safe
   // without a reload (the poisoned-engine path is the one that reloads).
+  const mark = guest.seen.length;
   const second = await compiler.compile(guest, emulator, { job: "main" });
   eq("reuse compiles again", second.log.pages, 1);
+  eq("and an unchanged project crosses the share not at all",
+     guest.seen.slice(mark).filter((c) => /^(test -f|cp) '\/disk\/project\//.test(c)), []);
   check("reuse is not a reload", compiler._engine === compiler._engine);
 
   // The small-caps chain end to end: ptmrc8t must expand as a virtual font,
@@ -257,6 +282,60 @@ console.log("\na project without the main document");
     message = err.message;
   }
   check("the wrapper names the missing entry", message.includes("main.tex is not in the project"), message);
+}
+
+console.log("\nreading the project: only what changed crosses the share");
+{
+  const enc = (s) => new TextEncoder().encode(s);
+  const disk = new Map([
+    ["/disk/project/main.tex", enc("a")],
+    ["/disk/project/ch/intro.tex", enc("b")],
+    ["/disk/project/fig.png", new Uint8Array([1, 2, 3])],
+    ["/disk/project/main.pdf", new Uint8Array([9])]
+  ]);
+  const emulator = fakeEmulator();
+  const guest = memoryGuest(disk, emulator);
+  // The project files a run of commands copied out, by project path.
+  const copies = (from) => guest.seen.slice(from)
+    .map((c) => c.match(/^cp '\/disk\/project\/([^']+)' '\/mnt\//))
+    .filter(Boolean).map((m) => m[1]).sort();
+  const skip = (path) => path === "main.pdf";
+
+  let mark = guest.seen.length;
+  const first = await readProject(guest, emulator, { skip });
+  eq("every path is listed, sorted", first.paths, ["ch/intro.tex", "fig.png", "main.pdf", "main.tex"]);
+  eq("a skipped path is listed but not read", [...first.files.keys()], ["ch/intro.tex", "fig.png", "main.tex"]);
+  eq("the first call reads every file it keeps", copies(mark), ["ch/intro.tex", "fig.png", "main.tex"]);
+  eq("and counts them", first.read, 3);
+  eq("the bytes are the disk's", decode(first.files.get("ch/intro.tex")), "b");
+
+  mark = guest.seen.length;
+  const second = await readProject(guest, emulator, { skip });
+  eq("an unchanged project reads nothing", copies(mark), []);
+  eq("not even a test -f", guest.seen.slice(mark).filter((c) => /^test -f/.test(c)).length, 0);
+  eq("and says so", second.read, 0);
+  eq("the bytes come from memory", decode(second.files.get("main.tex")), "a");
+
+  disk.set("/disk/project/main.tex", enc("a, edited"));
+  disk.delete("/disk/project/fig.png");
+  disk.set("/disk/project/new.sty", enc("c"));
+  mark = guest.seen.length;
+  const third = await readProject(guest, emulator, { skip });
+  eq("an edited file and a new one are read, nothing else", copies(mark), ["main.tex", "new.sty"]);
+  eq("with the edited bytes", decode(third.files.get("main.tex")), "a, edited");
+  check("a deleted file is gone", !third.files.has("fig.png") && !third.paths.includes("fig.png"));
+
+  disk.set("/disk/project/fig.png", new Uint8Array([1, 2, 3]));
+  mark = guest.seen.length;
+  await readProject(guest, emulator, { skip });
+  eq("a file deleted and put back is read again, not served from memory", copies(mark), ["fig.png"]);
+
+  // The cache belongs to the emulator: another machine reads its own disk.
+  const otherEmulator = fakeEmulator();
+  const otherGuest = memoryGuest(new Map([["/disk/project/main.tex", enc("other")]]), otherEmulator);
+  const other = await readProject(otherGuest, otherEmulator);
+  eq("another emulator starts with nothing cached", other.read, 1);
+  eq("and gets its own bytes", decode(other.files.get("main.tex")), "other");
 }
 
 console.log(`\n${passed} passed, ${failed} failed`);

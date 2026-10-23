@@ -340,14 +340,15 @@ export async function compile(run, emulator, {
     // makeglossaries for glossaries, makeindex with nomencl's style for
     // \makenomenclature. Each one's input exists after pass 1 only if pass 1
     // wrote it (prepare() cleared the old ones), and a pass after the tool is
-    // owed whether or not the log asks for one: an index changes no warning.
+    // owed whether or not the log asks for one -- an index changes no warning
+    // -- unless the tool wrote exactly the output pass 1 already read.
     if (pass === 1) {
       const outcome = await runTools(run, job, { timeoutMs, onStep });
       tools.push(...outcome.tools);
-      rerun = outcome.tools.some((t) => t.ran);
+      rerun = outcome.changed;
       if (outcome.citationsFinal) citationsFinal = true;
       indexed = outcome.inputs;
-      if (indexed.length) digests = await inputDigests(run, job, indexed);
+      digests = outcome.digests;
     } else if (indexed.length) {
       // A later pass can move what the tools read: page numbers shift once a
       // table of contents or the index itself takes pages, and the .idx that
@@ -360,7 +361,7 @@ export async function compile(run, emulator, {
         onStep({ type: "tool-rerun", pass, inputs: moved });
         const outcome = await runTools(run, job, { timeoutMs, onStep, only: new Set(moved) });
         tools.push(...outcome.tools);
-        rerun = outcome.tools.some((t) => t.ran);
+        rerun = outcome.changed;
         for (const ext of moved) digests.set(ext, now.get(ext));
       }
     }
@@ -481,6 +482,12 @@ function settled(log, { citationsFinal = false } = {}) {
 const TOOL_INPUTS = ["bcf", "idx", "glo", "acn", "nlo"];
 
 /**
+ * What each input's tool writes for the next pass to read. prepare() leaves
+ * these alone, so the previous compile's copies are what pass 1 typeset.
+ */
+const TOOL_OUTPUTS = { bcf: "bbl", idx: "ind", glo: "gls", acn: "acr", nlo: "nls" };
+
+/**
  * Before pass 1: clear the tool inputs, and read the artifact's signature.
  *
  * A stale .idx from a document that no longer says \makeindex would run
@@ -522,9 +529,17 @@ function signatureIn(output) {
 }
 
 /**
- * Run the between-passes tools pass 1 asked for. Returns what ran, and
- * whether the citations are final -- true when the document needs biber and
- * the machine has none, which no number of passes changes.
+ * Run the between-passes tools pass 1 asked for. Returns what ran, whether
+ * a pass is owed for it, the digests of the inputs and outputs afterwards,
+ * and whether the citations are final -- true when the document needs biber
+ * and the machine has none, which no number of passes changes.
+ *
+ * A pass is owed only when a tool's output moved. pass 1 already typeset
+ * the .ind (.gls, .bbl ...) the previous compile left, so a makeindex that
+ * writes the same bytes again changes nothing on the page, and owing a pass
+ * for it cost every compile of an indexed document a whole extra pass --
+ * the same test latexmk makes. An output without a digest afterwards counts
+ * as moved, so a guest that cannot say keeps the old behaviour.
  *
  * biber is not in the TeX image (its Alpine package drags a Perl XS stack
  * the image does not carry, and rebuilding the image would change its
@@ -549,35 +564,57 @@ async function runTools(run, job, { timeoutMs, onStep, only = null }) {
   const input = (ext) => has.has(ext);
   // The inputs a tool actually read, which is what a later pass is compared on.
   const inputs = [];
+  // The outputs' digests from just before their tool rewrote them.
+  const before = new Map();
 
   const tools = [];
   let citationsFinal = false;
-  const tool = async (name, command) => {
+  // Each tool's command digests the outputs it is about to rewrite first, so
+  // knowing what they were costs no round trip. md5sum's lines carry the hex
+  // digest, which the echoed command does not; a missing output prints
+  // nothing (stderr is dropped) and so has no digest, which counts as moved.
+  const tool = async (name, command, sources) => {
+    const outputs = sources.map((ext) => quote(`${job}.${TOOL_OUTPUTS[ext]}`)).join(" ");
     const started = Date.now();
-    const result = await inside(run, `cd ${PROJECT_IN_CHROOT} && ${command}`, { timeoutMs });
+    const result = await inside(
+      run, `cd ${PROJECT_IN_CHROOT} && { md5sum ${outputs} 2>/dev/null; ${command}; }`, { timeoutMs }
+    );
+    for (const [ext, digest] of outputDigestsIn(result.output)) before.set(ext, digest);
+    inputs.push(...sources);
     const record = { tool: name, ran: true, code: result.code, ms: Date.now() - started };
     tools.push(record);
     onStep({ type: "tool", ...record });
   };
 
   if (input("bcf")) {
-    if (has.has("biber") || only) { await tool("biber", `biber ${quote(job)}`); inputs.push("bcf"); }
+    if (has.has("biber") || only) await tool("biber", `biber ${quote(job)}`, ["bcf"]);
     else {
       citationsFinal = true;
       tools.push({ tool: "biber", ran: false, missing: true, code: null, ms: 0 });
       onStep({ type: "tool-missing", tool: "biber" });
     }
   }
-  if (input("idx")) { await tool("makeindex", `makeindex ${quote(`${job}.idx`)}`); inputs.push("idx"); }
+  if (input("idx")) await tool("makeindex", `makeindex ${quote(`${job}.idx`)}`, ["idx"]);
   if (input("glo") || input("acn")) {
-    await tool("makeglossaries", `makeglossaries ${quote(job)}`);
-    for (const ext of ["glo", "acn"]) if (input(ext)) inputs.push(ext);
+    await tool("makeglossaries", `makeglossaries ${quote(job)}`, ["glo", "acn"].filter(input));
   }
   if (input("nlo")) {
-    await tool("nomencl", `makeindex ${quote(`${job}.nlo`)} -s nomencl.ist -o ${quote(`${job}.nls`)}`);
-    inputs.push("nlo");
+    await tool("nomencl", `makeindex ${quote(`${job}.nlo`)} -s nomencl.ist -o ${quote(`${job}.nls`)}`, ["nlo"]);
   }
-  return { tools, citationsFinal, inputs };
+
+  // One digest command for what the tools read and what they wrote: the
+  // inputs are what a later pass is compared on, the outputs what decides
+  // whether this pass is owed one.
+  let digests = new Map();
+  let changed = false;
+  if (inputs.length) {
+    const outputs = inputs.map((ext) => TOOL_OUTPUTS[ext]);
+    digests = await inputDigests(run, job, [...new Set([...inputs, ...outputs])]);
+    const moved = [...new Set(outputs)].filter((ext) => !digests.get(ext) || digests.get(ext) !== before.get(ext));
+    changed = moved.length > 0;
+    if (!changed) onStep({ type: "tool-unchanged", tools: tools.filter((t) => t.ran).map((t) => t.tool), outputs });
+  }
+  return { tools, citationsFinal, inputs, digests, changed };
 }
 
 /**
@@ -593,8 +630,23 @@ async function inputDigests(run, job, exts) {
     `cd ${quote(project)} && j=${quote(job)}; for e in ${exts.join(" ")}; ` +
     `do [ -f "$j.$e" ] && echo "md5:$e:$(md5sum < "$j.$e")"; done`
   );
+  return digestsIn(output);
+}
+
+/** The `md5:<ext>:<digest>` lines a guest command answered, by extension. */
+function digestsIn(output) {
   const digests = new Map();
   for (const m of String(output).matchAll(/md5:([a-z]+):([0-9a-f]{32})/g)) digests.set(m[1], m[2]);
+  return digests;
+}
+
+/** md5sum's own `<digest>  <job>.<output>` lines, by the output's extension. */
+function outputDigestsIn(output) {
+  const exts = Object.values(TOOL_OUTPUTS).join("|");
+  const digests = new Map();
+  for (const m of String(output).matchAll(new RegExp(`^([0-9a-f]{32}) +.*\\.(${exts})\\r?$`, "gm"))) {
+    digests.set(m[2], m[1]);
+  }
   return digests;
 }
 

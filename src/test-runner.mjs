@@ -6,7 +6,7 @@
 //
 // Run with: node src/test-runner.mjs
 
-import { makeRunner, serialize, exclusive, cancellable, CancelledError, MAX_LINE_BYTES } from "./guest/runner.js";
+import { makeRunner, serialize, exclusive, cancellable, CancelledError, MAX_LINE_BYTES, toWire } from "./guest/runner.js";
 import { runnerFlush } from "./device/v86.js";
 import { rc, atPrompt } from "./guest/fs.js";
 
@@ -231,6 +231,31 @@ console.log("\ncommands too long for the console");
   try { await rc(run, "x".repeat(MAX_LINE_BYTES - 4)); } catch (err) { message = err.message; }
   check("the marker rc appends counts towards the limit",
         /900/.test(message), message);
+}
+
+console.log("\na name that is not ASCII reaches the guest as UTF-8");
+{
+  // v86's serial0_send writes each code unit as one byte, so "résumé.tex"
+  // reached the guest as Latin-1 (é as e9) and 论 not at all, while names the
+  // guest wrote back and names in a tar were UTF-8. The runner sends bytes.
+  const sent = [];
+  const run = makeRunner({ send: (text) => sent.push(text), tail: () => "x\n~% ", pollMs: 1 });
+  await run("cat 'résumé 论.tex'");
+  const bytes = [...sent[0]].map((c) => c.charCodeAt(0));
+  check("every character sent is one byte", bytes.every((b) => b <= 0xff));
+  eq("and the bytes are the command's UTF-8, newline included", bytes,
+     [...new TextEncoder().encode("cat 'résumé 论.tex'\n")]);
+  eq("an ASCII command is sent exactly as it was", (await run("echo ok"), sent[1]), "echo ok\n");
+  eq("toWire is that encoding", toWire("é"), "Ã©");
+
+  // The limit is the console's, in bytes: a name of three-byte characters is
+  // three times the line its length suggests.
+  let message = "";
+  try { await run("论".repeat(301)); } catch (err) { message = err.message; }
+  check("the line limit counts the bytes the guest receives", /903 bytes/.test(message), message);
+  sent.length = 0;
+  await run("论".repeat(300));
+  eq("and a line of exactly the limit in bytes is still sent", sent.length, 1);
 }
 
 // --------------------------------------------------------------- exclusive

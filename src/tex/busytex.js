@@ -13,7 +13,8 @@
 //
 // The engine is not in this repository. The data packs are 636 MB unpacked
 // (498 MB as the release tarball) and the wasm is another 32 MB; they live
-// beside the TeX image, which is gitignored for the same reason.
+// beside the TeX image, which is gitignored for the same reason. The page
+// loads one of the three packs (PACKS below), 341 MB.
 // `node spikes/tex/busytex.mjs` downloads and unpacks them; this module only
 // knows where they are.
 //
@@ -39,7 +40,7 @@
 // has not wired xref generation to this lane, so \Sref/\Mref print ?? here.
 
 import { gunzip, untar } from "./archive.js";
-import { list, read, write } from "./files.js";
+import { readProject, write } from "./files.js";
 import { parse as parseLog } from "./log.js";
 import { parseBytes as parseSynctex } from "./synctex.js";
 
@@ -52,8 +53,23 @@ export const EXTRA_ASSETS = new URL("extra/", ASSETS);
 /** The packed font files (Lato and Font Awesome 5) built from the image APKs. */
 export const EXTRA_PACK = "texmf.tar.gz";
 
-/** The packs to preload and to offer to BusyTeX's package resolver. */
-export const PACKS = ["texlive-basic.js", "texlive-recommended.js", "texlive-extra.js"];
+/**
+ * The packs to preload and to offer to BusyTeX's package resolver.
+ *
+ * Only texlive-extra. The release's three packs are tiers, not parts: every
+ * path in texlive-basic (7,185 files) and texlive-recommended (13,236) is
+ * also in texlive-extra, so preloading all three held 635 MB for extra's
+ * 341 MB of files -- downloaded, stored in IndexedDB by the packs' own
+ * preload cache, and read back into the worker in every session. Of the
+ * shared paths, only each tier's generated files differ even in size (ls-R,
+ * the updmap maps, the formats: 13 in basic, 27 in recommended), and extra's
+ * are the complete ones. Which copy a compile saw was a race: LZ4's
+ * createNode heads the name's hash chain, so the pack whose data landed last
+ * won, which with extra the largest was nearly always extra -- now always.
+ * src/test-tex-busytex.mjs checks the containment against the unpacked
+ * release when it is present.
+ */
+export const PACKS = ["texlive-extra.js"];
 
 /** Compiler names this lane runs, and the BusyTeX driver each selects. */
 export const DRIVERS = { pdflatex: "pdftex_bibtex8" };
@@ -125,6 +141,11 @@ export class BusytexCompiler {
     this._prints = [];
     this._lastPercent = -1;
     this._generation = 0;
+  }
+
+  /** Whether the packs are loaded or loading: a load() now would start nothing. */
+  get started() {
+    return this._ready !== null;
   }
 
   load(onStep = () => {}) {
@@ -341,15 +362,16 @@ export class BusytexCompiler {
     const generation = this._generation;
     this._lastPercent = -1;
 
-    const paths = await list(run, emulator);
+    // Only what changed since the last compile crosses the share (readProject).
+    const { paths, files: project } = await readProject(run, emulator, {
+      skip: (path) => isJobOutput(path, job)
+    });
     onStep({ type: "engine", engine: "busytex", driver, files: paths.length });
     if (!paths.includes(`${job}.tex`)) {
       throw new Error(`${job}.tex is not in the project.`);
     }
     const files = [];
-    for (const path of paths) {
-      if (isJobOutput(path, job)) continue;
-      const bytes = await read(run, emulator, { path });
+    for (const [path, bytes] of project) {
       files.push({ path, contents: isTextPath(path) ? new TextDecoder().decode(bytes) : bytes });
     }
     const injected = [];

@@ -809,6 +809,47 @@ console.log("\nstarting a new branch on the batch-commit hosts");
   check("so is one with the budget exhausted", limited instanceof RateLimited);
 }
 
+// A request that gets no response at all -- the browser's TypeError, "Failed
+// to fetch" -- is asked again when that is safe (a read, a content-addressed
+// write), and is reported naming the request when it is not or keeps failing.
+// The first request of an idle sync is a read, and one dropped connection
+// used to fail the sync with the browser's bare words.
+{
+  const dropped = () => { throw new TypeError("Failed to fetch"); };
+  for (const kind of ["github", "gitlab", "forgejo"]) {
+    let calls = 0;
+    globalThis.fetch = async () => (++calls <= 2 ? dropped() : mockResponse(200, { ok: true }));
+    const host = createHost(kind, { token: "secret-token", owner: "o", repo: "r" });
+    host.retryDelayMs = 1;
+    eq(`${kind}: a read with no response is asked again until one comes`, await host.request("GET", "/x"), { ok: true });
+    eq(`${kind}: three asks for two drops`, calls, 3);
+  }
+  let calls = 0;
+  globalThis.fetch = async () => { calls++; dropped(); };
+  const host = createHost("github", { token: "secret-token", owner: "o", repo: "r" });
+  host.retryDelayMs = 1;
+  let err = null;
+  try { await host.request("GET", "/repos/o/r/git/ref/heads/main"); } catch (e) { err = e; }
+  eq("a read that never gets an answer stops after four tries", calls, 4);
+  check("and says which request it was, and to which host",
+        err && /^GET api\.github\.com\/repos\/o\/r\/git\/ref\/heads\/main got no response \(Failed to fetch\)/.test(err.message), err && err.message);
+  check("marked as a network failure, the browser's error kept as its cause",
+        err && err.network === true && err.cause instanceof TypeError);
+  check("with no token in the words", err && !err.message.includes("secret-token"));
+
+  calls = 0;
+  err = null;
+  try { await host.request("POST", "/repos/o/r/git/commits", { body: {} }); } catch (e) { err = e; }
+  eq("a commit with no response is not asked again: it may have landed", calls, 1);
+  check("but is reported the same way", err && err.network === true && /^POST api\.github\.com\/repos\/o\/r\/git\/commits got no response/.test(err.message), err && err.message);
+
+  calls = 0;
+  globalThis.fetch = async () => (++calls === 1 ? dropped() : mockResponse(201, { sha: "abc" }));
+  eq("a content-addressed write is still asked again",
+     await host.request("POST", "/repos/o/r/git/blobs", { body: {}, retryOn5xx: true }), { sha: "abc" });
+  eq("once, here", calls, 2);
+}
+
 // No read may come from a browser's HTTP cache. GitHub lets a reference be
 // cached for 60 s and updates it at another URL; in Chrome that restored a
 // state six syncs old. Writes keep the default mode, since skipping the cache

@@ -12,6 +12,7 @@
 
 import { existsSync, readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
+import { join } from "node:path";
 import {
   driverFor, packUrls, workerUrl, extraUrl, extraPackUrl, isTextPath, isJobOutput,
   BusytexCompiler, ASSETS, EXTRA_FILES, EXTRA_PACK
@@ -34,7 +35,7 @@ const packs = packUrls(base);
 eq("pdfLaTeX selects BusyTeX's pdftex+bibtex8 driver", driverFor("pdflatex"), "pdftex_bibtex8");
 eq("XeLaTeX is not a BusyTeX driver in this lane", driverFor("xelatex"), null);
 eq("LuaLaTeX is not exposed here", driverFor("lualatex"), null);
-eq("three packs are preloaded and catalogued", packs.length, 3);
+eq("one pack, texlive-extra, is preloaded and catalogued", packs.map((url) => url.split("/").pop()), ["texlive-extra.js"]);
 check("the pack URLs are absolute .js files", packs.every((url) => url.startsWith("https://example.test/busytex/") && url.endsWith(".js")));
 check("the worker lives beside the packs", workerUrl(base) === "https://example.test/busytex/busytex_worker.js");
 check("the extras are served from extra/", extraUrl("IEEEtran.cls", new URL("extra/", base)) === "https://example.test/busytex/extra/IEEEtran.cls");
@@ -54,6 +55,26 @@ const ieee = readFileSync(fileURLToPath(new URL("../spikes/tex/busytex-extra/IEE
 check("the IEEE class is the measured 1.8b", ieee.includes("IEEEtran.cls 2015/08/26 version V1.8b"));
 const algo = readFileSync(fileURLToPath(new URL("../spikes/tex/busytex-extra/algorithm2e.sty", import.meta.url)), "utf8");
 check("the algorithm package is the image's 5.2", algo.includes("\\ProvidesPackage{algorithm2e}[2017/07/18 v5.2"));
+
+// PACKS loads texlive-extra alone because the other two tiers add no path
+// it lacks. The release is pinned by SHA-256 in spikes/tex/busytex.mjs, so
+// this holds for the unpacked copy; it is checked whenever one is present,
+// and a new release that broke it would fail here before a compile did.
+{
+  const unpacked = fileURLToPath(ASSETS);
+  const listing = (tier) => join(unpacked, `texlive-${tier}.txt`);
+  if (["basic", "recommended", "extra"].every((tier) => existsSync(listing(tier)))) {
+    const paths = (tier) => new Set(readFileSync(listing(tier), "utf8").split(/\r?\n/).filter(Boolean)
+      .map((line) => line.slice(`build/texlive-${tier}`.length)));
+    const extra = paths("extra");
+    for (const tier of ["basic", "recommended"]) {
+      const missing = [...paths(tier)].filter((path) => !extra.has(path));
+      eq(`every texlive-${tier} path is also in texlive-extra`, missing.slice(0, 5), []);
+    }
+  } else {
+    console.log("  SKIP  pack containment: the BusyTeX release is not unpacked (node spikes/tex/busytex.mjs)");
+  }
+}
 
 /** A Worker that answers the init and compile messages without the engine. */
 class FakeWorker {
@@ -95,16 +116,38 @@ function fakeEmulator() {
   };
 }
 
+/**
+ * What `stat -c '%s %y'` would say of a file on the memory disk. The fake has
+ * no clock, so a hash of the bytes stands in for the nanosecond mtime: a
+ * rewrite moves it, as a real write would.
+ */
+function stamp(bytes) {
+  let h = 0;
+  for (const b of bytes) h = (h * 31 + b) >>> 0;
+  return `${bytes.length} 2026-10-22 12:00:00.${String(h).padStart(10, "0").slice(-9)} +0000`;
+}
+
 /** The command shapes src/tex/files.js builds, over an in-memory disk. */
 function memoryGuest(disk, emulator) {
   const quoted = (command) => [...command.matchAll(/'([^']*)'/g)].map((m) => m[1]);
-  return async (command) => {
+  const seen = [];
+  const run = async (command) => {
     const bare = command.replace(/; echo rc=\$\?$/, "");
+    seen.push(bare);
     const paths = quoted(bare);
     const reply = (code) => `${bare}\nrc=${code}`;
     if (/^find '.*' -type f > '\/mnt\//.test(bare)) {
       const [root, target] = paths;
       const listing = [...disk.keys()].filter((file) => file.startsWith(`${root}/`)).sort().join("\n");
+      await emulator.create_file(target.replace("/mnt/", ""), new TextEncoder().encode(listing));
+      return reply(0);
+    }
+    if (/^find '.*' -type f -exec stat -c /.test(bare)) {
+      const [root, , target] = paths;
+      const listing = [...disk.entries()]
+        .filter(([file]) => file.startsWith(`${root}/`) && !file.endsWith("/.")) // -type f: a directory marker is not a file
+        .map(([file, bytes]) => `${stamp(bytes)} ${file}`)
+        .join("\n");
       await emulator.create_file(target.replace("/mnt/", ""), new TextEncoder().encode(listing));
       return reply(0);
     }
@@ -131,19 +174,26 @@ function memoryGuest(disk, emulator) {
     }
     throw new Error(`memory guest asked something it does not speak: ${bare}`);
   };
+  run.seen = seen;
+  return run;
 }
 
 const compiler = new BusytexCompiler({ WorkerImpl: FakeWorker, assets: base });
-const worker = await compiler.load();
+eq("a new compiler has started no load", compiler.started, false);
+const loading = compiler.load();
+eq("a load counts as started at once, so the page does not start a second", compiler.started, true);
+const worker = await loading;
+check("and a second load() is the same load", compiler.load() === loading);
 const init = FakeWorker.last.posted[0];
 check("the worker is created beside the packs", FakeWorker.last.url === "https://example.test/busytex/busytex_worker.js");
-eq("the init preloads all three packs", init.preload_data_packages_js, packs);
-eq("the catalogue is the same three packs", init.data_packages_js, packs);
+eq("the init preloads the one pack", init.preload_data_packages_js, packs);
+eq("the catalogue is the same pack", init.data_packages_js, packs);
 eq("no texmf layer is mounted", init.texmf_local, []);
 check("the engine and wasm are named", init.busytex_js.endsWith("/busytex.js") && init.busytex_wasm.endsWith("/busytex.wasm"));
 check("the worker resolves after initialized", worker === FakeWorker.last);
 compiler.stop();
 check("stop terminates the worker", FakeWorker.last.terminated === true);
+check("and a stopped compiler has started nothing", compiler.started === false);
 
 const unsupported = new BusytexCompiler({ WorkerImpl: null });
 let refused = "";
@@ -182,7 +232,7 @@ console.log("\ncompiling through the guest share");
   eq("the compile names the main file", request.main_tex_path, "main.tex");
   eq("a project .bib alone does not force bibtex", request.bibtex, null);
   eq("biber stays off", request.biber, false);
-  eq("the catalog travels with the compile", request.data_packages_js.length, 3);
+  eq("the catalog travels with the compile", request.data_packages_js, packs);
   eq("the driver is pdftex+bibtex8", request.driver, "pdftex_bibtex8");
   eq("this job's PDF is not an input", names, ["IEEEtran.cls", "algorithm2e.sty", "fig.png", "main.tex"]);
   check("source travels as text and the figure as bytes",
@@ -198,6 +248,19 @@ console.log("\ncompiling through the guest share");
     disk.get("/disk/project/main.pdf")?.length === 4 && disk.has("/disk/project/main.log"));
   check("the extras, engine and pass were reported",
     ["extras", "engine", "pass"].every((type) => steps.some((step) => step.type === type)));
+
+  // A second compile with only the source edited: the figure comes from
+  // memory, the edit crosses the share, and the engine still gets both.
+  disk.set("/disk/project/main.tex", encoder.encode("\\documentclass{article}\n\\begin{document}Hi again\\end{document}\n"));
+  const mark = guest.seen.length;
+  await compiler.compile(guest, emulator, { job: "main", compiler: "pdflatex" });
+  const copied = guest.seen.slice(mark)
+    .map((c) => c.match(/^cp '\/disk\/project\/([^']+)' '\/mnt\//)).filter(Boolean).map((m) => m[1]);
+  eq("the second compile reads only the edited source", copied, ["main.tex"]);
+  const again = FakeWorker.last.posted.at(-1);
+  eq("and the engine still gets every input", again.files.map((file) => file.path).sort(),
+    ["IEEEtran.cls", "algorithm2e.sty", "fig.png", "main.tex"]);
+  check("with the edit in it", again.files.find((file) => file.path === "main.tex").contents.includes("Hi again"));
   compiler.stop();
   check("stop terminates the compile worker", FakeWorker.last.terminated === true);
 }

@@ -107,7 +107,7 @@ function smokeScript() {
     js = js.replace(create,
       "state.host = createHost(kind, { token, owner, repo, governor: state.governor, endpoint: `${location.origin}/__github` });");
   }
-  return js + "\nwindow.__smoke = { view, state, viewer, historyView, planner, texFiles, guestRun, refreshFiles, setMain, wasmCompiler };\n";
+  return js + "\nwindow.__smoke = { view, state, viewer, historyView, planner, texFiles, guestRun, refreshFiles, setMain, wasmCompiler, objectCache };\n";
 }
 
 // Static files with Range and HEAD, the way serve.py serves them: v86 streams
@@ -544,6 +544,174 @@ async function run() {
 
   const lease = await branchState(`${branch}-lease`);
   record("the lease branch names this tab as holder", !!lease && lease.paths.includes("lease.json"));
+
+  // A file the machine lane captures and the project lane never sends: made
+  // through the console, behind the editor, then a Sync. A project commit
+  // that failed after its machine commit leaves the branch the same way.
+  console.log("\na file made behind the editor");
+  const made = await page(`(async () => {
+    const out = await __smoke.guestRun("printf 'made behind the editor\\\\n' > /disk/project/behind.tex; echo rc=$?",
+      { until: (t) => /rc=\\d+\\n/.test(t) && /~% $/.test(t) });
+    return /rc=0/.test(out);
+  })()`);
+  record("a file is made on the disk behind the editor", made === true, String(made));
+  const beforeBehind = machineCommits(await branchState(branch));
+  await page(`document.getElementById("sync").click()`);
+  // Waited on at the branch: the status still says the last sync's "Synced to".
+  await waitForBranch("the machine commit", (s) => machineCommits(s) > beforeBehind, 8 * MIN).catch(() => {});
+  await waitFor("the project lane after it", `!__smoke.state.project.dirty.size`, MIN).catch(() => {});
+  const behind = await branchState(branch);
+  record("the machine lane captures it and the project lane does not send it",
+    machineCommits(behind) > beforeBehind && !behind.paths.includes("project/behind.tex"),
+    `${machineCommits(behind)} vs ${beforeBehind}; ${behind.paths.filter((p) => p.startsWith("project/")).join(", ")}`);
+
+  // The same branch again, in the same browser: what a user does every day,
+  // and the only boot that hydrates an existing machine. Its chunks should
+  // all come from this browser's copy (src/core/objectcache.js, filled by the
+  // sync above), the project pull should find the disk already matching the
+  // branch, and the edits should be there. The reload keeps the tab's
+  // sessionStorage, so the holder name and with it the lease carry over.
+  console.log("\nsecond boot: the same branch, in the same browser");
+  await waitFor("the cache to hold the synced chunks",
+    `!__smoke.objectCache || __smoke.objectCache.stats.puts > 0`, MIN);
+  await sleep(1000);
+  if (!await reload()) return;
+  const rebooted = await timed("second boot of the branch: click to running", `document.getElementById("boot").click()`,
+    BOOTED, 15 * MIN);
+  record("the branch boots again", rebooted === true, String(rebooted));
+  if (rebooted !== true) return;
+  const lines = await logLines();
+  const restored = lines.map((l) => l.match(/restored (\d+) chunks in [\d.]+ s: (\d+) from this browser's copy, (\d+) downloaded/)).find(Boolean);
+  record("its chunks are restored", !!restored && Number(restored[1]) > 0, restored ? restored[0] : "no restore line");
+  if (restored) {
+    record("every one from this browser's copy, none downloaded",
+      Number(restored[2]) === Number(restored[1]) && Number(restored[3]) === 0, restored[0]);
+  }
+  record("the project pull finds the disk already the branch's",
+    !lines.some((l) => /files? pulled from the branch/.test(l)),
+    lines.filter((l) => /pulled from the branch/.test(l)).join(" | "));
+  record("and keeps nothing against it",
+    !lines.some((l) => /newer on the disk|changed both on the branch/.test(l)),
+    lines.filter((l) => /newer on the disk|changed both on the branch/.test(l)).join(" | "));
+  // Written before each machine sync captured the disk (src/tex/project.js
+  // BASE_PATH), so the hydrated disk carries it and the pull read it.
+  const recorded = await page(`(() => {
+    const text = __smoke.state.project.recorded;
+    if (!text) return "no record was read";
+    const index = JSON.parse(text).index;
+    return index["main.tex"] === __smoke.state.project.index.get("main.tex") || "main.tex: " + index["main.tex"];
+  })()`);
+  record("the disk carried its record of the project files", recorded === true, String(recorded));
+  const skipped = lines.find((l) => /warm set is this branch's own/.test(l));
+  console.log(`      | prefetch: ${skipped || "no warm chunk was this branch's own"}`);
+  // Off the disk, not the editor: with --resume the main document is the
+  // résumé, so main.tex is not what the editor opens.
+  record("and main.tex still has both edits", await page(`(async () => {
+    const bytes = await __smoke.texFiles.read(__smoke.guestRun, __smoke.state.emulator, { path: "main.tex" });
+    const t = new TextDecoder().decode(bytes);
+    return t.includes("Smoke edit one.") && t.includes("Smoke edit two.");
+  })()`));
+  // Neither the tree nor the disk's record names it, so the boot owes it to
+  // the branch (src/tex/project.js newOnDisk()) -- and nothing else: not the
+  // compiled PDF, not a build output.
+  const owed = lines.filter((l) => /on the disk but not on the branch/.test(l));
+  record("the boot owes the file made behind the editor to the branch, and nothing else",
+    owed.length === 1 && /^project: behind\.tex is on the disk/.test(owed[0]), owed.join(" | "));
+  await waitForBranch("behind.tex on the branch", (s) => s.paths.includes("project/behind.tex"), 3 * MIN)
+    .then(() => record("and the project lane sends it", true))
+    .catch((err) => record("and the project lane sends it", false, err.message));
+
+  // A boot whose pull fails must not commit the disk over the branch's
+  // project/: with the index empty, the boot's adoption did exactly that,
+  // and any later project commit would send the workspace as the whole
+  // project. The pull is made to fail at its one read (the only share file
+  // named "names-"); the machine still syncs, and the next boot finds the
+  // session's edit newer on the disk.
+  console.log("\nthird boot: the project pull fails");
+  if (!await reload()) return;
+  const beforeThird = await branchState(branch);
+  await page(`(() => {
+    const timer = setInterval(() => {
+      const emulator = __smoke.state.emulator;
+      if (!emulator) return;
+      clearInterval(timer);
+      const create = emulator.create_file.bind(emulator);
+      let failed = false;
+      emulator.create_file = (name, bytes) => {
+        if (!failed && /^names-/.test(name)) {
+          failed = true;
+          return Promise.reject(new Error("the smoke test failed this read on purpose"));
+        }
+        return create(name, bytes);
+      };
+    }, 5);
+    document.getElementById("boot").click();
+  })()`);
+  const third = await waitFor("the third boot", BOOTED, 15 * MIN);
+  record("the branch boots with its pull failing", third === true, String(third));
+  if (third !== true) return;
+  const thirdLines = await logLines();
+  record("the failure is said, with the project lane off",
+    thirdLines.some((l) => /pull failed — the smoke test failed this read on purpose.*does not commit/.test(l)),
+    thirdLines.filter((l) => /pull failed/.test(l)).join(" | "));
+  const afterBoot = await branchState(branch);
+  record("and nothing is committed at boot", JSON.stringify(afterBoot.messages) === JSON.stringify(beforeThird.messages),
+    afterBoot.messages.slice(0, 3).join(" | "));
+  await page(`(async () => {
+    const path = "main.tex";
+    const bytes = await __smoke.texFiles.read(__smoke.guestRun, __smoke.state.emulator, { path });
+    const text = new TextDecoder().decode(bytes).replace("\\\\end{document}", "Smoke edit three.\\n\\\\end{document}");
+    await __smoke.texFiles.write(__smoke.guestRun, __smoke.state.emulator, { path, bytes: new TextEncoder().encode(text) });
+    __smoke.state.project.dirty.mark(path);
+  })()`);
+  await page(`document.getElementById("sync").click()`);
+  await waitFor("the sync",
+    `/^(Synced to|Nothing to sync)/.test(document.getElementById("status").textContent) && !__smoke.planner.machineOwed`, 8 * MIN);
+  const afterSync = await branchState(branch);
+  const branchMain = String(await afterSync.read("project/main.tex"));
+  record("an edit then reaches the machine lane, not project/",
+    machineCommits(afterSync) > machineCommits(beforeThird) &&
+    afterSync.messages.filter((m) => /^project:/.test(m)).length === beforeThird.messages.filter((m) => /^project:/.test(m)).length &&
+    branchMain.includes("Smoke edit two.") && !branchMain.includes("Smoke edit three."),
+    afterSync.messages.slice(0, 3).join(" | "));
+
+  console.log("\nfourth boot: the edit comes back to project/");
+  if (!await reload()) return;
+  await page(`document.getElementById("boot").click()`);
+  const fourth = await waitFor("the fourth boot", BOOTED, 15 * MIN);
+  record("the branch boots again", fourth === true, String(fourth));
+  if (fourth !== true) return;
+  const fourthLines = await logLines();
+  record("main.tex is found newer on the disk",
+    fourthLines.some((l) => /^project: main\.tex is newer on the disk/.test(l)),
+    fourthLines.filter((l) => /^project:/.test(l)).join(" | "));
+  await waitForBranch("the edit in project/", async (s) => String(await s.read("project/main.tex")).includes("Smoke edit three."), 3 * MIN)
+    .then(() => record("and the project lane commits it", true))
+    .catch((err) => record("and the project lane commits it", false, err.message));
+}
+
+const BOOTED = `(__smoke.state.booted && /^Running/.test(document.getElementById("status").textContent)) || ` +
+  `(document.getElementById("status").className.includes("bad") && "bad:" + document.getElementById("status").textContent)`;
+
+async function logLines() {
+  return page(`[...document.querySelectorAll("#log > div")].map((d) => d.textContent)`);
+}
+
+/** Reload the page and connect it to the branch again, as a user returning to it would. */
+async function reload() {
+  await send("Page.navigate", { url: `http://127.0.0.1:${PORT}/app/tex-smoke.html` });
+  shownLog = 0;
+  await waitFor("the page again", `!!window.__smoke && !!document.getElementById("connect")`, MIN);
+  await page(`(() => {
+    document.getElementById("hostKind").value = "github";
+    document.getElementById("token").value = ${JSON.stringify(token)};
+    document.getElementById("repo").value = ${JSON.stringify(`${owner}/${repo}`)};
+    document.getElementById("branch").value = ${JSON.stringify(branch)};
+    document.getElementById("connect").click();
+  })()`);
+  const reconnected = await waitFor("Connected", `/^Connected as/.test(document.getElementById("status").textContent) || (document.getElementById("status").className.includes("bad") && "bad:" + document.getElementById("status").textContent)`, MIN);
+  if (reconnected !== true) record("reconnects after the reload", false, String(reconnected));
+  return reconnected === true;
 }
 
 let failure = null;

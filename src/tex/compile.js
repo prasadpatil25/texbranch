@@ -676,14 +676,19 @@ const TOOL_STATE = [
  * Whether an xref file is current: written after the document source whose
  * labels it carries. Compiled bytes can lag their source -- TeX's own habit --
  * so the test is by time of writing, and a document never compiled has no file
- * at all, which is the stalest state there is.
+ * at all, which is the stalest state there is. And written from that document:
+ * its first line names the .aux it came from (xrefFile()), and a file another
+ * document wrote under the same name -- the supplement's xref-main.tex from a
+ * project's own main.tex, before the probe resolved by the labels it asks
+ * for -- is newer than the main text's source and still the wrong numbers.
  */
 async function xrefFresh(run, dep) {
   const project = `${MOUNTPOINT}/${PROJECT_DIR}`;
   const { ok } = await rc(
     run,
     `find ${quote(project)} -maxdepth 1 -name ${quote(dep.file)}` +
-    ` -newer ${quote(`${project}/${dep.job}.tex`)} | grep -q .`
+    ` -newer ${quote(`${project}/${dep.job}.tex`)} | grep -q . && ` +
+    `head -n 1 ${quote(`${project}/${dep.file}`)} | grep -qF ${quote(`Generated from ${dep.job}.aux `)}`
   );
   return ok;
 }

@@ -282,6 +282,13 @@ console.log("\nan xref file newer than the document it comes from is not rebuilt
      result.xrefs.map((x) => x.file), ["xref-main.tex"]);
   eq("the supplement's file was left alone",
      new TextDecoder().decode(emulator.assets["xref-supplement.tex"]), "% current\n");
+  // Newer than its source is not enough: the file must also be that
+  // document's. One written from a project's own main.tex under the same
+  // name was taken for current, and its numbers were the wrong ones.
+  const fresh = guest.seen.find((c) => /-newer/.test(c));
+  check("current means newer than the source and written from its .aux",
+        fresh.includes("-newer '/disk/project/supplement.tex'") &&
+        fresh.includes("head -n 1 '/disk/project/xref-supplement.tex' | grep -qF 'Generated from supplement.aux '"), fresh);
 }
 
 console.log("\na dependency that will not build does not stop the document");

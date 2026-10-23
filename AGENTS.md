@@ -106,7 +106,7 @@ Get-ChildItem src/test*.mjs | ForEach-Object { node $_.FullName }   # all of the
 Each prints `N passed, 0 failed` and exits non-zero on failure. There is no
 shared test library: each file defines its own `check(name, ok, detail)` /
 `eq` / `same` helpers and a header comment saying why the suite exists. Follow
-that shape when adding one. Current state: 39 suites, 2664 assertions, no
+that shape when adding one. Current state: 39 suites, 2680 assertions, no
 network, no tokens (`test-fake-github.mjs` self-skips with a reason when there
 is no POSIX shell; `test-tex-wasm.mjs` reads the vendored archives from disk).
 
@@ -294,7 +294,20 @@ level deep), and the compiled document's labels are written out for its
 readers afterwards; a run with errors writes nothing. The reader's own source
 supplies the file name and the namespace (`\InputIfFileExists{xref-N.tex}`
 and the `xr@P@#1` before it), so the "main" alias resolves to the document
-that points back. Do not make passes change to chase `\Sref` warnings: they
+that points back -- also beside a project's own `main.tex`, the starter a
+new project begins with or a document of the user's. Names alone handed the
+supplement's "main" to that file: the supplement was built against labels it
+never asks for, the main text's compile wrote it nothing, and every `\Mref`
+printed ??. With more than one candidate (the document a probe names, and
+those that point back), the reader's own source decides: the keys it hands
+the namespace's macro (`\Mref{sec:loop}` reads `xr@M@sec:loop`) are labels,
+and the candidate defining the most of them wins; with no key to go by, the
+named document, as before. One resolver (`resolve()` in `src/tex/xref.js`)
+answers both directions, what a compile writes and what its reader waits
+for. An xref file counts as current only when it is newer than its
+document's source **and** its first line names that document's `.aux`
+(`xrefFresh()`): a file another document wrote under the same name was
+otherwise taken for current and kept its wrong numbers. Do not make passes change to chase `\Sref` warnings: they
 are not rerun-fixable, only data-fixable.
 
 The guest has `rrd` (a shell script over wget, baked onto the TeX disk) for

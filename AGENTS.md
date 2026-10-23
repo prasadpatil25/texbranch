@@ -106,7 +106,7 @@ Get-ChildItem src/test*.mjs | ForEach-Object { node $_.FullName }   # all of the
 Each prints `N passed, 0 failed` and exits non-zero on failure. There is no
 shared test library: each file defines its own `check(name, ok, detail)` /
 `eq` / `same` helpers and a header comment saying why the suite exists. Follow
-that shape when adding one. Current state: 39 suites, 2620 assertions, no
+that shape when adding one. Current state: 39 suites, 2664 assertions, no
 network, no tokens (`test-fake-github.mjs` self-skips with a reason when there
 is no POSIX shell; `test-tex-wasm.mjs` reads the vendored archives from disk).
 
@@ -529,13 +529,23 @@ Measured, so do not undo these without measuring again:
   `.acn`, `.nlo` and `.bcf`, so makeindex, makeglossaries, nomencl and biber
   run on every compile that uses them; their outputs (`.ind`, `.gls`, `.acr`,
   `.nls`, `.bbl`) are left alone, so pass 1 already typeset the previous
-  compile's. Each tool's own command digests its outputs before rewriting them
-  (`{ md5sum ... 2>/dev/null; makeindex ...; }`, no extra round trip), the
-  digest command after the tools covers them too, and only a changed or
-  undigested output forces the next pass -- latexmk's test. It used to force
-  one whenever a tool ran: a whole extra pass on every compile of an indexed
-  document. Covered by the suite; not yet timed on a real indexed document
-  (no `texs/` sample uses `\makeindex`, so the smoke test does not reach it).
+  compile's. The outputs are digested before the tools run and after
+  (`toolState()`), and only a changed or undigested output forces the next
+  pass -- latexmk's test. It used to force one whenever a tool ran: a whole
+  extra pass on every compile of an indexed document. **The digests travel
+  through the share, never the console** (`scriptOutput()` in
+  `src/tex/files.js`: a script in the share, its answer written back there).
+  The first version had each tool's own command print its outputs' digests
+  before running (`{ md5sum ...; makeindex ...; }`): the console tail is 400
+  characters, the tool's banner pushed the digests out, every output counted
+  as moved, and the pass was owed anyway -- always for makeglossaries and
+  biber, for makeindex once the job name passed ~10 characters (on the
+  guest, a 30-character job name: 2 passes before, 1 after). The same script
+  reads the glossaries a document declares from its `.aux`
+  (`\@newglossary{name}{log}{read}{written}`), so the symbols option's
+  `.slo`/`.sls` and a document's own `\newglossary` are run and compared,
+  where only `.gls`/`.acr` were. The image has **no makeglossaries** (perl
+  is there), so a glossaries document's tool exits 127 on the machine.
 - **Many files reach the disk as one tar archive** (`apply()` in
   `src/tex/files.js`, `tar()` in `src/tex/archive.js`); restoring a version
   uses it. Measured on the guest, thirty small files: 2.7-5.0 s as one
@@ -570,7 +580,21 @@ Measured, so do not undo these without measuring again:
   engine, bibtex or makeindex process pays ~0.4 s of kpathsea start-up, but
   `kpsewhich -var-value TEXMFDIST` (no index search) costs the same as a real
   lookup and `ls-R` is 688 KB: the cost is the process and `texmf.cnf`, not
-  the size of the tree.
+  the size of the tree. Nor is `texmf.cnf` itself the cost: `kpsewhich
+  --version` is 75 ms, `-var-value` 537 ms, and the same with a copy of the
+  file stripped of its comments (306 of its lines left) 511 ms.
+- **Where a pass goes, and what does not help -- measured.** A warm pass of
+  `texs/journal` (3 pages, 28-48 s on one host, so compare in rounds): about
+  1.2 s of start-up (0.1 s the process, 0.5-0.75 s kpathsea, 0.35-0.5 s
+  inflating the format), the preamble 55-70%, page 1 (fonts, images, title)
+  most of the rest, pages 2-3 and the PDF's end about 1 s each. Run in
+  rounds, none of these moved a pass beyond the noise: SyncTeX off,
+  SyncTeX uncompressed (`-synctex=-1`), `\pdfcompresslevel=0` or `=1`.
+  Passes also speed up over a long session, which swamps a before/after
+  run in sequence: in one 20-minute Node session fqdoa's passes went 198,
+  153, 112, 122, 116 s and then 25 s, the journal's 67, 53, 50 and then 26
+  and 13 s. Plausibly V8 tiering up the emulator's WebAssembly (not yet
+  measured); either way, alternate the variants and compare rounds.
 - **The preamble is dumped as a format and loaded instead of read**
   (`src/tex/preamble.js`, `buildPreamble()`/`usablePreamble()` in the page,
   `format` in `compile()`). On fqdoa the preamble was 32.0 s of a 121.0 s
@@ -584,7 +608,37 @@ Measured, so do not undo these without measuring again:
   text, the compiler and every project file the dump read (`-recorder`,
   size + nanosecond mtime, one md5 in the guest) are unchanged; and a pass
   that fails with it is rerun without it -- clean then means the format is
-  dropped and that preamble is never dumped again this session.
+  dropped and that preamble is never dumped again this session. **The
+  document's own `.tex` is not one of those files**: the dump reads it only
+  up to `\begin{document}`, whose text is compared as text. Counted with the
+  rest at first, every save of the body refused the format, and the dump was
+  not redone (same preamble), so the format served only a recompile with no
+  edit -- the smoke test compiles twice without one and never saw it. A
+  project file the preamble reads that changed is a new dump now, not a
+  format held but refused for the rest of the session.
+  Formats sit in the tmpfs **uncompressed** (gzip beside the preamble's
+  dump, for the browser): TeX reads either through zlib's gzread, and
+  inflating was a third of start-up -- `pdflatex '\stop'` 1.16 s from the
+  stock 2.1 MB format, 0.83 s from a 7.7 MB uncompressed copy. Without a
+  preamble format a pass loads the stock format's uncompressed copy
+  (`plainBase()`, made once a session after the warm-up; `baseFormat` in
+  `compile()`; the starter's pass 1.86 → 1.48 s best of four, medians ~2.7 →
+  ~2.05 s), checked each compile against the stock file's size and mtime.
+  **A format that worked is kept in the browser** (`formatStore()`,
+  IndexedDB `rrd-formats`, keyed by endpoint, repository, branch, job and
+  compiler; at most three) once a compile has loaded it cleanly and its dump
+  took over 8 s, and the next session's first compile restores it
+  (`restoreFormat()`: a signature over every file the dump read, the
+  distribution's, the engine and the base format included, then the gzip
+  inflated in the page and written across whole). Measured on fqdoa (216
+  files, a 6.0 MB gzip): 9.6 s, 8.0 s of it a `stat` a file; one `stat` for
+  all 217 files (`xargs -0`, `filesSignature()`) took 0.5 s against 10.3 s,
+  so about 2 s now, to save the preamble's 32 s. Not every preamble
+  survives a dump: the journal sample's dumps, then fails every pass that
+  loads it with "Unknown color stack number 1" -- pdfTeX makes colour stacks
+  at run time and a format does not keep them, gzip or not. So only a format
+  that worked is kept, and a refusal is kept as well; otherwise each session
+  would dump, restore and fail it again.
 
 - **A boot on the image restores a saved machine instead of booting the
   kernel** (`spikes/tex/boot-state.mjs`, `bootState()` in `src/tex/profile.js`,

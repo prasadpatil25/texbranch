@@ -106,7 +106,7 @@ Get-ChildItem src/test*.mjs | ForEach-Object { node $_.FullName }   # all of the
 Each prints `N passed, 0 failed` and exits non-zero on failure. There is no
 shared test library: each file defines its own `check(name, ok, detail)` /
 `eq` / `same` helpers and a header comment saying why the suite exists. Follow
-that shape when adding one. Current state: 38 suites, 2423 assertions, no
+that shape when adding one. Current state: 39 suites, 2620 assertions, no
 network, no tokens (`test-fake-github.mjs` self-skips with a reason when there
 is no POSIX shell; `test-tex-wasm.mjs` reads the vendored archives from disk).
 
@@ -208,6 +208,16 @@ whose `ReplacingHost` is shaped like the host that ate branch 19.
   dirty set, retry next sync. The browser compounds the lag: Chrome's HTTP
   cache answered a ref read for up to 60 s, so hosts are created with
   `bypassCache: "reads"` (the default), sending GETs with `cache: "no-store"`.
+- A request that gets no response at all (the browser's TypeError, "Failed
+  to fetch") is asked again up to three times when that is safe: any GET,
+  and the content-addressed writes marked `retryOn5xx` (blobs, trees). The
+  first request of an idle sync is a ref read on a connection minutes old,
+  and one dropped read used to fail the sync with the browser's bare words.
+  A commit, a ref update or a lease write is not asked again -- no answer may
+  mean it landed -- and the error names the method, host and path
+  (`unanswered()` in `src/host/adapter.js`, `err.network`). A failed
+  background sync is a warning, and the planner re-arms its idle timer
+  (`failed()` in `src/tex/syncplan.js`), so it is tried again unprompted.
 
 ## The TeX app (the thing being built)
 
@@ -216,11 +226,51 @@ one machine (a v86 emulator), the disk committed to a branch the user picks.
 
 Boot, in order: resolve the branch; if it exists, read tree + manifest and
 hydrate the disk from the chunk objects; pull `project/` files into the guest's
-`/project` over 9p; if the branch exists but has no project files and the
+`/project` over 9p (`pull()` reads the disk's copies back in one `tar -c`,
+hashes them in the page, and fetches and writes only the files whose blob id
+differs from the tree's -- after a hydration from the same commits, usually
+none; it used to fetch every file in sequence and write each with its own
+command on every boot. Where the disk and `project/` disagree, either can be
+the newer: a project commit can fail after its machine commit landed (the
+disk then holds the edit, and overwriting it lost one), and the branch moves
+without the disk too (a GitHub web edit, a merge). So the disk carries a
+record of the project files it last matched (`BASE_PATH`,
+`/var/lib/rrd/project-base.json`, outside the project), which the page
+writes just before every machine sync captures the disk
+(`recordProjectBase()`, `recordBase()`), and the pull reads it in the same
+`tar -c` as the files and compares three ways: a `project:` head still means
+the tree wins (the project lane read the disk after the capture); otherwise
+a file whose tree id is still the record's changed only on the disk and is
+kept and marked dirty (`kept`), one whose disk id is still the record's
+changed only on the branch and is written, and one changed on both sides is
+kept and named in `conflicts`, since the branch's copy survives in its
+history and the disk's nowhere else. A file the record names and the tree
+does not was removed on the branch, and goes from the disk if unchanged
+there. A disk with no record falls back on the head's message: the machine
+lane's own (`MACHINE_MESSAGE`) keeps the disk's copies, anything else lets
+the tree win. Keeping the disk under every non-`project:` head, as at first,
+reverted web edits. The record is written only when the index changed since
+the last one, and costs one 256 KiB chunk over the edit it rides with
+(measured on the guest, four of four rounds; creating it, once per machine,
+cost the smoke's second sync three; at the disk root it would cost two). `resolveRef()` returns the head's `message` for this,
+from the answer it already reads). A file on the disk that neither the tree
+nor the record names was made on this disk since it last matched the branch
+(saved before a project commit that never landed, or made behind the
+editor); the first scan of a session is a baseline that marks nothing, so
+boot marks it dirty itself (`newOnDisk()`) -- with a record and under a
+non-`project:` head only, since without a record it could be one the branch
+deleted. A pull that **fails** leaves the index empty and unknown
+(`state.project.known`), and the project lane is then off for the session:
+`commitProject()` refuses, because from an empty index it sends the
+workspace as the whole project, which on GitHub replaces `project/` with
+it. The machine lane still syncs, and the next boot finds the session's
+edits newer on the disk. If the branch exists but has no project files and the
 workspace is non-empty, adopt them (the commit message is *"project: initial
 import from the machine"*). Adoption is gated on the branch **existing** -- a
 fresh branch must let the machine establish first, or the first commit would be
-project-only and the tree would be wrong from birth.
+project-only and the tree would be wrong from birth -- and on a pull that
+succeeded: a failed pull also leaves the index empty, and adopting then
+replaced the branch's `project/` with the disk.
 
 Saving: compile writes into `/project` in the guest. The two lanes sync at
 different speeds (`src/tex/syncplan.js`): an edit commits the project lane
@@ -296,7 +346,13 @@ Tectonic (`src/tex/wasm.js`). Tectonic is loaded once per session from
 and packages from the TeX image and the tracked Lato APK -- all offline).
 BusyTeX's engine, worker and TL2026 data packs live beside the TeX image in
 `spikes/tex/image/busytex/` (gitignored, 636 MB; `node spikes/tex/busytex.mjs`
-builds them). Those packs omit collection-publishers, collection-science and
+builds them). The page loads only `texlive-extra` (341 MB): the release's
+three packs are tiers, and every path in `texlive-basic` and
+`texlive-recommended` is also in extra (`PACKS` in `src/tex/busytex.js`; the
+suite checks it against the unpacked release). The packs' own loaders cache
+them in IndexedDB (`EM_PRELOAD_CACHE`), so only the first session downloads;
+the page starts that load in the background after boot when the tab's
+choice is WASM pdfLaTeX (`preloadBusytex()`). Those packs omit collection-publishers, collection-science and
 Lato from collection-fontsextra, so `IEEEtran.cls` and `algorithm2e.sty` are
 layered in from `spikes/tex/busytex-extra/`, and Lato (plus the machine's Font
 Awesome 5, which the packs do carry) from the tracked TeX image APKs in a
@@ -370,7 +426,15 @@ node tools/smoke-tex.mjs --install  # plus tlmgr installing fontawesome5 from th
 It serves the repo with Range support, boots the page in headless Chrome from
 the local TeX image, edits, waits for the autosave lanes, compiles through the
 machine and Tectonic, syncs and opens history, checking the branch after each
-step. `--busytex` adds a BusyTeX compile (about 650 MB of packs, loaded in the tab);
+step; then it reloads the page and boots the same branch again, the only boot
+that hydrates an existing machine, and checks that every chunk came from the
+browser's copy, the project pull rewrote and kept nothing and read the disk's
+record of the project files, and the edits survived; a file made behind the
+editor before the reload is owed to the branch and sent, and nothing else is.
+A third boot makes its pull fail and checks that nothing is committed at boot
+and an edit reaches only the machine lane; a fourth finds that edit newer on
+the disk and commits it.
+`--busytex` adds a BusyTeX compile (about 340 MB of packs, loaded in the tab);
 it needs `node spikes/tex/busytex.mjs` to have run. `--resume` implies
 `--busytex` and also uploads `texs/resume` and compiles it. `--real` uses a throwaway
 `opencode-smoke-*` branch and deletes it (and its `-lease`) at the end. It needs
@@ -417,6 +481,20 @@ Measured, so do not undo these without measuring again:
   not I/O: with every chunk pre-cached the cold pass was still 7.1 s against
   3.0 s, and `cat`-ing its inputs first saved under a second. A compile or a
   terminal command stops the warm-up (`stopWarmup()`) instead of waiting.
+- **The browser keeps a copy of the chunk objects** (`src/core/objectcache.js`,
+  IndexedDB `rrd-objects`; `cache` on `Machine`). Every host GET skips the HTTP
+  cache (`bypassCache`, for the refs), so every boot downloaded the branch's
+  whole live set again, one rate-limited request a chunk. An object's id is
+  its git hash, so a copy under that id cannot go stale: hydration looks there
+  first and keeps what it fetched (after `verifyChunk`), a sync keeps what it
+  committed, and a reboot here downloads only what changed elsewhere --
+  measured in the smoke's second boot, 5 of 5 chunks from the copy, none
+  downloaded. Every hit is re-hashed against its id, so a damaged store costs
+  a request, never a wrong chunk, digests or not. The objects are the stored
+  bytes (ciphertext on an encrypted machine). It is a hint: a failing store
+  or no IndexedDB is a machine without it. LRU eviction to a quarter of the
+  origin's quota, at most 2 GiB, after a hydration or a sync, never during.
+  The bookkeeping (`put`, `touch`, `trim`) is not awaited by hydrate or sync.
 - **The image's first reads are prefetched.** `spikes/tex/warm-image.mjs`
   (run at the end of `build-image.mjs`) records which chunks a boot and a
   first compile read -- 145 chunks, 36 MB, 138 sequential requests -- into
@@ -425,7 +503,10 @@ Measured, so do not undo these without measuring again:
   `buffer.handle_read`, which never overwrites a cached block, so hydration
   and guest writes always win (`src/device/prefetch.js`,
   `src/test-prefetch.mjs`). Locally this saves little; at 40 ms of latency it
-  is over 5 s of the first compile.
+  is over 5 s of the first compile. A warm chunk the branch's manifest
+  covers whole is not prefetched (`skip` in `prefetchRanges()`): hydration
+  brings it from the host and overwrites it, so the image's copy only took a
+  stream. Boot has the manifest from the peek before the prefetch starts.
 - **The image bakes `09-texlive.conf` and runs `fc-cache -s`**, so the first
   XeLaTeX/LuaLaTeX compile neither scans ~20 MB of TeX fonts nor writes caches
   onto the user's disk; `ensureTexmfFontconfig()` writes only when absent.
@@ -443,6 +524,48 @@ Measured, so do not undo these without measuring again:
   The chain cannot know a pass is the last until it has run, and guessing
   wrong costs a whole extra pass, so a saving under 10% never pays for the
   risk. `spikes/tex/compile-cost.mjs` prices the same variants.
+- **A between-passes tool owes a pass only when its output moved**
+  (`runTools()` in `src/tex/compile.js`). `prepare()` clears `.idx`, `.glo`,
+  `.acn`, `.nlo` and `.bcf`, so makeindex, makeglossaries, nomencl and biber
+  run on every compile that uses them; their outputs (`.ind`, `.gls`, `.acr`,
+  `.nls`, `.bbl`) are left alone, so pass 1 already typeset the previous
+  compile's. Each tool's own command digests its outputs before rewriting them
+  (`{ md5sum ... 2>/dev/null; makeindex ...; }`, no extra round trip), the
+  digest command after the tools covers them too, and only a changed or
+  undigested output forces the next pass -- latexmk's test. It used to force
+  one whenever a tool ran: a whole extra pass on every compile of an indexed
+  document. Covered by the suite; not yet timed on a real indexed document
+  (no `texs/` sample uses `\makeindex`, so the smoke test does not reach it).
+- **Many files reach the disk as one tar archive** (`apply()` in
+  `src/tex/files.js`, `tar()` in `src/tex/archive.js`); restoring a version
+  uses it. Measured on the guest, thirty small files: 2.7-5.0 s as one
+  `write()` each, 1.4-1.9 s as a script of thirty `cp`s in one command, and
+  0.1-0.45 s as one archive and one `tar -x`. The cost was each file's read
+  through 9p (~45 ms; a local `cp` is ~5 ms), not the console round trip, so
+  batching commands alone does not get there. Keep `-m` (files take the time
+  of their writing, to the nanosecond; the archive's whole second would let
+  two same-size rewrites in one second look unchanged to `scan()` and
+  `readProject()`) and `-o`. Busybox reads the GNU long-name entries `tar()`
+  writes for paths over 100 bytes. The restore also reads its blobs eight at
+  a time (`readBlobs()` in `src/tex/history.js`), outside the guest lock.
+  Names travel as UTF-8 both ways: in the archive, and on the console since
+  the runner sends commands as UTF-8 bytes (`toWire()` in
+  `src/guest/runner.js`). Before that, `serial0_send()` wrote each code unit
+  as one byte, so `résumé.tex` reached the guest as Latin-1 and `论文.tex`
+  not at all, the share listed it as `r�sum�.tex`, and one file could exist
+  under two names. The line limit is in those bytes. Busybox `ls` prints
+  non-ASCII bytes as `?`; listings use `find`, which does not.
+- **The WASM lanes read only what changed** (`readProject()` in
+  `src/tex/files.js`). Both used to `list()` the project and `read()` every
+  file on every compile -- a test -f and a cp each, two round trips a file,
+  about 3 s for a forty-file project before the engine started. Now one
+  `scan()` (the same two round trips as `list()`, with each file's size and
+  nanosecond mtime) decides which files to re-read; the rest come from a
+  cache keyed by the emulator, shared by Tectonic and BusyTeX, and a deleted
+  file drops out of it. A rewrite that keeps size and mtime (`touch -r`,
+  `cp -p`) is not seen -- make's trade. Both engines copy what they are
+  given (Tectonic into WASM memory, BusyTeX through a `postMessage` with no
+  transfer list), so the cached buffers are never detached; keep it that way.
 - **The TeX tree is not trimmed for start-up -- measured and rejected.** Every
   engine, bibtex or makeindex process pays ~0.4 s of kpathsea start-up, but
   `kpsewhich -var-value TEXMFDIST` (no index search) costs the same as a real

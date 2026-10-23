@@ -13,7 +13,7 @@
 
 import {
   isProjectVersion, projectIndex, changesBetween, versionAt, versionChanges,
-  lineDiff, hunks, diffStat, MAX_DIFF_EDITS
+  lineDiff, hunks, diffStat, MAX_DIFF_EDITS, readBlobs
 } from "./tex/history.js";
 
 let passed = 0, failed = 0;
@@ -165,6 +165,41 @@ console.log("\nhunks and stats");
   eq("changes within twice the context merge", hunks(lineDiff(a.join("\n"), b.join("\n")), 3).length, 2);
   eq("no changes, no hunks", hunks(lineDiff("p", "p")), []);
   eq("the stat counts both kinds", diffStat(ops), { added: 2, removed: 2 });
+}
+
+console.log("\nreading a restore's blobs in parallel");
+{
+  // A host whose reads each take a turn of the event loop, counting how many
+  // are in flight at once.
+  let inFlight = 0, peak = 0;
+  const reads = [];
+  const read = async (id) => {
+    reads.push(id);
+    inFlight++; peak = Math.max(peak, inFlight);
+    await new Promise((resolve) => setTimeout(resolve, 5));
+    inFlight--;
+    return new TextEncoder().encode(`bytes of ${id}`);
+  };
+  const ids = Array.from({ length: 20 }, (_, i) => `id${i}`);
+  const cache = new Map([["id3", new TextEncoder().encode("cached")]]);
+  const got = await readBlobs([...ids, "id0"], read, { cache });
+  eq("eight reads in flight at most, and eight reached", peak, 8);
+  eq("every id not cached is read once, a repeat included", reads.length, 19);
+  check("a cached id is not read again", !reads.includes("id3"));
+  eq("and comes from the cache", new TextDecoder().decode(got.get("id3")), "cached");
+  eq("every id has its bytes", new TextDecoder().decode(got.get("id19")), "bytes of id19");
+  check("the reads land in the cache", cache.size === 20 && cache.has("id19"));
+
+  const second = [];
+  await readBlobs(ids, async (id) => { second.push(id); return new Uint8Array(0); }, { cache });
+  eq("a second restore of the same version reads nothing", second, []);
+
+  let error = null;
+  try {
+    await readBlobs(["a", "b"], async (id) => { if (id === "b") throw new Error("404 b"); return new Uint8Array(0); });
+  } catch (err) { error = err; }
+  eq("a failed read rejects", error && error.message, "404 b");
+  eq("and an empty list reads nothing", (await readBlobs([], read)).size, 0);
 }
 
 console.log(`\n${passed} passed, ${failed} failed`);

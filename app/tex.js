@@ -15,6 +15,7 @@
 
 import { createHost } from "../src/host/index.js";
 import { Machine, ConflictError } from "../src/core/machine.js";
+import { ObjectCache, idbStore } from "../src/core/objectcache.js";
 import { Lease, LeaseKeeper, uniqueHolderName } from "../src/core/lease.js";
 import { V86Device, runnerFlush } from "../src/device/v86.js";
 import { prefetchRanges, prefetch } from "../src/device/prefetch.js";
@@ -43,7 +44,7 @@ import { labelsFromAux } from "../src/tex/xref.js";
 import { chktexCommand, parseChktex, REPORT_ON_DISK } from "../src/tex/lint.js";
 import { SyncPlanner } from "../src/tex/syncplan.js";
 import {
-  isProjectVersion, versionChanges, lineDiff, hunks, diffStat
+  isProjectVersion, versionChanges, lineDiff, hunks, diffStat, readBlobs
 } from "../src/tex/history.js";
 import {
   clampZoom, stepZoom, fitWidth, layout, currentPage, anchorAt, scrollFor, pagesNear,
@@ -85,6 +86,18 @@ const $ = (id) => document.getElementById(id);
 
 /** Editor text and fetch bodies turn into file bytes as UTF-8, newlines intact. */
 const toBytes = (text) => new TextEncoder().encode(text);
+// This browser's copy of chunk objects, kept between sessions so a boot
+// downloads only what changed since this browser last had the branch
+// (src/core/objectcache.js). A quarter of what the browser offers this
+// origin, at most 2 GiB; without IndexedDB, no cache and boots as before.
+const objectStore = idbStore();
+const objectCache = objectStore ? new ObjectCache({ store: objectStore }) : null;
+if (objectCache && navigator.storage && navigator.storage.estimate) {
+  navigator.storage.estimate().then(({ quota }) => {
+    if (quota) objectCache.maxBytes = Math.min(2 * 1024 ** 3, Math.floor(quota / 4));
+  }, () => { /* the default budget stands */ });
+}
+
 const state = {
   host: null, device: null, machine: null, emulator: null, terminal: null,
   governor: null, lease: null, keeper: null, bootFailed: false,
@@ -104,7 +117,10 @@ const state = {
   lint: new Map(), chktex: undefined,
   // The running compile's stop token, a compile asked for while one ran, and
   // the last compile that wrote a PDF (shown when a later one writes none).
-  compileToken: null, compileBackend: null, compileAgain: false, lastGood: null
+  compileToken: null, compileBackend: null, compileAgain: false, lastGood: null,
+  // Whether boot has finished, and BusyTeX's background pack load: its
+  // pending start and, once started, its promise.
+  bootDone: false, busytexTimer: null, busytexPreload: null
 };
 
 // --- small comforts -----------------------------------------------------------
@@ -201,6 +217,7 @@ $("compiler").addEventListener("change", () => {
   const label = $("compiler").selectedOptions[0].textContent;
   log(`compiler set to ${label}; the next compile uses it`);
   status(`Compiler: ${label}.`, "idle");
+  preloadBusytex();
 });
 
 // Where the compile runs, per browser like the compiler: the machine's own
@@ -218,13 +235,58 @@ function applyEngineKind() {
   showCompiler(wasm ? "wasm" : "machine");
   $("compiler").disabled = false;
   $("compiler").title = wasm
-    ? "pdfLaTeX runs BusyTeX, which downloads about 650 MB on its first compile; XeLaTeX runs Tectonic. DVI and LuaLaTeX are machine-only for now."
+    ? "pdfLaTeX runs BusyTeX, which downloads about 340 MB the first time it is chosen (later sessions read it from the browser's cache); XeLaTeX runs Tectonic. DVI and LuaLaTeX are machine-only for now."
     : "The engine the compile runs, under the names Overleaf offers. LaTeX writes a DVI (turned into a PDF when the machine can); XeLaTeX and LuaLaTeX are greyed out when this machine does not carry them.";
+}
+
+/**
+ * BusyTeX's progress while its packs load. The load is shared by whoever
+ * starts it -- the background preload or a compile -- and only the first
+ * caller's handler sees it, so both pass this one: the console always hears,
+ * and the compile line only while a compile is waiting on it.
+ */
+function busytexAssetStep(e) {
+  const mb = (bytes) => `${(bytes / 1048576).toFixed(0)} MB`;
+  if (state.compiling) $("compilestate").textContent = `BusyTeX ${e.percent}%.`;
+  log(`BusyTeX assets: ${e.percent}% (${mb(e.loaded)} of ${mb(e.total)})`);
+}
+
+/**
+ * Load BusyTeX's packs before the first compile asks for them, when this tab
+ * is set to compile with it. The first time that is about 340 MB from the
+ * app's origin; later sessions read the packs back from the IndexedDB cache
+ * their loaders keep, which still takes seconds and the memory they occupy.
+ * Either way it used to sit inside the first compile. Started only after
+ * boot, so it never competes with the image's prefetch, and only for the
+ * WASM pdfLaTeX choice: nobody on the machine lane pays for it. The choice
+ * is read again after a short wait, because switching the engine to WASM
+ * lands on pdfLaTeX, its default, a moment before someone picks XeLaTeX. A
+ * failure here is only a warning -- the compile loads again and reports
+ * properly.
+ */
+function preloadBusytex() {
+  clearTimeout(state.busytexTimer);
+  state.busytexTimer = setTimeout(startBusytexPreload, 2000);
+}
+
+function startBusytexPreload() {
+  if (!state.bootDone || state.busytexPreload || state.compiling || busytexCompiler.started) return;
+  if (engineKind() !== "wasm" || $("compiler").value !== "pdflatex") return;
+  const started = Date.now();
+  log("loading BusyTeX's packs in the background, so the first pdfLaTeX compile does not wait for them");
+  state.busytexPreload = busytexCompiler.load(busytexAssetStep).then(
+    () => log(`BusyTeX's packs are loaded (${((Date.now() - started) / 1000).toFixed(1)} s)`, "ok"),
+    (err) => {
+      state.busytexPreload = null;
+      if (!err.cancelled) log(`BusyTeX's packs did not load in the background: ${err.message}`, "warn");
+    }
+  );
 }
 
 $("engineKind").addEventListener("change", () => {
   try { localStorage.setItem("tex.engineKind", engineKind()); } catch { /* ignore */ }
   applyEngineKind();
+  preloadBusytex();
   if (engineKind() === "wasm") {
     log("engine set to WASM: pdfLaTeX runs BusyTeX in this tab, XeLaTeX runs Tectonic; the machine's compilers are not used");
   } else {
@@ -286,7 +348,10 @@ $("boot").addEventListener("click", async () => {
     // project/ tree held at the last pull or commit, `dirty` the workspace
     // paths this session has saved and not yet pushed.
     // `note` labels the next project commit (a restore says it is one).
-    state.project = { index: new Map(), dirty: new DirtyPaths(), note: null };
+    // `known`: `index` is the branch's (a pull or a commit set it), not the
+    // empty map a failed pull leaves; `recorded` is the text of the disk's
+    // record of it (src/tex/project.js BASE_PATH), as last read or written.
+    state.project = { index: new Map(), dirty: new DirtyPaths(), note: null, known: false, recorded: null };
     state.syncable = false;
 
     // The branch's manifest decides the geometry when the branch exists; for
@@ -434,7 +499,20 @@ $("boot").addEventListener("click", async () => {
     // or on a disk not streamed from the image, v86 fetches on demand as ever.
     if (!geometry.baseIsBlank && geometry.base === IMAGE.url && imageMeta && imageMeta.warm) {
       const { chunks, chunkSize } = imageMeta.warm;
-      const ranges = prefetchRanges(Array.isArray(chunks) ? chunks : [], chunkSize, { size: diskSize });
+      // Not the chunks this branch has rewritten: hydration brings those from
+      // the host and its writes win, so the image's copy would be read only
+      // to be overwritten. The peek already holds the manifest that says so.
+      const skip = existingManifest
+        ? { chunks: Object.keys(existingManifest.chunks || {}), chunkSize: existingManifest.chunkSize }
+        : null;
+      const warm = Array.isArray(chunks) ? chunks : [];
+      const ranges = prefetchRanges(warm, chunkSize, { size: diskSize, skip });
+      const total = (list) => list.reduce((n, r) => n + r.length, 0);
+      const spared = skip ? total(prefetchRanges(warm, chunkSize, { size: diskSize })) - total(ranges) : 0;
+      if (spared) {
+        log(`${(spared / 1048576).toFixed(1)} MB of the image's warm set is this branch's own, ` +
+            "so the restore brings it and the prefetch does not");
+      }
       const started = performance.now();
       // Four streams: a browser keeps six connections per origin, and v86's
       // own fetches -- the guest waiting on a chunk this set lacks -- must
@@ -456,7 +534,8 @@ $("boot").addEventListener("click", async () => {
     state.lease = new Lease({ host: state.host, branch, holder: await uniqueHolderName() });
     state.machine = new Machine({
       host: state.host, device: state.device, branch,
-      cipher: null, governor: state.governor, lease: state.lease
+      cipher: null, governor: state.governor, lease: state.lease,
+      cache: objectCache
     });
     const { existing } = await state.machine.load({
       diskSize, chunkSize: PROFILE.chunkSize,
@@ -540,12 +619,18 @@ $("boot").addEventListener("click", async () => {
     const restoring = [];
     if (existing) {
       log(`restoring ${branch} onto the disk`);
+      const hydrating = performance.now();
       restoring.push(state.machine.hydrate({
-        onProgress: ({ applied, total }) => {
+        onProgress: ({ applied, total, cached }) => {
           if (applied === total || applied % 25 === 0) {
-            status(`Restoring ${applied} of ${total} chunks.`, "idle");
+            status(`Restoring ${applied} of ${total} chunks` +
+                   (cached ? `, ${cached} from this browser.` : "."), "idle");
           }
         }
+      }).then((result) => {
+        log(`restored ${result.chunks} chunks in ${((performance.now() - hydrating) / 1000).toFixed(1)} s: ` +
+            `${result.cached} from this browser's copy, ${result.fetched} downloaded`, "ok");
+        return result;
       }));
     }
 
@@ -596,9 +681,10 @@ $("boot").addEventListener("click", async () => {
     // listing: after a restore it is what makes the workspace exactly the
     // branch's, and for a branch whose files so far only lived in disk chunks
     // it finds nothing and changes nothing.
+    let pulled = null;
     if (existing) {
       try {
-        const pulled = await projectModule.pull(guestRun, state.emulator, state.host, {
+        pulled = await projectModule.pull(guestRun, state.emulator, state.host, {
           branch,
           // Boot's peek read this branch's ref and tree to find the manifest.
           // Handing them over is the difference between one read of the tree
@@ -606,17 +692,59 @@ $("boot").addEventListener("click", async () => {
           attached: peeked
         });
         state.project.index = pulled.index;
+        state.project.known = true;
+        state.project.recorded = pulled.base ? projectModule.baseText(pulled.base) : null;
         if (pulled.applied.length || pulled.removed.length) {
           log(`project: ${pulled.applied.length} file${pulled.applied.length === 1 ? "" : "s"} ` +
               `pulled from the branch` +
               (pulled.removed.length ? `, ${pulled.removed.length} removed` : ""), "ok");
         }
+        // Changed on this disk since it last matched the branch, so newer
+        // than project/ (src/tex/project.js pull()): kept, and owed to the
+        // project lane, which the next sync brings up to them.
+        if (pulled.kept.length) {
+          for (const path of pulled.kept) state.project.dirty.mark(path);
+          const newer = pulled.kept.filter((path) => !pulled.conflicts.includes(path));
+          if (newer.length) {
+            log(`project: ${newer.join(", ")} ${newer.length === 1 ? "is" : "are"} newer on the disk ` +
+                "than the branch's project files (a project commit did not land, or the terminal changed them); " +
+                "kept as the disk has them, and committed with the next sync", "warn");
+          }
+          if (pulled.conflicts.length) {
+            log(`project: ${pulled.conflicts.join(", ")} changed both on the branch and on this disk since they ` +
+                `last matched; the disk's copies are kept and committed with the next sync, and the branch's ` +
+                `stay in its history at ${pulled.head.slice(0, 8)}`, "warn");
+          }
+          scheduleSync();
+        }
       } catch (err) {
-        log("project: pull failed — " + err.message, "warn");
+        // The index stays unknown, and with it the project lane stays off
+        // (commitProject): from an empty index a commit sends the workspace
+        // as the whole project, which on GitHub replaces project/ with it.
+        pulled = null;
+        log(`project: pull failed — ${err.message}. This session does not commit the project's files, ` +
+            "since the branch's are not known; the machine still syncs, and a reload tries again", "warn");
       }
+    } else {
+      // A branch that does not exist yet has no project files to lose.
+      state.project.known = true;
     }
 
     await refreshFiles();
+    // Files made on this disk since it last matched the branch -- saved
+    // before a project commit that never landed, or made behind the editor:
+    // the first scan is a baseline and marks none of them, so they are owed
+    // here (src/tex/project.js newOnDisk()).
+    if (pulled) {
+      const tracked = guestChanges(new Map(), state.scan, { index: state.project.index }).changed;
+      const added = projectModule.newOnDisk(pulled, tracked);
+      if (added.length) {
+        for (const path of added) state.project.dirty.mark(path);
+        log(`project: ${added.join(", ")} ${added.length === 1 ? "is" : "are"} on the disk but not on the branch ` +
+            "(made since the disk last matched it); added with the next sync", "warn");
+        scheduleSync();
+      }
+    }
     // A branch that exists but whose files have only ever lived in disk chunks
     // becomes readable on its next boot: with no project/ tree there is no
     // index, the first commit sends the whole workspace, and the user does not
@@ -624,7 +752,9 @@ $("boot").addEventListener("click", async () => {
     // fresh name the machine has not committed yet, and a project commit here
     // would create the branch without a manifest, which the machine's first
     // sync cannot then establish on. A new branch adopts on its first sync.
-    if (existing && state.syncable && !state.project.index.size && state.files.length) {
+    // And only after a pull that succeeded: one that failed leaves the index
+    // empty too, and adopting then replaced the branch's project/ with the disk.
+    if (existing && state.syncable && state.project.known && !state.project.index.size && state.files.length) {
       await commitProject({ message: "project: initial import from the machine" });
     }
     if (!state.files.length) await starterDocument();
@@ -643,6 +773,9 @@ $("boot").addEventListener("click", async () => {
       autoInstaller();
       warmEngine();
     }
+    // The WASM pdfLaTeX lane's packs, when that is what this tab compiles with.
+    state.bootDone = true;
+    preloadBusytex();
   } catch (err) {
     bootHold?.();
     log("ERROR: " + err.message, "bad");
@@ -1316,7 +1449,18 @@ const planner = new SyncPlanner({
   projectDelayMs: SYNC_DEBOUNCE_MS,
   // A tab that no longer holds the lease starts no syncs of its own; the
   // Sync button still says why if pressed.
-  run: (kind) => { if (state.syncable) doSync({ autosave: true, lane: kind }).catch(report); },
+  run: (kind) => {
+    if (!state.syncable) return;
+    // A background sync that fails has lost nothing -- the dirty set is
+    // kept -- and the planner tries again after the next idle stretch, so it
+    // is a warning, not an ERROR the user must act on. Sync still reports.
+    doSync({ autosave: true, lane: kind }).catch((err) => {
+      planner.failed();
+      log(`autosave did not reach the branch: ${err.message}. Nothing is lost; ` +
+          "it is tried again after the next idle stretch, or press Sync", "warn");
+      status("Autosave did not reach the branch; it will try again.", "warn");
+    });
+  },
   branchExists: () => !!(state.machine && state.machine.head),
   leaseVouched: () => !!(state.keeper && state.keeper.holds())
 });
@@ -2363,17 +2507,30 @@ async function restoreProject(version) {
   if (!writes.length && !removes.length) { histStatus("The project already matches this version."); return; }
   if (!confirm(`Restore the project to ${sha}? ${writes.length} file${writes.length === 1 ? "" : "s"} rewritten, ` +
                `${removes.length} removed. Unsaved edits to them are replaced; the current version stays in the history.`)) return;
+  // The bytes first, eight reads at a time and outside the guest lock: a
+  // compile or a sync need not wait on the network, and blobs never change.
+  // Then every write and removal in one guest command (texFiles.apply). Each
+  // path is marked before it is touched, so a restore that fails partway
+  // still leaves what it did change for the next commit, as the per-file
+  // loop did.
+  histStatus(`reading ${writes.length} file${writes.length === 1 ? "" : "s"} from ${sha}…`);
+  let bytes;
+  try {
+    bytes = await readBlobs(writes.map(([, id]) => id), (id) => state.host.readObject(id), { cache: historyView.blobs });
+  } catch (err) {
+    report(err);
+    histStatus(`could not read ${sha}'s files: ${err.message}`);
+    return;
+  }
   await fileOp(async () => {
     histStatus(`restoring ${writes.length + removes.length} files…`);
-    for (const [path, id] of writes) {
-      await texFiles.write(guestRun, state.emulator, { path, bytes: await blob(id) });
-      state.project.dirty.mark(path);
-    }
-    for (const path of removes) {
-      await texFiles.remove(guestRun, { path });
-      state.project.dirty.mark(path);
-      buffers.drop(path);
-    }
+    for (const [path] of writes) state.project.dirty.mark(path);
+    for (const path of removes) state.project.dirty.mark(path);
+    await texFiles.apply(guestRun, state.emulator, {
+      writes: writes.map(([path, id]) => ({ path, bytes: bytes.get(id) })),
+      removes
+    });
+    for (const path of removes) buffers.drop(path);
     state.project.note = `restore project to ${sha}`;
     const open = state.currentFile;
     if (open && (writes.some(([p]) => p === open) || removes.includes(open))) state.dirty = false;
@@ -2587,11 +2744,7 @@ async function runCompile() {
         job,
         compiler,
         onStep: (e) => {
-          if (e.type === "asset") {
-            const mb = (bytes) => `${(bytes / 1048576).toFixed(0)} MB`;
-            $("compilestate").textContent = `BusyTeX ${e.percent}%.`;
-            log(`BusyTeX assets: ${e.percent}% (${mb(e.loaded)} of ${mb(e.total)})`);
-          }
+          if (e.type === "asset") busytexAssetStep(e);
           if (e.type === "engine") {
             $("compilestate").textContent = "compiling.";
             log(`BusyTeX ready: ${e.driver}, ${e.files} project files`);
@@ -2674,6 +2827,10 @@ async function runCompile() {
           log(`${dep}this document uses biblatex with biber, and this machine has no biber, ` +
               "so its citations stay undefined. bibtex is here: " +
               "\\usepackage[backend=bibtex]{biblatex} compiles with it.", "warn");
+        }
+        if (e.type === "tool-unchanged") {
+          log(`${dep}${e.tools.join(", ")} wrote the same ${e.outputs.map((x) => `.${x}`).join(", ")} ` +
+              "the last compile left, so no pass is owed for it");
         }
         if (e.type === "tool-rerun") {
           log(`${dep}pass ${e.pass} changed the ${e.inputs.map((x) => `.${x}`).join(", ")} ` +
@@ -3624,6 +3781,11 @@ async function commitProject({ message } = {}) {
   // No lease means another tab owns the branch; this one runs the machine
   // but does not write it, and that includes the project lane.
   if (!state.syncable) return;
+  // A boot whose pull failed does not know the branch's project files, and
+  // an empty index would make this commit the workspace as the whole
+  // project. The machine lane still carries the edits; the next boot's pull
+  // finds them newer on the disk and owes them here.
+  if (!state.project.known) return;
 
   const index = state.project.index;
   const dirty = state.project.dirty;
@@ -3655,6 +3817,7 @@ async function commitProject({ message } = {}) {
     });
     if (note === state.project.note) state.project.note = null;
     state.project.index = result.index;
+    state.project.known = true;
     dirty.settle(carried);
     if (result.commit) {
       log(`project: ${result.files} file${result.files === 1 ? "" : "s"} ` +
@@ -3662,6 +3825,27 @@ async function commitProject({ message } = {}) {
     }
   } catch (err) {
     log("project: push failed — " + err.message + "; the next sync retries it", "warn");
+  }
+}
+
+/**
+ * Write the disk's record of the project files it matches -- the branch's
+ * project/ as this session last knew it -- just before a machine sync
+ * captures the disk, so the machine commit carries a record that describes
+ * it (src/tex/project.js BASE_PATH, recordBase()). The next boot reads it
+ * to tell an edit made on this disk from one made on the branch. No write
+ * when it already says the same, and none from an index a failed pull left
+ * empty. A failure costs the next boot precision, not the sync.
+ */
+async function recordProjectBase() {
+  if (!state.project || !state.project.known) return;
+  try {
+    state.project.recorded = await projectModule.recordBase(guestRun, state.emulator, state.project.index, {
+      previous: state.project.recorded
+    });
+  } catch (err) {
+    log(`project: the disk's record of its project files was not updated (${err.message}); ` +
+        "the next boot may name conflicts that are not", "warn");
   }
 }
 
@@ -3706,6 +3890,7 @@ async function syncHeld({ autosave, lane }) {
   }
   let result;
   try {
+    await recordProjectBase();
     await releaseChrootMounts();
     state.chrootReady = false;
     result = await state.machine.sync({

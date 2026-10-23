@@ -6,6 +6,7 @@
 import { Machine, restore, ConflictError } from "./core/machine.js";
 import { MemoryDevice } from "./device/memory.js";
 import { blobId } from "./core/objectid.js";
+import { ObjectCache, memoryStore } from "./core/objectcache.js";
 import { deriveCipher, randomSaltHex } from "./core/crypto.js";
 import { Governor } from "./core/governor.js";
 import * as manifestModule from "./core/manifest.js";
@@ -1787,6 +1788,102 @@ console.log("\nan encrypted machine's manifest is authenticated");
   check("accepted, its next sync adds the MAC", /^[0-9a-f]{64}$/.test(legacy.manifest.mac));
   const after = await restore({ host, branch: "machine", cipher });
   check("and the machine restores authenticated", after.disk[CHUNK] === "m".charCodeAt(0));
+}
+
+console.log("\na browser's own copy of the chunk objects");
+{
+  // The cache's bookkeeping is not awaited by hydrate() or sync(); a turn of
+  // the event loop lets it land before the next machine looks.
+  const settle = () => new Promise((resolve) => setTimeout(resolve, 0));
+  const objectsRead = (host, fn) => async () => {
+    let reads = 0;
+    const real = host.readObject.bind(host);
+    host.readObject = async (id) => { reads++; return real(id); };
+    try { return { value: await fn(), reads }; } finally { host.readObject = real; }
+  };
+
+  const host = new FakeHost();
+  const device = new MemoryDevice({ diskSize: DISK });
+  const cache = new ObjectCache({ store: memoryStore() });
+  const writer = newMachine(host, device, { cache });
+  await writer.load({ diskSize: DISK, chunkSize: CHUNK, base: "base.img", baseIsBlank: true });
+  for (const i of [1, 4, 6, 7]) device.write(i * CHUNK, enc.encode(`chunk ${i} from the writer`));
+  await writer.sync({});
+  await settle();
+  eq("a sync keeps the chunks it committed", cache.store.meta.size, 4);
+
+  // A cold browser: nothing cached, so everything comes from the host, and
+  // what came is kept.
+  const coldCache = new ObjectCache({ store: memoryStore() });
+  const cold = newMachine(host, new MemoryDevice({ diskSize: DISK }), { cache: coldCache });
+  await cold.load();
+  const first = await objectsRead(host, () => cold.hydrate())();
+  await settle();
+  eq("a cold cache downloads every chunk", [first.reads, first.value.fetched, first.value.cached], [4, 4, 0]);
+  eq("and keeps each of them", coldCache.store.meta.size, 4);
+
+  // The same browser again: every chunk is its own.
+  const warmDevice = new MemoryDevice({ diskSize: DISK });
+  const warm = newMachine(host, warmDevice, { cache: coldCache });
+  await warm.load();
+  const progress = [];
+  const second = await objectsRead(host, () => warm.hydrate({ onProgress: (p) => progress.push(p.cached) }))();
+  eq("a warm cache downloads nothing", second.reads, 0);
+  eq("and says where the chunks came from", [second.value.chunks, second.value.cached, second.value.fetched], [4, 4, 0]);
+  eq("progress counts them as they come", progress.at(-1), 4);
+  check("and the disk is the branch's", bytesEqual(warmDevice.snapshot(), device.snapshot()));
+
+  // A damaged entry is caught by its own id and fetched again -- once.
+  const [damagedId] = coldCache.store.bytes.keys();
+  coldCache.store.bytes.set(damagedId, enc.encode("not what this id names"));
+  const repairedDevice = new MemoryDevice({ diskSize: DISK });
+  const repairing = newMachine(host, repairedDevice, { cache: coldCache });
+  await repairing.load();
+  const third = await objectsRead(host, () => repairing.hydrate())();
+  await settle();
+  eq("a damaged copy costs exactly its own download", [third.reads, third.value.cached, third.value.fetched], [1, 3, 1]);
+  check("and never reaches the disk", bytesEqual(repairedDevice.snapshot(), device.snapshot()));
+  eq("the cache saw it rejected", coldCache.stats.rejected, 1);
+  check("and holds the right bytes again", await blobId(coldCache.store.bytes.get(damagedId)) === damagedId);
+
+  // Another writer changes one chunk; this browser fetches that one only.
+  device.write(4 * CHUNK, enc.encode("chunk 4, rewritten elsewhere"));
+  await writer.sync({});
+  const moved = newMachine(host, new MemoryDevice({ diskSize: DISK }), { cache: coldCache });
+  await moved.load();
+  const fourth = await objectsRead(host, () => moved.hydrate())();
+  eq("after another writer's sync, only what it changed is downloaded", [fourth.reads, fourth.value.cached], [1, 3]);
+
+  // A store that fails at everything is a machine with no cache.
+  const broken = new ObjectCache({ store: {
+    get: async () => { throw new Error("quota"); }, put: async () => { throw new Error("quota"); },
+    touch: async () => { throw new Error("quota"); }, delete: async () => { throw new Error("quota"); },
+    entries: async () => { throw new Error("quota"); }
+  } });
+  const brokenDevice = new MemoryDevice({ diskSize: DISK });
+  const unlucky = newMachine(host, brokenDevice, { cache: broken });
+  await unlucky.load();
+  const fifth = await objectsRead(host, () => unlucky.hydrate())();
+  await settle();
+  eq("a failing store means the host is asked for everything", fifth.reads, 4);
+  check("and the disk is still right", bytesEqual(brokenDevice.snapshot(), device.snapshot()));
+  check("its failures were counted, not thrown", broken.stats.errors > 0);
+
+  // An encrypted machine keeps ciphertext: the cache holds the object as the
+  // host does, never the plaintext the device received.
+  const salt = randomSaltHex();
+  const cipher = await deriveCipher("a passphrase the cache never sees", salt);
+  const secretHost = new FakeHost();
+  const secretDevice = new MemoryDevice({ diskSize: DISK });
+  const secretCache = new ObjectCache({ store: memoryStore() });
+  const secret = newMachine(secretHost, secretDevice, { cache: secretCache, cipher });
+  await secret.load({ diskSize: DISK, chunkSize: CHUNK, base: "base.img", baseIsBlank: true });
+  const plaintext = "a sentence that must not sit in browser storage";
+  secretDevice.write(2 * CHUNK, enc.encode(plaintext));
+  await secret.sync({});
+  await settle();
+  const kept = [...secretCache.store.bytes.values()].map((b) => new TextDecoder("latin1").decode(b));
+  check("an encrypted machine's cached objects are ciphertext", kept.length > 0 && kept.every((text) => !text.includes(plaintext)));
 }
 
 console.log(`\n${passed} passed, ${failed} failed`);

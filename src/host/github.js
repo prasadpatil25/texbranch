@@ -81,7 +81,7 @@ export class GitHubHost extends Host {
     try {
       const ref = await this.request("GET", this.base(`/git/ref/heads/${GitHubHost.refPath(branch)}`));
       const commit = await this.request("GET", this.base(`/git/commits/${ref.object.sha}`));
-      return { commit: ref.object.sha, tree: commit.tree.sha };
+      return { commit: ref.object.sha, tree: commit.tree.sha, message: commit.message };
     } catch (err) {
       // A branch that is not there is a 404. A repository with nothing in it at
       // all is a 409, "Git Repository is empty" -- which is the state every

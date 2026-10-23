@@ -14,6 +14,7 @@
 // a virtual machine, the same way the guest helpers are.
 
 import { MOUNTPOINT, TRANSFER, MountError, MISSING, UNKNOWN, rc } from "../guest/fs.js";
+import { tar, untar } from "./archive.js";
 
 /** Where the project lives on the disk, relative to the mount. */
 export const PROJECT_DIR = "project";
@@ -158,6 +159,129 @@ export async function write(run, emulator, {
 }
 
 /**
+ * Write and delete many project files in one guest command.
+ *
+ * Restoring a version rewrote its files one write() at a time and removed
+ * the extras one remove() at a time. Measured on the guest, thirty small
+ * files took 2.7 s that way; a script of thirty cp's in one command still
+ * took 1.4-1.9 s, because the cost is not the round trip but each file's
+ * read through 9p (~45 ms, where a local cp is ~5 ms). So the writes travel
+ * as one tar archive (archive.js tar()) and one `tar -x` unpacks them: 0.1-
+ * 0.2 s for the same thirty, directories and empty files included. `-m`
+ * gives each file the time of its writing, not the archive's whole second,
+ * so the nanosecond signatures scan() and readProject() compare still see
+ * every rewrite; `-o` leaves it root's, as a cp would. A script in the share
+ * runs the unpack and the deletions, so one short command does it all with
+ * no line-length limit to chunk around. It stops at the first failure
+ * (`set -e`), and what it did before stays done, as a loop of write()s would
+ * have left it.
+ *
+ * @param {Function} run the guest runner
+ * @param {{create_file: Function}} emulator the 9p side
+ * @param {Object} changes
+ * @param {Array<{path: string, bytes: Uint8Array}>} [changes.writes]
+ * @param {string[]} [changes.removes]
+ * @returns {Promise<{written: number, removed: number}>}
+ */
+export async function apply(run, emulator, {
+  writes = [], removes = [], mountpoint = MOUNTPOINT, transfer = TRANSFER
+} = {}) {
+  for (const { path, bytes } of writes) {
+    safePath(path);
+    if (!(bytes instanceof Uint8Array)) throw new Error(`bytes for ${path} must be a Uint8Array`);
+  }
+  for (const path of removes) safePath(path);
+  if (!writes.length && !removes.length) return { written: 0, removed: 0 };
+
+  const root = `${mountpoint}/${PROJECT_DIR}`;
+  const shares = [];
+  const lines = ["set -e"];
+  try {
+    if (writes.length) {
+      const archive = shareName("in");
+      shares.push(archive);
+      await emulator.create_file(archive, tar(writes));
+      lines.push(`mkdir -p ${quote(root)}`, `tar -x -m -o -f ${quote(`${transfer}/${archive}`)} -C ${quote(root)}`);
+    }
+    for (const path of removes) lines.push(`rm -f ${quote(`${root}/${path}`)}`);
+    const script = shareName("apply");
+    shares.push(script);
+    await emulator.create_file(script, new TextEncoder().encode(lines.join("\n") + "\n"));
+    const { ok, output } = await rc(run, `sh ${quote(`${transfer}/${script}`)} 2>&1`);
+    if (!ok) {
+      throw new MountError(UNKNOWN, `writing ${writes.length} and removing ${removes.length} files failed.`, output);
+    }
+  } finally {
+    for (const share of shares) await dropShare(run, emulator, share, transfer);
+  }
+  return { written: writes.length, removed: removes.length };
+}
+
+/**
+ * Read many project files off the disk in one guest command.
+ *
+ * The reading half of apply(), for the same reason: each file read through
+ * 9p on its own cost ~45 ms, so the guest tars the named files into the
+ * share in one process and the page unpacks the archive with untar().
+ * Measured on the guest, 42 files (1.1 MB) came back in 0.36-0.47 s, and
+ * with a 16 MB figure among them in 1.3-1.9 s -- about 10-15 MB/s through
+ * the share. Names travel in a list file in the share, never on the console
+ * line, so their number and their bytes are not limited by it.
+ * `--no-recursion` keeps a name that turned out to be a directory from
+ * dragging its contents in. A path that is missing, or is not a regular
+ * file, is absent from the result rather than an error: tar says so on
+ * stderr, which is dropped, and goes on with the rest.
+ *
+ * @param {Function} run the guest runner
+ * @param {{create_file: Function, read_file: Function}} emulator the 9p side
+ * @param {string[]} paths relative to the project
+ * @returns {Promise<Map<string, Uint8Array>>} path -> bytes, for those on the disk
+ */
+export async function readMany(run, emulator, paths, options = {}) {
+  for (const path of paths) safePath(path);
+  const found = await readDiskMany(run, emulator, paths.map((path) => `${PROJECT_DIR}/${path}`), options);
+  const files = new Map();
+  for (const path of paths) {
+    const bytes = found.get(`${PROJECT_DIR}/${path}`);
+    if (bytes) files.set(path, bytes);
+  }
+  return files;
+}
+
+/**
+ * readMany() for paths named relative to the disk, so one command can read
+ * project files and a file the machine keeps beside them (pull() reads the
+ * project's record, src/tex/project.js BASE_PATH, with the files it
+ * describes).
+ *
+ * @returns {Promise<Map<string, Uint8Array>>} disk path -> bytes, for those on the disk
+ */
+export async function readDiskMany(run, emulator, paths, {
+  mountpoint = MOUNTPOINT, transfer = TRANSFER
+} = {}) {
+  for (const path of paths) safeDiskPath(path);
+  if (!paths.length) return new Map();
+  const names = shareName("names");
+  const archive = shareName("out");
+  try {
+    await emulator.create_file(names, new TextEncoder().encode(paths.join("\n") + "\n"));
+    await rc(
+      run,
+      `tar -c --no-recursion -f ${quote(`${transfer}/${archive}`)} -C ${quote(mountpoint)} -T ${quote(`${transfer}/${names}`)} 2>/dev/null; true`
+    );
+    const wanted = new Set(paths);
+    const found = new Map();
+    for (const [path, bytes] of untar(await readBack(emulator, archive))) {
+      if (wanted.has(path)) found.set(path, bytes);
+    }
+    return found;
+  } finally {
+    await dropShare(run, emulator, names, transfer);
+    await dropShare(run, emulator, archive, transfer);
+  }
+}
+
+/**
  * Read a file back off the disk.
  *
  * @returns {Promise<Uint8Array>}
@@ -199,13 +323,7 @@ export async function read(run, emulator, {
 export async function readDiskFile(run, emulator, {
   path, mountpoint = MOUNTPOINT, transfer = TRANSFER
 } = {}) {
-  if (!path || typeof path !== "string") throw new Error("a disk path is required");
-  if (path.startsWith("/") || path.split("/").includes("..")) {
-    throw new Error(`${JSON.stringify(path)} is absolute or climbs out of the disk`);
-  }
-  if (/[\u0000-\u001f\u007f]/.test(path)) {
-    throw new Error(`${JSON.stringify(path)} contains a control character; a guest command is one console line and cannot carry one`);
-  }
+  safeDiskPath(path);
   const source = `${mountpoint}/${path}`;
   const share = shareName("out");
 
@@ -223,6 +341,52 @@ export async function readDiskFile(run, emulator, {
   } finally {
     await dropShare(run, emulator, share, transfer);
   }
+}
+
+/**
+ * Put a file the machine owns outside the project on the disk, named
+ * relative to the disk: the writing side of readDiskFile(), in one command,
+ * as write() is for a project file.
+ *
+ * @returns {Promise<{path: string, bytes: number}>}
+ */
+export async function writeDiskFile(run, emulator, {
+  path, bytes, mountpoint = MOUNTPOINT, transfer = TRANSFER
+} = {}) {
+  safeDiskPath(path);
+  if (!(bytes instanceof Uint8Array)) throw new Error("bytes must be a Uint8Array");
+  const share = shareName("in");
+  const target = `${mountpoint}/${path}`;
+  const dir = target.slice(0, target.lastIndexOf("/"));
+
+  await emulator.create_file(share, bytes);
+  try {
+    const { ok, output } = await rc(
+      run, `mkdir -p ${quote(dir)} && cp ${quote(`${transfer}/${share}`)} ${quote(target)} 2>&1`
+    );
+    if (!ok) {
+      throw new MountError(UNKNOWN, `writing ${path} onto the disk failed.`, output);
+    }
+  } finally {
+    await dropShare(run, emulator, share, transfer);
+  }
+  return { path, bytes: bytes.length };
+}
+
+/**
+ * Reject a disk path that would leave the disk. The path is the caller's
+ * own, not a user's, so only escaping the disk is refused -- and a control
+ * character, which would end the one console line a command travels as.
+ */
+function safeDiskPath(path) {
+  if (!path || typeof path !== "string") throw new Error("a disk path is required");
+  if (path.startsWith("/") || path.split("/").includes("..")) {
+    throw new Error(`${JSON.stringify(path)} is absolute or climbs out of the disk`);
+  }
+  if (/[\u0000-\u001f\u007f]/.test(path)) {
+    throw new Error(`${JSON.stringify(path)} contains a control character; a guest command is one console line and cannot carry one`);
+  }
+  return path;
 }
 
 /** Read a file that may not exist, as null rather than an error. */
@@ -360,6 +524,57 @@ export async function scan(run, emulator, {
   } finally {
     await dropShare(run, emulator, share, transfer);
   }
+}
+
+/** What readProject() last read off each emulator's disk: path -> {signature, bytes}. */
+const projectCache = new WeakMap();
+
+/**
+ * Every project file's bytes, for an engine that compiles in the tab.
+ *
+ * The WASM lanes hand the engine the whole project on every compile, and each
+ * read() is a test -f and a cp -- two guest round trips a file, so a project
+ * of forty files spent about three seconds crossing the share before the
+ * engine started, for files that were mostly the same as last time. This
+ * lists through scan() instead of list() (the same two round trips, with a
+ * signature per file) and reads only the files whose size or nanosecond
+ * mtime moved since the last call on this emulator; the rest come from
+ * memory. An edit, a terminal command and a compile's own writes all change
+ * the mtime. A rewrite that keeps both -- `touch -r`, `cp -p` onto a file of
+ * the same size -- is not seen, the same trade make and latexmk accept. The
+ * cache is keyed by the emulator, so another machine never sees this one's
+ * bytes, and both WASM lanes share it.
+ *
+ * @param {Function} run the guest runner
+ * @param {Object} emulator the 9p side
+ * @param {Object} [options]
+ * @param {(path: string) => boolean} [options.skip] paths listed but not read
+ * @returns {Promise<{paths: string[], files: Map<string, Uint8Array>, read: number}>}
+ *   every listed path (sorted), the bytes of those not skipped, and how many
+ *   of them crossed the share this time
+ */
+export async function readProject(run, emulator, {
+  skip = () => false, mountpoint = MOUNTPOINT, transfer = TRANSFER
+} = {}) {
+  const signatures = await scan(run, emulator, { mountpoint, transfer });
+  const paths = [...signatures.keys()].sort();
+  const cached = projectCache.get(emulator) || new Map();
+  const next = new Map();
+  const files = new Map();
+  let fresh = 0;
+  for (const path of paths) {
+    if (skip(path)) continue;
+    const signature = signatures.get(path);
+    const hit = cached.get(path);
+    const bytes = hit && hit.signature === signature
+      ? hit.bytes
+      : (fresh++, await read(run, emulator, { path, mountpoint, transfer }));
+    next.set(path, { signature, bytes });
+    files.set(path, bytes);
+  }
+  // Only what is listed now survives: a deleted file's bytes go with it.
+  projectCache.set(emulator, next);
+  return { paths, files, read: fresh };
 }
 
 /**

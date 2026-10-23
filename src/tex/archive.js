@@ -16,6 +16,66 @@ export async function gunzip(bytes) {
 }
 
 /**
+ * Files into a tar archive the guest's busybox tar extracts.
+ *
+ * The writing side of untar(), for putting many project files on the disk in
+ * one guest command (src/tex/files.js apply()): one archive through the 9p
+ * share and one `tar -x` beat a cp per file by over ten times, because each
+ * file read through 9p cost ~45 ms where tar's single sequential read costs
+ * nothing much. Regular files only -- tar makes their directories -- owned
+ * by root, mode 0644, the way a cp by the guest's root would leave a new
+ * file. A path over the 100-byte name field gets a GNU long-name entry (type
+ * "L") before it, which is what GNU tar writes and what both busybox and
+ * untar() read. Names are UTF-8.
+ *
+ * @param {Array<{path: string, bytes: Uint8Array}>} files
+ * @param {{mtime?: number}} [options] seconds since the epoch, for the headers
+ * @returns {Uint8Array}
+ */
+export function tar(files, { mtime = Math.floor(Date.now() / 1000) } = {}) {
+  const encoder = new TextEncoder();
+  const parts = [];
+  const header = (name, size, type) => {
+    const h = new Uint8Array(512);
+    const put = (at, length, text) => h.set(encoder.encode(text).subarray(0, length), at);
+    const octal = (value, length) => value.toString(8).padStart(length - 1, "0") + "\0";
+    h.set(name.subarray(0, 100), 0);
+    put(100, 8, octal(0o644, 8));
+    put(108, 8, octal(0, 8));
+    put(116, 8, octal(0, 8));
+    put(124, 12, octal(size, 12));
+    put(136, 12, octal(mtime, 12));
+    h.fill(32, 148, 156); // the checksum is summed with its own field as spaces
+    h[156] = type.charCodeAt(0);
+    put(257, 8, "ustar  \0"); // GNU's magic, which goes with its long names
+    put(265, 32, "root");
+    put(297, 32, "root");
+    let sum = 0;
+    for (const b of h) sum += b;
+    put(148, 8, sum.toString(8).padStart(6, "0") + "\0 ");
+    return h;
+  };
+  const entry = (name, bytes, type) => {
+    if (bytes.length > 0o77777777777) throw new RangeError("a file over 8 GiB does not fit a tar header");
+    parts.push(header(name, bytes.length, type), bytes, new Uint8Array((512 - (bytes.length % 512)) % 512));
+  };
+  for (const { path, bytes } of files) {
+    const name = encoder.encode(path);
+    if (name.length > 100) {
+      const long = new Uint8Array(name.length + 1);
+      long.set(name);
+      entry(encoder.encode("././@LongLink"), long, "L");
+    }
+    entry(name, bytes, "0");
+  }
+  parts.push(new Uint8Array(1024));
+  const out = new Uint8Array(parts.reduce((n, p) => n + p.length, 0));
+  let at = 0;
+  for (const p of parts) { out.set(p, at); at += p.length; }
+  return out;
+}
+
+/**
  * A tar archive into a name -> bytes map.
  *
  * The bundle and packs are GNU tar with the occasional long-name entry; the

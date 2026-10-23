@@ -78,6 +78,16 @@ export class SyncPlanner {
     this._clear("machineTimer");
   }
 
+  /**
+   * A sync this planner started did not land. Its work is still owed -- the
+   * dirty set is kept -- so the idle timer is armed again, and the sync is
+   * tried once more after the next idle stretch. Before this, a failed idle
+   * sync waited for the user to type, compile or hide the tab.
+   */
+  failed() {
+    if (this.machineOwed) this._armMachine();
+  }
+
   /** Stop every timer (a closing machine). */
   stop() {
     this._clear("projectTimer");

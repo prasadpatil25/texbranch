@@ -43,7 +43,7 @@
 
 import { TexEngine, EnginePoisonedError, parsePackIndex, defaultPacks } from "../../vendor/tex-wasm/dist/index.js";
 import { gunzip, untar } from "./archive.js";
-import { list, read, write } from "./files.js";
+import { readProject, write } from "./files.js";
 import { parse as parseLog } from "./log.js";
 import { parseBytes as parseSynctex } from "./synctex.js";
 
@@ -149,16 +149,16 @@ export class WasmCompiler {
     const started = Date.now();
     onStep({ type: "engine", engine: "wasm", files: this._files });
 
-    const paths = await list(run, emulator);
+    // A previous compile's own outputs are not inputs; anything else the
+    // project holds (figures, generated files, included sources) is. Only
+    // what changed since the last compile crosses the share (readProject).
+    const { paths, files } = await readProject(run, emulator, {
+      skip: (path) => JOB_OUTPUTS.test(path) && path.startsWith(`${job}.`)
+    });
     if (!paths.includes(`${job}.tex`)) {
       throw new Error(`${job}.tex is not in the project.`);
     }
-    for (const path of paths) {
-      // A previous compile's own outputs are not inputs; anything else the
-      // project holds (figures, generated files, included sources) is.
-      if (JOB_OUTPUTS.test(path) && path.startsWith(`${job}.`)) continue;
-      add(engine, path, await read(run, emulator, { path }));
-    }
+    for (const [path, bytes] of files) add(engine, path, bytes);
 
     let result;
     try {

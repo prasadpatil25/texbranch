@@ -107,6 +107,11 @@ function smokeScript() {
     js = js.replace(create,
       "state.host = createHost(kind, { token, owner, repo, governor: state.governor, endpoint: `${location.origin}/__github` });");
   }
+  // The starter's preamble dumps in seconds, under the page's bar for keeping
+  // a format between sessions; the copy keeps any, so a reload can bring one back.
+  const keep = "const KEEP_FORMAT_MS = 8000;";
+  if (!js.includes(keep)) throw new Error("tex.js no longer sets KEEP_FORMAT_MS where the smoke test expects");
+  js = js.replace(keep, "const KEEP_FORMAT_MS = 0;");
   return js + "\nwindow.__smoke = { view, state, viewer, historyView, planner, texFiles, guestRun, refreshFiles, setMain, wasmCompiler, objectCache };\n";
 }
 
@@ -366,6 +371,18 @@ async function run() {
     JSON.stringify(formatted));
   record("and writes the same document", formatted.pdf && formatted.errors === 0 && formatted.pages === compiled.pages,
     JSON.stringify(formatted));
+  record("passes without one load the stock format's uncompressed copy", await page(`__smoke.state.baseFormats.has("pdflatex")`));
+  // The document itself used to be one of the files the format was checked
+  // against, so a save of its body refused the format for the session.
+  await typeLine("Smoke edit after the dump.");
+  await page(`__smoke.state.lastResult = null; document.getElementById("compile").click()`);
+  await waitFor("the compile after a body edit", shown, 15 * MIN);
+  const edited = await page(`__smoke.state.lastResult.format`);
+  record("a body edit leaves the format loadable", !!edited && edited.used && !edited.rejected, JSON.stringify(edited));
+  const keptFormat = await waitFor("the format kept in this browser",
+    `[...document.querySelectorAll("#log > div")].some((d) => /preamble format of main\\.tex is kept in this browser/.test(d.textContent))`,
+    2 * MIN).catch((err) => err.message);
+  record("and, loaded cleanly, it is kept in this browser", keptFormat === true, String(keptFormat));
 
   if (INSTALL) {
     console.log("\nTeX Live auto-install (fontawesome5, absent from the image)");
@@ -611,6 +628,18 @@ async function run() {
     const t = new TextDecoder().decode(bytes);
     return t.includes("Smoke edit one.") && t.includes("Smoke edit two.");
   })()`));
+  if (!RESUME) {
+    // The format the first session kept (src/tex/preamble.js formatStore),
+    // brought back for this session's first compile instead of a dump after it.
+    await page(`__smoke.state.lastResult = null; document.getElementById("compile").click()`);
+    await waitFor("the new session's first compile", shown, 15 * MIN);
+    const restored = await page(`(() => ({
+      format: __smoke.state.lastResult.format,
+      back: [...document.querySelectorAll("#log > div")].some((d) => /preamble format of main\\.tex is back from an earlier session/.test(d.textContent))
+    }))()`);
+    record("a new session's first compile brings the kept format back and loads it",
+      restored.back && restored.format.used && !restored.format.rejected, JSON.stringify(restored));
+  }
   // Neither the tree nor the disk's record names it, so the boot owes it to
   // the branch (src/tex/project.js newOnDisk()) -- and nothing else: not the
   // compiled PDF, not a build output.

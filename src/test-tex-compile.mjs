@@ -830,17 +830,45 @@ console.log("\nwithout an installer the old behaviour is untouched");
 // ------------------------------------------------- tools between the passes
 
 /**
- * A guest for the between-passes tools: `probe` is what the inputs probe
- * answers (has:idx, has:bcf, has:biber ...), and the pass, bibtex and tool
- * commands are recorded. The log is clean from the first pass on, so any
- * pass after the first is one the tools asked for.
+ * toolState()'s script, played. It is run as `sh <script> <project> <job>
+ * <ext>...`, its answer written into the share. `files(call, exts)` -- or a
+ * fixed object -- is which of the job's files exist at the n-th time the
+ * script runs, ext -> digest; `glossaries` are the .aux's [writes, reads]
+ * pairs. The script digests what it is asked for and every glossary file.
  */
-function toolGuest(probe, { log = cleanLog, sig = null } = {}) {
+function stateReply(emulator, files, glossaries = []) {
+  let call = 0;
+  return (bare) => {
+    const argv = words(bare);
+    const at = argv.indexOf(">");
+    const exts = argv.slice(4, at);
+    const have = typeof files === "function" ? files(call++, exts, argv) : files;
+    const asked = [...new Set([...exts, ...glossaries.flat()])];
+    const lines = [
+      ...glossaries.map(([writes, reads]) => `glossary:${writes}:${reads}`),
+      ...asked.filter((ext) => have[ext]).map((ext) => `md5:${ext}:${have[ext]}`)
+    ];
+    emulator.files.set(argv[at + 1].slice("/mnt/".length), new TextEncoder().encode(lines.join("\n")));
+    return ["", 0];
+  };
+}
+
+/** Commands that ran the tool-state script, in order. */
+const stateCalls = (guest) => guest.seen.filter((c) => /^sh '\/mnt\/script-/.test(c));
+
+/**
+ * A guest for the between-passes tools: `files` as stateReply() takes them,
+ * and whether the machine has biber. The pass, bibtex and tool commands are
+ * recorded. The log is clean from the first pass on, so any pass after the
+ * first is one the tools asked for.
+ */
+function toolGuest(files = {}, { log = cleanLog, sig = null, biber = false, glossaries = [] } = {}) {
   const emulator = fakeEmulator({ "main.log": log, "main.pdf": new TextEncoder().encode("%PDF-1.5\n") });
   const guest = scriptedGuest([
     [/pdflatex/, ["", 0]],
     [/^grep -q .*citation/, ["", 1]],
-    [/for e in bcf idx glo acn nlo; do test -f/, [probe, 0]],
+    [/^sh '\/mnt\/script-/, stateReply(emulator, files, glossaries)],
+    [/command -v \$b/, [biber ? "has:biber" : "", 0]],
     [/for e in bcf idx glo acn nlo; do rm -f/, sig ? [`sig:${sig.before}`, 0] : ["", 0]],
     [/^echo "sig:/, sig ? [`sig:${sig.after}`, 0] : ["", 0]],
     [/^test -f /, (cmd) => { const p = tested(cmd); return ["", p && emulator.assets[p] ? 0 : 1]; }]
@@ -848,9 +876,11 @@ function toolGuest(probe, { log = cleanLog, sig = null } = {}) {
   return { emulator, guest };
 }
 
+const d = (c) => String(c).repeat(32).slice(0, 32);
+
 console.log("\nan index: makeindex after pass 1, and the pass it owes");
 {
-  const { emulator, guest } = toolGuest("has:idx");
+  const { emulator, guest } = toolGuest({ idx: d("a") });
   const steps = [];
   const result = await compile(guest, emulator, { onStep: (e) => steps.push(e) });
   check("makeindex ran on the job's .idx inside the chroot",
@@ -861,24 +891,20 @@ console.log("\nan index: makeindex after pass 1, and the pass it owes");
   eq("a second pass ran even though the log was settled", result.passes.length, 2);
   eq("the tool is reported", result.tools.map((t) => [t.tool, t.ran]), [["makeindex", true]]);
   check("as a step", steps.some((e) => e.type === "tool" && e.tool === "makeindex"));
-  check("and the probe ran once, after pass 1",
-        guest.seen.filter((c) => /do test -f/.test(c)).length === 1);
+  const first = guest.seen.findIndex((c) => /^sh '\/mnt\/script-/.test(c));
+  check("the tools' files were asked about after pass 1, once for every input and output",
+        first > guest.seen.findIndex((c) => c.includes("pdflatex")) &&
+        words(guest.seen[first]).slice(4, 14).join(" ") === "bcf idx glo acn nlo bbl ind gls acr nls",
+        guest.seen[first]);
+  check("biber is not asked after when there is no .bcf", !guest.seen.some((c) => /command -v/.test(c)));
 }
 
 console.log("\nan index whose input moves after a later pass is sorted again");
 {
-  // The digests the guest reports for job.idx, one per md5 probe: what pass 1
-  // wrote, then what pass 2 rewrote (page numbers shifted), then stable.
-  const sequence = ["a".repeat(32), "b".repeat(32), "b".repeat(32)];
-  let probes = 0;
-  const emulator = fakeEmulator({ "main.log": cleanLog, "main.pdf": new TextEncoder().encode("%PDF-1.5\n") });
-  const guest = scriptedGuest([
-    [/pdflatex/, ["", 0]],
-    [/^grep -q .*citation/, ["", 1]],
-    [/for e in bcf idx glo acn nlo; do test -f/, ["has:idx", 0]],
-    [/do \[ -f/, () => [`md5:idx:${sequence[Math.min(probes++, sequence.length - 1)]}  -`, 0]],
-    [/^test -f /, (cmd) => { const p = tested(cmd); return ["", p && emulator.assets[p] ? 0 : 1]; }]
-  ], emulator);
+  // What pass 1 wrote, what makeindex left, what pass 2 rewrote (page
+  // numbers shifted), what the rerun left (a new .ind), and then stable.
+  const states = [{ idx: d("a") }, { idx: d("a"), ind: d(1) }, { idx: d("b"), ind: d(1) }, { idx: d("b"), ind: d(2) }];
+  const { emulator, guest } = toolGuest((call) => states[Math.min(call, states.length - 1)]);
   const steps = [];
   const result = await compile(guest, emulator, { onStep: (e) => steps.push(e) });
   eq("makeindex ran after pass 1 and again after pass 2",
@@ -889,7 +915,7 @@ console.log("\nan index whose input moves after a later pass is sorted again");
 }
 {
   // Same bytes every pass: no rerun, the chain ends where it did before.
-  const { emulator, guest } = toolGuest("has:idx");
+  const { emulator, guest } = toolGuest({ idx: d("a") });
   const steps = [];
   const result = await compile(guest, emulator, { onStep: (e) => steps.push(e) });
   eq("an unchanged (or unreported) input is not sorted twice", result.tools.length, 1);
@@ -897,65 +923,33 @@ console.log("\nan index whose input moves after a later pass is sorted again");
 }
 {
   // An input that changes every pass cannot hold the chain past its ceiling.
-  let n = 0;
-  const emulator = fakeEmulator({ "main.log": cleanLog, "main.pdf": new TextEncoder().encode("%PDF-1.5\n") });
-  const guest = scriptedGuest([
-    [/pdflatex/, ["", 0]],
-    [/^grep -q .*citation/, ["", 1]],
-    [/for e in bcf idx glo acn nlo; do test -f/, ["has:idx", 0]],
-    [/do \[ -f/, () => [`md5:idx:${String(n++).padStart(32, "0")}  -`, 0]],
-    [/^test -f /, (cmd) => { const p = tested(cmd); return ["", p && emulator.assets[p] ? 0 : 1]; }]
-  ], emulator);
+  const { emulator, guest } = toolGuest((call) => ({ idx: d(call % 10), ind: d(String.fromCharCode(97 + (call % 6))) }));
   const result = await compile(guest, emulator, { maxPasses: 4 });
   eq("a restless input stops at the pass ceiling", result.passes.length, 4);
 }
 
 console.log("\na tool that rewrites the output pass 1 already read owes no pass");
 {
-  // `before(cmd)` answers a tool's command, which digests the outputs it is
-  // about to rewrite (md5sum's own `<digest>  main.ind` lines); `after(cmd)`
-  // the digest command after the tools, which names the outputs in its list
-  // (`for e in idx ind;`); `inputs` the per-pass input digests (`for e in idx;`).
-  const d = (c) => c.repeat(32);
-  const digestGuest = (probe, before, after, inputs = () => `md5:idx:${d("a")}  -`) => {
-    const emulator = fakeEmulator({ "main.log": cleanLog, "main.pdf": new TextEncoder().encode("%PDF-1.5\n") });
-    const guest = scriptedGuest([
-      [/pdflatex/, ["", 0]],
-      [/^grep -q .*citation/, ["", 1]],
-      [/for e in bcf idx glo acn nlo; do test -f/, [probe, 0]],
-      [/\{ md5sum /, (cmd) => [before(cmd), 0]],
-      [/for e in [a-z ]*(ind|gls|acr|nls|bbl);/, (cmd) => [after(cmd), 0]],
-      [/do \[ -f/, () => [inputs(), 0]],
-      [/^test -f /, (cmd) => { const p = tested(cmd); return ["", p && emulator.assets[p] ? 0 : 1]; }]
-    ], emulator);
-    return { emulator, guest };
-  };
-
+  // before: the files as pass 1 left them; after: as the tools left them.
+  const twoStates = (before, after) => (call) => (call === 0 ? before : after);
   {
-    const { emulator, guest } = digestGuest(
-      "has:idx",
-      () => `${d("1")}  main.ind`,
-      () => `md5:idx:${d("a")}  -\nmd5:ind:${d("1")}  -`
-    );
+    const { emulator, guest } = toolGuest(twoStates({ idx: d("a"), ind: d(1) }, { idx: d("a"), ind: d(1) }));
     const steps = [];
     const result = await compile(guest, emulator, { onStep: (e) => steps.push(e) });
     eq("an unchanged .ind ends the compile after pass 1", result.passes.length, 1);
     eq("makeindex still ran", result.tools.map((t) => [t.tool, t.ran]), [["makeindex", true]]);
     check("and a step says why no pass followed",
           steps.some((e) => e.type === "tool-unchanged" && e.tools.join() === "makeindex" && e.outputs.join() === "ind"));
-    const makeindex = guest.seen.find((c) => c.includes("makeindex"));
-    check("makeindex's own command digests the .ind before rewriting it",
-          /\{ md5sum '\\''main\.ind'\\'' 2>\/dev\/null; makeindex '\\''main\.idx'\\''; \}/.test(makeindex), makeindex);
-    eq("so no round trip is added: one digest command after the tools, as before",
-       guest.seen.filter((c) => /md5sum/.test(c) && !c.includes("makeindex")).length, 1);
+    const makeindex = guest.seen.findIndex((c) => c.includes("makeindex"));
+    const calls = guest.seen.map((c, i) => [c, i]).filter(([c]) => /^sh '\/mnt\/script-/.test(c)).map(([, i]) => i);
+    check("the digests travel through the share, before makeindex and after it",
+          calls.length === 2 && calls[0] < makeindex && calls[1] > makeindex && !guest.seen[makeindex].includes("md5sum"),
+          JSON.stringify({ calls, makeindex }));
+    eq("the one after asks for what makeindex read and wrote", words(guest.seen[calls[1]]).slice(4, -4), ["idx", "ind"]);
     check("and every console line stayed short", guest.seen.every((c) => c.length < 200));
   }
   {
-    const { emulator, guest } = digestGuest(
-      "has:idx",
-      () => `${d("1")}  main.ind`,
-      () => `md5:idx:${d("a")}  -\nmd5:ind:${d("2")}  -`
-    );
+    const { emulator, guest } = toolGuest(twoStates({ idx: d("a"), ind: d(1) }, { idx: d("a"), ind: d(2) }));
     const steps = [];
     const result = await compile(guest, emulator, { onStep: (e) => steps.push(e) });
     eq("a .ind that moved owes the pass", result.passes.length, 2);
@@ -963,82 +957,103 @@ console.log("\na tool that rewrites the output pass 1 already read owes no pass"
   }
   {
     // The first compile: no .ind yet, so whatever makeindex writes is new.
-    const { emulator, guest } = digestGuest("has:idx", () => "", () => `md5:idx:${d("a")}  -\nmd5:ind:${d("1")}  -`);
+    const { emulator, guest } = toolGuest(twoStates({ idx: d("a") }, { idx: d("a"), ind: d(1) }));
     const result = await compile(guest, emulator, {});
     eq("a .ind the previous compile did not leave owes the pass", result.passes.length, 2);
   }
   {
     // A tool that writes nothing leaves nothing to compare, which counts as moved.
-    const { emulator, guest } = digestGuest("has:idx", () => `${d("1")}  main.ind`, () => `md5:idx:${d("a")}  -`);
+    const { emulator, guest } = toolGuest(twoStates({ idx: d("a"), ind: d(1) }, { idx: d("a") }));
     const result = await compile(guest, emulator, {});
     eq("an output with no digest afterwards owes the pass", result.passes.length, 2);
   }
   {
     // Two outputs, one of them moved: the pass is owed.
-    const { emulator, guest } = digestGuest(
-      "has:glo\nhas:acn",
-      () => `${d("1")}  main.gls\n${d("2")}  main.acr`,
-      () => `md5:gls:${d("1")}  -\nmd5:acr:${d("3")}  -`
-    );
+    const { emulator, guest } = toolGuest(twoStates(
+      { glo: d("a"), acn: d("b"), gls: d(1), acr: d(2) }, { glo: d("a"), acn: d("b"), gls: d(1), acr: d(3) }));
     const result = await compile(guest, emulator, {});
     eq("makeglossaries owes the pass when the .acr moved, though the .gls did not", result.passes.length, 2);
-    check("and digests both before it runs",
-          guest.seen.some((c) => c.includes("md5sum '\\''main.gls'\\'' '\\''main.acr'\\''") && c.includes("makeglossaries")));
+    check("and its files were digested after it", words(stateCalls(guest)[1]).slice(4, -4).join(" ") === "glo acn gls acr",
+          stateCalls(guest)[1]);
   }
   {
-    const { emulator, guest } = digestGuest(
-      "has:glo\nhas:nlo",
-      (cmd) => cmd.includes("makeglossaries") ? `${d("1")}  main.gls` : `${d("2")}  main.nls`,
-      () => `md5:gls:${d("1")}  -\nmd5:nls:${d("2")}  -`
-    );
+    const still = { glo: d("a"), nlo: d("b"), gls: d(1), nls: d(2) };
+    const { emulator, guest } = toolGuest(twoStates(still, still));
     const result = await compile(guest, emulator, {});
     eq("glossaries and a nomenclature that both stand still owe nothing", result.passes.length, 1);
     eq("both tools ran", result.tools.map((t) => t.tool), ["makeglossaries", "nomencl"]);
   }
   {
-    // A job name with a space: md5sum's line carries it whole.
-    const { emulator, guest } = digestGuest(
-      "has:idx",
-      () => `${d("1")}  my paper.ind`,
-      () => `md5:idx:${d("a")}  -\nmd5:ind:${d("1")}  -`
-    );
+    // A job name with a space reaches the script as one word.
+    const { emulator, guest } = toolGuest(twoStates({ idx: d("a"), ind: d(1) }, { idx: d("a"), ind: d(1) }));
     emulator.assets["my paper.log"] = cleanLog;
     const result = await compile(guest, emulator, { job: "my paper" });
-    eq("a job name with a space is read off md5sum's line", result.passes.length, 1);
+    eq("a job name with a space is one argument to the script", words(stateCalls(guest)[0])[3], "my paper");
+    eq("and its unchanged .ind owes nothing", result.passes.length, 1);
   }
   {
     // The index input moves on pass 2 (page numbers shifted) and makeindex
     // sorts it again -- into the .ind it wrote after pass 1. The page already
     // carries that .ind, so the rerun owes nothing; before, it cost pass 3.
-    let runs = 0;
-    let probes = 0;
-    const { emulator, guest } = digestGuest(
-      "has:idx",
-      () => (runs++ ? `${d("1")}  main.ind` : ""),
-      (cmd) => /for e in idx ind;/.test(cmd) ? `md5:idx:${probes ? d("b") : d("a")}  -\nmd5:ind:${d("1")}  -` : "",
-      () => { probes++; return `md5:idx:${d("b")}  -`; }
-    );
+    const states = [{ idx: d("a") }, { idx: d("a"), ind: d(1) }, { idx: d("b"), ind: d(1) }, { idx: d("b"), ind: d(1) }];
+    const { emulator, guest } = toolGuest((call) => states[Math.min(call, states.length - 1)]);
     const steps = [];
     const result = await compile(guest, emulator, { onStep: (e) => steps.push(e) });
     eq("makeindex ran after pass 1 and again after pass 2", result.tools.map((t) => t.tool), ["makeindex", "makeindex"]);
     check("the rerun was announced", steps.some((e) => e.type === "tool-rerun" && e.pass === 2));
     eq("and its unchanged .ind ended the compile there", result.passes.length, 2);
   }
+  {
+    // What the console used to drop: a tool that prints more than the tail
+    // holds after the digests it took first. Through the share, the answer
+    // does not share the console with the tool.
+    const { emulator, guest } = toolGuest(twoStates({ idx: d("a"), ind: d(1) }, { idx: d("a"), ind: d(1) }));
+    const chatty = scriptedGuest([[/makeindex/, ["x".repeat(2000), 0]]], emulator);
+    // The runner hands back the console tail, as the real one does.
+    const capped = async (command, options) =>
+      String(await (/makeindex/.test(command) ? chatty : guest)(command, options)).slice(-400);
+    const result = await compile(capped, emulator, {});
+    eq("a tool's long output does not cost the pass its digests saved", result.passes.length, 1);
+  }
+}
+
+console.log("\nthe glossaries a document declares, not only the main one");
+{
+  // \usepackage[symbols]{glossaries}: the .aux names a third glossary, whose
+  // .sls moved while the .gls did not. Only .gls and .acr were compared, so
+  // the compile stopped after pass 1 with the previous symbol list.
+  const glossaries = [["gls", "glo"], ["acr", "acn"], ["sls", "slo"]];
+  const { emulator, guest } = toolGuest(
+    (call) => (call === 0 ? { glo: d("a"), slo: d("b"), gls: d(1), sls: d(1) } : { glo: d("a"), slo: d("b"), gls: d(1), sls: d(2) }),
+    { glossaries });
+  const result = await compile(guest, emulator, {});
+  eq("a symbols list that moved owes the pass", result.passes.length, 2);
+  eq("makeglossaries ran once for all of them", result.tools.map((t) => t.tool), ["makeglossaries"]);
+}
+{
+  // A document whose only glossary is its own \newglossary: no .glo, no .acn.
+  const glossaries = [["not", "ntn"]];
+  const { emulator, guest } = toolGuest(
+    (call) => (call === 0 ? { ntn: d("a") } : { ntn: d("a"), not: d(1) }), { glossaries });
+  const result = await compile(guest, emulator, {});
+  eq("makeglossaries runs for a glossary of the document's own", result.tools.map((t) => t.tool), ["makeglossaries"]);
+  eq("and its new output owes the pass", result.passes.length, 2);
 }
 
 console.log("\nno tool inputs: the chain is as it was");
 {
-  const { emulator, guest } = toolGuest("");
+  const { emulator, guest } = toolGuest({});
   const result = await compile(guest, emulator, {});
   eq("one pass for a clean document", result.passes.length, 1);
   eq("no tools", result.tools, []);
   check("the old inputs were cleared before pass 1, so a stale .idx cannot ask",
         guest.seen.findIndex((c) => /do rm -f/.test(c)) < guest.seen.findIndex((c) => c.includes("pdflatex")));
+  eq("one question about the tools' files, and no digest after them", stateCalls(guest).length, 1);
 }
 
 console.log("\nglossaries and a nomenclature");
 {
-  const { emulator, guest } = toolGuest("has:glo\nhas:nlo");
+  const { emulator, guest } = toolGuest({ glo: d("a"), nlo: d("b") });
   const result = await compile(guest, emulator, {});
   eq("both tools ran, in order", result.tools.map((t) => t.tool), ["makeglossaries", "nomencl"]);
   check("makeglossaries is given the job name",
@@ -1050,7 +1065,7 @@ console.log("\nglossaries and a nomenclature");
 
 console.log("\nbiblatex with biber");
 {
-  const { emulator, guest } = toolGuest("has:bcf\nhas:biber");
+  const { emulator, guest } = toolGuest({ bcf: d("a") }, { biber: true });
   const result = await compile(guest, emulator, {});
   eq("biber runs where the machine has it", result.tools.map((t) => [t.tool, t.ran]), [["biber", true]]);
   check("on the job", guest.seen.some((c) => c.includes("biber '\\''main'\\''")));
@@ -1064,7 +1079,7 @@ console.log("\nbiblatex with biber");
     "LaTeX Warning: Citation `knuth1984' on page 1 undefined on input line 5.\n" +
     "Output written on main.pdf (1 page, 9123 bytes).\n"
   );
-  const { emulator, guest } = toolGuest("has:bcf", { log: citationOnly });
+  const { emulator, guest } = toolGuest({ bcf: d("a") }, { log: citationOnly });
   const steps = [];
   const result = await compile(guest, emulator, { onStep: (e) => steps.push(e) });
   check("a missing biber is reported as such", steps.some((e) => e.type === "tool-missing" && e.tool === "biber"));
@@ -1106,7 +1121,7 @@ console.log("\na PDF this compile did not write is not this compile's");
   // A fatal error writes no PDF and leaves the last one in place: same size,
   // same nanosecond mtime before and after.
   const sig = "9 2026-10-18 16:30:00.178856890 +0000";
-  const { emulator, guest } = toolGuest("", { sig: { before: sig, after: sig } });
+  const { emulator, guest } = toolGuest({}, { sig: { before: sig, after: sig } });
   const steps = [];
   const result = await compile(guest, emulator, { onStep: (e) => steps.push(e) });
   eq("the stale PDF is not returned", result.pdf, null);
@@ -1116,7 +1131,7 @@ console.log("\na PDF this compile did not write is not this compile's");
   check("the PDF was never copied out", !guest.seen.some((c) => /^cp '\/disk\/project\/main\.pdf'/.test(c)));
 }
 {
-  const { emulator, guest } = toolGuest("", {
+  const { emulator, guest } = toolGuest({}, {
     sig: { before: "9 2026-10-18 16:30:00.1 +0000", after: "9 2026-10-18 16:30:04.7 +0000" }
   });
   const result = await compile(guest, emulator, {});
@@ -1124,7 +1139,7 @@ console.log("\na PDF this compile did not write is not this compile's");
 }
 {
   // No PDF before: whatever exists after is this compile's.
-  const { emulator, guest } = toolGuest("", { sig: { before: "", after: "9 2026-10-18 16:30:04.7 +0000" } });
+  const { emulator, guest } = toolGuest({}, { sig: { before: "", after: "9 2026-10-18 16:30:04.7 +0000" } });
   const result = await compile(guest, emulator, {});
   check("a first PDF is fresh", result.pdf && !result.stale);
 }

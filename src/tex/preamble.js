@@ -21,16 +21,47 @@
 //   mtime it had. Anything else and the compile runs without it.
 // - It lives in memory: a tmpfs over the chroot's /run, never the disk, so it
 //   never rides a sync -- 6 MB of chunks a machine sync would otherwise upload
-//   every time a preamble changes. A new session builds it again, once.
+//   every time a preamble changes.
 //
 // The page builds it in the background after a compile, the way it warms the
 // engine after boot, so no compile waits for a dump; a compile that finds a
 // usable one passes it as `format`, and compile.js reruns a pass without it if
 // the format is what made the pass fail.
+//
+// The document's own .tex is not one of the inputs checked: the dump reads it
+// only up to \begin{document}, and that text is compared as text. Checked by
+// size and mtime with the rest, it made every save of the document -- every
+// edit of its body -- refuse the format, and the dump was not redone because
+// the preamble had not changed: the format served only a recompile with no
+// edit at all.
+//
+// Two more measured costs. The tmpfs keeps formats uncompressed: a TeX
+// format is gzip, and on the guest inflating the stock pdflatex.fmt (2.1 MB
+// into 7.7 MB) was a third of a pass's start-up -- `pdflatex '\stop'` took
+// 1.16 s from the stock format and 0.83 s from an uncompressed copy (best of
+// five). TeX reads either: web2c opens formats through zlib's gzread, which
+// passes uncompressed bytes through. So the stock format is copied
+// uncompressed once a session (plainBase()), and a dump is stored
+// uncompressed beside its gzip, which is what the browser keeps.
+//
+// And a session no longer starts without one: a dump a compile has loaded
+// cleanly, and that took long enough to be worth bringing back, is kept in
+// the browser (formatStore(), IndexedDB) and restored into the tmpfs by the
+// first compile that can use it (restoreFormat()), once every file the dump
+// read -- the distribution's included, the engine and the base format with
+// them -- still has the size and mtime it had (filesSignature()), so a
+// package installed or replaced since is a dump redone, not a stale one. Not
+// every preamble survives a dump: one whose packages open a pdfTeX colour
+// stack (the journal sample's) dumps fine and then fails every pass that
+// loads it with "Unknown color stack number 1", since the stack is made at
+// run time and not saved -- the gzip and the uncompressed copy alike. So a
+// format is kept only after it worked, and a refusal is kept too, or every
+// session would dump, restore and fail it again.
 
 import { MOUNTPOINT, rc } from "../guest/fs.js";
 import { inside } from "../guest/alpine.js";
-import { readDiskFile, quote } from "./files.js";
+import { readDiskFile, writeDiskFile, scriptOutput, quote } from "./files.js";
+import { gunzip } from "./archive.js";
 import { MAX_LINE_BYTES } from "../guest/runner.js";
 
 /** Where formats live inside the chroot, and its tmpfs's mountpoint. */
@@ -92,6 +123,45 @@ export function localInputs(fls) {
 }
 
 /**
+ * Every file a dump read, from its -recorder list: the distribution's by
+ * their absolute paths inside the chroot, the project's relative to it.
+ * What a kept format is checked against when a later session brings it
+ * back (filesSignature()), since that session did not watch it being built.
+ */
+export function dumpInputs(fls) {
+  const paths = new Set();
+  for (const line of String(fls || "").split(/\r?\n/)) {
+    const match = line.match(/^INPUT (.+)$/);
+    if (!match) continue;
+    let path = match[1].trim();
+    if (path.startsWith("/project/")) path = path.slice("/project/".length);
+    path = path.replace(/^(\.\/)+/, "");
+    if (path && !path.split("/").includes("..")) paths.add(path);
+  }
+  return [...paths].sort();
+}
+
+/**
+ * One digest for the size and mtime of any number of files -- absolute
+ * paths inside the chroot, or relative to the project -- or null when the
+ * guest gives none. The list and the answer travel through the share
+ * (scriptOutput()), NUL-separated so any name survives, and one `stat` reads
+ * them all: a loop of one `stat` a file cost 8.0 s for a dump's 216 files,
+ * ~37 ms a process on the guest. A missing file's complaint is part of what
+ * is digested, so it changes the digest.
+ */
+export async function filesSignature(run, emulator, paths, { mountpoint = MOUNTPOINT } = {}) {
+  const full = paths.map((path) => (path.startsWith("/") ? `${mountpoint}${path}` : `${mountpoint}/project/${path}`));
+  const output = await scriptOutput(run, emulator, SIGNATURE_SCRIPT, [], {
+    input: new TextEncoder().encode(full.map((path) => `${path}\0`).join(""))
+  });
+  const match = output.match(/^([0-9a-f]{32})/);
+  return match ? match[1] : null;
+}
+
+const SIGNATURE_SCRIPT = "xargs -0 stat -L -c '%s %y %n' 2>&1 | md5sum | cut -c1-32\n";
+
+/**
  * One digest for the size and mtime of the given project files, or null when
  * it cannot be asked (a list too long for one console line) or answered. The
  * digest is computed in the guest, so a long list still comes back as one
@@ -124,10 +194,18 @@ export async function ensureFormatDir(run, { mountpoint = MOUNTPOINT } = {}) {
  * renamed when the dump succeeded, so a stopped or failed dump never leaves a
  * file that looks usable.
  *
+ * The format is stored uncompressed (header), and its gzip beside it as
+ * `<name>.fmt.gz` for the browser to keep (compressedFormat()); a dump that
+ * is somehow not gzip is stored as it is, with no `.gz`. The recorder list
+ * gets the engine and the base format as two more inputs, so a kept format
+ * is also checked against those.
+ *
  * @param {Function} run the runner the dump itself uses (stoppable or not)
  * @param {Object} emulator the 9p side, for reading the recorder list
  * @param {{job: string, compiler: string, name: string, cleanup?: Function, timeoutMs?: number}} options
- * @returns {Promise<{ok: boolean, path?: string, inputs?: string[], ms: number}>}
+ * @returns {Promise<{ok: boolean, path?: string, inputs?: string[], files?: string[], ms: number}>}
+ *   `inputs`: the project files checked each compile; `files`: everything
+ *   the dump read, checked when a later session brings the format back
  */
 export async function buildFormat(run, emulator, {
   job, compiler, name, cleanup = run, mountpoint = MOUNTPOINT, timeoutMs = 1800000
@@ -141,8 +219,10 @@ export async function buildFormat(run, emulator, {
     run,
     `cd /project && rm -f ${FORMAT_DIR}/${temp}.* && ${compiler} -ini -interaction=nonstopmode -recorder ` +
     `-jobname=${temp} -output-directory=${FORMAT_DIR} '&${base}' mylatexformat.ltx ${job}.tex > /dev/null && ` +
-    `test -s ${FORMAT_DIR}/${temp}.fmt && mv ${FORMAT_DIR}/${temp}.fmt ${FORMAT_DIR}/${name}.fmt && ` +
-    `grep '^INPUT ' ${FORMAT_DIR}/${temp}.fls > ${FORMAT_DIR}/${name}.inputs`,
+    `cd ${FORMAT_DIR} && test -s ${temp}.fmt && ` +
+    `{ gunzip -c ${temp}.fmt > ${name}.fmt 2>/dev/null && mv ${temp}.fmt ${name}.fmt.gz || mv ${temp}.fmt ${name}.fmt; } && ` +
+    `{ grep '^INPUT ' ${temp}.fls; echo "INPUT $(kpsewhich -engine=pdftex ${base}.fmt)"; ` +
+    `echo "INPUT $(command -v pdftex)"; } > ${name}.inputs`,
     { mountpoint, timeoutMs }
   );
   if (!dumped.ok) {
@@ -150,16 +230,166 @@ export async function buildFormat(run, emulator, {
     return { ok: false, ms: Date.now() - started };
   }
   let inputs = [];
+  let files = [];
   try {
-    const fls = await readDiskFile(cleanup, emulator, { path: `${FORMAT_ROOT}/${FORMAT_SUBDIR}/${name}.inputs` });
-    inputs = localInputs(new TextDecoder().decode(fls));
+    const fls = new TextDecoder().decode(
+      await readDiskFile(cleanup, emulator, { path: `${FORMAT_ROOT}/${FORMAT_SUBDIR}/${name}.inputs` })
+    );
+    // Not the document itself (header): its preamble is compared as text.
+    inputs = localInputs(fls).filter((path) => path !== `${job}.tex`);
+    files = dumpInputs(fls).filter((path) => path !== `${job}.tex`);
   } catch {
     // Without the list the format cannot be checked against its inputs; it is
     // not used.
     return { ok: false, ms: Date.now() - started };
   }
   await inside(cleanup, `rm -f ${FORMAT_DIR}/${temp}.*`, { mountpoint }).catch(() => {});
-  return { ok: true, path: `${FORMAT_DIR}/${name}`, inputs, ms: Date.now() - started };
+  return { ok: true, path: `${FORMAT_DIR}/${name}`, inputs, files, ms: Date.now() - started };
+}
+
+/**
+ * A dump's gzip, taken out of the tmpfs: its bytes for the browser to keep,
+ * and the RAM back. Null when there is none (the dump was not gzip).
+ */
+export async function compressedFormat(run, emulator, name, { mountpoint = MOUNTPOINT } = {}) {
+  if (!/^[A-Za-z0-9_-]+$/.test(name)) return null;
+  try {
+    return await readDiskFile(run, emulator, { path: `${FORMAT_ROOT}/${FORMAT_SUBDIR}/${name}.fmt.gz`, mountpoint });
+  } catch {
+    return null;
+  } finally {
+    await rc(run, `rm -f ${mountpoint}${FORMAT_DIR}/${name}.fmt.gz`).catch(() => {});
+  }
+}
+
+/**
+ * Put a format a browser kept back into the tmpfs, as `<name>.fmt`,
+ * uncompressed -- only while every file its dump read still has the size and
+ * mtime it had then (`record.files`, `record.signature`). `stale` says the
+ * check failed, so the caller can forget the record. The gzip is inflated
+ * here, in the page, and the format crosses the share whole: the guest's own
+ * gunzip runs emulated, and was most of an 8.6 s restore of a 13.5 MB format.
+ *
+ * @param {{files: string[], signature: string, bytes: Uint8Array}} record
+ * @returns {Promise<{ok: boolean, stale?: boolean, path?: string, ms: number}>}
+ */
+export async function restoreFormat(run, emulator, record, { name, mountpoint = MOUNTPOINT } = {}) {
+  const started = Date.now();
+  if (!/^[A-Za-z0-9_-]+$/.test(name) || !record || !(record.bytes instanceof Uint8Array)) return { ok: false, ms: 0 };
+  if (!await ensureFormatDir(run, { mountpoint })) return { ok: false, ms: Date.now() - started };
+  if (await filesSignature(run, emulator, record.files, { mountpoint }) !== record.signature) {
+    return { ok: false, stale: true, ms: Date.now() - started };
+  }
+  let bytes;
+  try { bytes = await gunzip(record.bytes); } catch { return { ok: false, ms: Date.now() - started }; }
+  await writeDiskFile(run, emulator, { path: `${FORMAT_ROOT}/${FORMAT_SUBDIR}/${name}.partial`, bytes, mountpoint });
+  const { ok } = await rc(run, `cd ${mountpoint}${FORMAT_DIR} && mv ${name}.partial ${name}.fmt`);
+  return ok ? { ok: true, path: `${FORMAT_DIR}/${name}`, ms: Date.now() - started } : { ok: false, ms: Date.now() - started };
+}
+
+/**
+ * The stock format of a compiler's base, copied uncompressed into the tmpfs
+ * (header: a third of a pass's start-up was inflating it). Once a session,
+ * in the background; null where there is nothing to gain or nowhere to put
+ * it. `stock` and `signature` are what baseUsable() checks it against.
+ *
+ * @returns {Promise<{path: string, stock: string, signature: string}|null>}
+ */
+export async function plainBase(run, { compiler, mountpoint = MOUNTPOINT } = {}) {
+  if (!Object.hasOwn(FORMAT_ENGINES, compiler)) return null;
+  if (!await ensureFormatDir(run, { mountpoint })) return null;
+  const name = `base-${FORMAT_ENGINES[compiler]}`;
+  const { ok, output } = await inside(
+    run,
+    `f=$(kpsewhich -engine=pdftex ${FORMAT_ENGINES[compiler]}.fmt) && cd ${FORMAT_DIR} && ` +
+    `gunzip -c "$f" > ${name}.partial && mv ${name}.partial ${name}.fmt && ` +
+    `echo "at:$f" && echo "sig:$(stat -c '%s %y' "$f")"`,
+    { mountpoint }
+  );
+  const stock = String(output).match(/at:(\/\S+)/);
+  const signature = String(output).match(/sig:(\d+ \S+ \S+ \S+)/);
+  if (!ok || !stock || !signature) {
+    await inside(run, `rm -f ${FORMAT_DIR}/${name}.partial ${FORMAT_DIR}/${name}.fmt`, { mountpoint }).catch(() => {});
+    return null;
+  }
+  return { path: `${FORMAT_DIR}/${name}`, stock: stock[1], signature: signature[1] };
+}
+
+/** Whether an uncompressed base is still the stock format's copy, and still there. */
+export async function baseUsable(run, base, { mountpoint = MOUNTPOINT } = {}) {
+  const { ok } = await rc(
+    run,
+    `test "$(stat -c '%s %y' ${quote(`${mountpoint}${base.stock}`)})" = ${quote(base.signature)} && ` +
+    `test -s ${quote(`${mountpoint}${base.path}.fmt`)}`
+  );
+  return ok;
+}
+
+/**
+ * Formats kept between sessions, one record per document:
+ * {key, text, inputs, files, signature, bytes, ms, savedAt}, `bytes` the
+ * gzip -- or {key, text, refused: true, savedAt} for a preamble whose format
+ * made a pass fail, so later sessions do not dump it again. A hint, like the
+ * browser's chunk cache: a failing store, or a browser without IndexedDB, is
+ * a session that dumps again, as before. At most `keep` formats, the least
+ * recently saved dropped first: a format is megabytes, a refusal a line.
+ */
+export function memoryFormatStore({ keep = 3 } = {}) {
+  const records = new Map();
+  return {
+    records,
+    async get(key) { return records.get(key) || null; },
+    async put(record) {
+      records.set(record.key, record);
+      for (const key of overKeep([...records.values()], keep)) records.delete(key);
+    },
+    async delete(key) { records.delete(key); }
+  };
+}
+
+/** The keys of the formats past `keep`, oldest first; refusals are not counted. */
+function overKeep(records, keep) {
+  const formats = records.filter((record) => record.bytes).sort((a, b) => a.savedAt - b.savedAt);
+  return formats.slice(0, Math.max(0, formats.length - keep)).map((record) => record.key);
+}
+
+/** formatStore() in IndexedDB; null where the platform has none. */
+export function idbFormatStore(name = "rrd-formats", { keep = 3 } = {}) {
+  if (typeof indexedDB === "undefined") return null;
+  let opened = null;
+  const db = () => (opened ??= new Promise((resolve, reject) => {
+    const request = indexedDB.open(name, 1);
+    request.onupgradeneeded = () => request.result.createObjectStore("formats", { keyPath: "key" });
+    request.onsuccess = () => resolve(request.result);
+    request.onerror = () => { opened = null; reject(request.error); };
+  }));
+  const done = (tx) => new Promise((resolve, reject) => {
+    tx.oncomplete = () => resolve();
+    tx.onerror = tx.onabort = () => reject(tx.error);
+  });
+  const result = (request) => new Promise((resolve, reject) => {
+    request.onsuccess = () => resolve(request.result);
+    request.onerror = () => reject(request.error);
+  });
+  return {
+    async get(key) {
+      const record = await result((await db()).transaction("formats").objectStore("formats").get(key));
+      return record ? { ...record, bytes: new Uint8Array(record.bytes) } : null;
+    },
+    async put(record) {
+      const tx = (await db()).transaction("formats", "readwrite");
+      const store = tx.objectStore("formats");
+      store.put(record);
+      const all = store.getAll();
+      all.onsuccess = () => { for (const key of overKeep(all.result, keep)) store.delete(key); };
+      await done(tx);
+    },
+    async delete(key) {
+      const tx = (await db()).transaction("formats", "readwrite");
+      tx.objectStore("formats").delete(key);
+      await done(tx);
+    }
+  };
 }
 
 /** Whether a format the page built is still in its tmpfs (gone after a reboot). */

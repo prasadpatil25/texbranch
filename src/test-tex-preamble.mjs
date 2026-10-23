@@ -11,7 +11,8 @@
 
 import {
   preambleOf, formatEligible, localInputs, inputSignature, buildFormat, formatPresent,
-  ensureFormatDir, FORMAT_DIR
+  ensureFormatDir, FORMAT_DIR, dumpInputs, filesSignature, plainBase, baseUsable,
+  compressedFormat, restoreFormat, memoryFormatStore
 } from "./tex/preamble.js";
 
 let passed = 0, failed = 0;
@@ -103,6 +104,8 @@ console.log("\nthe project files a dump read");
   eq("relative and /project paths, deduplicated and sorted; the distribution, outputs and escapes left out",
      localInputs(fls), ["fqdoa.tex", "macros.tex", "styles/local.sty"]);
   eq("an empty list is empty", localInputs(""), []);
+  eq("everything it read keeps the distribution's absolute paths",
+     dumpInputs(fls), ["/usr/share/texmf-dist/tex/latex/base/article.cls", "fqdoa.tex", "macros.tex", "styles/local.sty"]);
 }
 
 // ---------------------------------------------------------------- signature
@@ -141,15 +144,25 @@ console.log("\ndumping the preamble");
   const built = await buildFormat(guest, emulator, { job: "main", compiler: "pdflatex", name: "pre-1" });
   check("it succeeds", built.ok, JSON.stringify(built));
   eq("the format's chroot path, without .fmt", built.path, `${FORMAT_DIR}/pre-1`);
-  eq("and the project files it read", built.inputs, ["macros.tex", "main.tex"]);
+  // The document itself is not an input that is checked: a save of its body
+  // changed its mtime and refused the format, which was then never dumped
+  // again because its preamble had not changed.
+  eq("and the project files it read, not the document itself", built.inputs, ["macros.tex"]);
+  eq("everything it read, for a later session's check", built.files, ["/usr/share/texmf-dist/x.sty", "macros.tex"]);
   const dump = guest.seen.find((c) => c.includes("mylatexformat.ltx"));
   check("the dump is mylatexformat over pdflatex's own format",
         /pdflatex -ini -interaction=nonstopmode -recorder /.test(dump) && dump.includes("'\\''&pdflatex'\\'' mylatexformat.ltx main.tex"), dump);
   check("into the tmpfs, under a temporary name, renamed only when it is there",
         dump.includes(`-output-directory=${FORMAT_DIR}`) && dump.includes("-jobname=pre-1-partial") &&
-        /test -s \/run\/rrd-fmt\/pre-1-partial\.fmt && mv \/run\/rrd-fmt\/pre-1-partial\.fmt \/run\/rrd-fmt\/pre-1\.fmt/.test(dump), dump);
+        dump.includes("cd /run/rrd-fmt && test -s pre-1-partial.fmt && "), dump);
+  check("kept uncompressed, its gzip beside it -- or as it is, when it is not gzip",
+        dump.includes("{ gunzip -c pre-1-partial.fmt > pre-1.fmt 2>/dev/null && mv pre-1-partial.fmt pre-1.fmt.gz || " +
+                      "mv pre-1-partial.fmt pre-1.fmt; }"), dump);
+  check("the engine and the base format join the files it read",
+        dump.includes('echo "INPUT $(kpsewhich -engine=pdftex pdflatex.fmt)"') && dump.includes('echo "INPUT $(command -v pdftex)"'), dump);
   check("the tmpfs is mounted over the chroot's /run, never the disk",
         guest.seen.some((c) => /mount -t tmpfs -o size=\d+m tmpfs \/disk\/run/.test(c)));
+  check("and the dump's console line fits", dump.length < 900, String(dump.length));
 }
 {
   const emulator = fakeEmulator();
@@ -189,6 +202,143 @@ console.log("\ndumping the preamble");
   check("one gone after a reboot is not", !await formatPresent(scriptedGuest([[/^test -s /, ["", 1]]]), `${FORMAT_DIR}/pre-1`));
   check("a machine without /run has no format dir",
         !await ensureFormatDir(scriptedGuest([[/mount \| grep/, ["", 1]], [/mount -t tmpfs/, ["", 1]]])));
+}
+
+// ------------------------------------------------- the stock format, uncompressed
+
+console.log("\nthe stock format, uncompressed in the tmpfs");
+{
+  const stock = "/usr/share/texmf-dist/web2c/pdftex/pdflatex.fmt";
+  const guest = scriptedGuest([
+    [/mount \| grep -q/, ["", 0]],
+    [/kpsewhich -engine=pdftex pdflatex\.fmt/, [`at:${stock}\nsig:2136340 2026-10-01 10:00:00.0 +0000`, 0]]
+  ]);
+  const base = await plainBase(guest, { compiler: "pdflatex" });
+  eq("its chroot path, its source, and the source's size and mtime", base,
+     { path: `${FORMAT_DIR}/base-pdflatex`, stock, signature: "2136340 2026-10-01 10:00:00.0 +0000" });
+  const sent = guest.seen.find((c) => c.includes("kpsewhich"));
+  check("inflated into the tmpfs under a temporary name, renamed when whole",
+        sent.includes("gunzip -c \"$f\" > base-pdflatex.partial && mv base-pdflatex.partial base-pdflatex.fmt"), sent);
+  eq("latex has its own", (await plainBase(scriptedGuest([[/mount \| grep -q/, ["", 0]],
+    [/latex\.fmt/, ["at:/x/latex.fmt\nsig:1 2026-10-01 10:00:00.0 +0000", 0]]]), { compiler: "latex" })).path,
+     `${FORMAT_DIR}/base-latex`);
+  eq("an engine whose formats carry no preamble has none", await plainBase(scriptedGuest([]), { compiler: "xelatex" }), null);
+  const failing = scriptedGuest([[/mount \| grep -q/, ["", 0]], [/kpsewhich/, ["gunzip: invalid magic", 1]]]);
+  eq("a stock format that is not gzip gains nothing, and is not copied", await plainBase(failing, { compiler: "pdflatex" }), null);
+  check("and the partial copy is removed", failing.seen.some((c) => c.includes("rm -f /run/rrd-fmt/base-pdflatex.partial")));
+
+  const check1 = scriptedGuest([[/^test "\$\(stat/, ["", 0]]]);
+  check("usable while the stock format is the one copied, and the copy is there", await baseUsable(check1, base));
+  check("asked in one command, outside the chroot",
+        check1.seen.length === 1 && check1.seen[0] ===
+        `test "$(stat -c '%s %y' '/disk${stock}')" = '2136340 2026-10-01 10:00:00.0 +0000' && test -s '/disk${FORMAT_DIR}/base-pdflatex.fmt'`,
+        check1.seen[0]);
+  check("not once either has changed", !await baseUsable(scriptedGuest([[/^test/, ["", 1]]]), base));
+}
+
+// ------------------------------------------------- kept between sessions
+
+/**
+ * scriptOutput()'s scripts, played: `answer(stdin)` is what the script prints,
+ * given the list the share handed it on stdin.
+ */
+function scriptGuest(emulator, answer, more = []) {
+  return scriptedGuest([
+    [/^sh '\/mnt\/script-/, (bare) => {
+      const input = bare.match(/< '\/mnt\/([^']+)'/);
+      const out = bare.match(/> '\/mnt\/([^']+)'/)[1];
+      emulator.files.set(out, enc(answer(input ? new TextDecoder().decode(emulator.files.get(input[1])) : "")));
+      return ["", 0];
+    }],
+    ...more
+  ], emulator);
+}
+
+console.log("\nthe signature of everything a dump read");
+{
+  const emulator = fakeEmulator();
+  let listed = null;
+  const guest = scriptGuest(emulator, (stdin) => { listed = stdin; return "0123456789abcdef0123456789abcdef\n"; });
+  const paths = ["/usr/share/texmf-dist/tex/latex/tikz.sty", "macros.tex", ...Array.from({ length: 300 }, (_, i) => `/usr/share/x/f${i}.tex`)];
+  eq("one digest", await filesSignature(guest, emulator, paths), "0123456789abcdef0123456789abcdef");
+  const sent = listed.split("\0");
+  eq("the list travels on the script's stdin, whole, NUL-separated", sent.length, paths.length + 1);
+  eq("rooted at the disk: the distribution's paths as they are, the project's under it",
+     [sent[0], sent[1]], ["/disk/usr/share/texmf-dist/tex/latex/tikz.sty", "/disk/project/macros.tex"]);
+  check("so three hundred paths are one short command", guest.seen.filter((c) => c.startsWith("sh ")).length === 1 &&
+        guest.seen.every((c) => c.length < 200), guest.seen[0]);
+  eq("no answer is no signature", await filesSignature(scriptGuest(fakeEmulator(), () => ""), fakeEmulator(), ["a"]), null);
+}
+
+console.log("\na kept format brought back");
+{
+  const record = { files: ["/usr/x.sty", "macros.tex"], signature: "a".repeat(32),
+                   bytes: new Uint8Array((await import("node:zlib")).gzipSync(enc("a format"))) };
+  const emulator = fakeEmulator();
+  const guest = scriptGuest(emulator, () => "a".repeat(32) + "\n", [[/mount \| grep -q/, ["", 0]]]);
+  const restored = await restoreFormat(guest, emulator, record, { name: "pre-9" });
+  check("restored when everything it read is as it was", restored.ok, JSON.stringify(restored));
+  eq("under the name asked for", restored.path, `${FORMAT_DIR}/pre-9`);
+  check("through the share into the tmpfs",
+        guest.seen.some((c) => /^mkdir -p '\/disk\/run\/rrd-fmt' && cp '\/mnt\/in-[^']+' '\/disk\/run\/rrd-fmt\/pre-9\.partial'/.test(c)));
+  check("the files checked before anything is written",
+        guest.seen.findIndex((c) => c.startsWith("sh ")) < guest.seen.findIndex((c) => c.includes("pre-9.partial")));
+
+  const staleEmulator = fakeEmulator();
+  const stale = scriptGuest(staleEmulator, () => "b".repeat(32) + "\n", [[/mount \| grep -q/, ["", 0]]]);
+  const refused = await restoreFormat(stale, staleEmulator, record, { name: "pre-10" });
+  eq("not when a file it read changed since: stale", [refused.ok, refused.stale], [false, true]);
+  check("and nothing is written then", !stale.seen.some((c) => c.includes("pre-10")));
+}
+{
+  const emulator = fakeEmulator({ "/disk/run/rrd-fmt/pre-1.fmt.gz": enc("the gzip") });
+  const guest = scriptedGuest([[/^test -f /, ["", 0]]], emulator);
+  eq("a dump's gzip comes out of the tmpfs", new TextDecoder().decode(await compressedFormat(guest, emulator, "pre-1")), "the gzip");
+  check("and leaves it", guest.seen.some((c) => c === "rm -f /disk/run/rrd-fmt/pre-1.fmt.gz"));
+  eq("one with no gzip has none to keep",
+     await compressedFormat(scriptedGuest([[/^test -f /, ["", 1]]], fakeEmulator()), fakeEmulator(), "pre-2"), null);
+}
+
+console.log("\nthe browser's store of them");
+{
+  const store = memoryFormatStore({ keep: 2 });
+  await store.put({ key: "a", bytes: enc("a"), savedAt: 1 });
+  await store.put({ key: "b", bytes: enc("b"), savedAt: 2 });
+  await store.put({ key: "a", bytes: enc("a"), savedAt: 3 });
+  await store.put({ key: "c", bytes: enc("c"), savedAt: 4 });
+  eq("at most `keep`, the least recently saved dropped", [...store.records.keys()].sort(), ["a", "c"]);
+  eq("a record by its key", (await store.get("c")).savedAt, 4);
+  await store.delete("c");
+  eq("and gone when deleted", await store.get("c"), null);
+}
+{
+  // A refusal is a line, kept so a later session does not dump, restore and
+  // fail the same preamble again; it does not push a format out.
+  const store = memoryFormatStore({ keep: 1 });
+  await store.put({ key: "f", bytes: enc("a format"), savedAt: 1 });
+  await store.put({ key: "r1", text: "\\documentclass{x}", refused: true, savedAt: 2 });
+  await store.put({ key: "r2", text: "\\documentclass{y}", refused: true, savedAt: 3 });
+  eq("refusals are kept beside the formats, not counted against them", [...store.records.keys()].sort(), ["f", "r1", "r2"]);
+  await store.put({ key: "g", bytes: enc("another"), savedAt: 4 });
+  eq("formats are", [...store.records.keys()].sort(), ["g", "r1", "r2"]);
+}
+{
+  // The restore inflates in the page and sends the format across whole.
+  const { gzipSync } = await import("node:zlib");
+  const raw = enc("an uncompressed format, ".repeat(100));
+  const record = { files: ["a.sty"], signature: "c".repeat(32), bytes: new Uint8Array(gzipSync(raw)) };
+  const emulator = fakeEmulator();
+  const guest = scriptGuest(emulator, () => "c".repeat(32) + "\n", [[/mount \| grep -q/, ["", 0]]]);
+  const created = new Map();
+  const create = emulator.create_file;
+  emulator.create_file = async (name, bytes) => { created.set(name, bytes); return create(name, bytes); };
+  const restored = await restoreFormat(guest, emulator, record, { name: "pre-11" });
+  const sent = [...created.values()].find((b) => b.length === raw.length);
+  check("the format reaches the share inflated", restored.ok && sent && sent.every((b, i) => b === raw[i]));
+  check("written under a temporary name, renamed when whole",
+        guest.seen.some((c) => c.includes("'/disk/run/rrd-fmt/pre-11.partial'")) &&
+        guest.seen.some((c) => c === "cd /disk/run/rrd-fmt && mv pre-11.partial pre-11.fmt"));
+  check("and the guest inflates nothing", !guest.seen.some((c) => c.includes("gunzip")));
 }
 
 console.log(`\n${passed} passed, ${failed} failed`);

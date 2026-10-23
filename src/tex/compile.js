@@ -59,7 +59,7 @@ import { MOUNTPOINT, rc } from "../guest/fs.js";
 import { inside } from "../guest/alpine.js";
 import { parse as parseLog } from "./log.js";
 import { parseBytes as parseSynctex } from "./synctex.js";
-import { read, maybeRead, list, write, quote, importLines, PROJECT_DIR, PROJECT_IN_CHROOT } from "./files.js";
+import { read, maybeRead, list, write, quote, importLines, scriptOutput, PROJECT_DIR, PROJECT_IN_CHROOT } from "./files.js";
 import { labelsFromAux, xrefFile, targets as xrefTargets, dependencies as xrefDependencies } from "./xref.js";
 import { checkJob, compilerSpec, BIBTEX, DEFAULT_COMPILER } from "./profile.js";
 import { planInstall, texImports, texFonts } from "./packages.js";
@@ -86,6 +86,8 @@ import { planInstall, texImports, texFonts } from "./packages.js";
  *   chroot path without .fmt (src/tex/preamble.js), which every pass loads
  *   instead of reading the preamble; a pass that fails with it is run again
  *   without it, and the format is reported rejected when that one succeeds
+ * @param {string|null} [options.baseFormat] the stock format's uncompressed
+ *   copy, the same way, loaded by the passes that have no preamble format
  * @param {(event: Object) => void} [options.onStep]
  * @returns {Promise<{
  *   job: string,
@@ -107,7 +109,7 @@ import { planInstall, texImports, texFonts } from "./packages.js";
 export async function compile(run, emulator, {
   job = "main", compiler = DEFAULT_COMPILER, maxPasses = 4, wantBibtex = true,
   onStep = () => {}, timeoutMs = 900000, autoInstall = null, buildDependencies = true,
-  format = null
+  format = null, baseFormat = null
 } = {}) {
   // The name is the user's; the command it selects is looked up, not built
   // from the name, so an unknown one is refused before the shell sees it.
@@ -120,13 +122,16 @@ export async function compile(run, emulator, {
 
   // stdout to /dev/null (header): the .log on the disk is what readLog reads.
   // The job name is quoted: it is the user's, spaces and dots included. A
-  // preamble format, while it is trusted, rides every pass.
+  // preamble format, while it is trusted, rides every pass; without one, the
+  // stock format's uncompressed copy does (`baseFormat`, src/tex/preamble.js
+  // plainBase()) -- the same bytes, a third of start-up sooner, so a pass
+  // that fails with it is not retried without it.
   let preamble = format;
   const formatOutcome = { used: false, rejected: false };
   const runPass = () => inside(
     run,
     `cd ${PROJECT_IN_CHROOT} && ${spec.command}` +
-    (preamble ? ` -fmt=${quote(preamble)}` : "") +
+    ((preamble || baseFormat) ? ` -fmt=${quote(preamble || baseFormat)}` : "") +
     ` ${quote(`${job}.tex`)} > /dev/null`,
     { timeoutMs }
   );
@@ -261,9 +266,11 @@ export async function compile(run, emulator, {
   // citations; passes spent waiting for them are passes that change nothing.
   let citationsFinal = false;
   let rerun = false;
-  // The tool inputs pass 1 produced, and their digests when the tools read them.
+  // The tool inputs pass 1 produced, their digests (and the outputs') when
+  // the tools last ran, and the glossaries the document declares.
   let indexed = [];
   let digests = new Map();
+  let glossaries = [];
 
   for (let pass = 1; pass <= maxPasses; pass++) {
     rerun = false;
@@ -343,26 +350,29 @@ export async function compile(run, emulator, {
     // owed whether or not the log asks for one -- an index changes no warning
     // -- unless the tool wrote exactly the output pass 1 already read.
     if (pass === 1) {
-      const outcome = await runTools(run, job, { timeoutMs, onStep });
+      const outcome = await runTools(run, emulator, job, { timeoutMs, onStep });
       tools.push(...outcome.tools);
       rerun = outcome.changed;
       if (outcome.citationsFinal) citationsFinal = true;
       indexed = outcome.inputs;
       digests = outcome.digests;
+      glossaries = outcome.glossaries;
     } else if (indexed.length) {
       // A later pass can move what the tools read: page numbers shift once a
       // table of contents or the index itself takes pages, and the .idx that
       // makeindex sorted names the old pages. latexmk reruns a tool whose
       // input changed; so does this. By content, not time -- every pass
       // rewrites the .idx, mostly with the same bytes.
-      const now = await inputDigests(run, job, indexed);
+      const now = (await toolState(run, emulator, job, indexed)).digests;
       const moved = indexed.filter((ext) => now.get(ext) && now.get(ext) !== digests.get(ext));
       if (moved.length) {
         onStep({ type: "tool-rerun", pass, inputs: moved });
-        const outcome = await runTools(run, job, { timeoutMs, onStep, only: new Set(moved) });
+        const outcome = await runTools(run, emulator, job, {
+          timeoutMs, onStep, only: new Set(moved), glossaries, before: digests
+        });
         tools.push(...outcome.tools);
         rerun = outcome.changed;
-        for (const ext of moved) digests.set(ext, now.get(ext));
+        for (const [ext, digest] of outcome.digests) digests.set(ext, digest);
       }
     }
 
@@ -539,7 +549,15 @@ function signatureIn(output) {
  * writes the same bytes again changes nothing on the page, and owing a pass
  * for it cost every compile of an indexed document a whole extra pass --
  * the same test latexmk makes. An output without a digest afterwards counts
- * as moved, so a guest that cannot say keeps the old behaviour.
+ * as moved, so a guest that cannot say keeps the old behaviour. The digests
+ * come from toolState(), through the share: read off the console instead,
+ * the ones taken before a tool ran were pushed out of its 400-character tail
+ * by the tool's own output, every output counted as moved, and the pass was
+ * owed anyway.
+ *
+ * A rerun (`only`, the inputs a later pass moved) is handed what pass 1
+ * learned: the glossaries the document declares, and `before`, the digests
+ * the last run of the tools left.
  *
  * biber is not in the TeX image (its Alpine package drags a Perl XS stack
  * the image does not carry, and rebuilding the image would change its
@@ -547,108 +565,112 @@ function signatureIn(output) {
  * reported with the fix rather than left as undefined citations. biblatex's
  * `backend=bibtex` writes \citation lines and goes through the bibtex step.
  */
-async function runTools(run, job, { timeoutMs, onStep, only = null }) {
-  // One probe for every input, and for biber. Markers come from variables so
-  // the echoed command (`has:$e`, `has:$b`) cannot read as an answer. A
-  // rerun (`only`) names inputs already known to exist and skips the probe.
-  let has = only;
-  if (!has) {
-    const probe = await inside(
-      run,
-      `cd ${PROJECT_IN_CHROOT} && j=${quote(job)}; for e in ${TOOL_INPUTS.join(" ")}; ` +
-      `do test -f "$j.$e" && echo "has:$e"; done; b=biber; command -v $b >/dev/null && echo "has:$b"`,
-      { timeoutMs }
-    );
-    has = new Set([...String(probe.output).matchAll(/has:([a-z]+)/g)].map((m) => m[1]));
-  }
-  const input = (ext) => has.has(ext);
-  // The inputs a tool actually read, which is what a later pass is compared on.
-  const inputs = [];
-  // The outputs' digests from just before their tool rewrote them.
-  const before = new Map();
+async function runTools(run, emulator, job, { timeoutMs, onStep, only = null, glossaries = null, before = null }) {
+  // What is there before any tool runs: pass 1's inputs, and the outputs
+  // pass 1 typeset -- the previous compile's -- to compare afterwards.
+  const state = only ? null : await toolState(run, emulator, job, [...TOOL_INPUTS, ...Object.values(TOOL_OUTPUTS)]);
+  const declared = glossaries ?? state.glossaries;
+  // A document's .aux names its glossaries' files; without one, the main
+  // glossary and the acronyms under their default names.
+  const glossaryFiles = declared.length ? declared : DEFAULT_GLOSSARIES;
+  const input = (ext) => (only ? only.has(ext) : state.digests.has(ext));
+  const previous = before ?? state.digests;
+  // What the tools that ran read -- what a later pass is compared on -- and
+  // what they wrote, which decides whether this pass is owed one.
+  const reads = [];
+  const writes = [];
 
   const tools = [];
   let citationsFinal = false;
-  // Each tool's command digests the outputs it is about to rewrite first, so
-  // knowing what they were costs no round trip. md5sum's lines carry the hex
-  // digest, which the echoed command does not; a missing output prints
-  // nothing (stderr is dropped) and so has no digest, which counts as moved.
-  const tool = async (name, command, sources) => {
-    const outputs = sources.map((ext) => quote(`${job}.${TOOL_OUTPUTS[ext]}`)).join(" ");
+  const tool = async (name, command, toolReads, toolWrites) => {
     const started = Date.now();
-    const result = await inside(
-      run, `cd ${PROJECT_IN_CHROOT} && { md5sum ${outputs} 2>/dev/null; ${command}; }`, { timeoutMs }
-    );
-    for (const [ext, digest] of outputDigestsIn(result.output)) before.set(ext, digest);
-    inputs.push(...sources);
+    const result = await inside(run, `cd ${PROJECT_IN_CHROOT} && ${command}`, { timeoutMs });
+    reads.push(...toolReads);
+    writes.push(...toolWrites);
     const record = { tool: name, ran: true, code: result.code, ms: Date.now() - started };
     tools.push(record);
     onStep({ type: "tool", ...record });
   };
 
   if (input("bcf")) {
-    if (has.has("biber") || only) await tool("biber", `biber ${quote(job)}`, ["bcf"]);
+    if (only || await hasBiber(run, { timeoutMs })) await tool("biber", `biber ${quote(job)}`, ["bcf"], ["bbl"]);
     else {
       citationsFinal = true;
       tools.push({ tool: "biber", ran: false, missing: true, code: null, ms: 0 });
       onStep({ type: "tool-missing", tool: "biber" });
     }
   }
-  if (input("idx")) await tool("makeindex", `makeindex ${quote(`${job}.idx`)}`, ["idx"]);
-  if (input("glo") || input("acn")) {
-    await tool("makeglossaries", `makeglossaries ${quote(job)}`, ["glo", "acn"].filter(input));
+  if (input("idx")) await tool("makeindex", `makeindex ${quote(`${job}.idx`)}`, ["idx"], ["ind"]);
+  const ownGlossaries = glossaryFiles.filter((g) => input(g.reads));
+  if (ownGlossaries.length) {
+    await tool("makeglossaries", `makeglossaries ${quote(job)}`,
+               ownGlossaries.map((g) => g.reads), ownGlossaries.map((g) => g.writes));
   }
   if (input("nlo")) {
-    await tool("nomencl", `makeindex ${quote(`${job}.nlo`)} -s nomencl.ist -o ${quote(`${job}.nls`)}`, ["nlo"]);
+    await tool("nomencl", `makeindex ${quote(`${job}.nlo`)} -s nomencl.ist -o ${quote(`${job}.nls`)}`, ["nlo"], ["nls"]);
   }
 
-  // One digest command for what the tools read and what they wrote: the
-  // inputs are what a later pass is compared on, the outputs what decides
-  // whether this pass is owed one.
   let digests = new Map();
   let changed = false;
-  if (inputs.length) {
-    const outputs = inputs.map((ext) => TOOL_OUTPUTS[ext]);
-    digests = await inputDigests(run, job, [...new Set([...inputs, ...outputs])]);
-    const moved = [...new Set(outputs)].filter((ext) => !digests.get(ext) || digests.get(ext) !== before.get(ext));
+  if (reads.length) {
+    const outputs = [...new Set(writes)];
+    digests = (await toolState(run, emulator, job, [...new Set([...reads, ...outputs])])).digests;
+    const moved = outputs.filter((ext) => !digests.get(ext) || digests.get(ext) !== previous.get(ext));
     changed = moved.length > 0;
     if (!changed) onStep({ type: "tool-unchanged", tools: tools.filter((t) => t.ran).map((t) => t.tool), outputs });
   }
-  return { tools, citationsFinal, inputs, digests, changed };
+  return { tools, citationsFinal, inputs: [...new Set(reads)], digests, changed, glossaries: declared };
+}
+
+/** The glossaries' files when the .aux names none: the main glossary and the acronyms. */
+const DEFAULT_GLOSSARIES = [{ reads: "glo", writes: "gls" }, { reads: "acn", writes: "acr" }];
+
+/** Whether the machine has biber, asked inside the chroot where it would run. */
+async function hasBiber(run, { timeoutMs }) {
+  // The marker comes from a variable, so the echoed command (`has:$b`)
+  // cannot read as the answer.
+  const probe = await inside(run, "b=biber; command -v $b >/dev/null && echo \"has:$b\"", { timeoutMs });
+  return /has:biber/.test(String(probe.output));
 }
 
 /**
- * The content digests of a job's tool inputs, by extension, from one guest
- * command (busybox md5sum, outside the chroot). The marker's echo carries
- * `md5:$e:$(` and cannot match the pattern; an input that is not there, or a
- * guest that answers nothing, has no digest -- which never counts as change.
+ * The tools' files as the guest has them: the content digest of each of the
+ * job's files with the given extensions, and the glossaries its .aux
+ * declares -- `\@newglossary{name}{log}{read by TeX}{written by TeX}`, so
+ * the symbols option's .slo/.sls and a document's own \newglossary are run
+ * and compared like the main glossary, which they were not. A file that is
+ * not there has no digest. One command outside the chroot, answered through
+ * the share (scriptOutput()): ten digests and a glossary or two already
+ * overran the console's 400-character tail.
+ *
+ * @returns {Promise<{digests: Map<string, string>, glossaries: Array<{reads: string, writes: string}>}>}
  */
-async function inputDigests(run, job, exts) {
-  const project = `${MOUNTPOINT}/${PROJECT_DIR}`;
-  const { output } = await rc(
-    run,
-    `cd ${quote(project)} && j=${quote(job)}; for e in ${exts.join(" ")}; ` +
-    `do [ -f "$j.$e" ] && echo "md5:$e:$(md5sum < "$j.$e")"; done`
-  );
-  return digestsIn(output);
-}
-
-/** The `md5:<ext>:<digest>` lines a guest command answered, by extension. */
-function digestsIn(output) {
+async function toolState(run, emulator, job, exts) {
+  const text = await scriptOutput(run, emulator, TOOL_STATE, [`${MOUNTPOINT}/${PROJECT_DIR}`, job, ...exts]);
   const digests = new Map();
-  for (const m of String(output).matchAll(/md5:([a-z]+):([0-9a-f]{32})/g)) digests.set(m[1], m[2]);
-  return digests;
-}
-
-/** md5sum's own `<digest>  <job>.<output>` lines, by the output's extension. */
-function outputDigestsIn(output) {
-  const exts = Object.values(TOOL_OUTPUTS).join("|");
-  const digests = new Map();
-  for (const m of String(output).matchAll(new RegExp(`^([0-9a-f]{32}) +.*\\.(${exts})\\r?$`, "gm"))) {
-    digests.set(m[2], m[1]);
+  const glossaries = [];
+  for (const line of text.split(/\r?\n/)) {
+    const digest = line.match(/^md5:([A-Za-z0-9]+):([0-9a-f]{32})$/);
+    if (digest) { digests.set(digest[1], digest[2]); continue; }
+    const glossary = line.match(/^glossary:([A-Za-z0-9]+):([A-Za-z0-9]+)$/);
+    if (glossary && !glossaries.some((g) => g.reads === glossary[2])) {
+      glossaries.push({ reads: glossary[2], writes: glossary[1] });
+    }
   }
-  return digests;
+  return { digests, glossaries };
 }
+
+/** toolState()'s script: run with the project directory, the job, and the extensions. */
+const TOOL_STATE = [
+  'cd "$1" || exit 0',
+  "j=$2; shift 2",
+  "g=$(sed -n 's/^\\\\@newglossary{[^}]*}{[^}]*}{\\([A-Za-z0-9]*\\)}{\\([A-Za-z0-9]*\\)}.*/\\1:\\2/p' \"$j.aux\" 2>/dev/null)",
+  'for x in $g; do echo "glossary:$x"; done',
+  'for e in "$@" $(for x in $g; do echo "${x%%:*} ${x#*:}"; done); do',
+  '  [ -f "$j.$e" ] && echo "md5:$e:$(md5sum < "$j.$e" | cut -c1-32)"',
+  "done",
+  ""
+].join("\n");
 
 /**
  * Whether an xref file is current: written after the document source whose

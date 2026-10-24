@@ -509,6 +509,22 @@ console.log("\nwithout dvipdfmx the DVI is the artifact, and a stale PDF is not 
   const convert = steps.find((e) => e.type === "convert");
   eq("the failed conversion is reported", convert && convert.code, 127);
   eq("with the engine that was missing", convert && convert.engine, "dvipdfmx");
+  eq("and the result carries both, for the page to say which it was",
+     [result.convert.code, result.convert.engine], [127, "dvipdfmx"]);
+}
+{
+  // A converter that is there and fails is not one that is missing: its exit
+  // code and its own words come back, where the page said "not installed".
+  const emulator = fakeEmulator({ "main.log": dviLog, "main.dvi": new Uint8Array([0xd7, 0x01]) });
+  const guest = scriptedGuest([
+    [/&& latex /, ["", 0]],
+    [/^grep -q .*citation/, ["", 1]],
+    [/dvipdfmx/, ["dvipdfmx:fatal: Cannot proceed without .vf or \"physical\" font for PDF output...", 1]],
+    [/^test -f /, (cmd) => { const p = tested(cmd); return ["", p && emulator.assets[p] ? 0 : 1]; }]
+  ], emulator);
+  const result = await compile(guest, emulator, { compiler: "latex" });
+  eq("a converter that failed says so, with its exit code", [result.pdf, result.convert.code, result.convert.engine], [null, 1, "dvipdfmx"]);
+  check("and its own words", /Cannot proceed without \.vf/.test(result.convert.output), result.convert.output);
 }
 
 console.log("\na compiler name that is not one of the four never reaches the shell");
@@ -704,6 +720,31 @@ console.log("\na preamble format rides every pass");
   const result = await compile(guest, emulator, {});
   check("without one, no pass names a format", !guest.seen.some((c) => c.includes("-fmt=")));
   eq("and none is reported", result.format, { used: false, rejected: false });
+}
+
+console.log("\na biblatex style is installed before the first pass");
+{
+  // style=apa is apa.bbx and apa.cbx, biblatex-apa's: the Inria poster stopped
+  // on "Style 'apa' not found" with the package installable all along.
+  const emulator = fakeEmulator({
+    "main.tex": new TextEncoder().encode("\\documentclass{article}\n\\usepackage[backend=biber, style=apa]{biblatex}\n"),
+    "main.log": cleanLog,
+    "main.pdf": new Uint8Array([1])
+  });
+  const guest = scriptedGuest([
+    [/pdflatex/, ["", 0]],
+    [/^grep -q .*citation/, ["", 1]],
+    [/^test -f /, (cmd) => { const p = tested(cmd); return ["", p && emulator.assets[p] ? 0 : 1]; }]
+  ], emulator);
+  const calls = [];
+  const result = await compile(guest, emulator, {
+    autoInstall: {
+      map: parseOwnerMap("apa.bbx biblatex-apa\napa.cbx biblatex-apa\n"),
+      install: async (names) => { calls.push(names); return { added: names }; }
+    }
+  });
+  eq("the style's package came before the first pass", calls, [["biblatex-apa"]]);
+  eq("for the style's files", result.installs[0].reasons, { "biblatex-apa": ["apa.bbx", "apa.cbx"] });
 }
 
 console.log("\nimports anywhere in the project are installed before the first pass");
@@ -924,8 +965,8 @@ function stateReply(emulator, files, glossaries = []) {
   };
 }
 
-/** Commands that ran the tool-state script, in order. */
-const stateCalls = (guest) => guest.seen.filter((c) => /^sh '\/mnt\/script-/.test(c));
+/** Commands that ran the tool-state script, in order (its first argument is the project). */
+const stateCalls = (guest) => guest.seen.filter((c) => /^sh '\/mnt\/script-[^']*' '\/disk\/project'/.test(c));
 
 /**
  * A guest for the between-passes tools: `files` as stateReply() takes them,
@@ -936,15 +977,24 @@ const stateCalls = (guest) => guest.seen.filter((c) => /^sh '\/mnt\/script-/.tes
  * digest of the .aux the previous compile left, as prepare() reads it.
  */
 function toolGuest(files = {}, {
-  log = cleanLog, sig = null, biber = false, glossaries = [], citations = false, auxBefore = null
+  log = cleanLog, sig = null, biber = false, glossaries = [], citations = false, auxBefore = null,
+  absent = [], programs = ""
 } = {}) {
   const emulator = fakeEmulator({ "main.log": log, "main.pdf": new TextEncoder().encode("%PDF-1.5\n") });
   const prepared = [sig ? `sig:${sig.before}` : "", auxBefore ? `aux:${auxBefore}  -` : ""].filter(Boolean).join("\n");
+  // A tool the machine lacks exits 127, as the shell does; biber, unless `biber`.
+  const missingTools = [...absent, ...(biber ? [] : ["biber"])];
   const guest = scriptedGuest([
     [/pdflatex/, ["", 0]],
     [/^grep -q .*citation/, ["", citations ? 0 : 1]],
+    // shellPrograms(): what the machine has of a tool that exited 127.
+    [/^sh '\/mnt\/script-[^']*' '\/disk' /, (bare) => {
+      const argv = words(bare);
+      emulator.files.set(argv[argv.indexOf(">") + 1].slice("/mnt/".length), new TextEncoder().encode(programs));
+      return ["", 0];
+    }],
     [/^sh '\/mnt\/script-/, stateReply(emulator, files, glossaries)],
-    [/command -v \$b/, [biber ? "has:biber" : "", 0]],
+    ...missingTools.map((tool) => [new RegExp(`&& ${tool} `), ["", 127]]),
     [/for e in bcf idx glo acn nlo; do rm -f/, [prepared, 0]],
     [/^echo "sig:/, sig ? [`sig:${sig.after}`, 0] : ["", 0]],
     [/^test -f /, (cmd) => { const p = tested(cmd); return ["", p && emulator.assets[p] ? 0 : 1]; }]
@@ -1155,14 +1205,36 @@ console.log("\nbiblatex with biber");
     "LaTeX Warning: Citation `knuth1984' on page 1 undefined on input line 5.\n" +
     "Output written on main.pdf (1 page, 9123 bytes).\n"
   );
-  const { emulator, guest } = toolGuest({ bcf: d("a") }, { log: citationOnly });
+  const { emulator, guest } = toolGuest({ bcf: d("a") }, { log: citationOnly, programs: "biber\t\t\t\t\n" });
   const steps = [];
   const result = await compile(guest, emulator, { onStep: (e) => steps.push(e) });
-  check("a missing biber is reported as such", steps.some((e) => e.type === "tool-missing" && e.tool === "biber"));
-  eq("and recorded as not run", result.tools, [{ tool: "biber", ran: false, missing: true, code: null, ms: 0 }]);
+  const reported = steps.find((e) => e.type === "tool-missing");
+  eq("a missing biber is reported as such, with what the machine has of it",
+     reported && [reported.tool, reported.program, reported.found && reported.found.path], ["biber", "biber", null]);
+  eq("and recorded as not run", result.tools.map((t) => [t.tool, t.ran, t.missing, t.code]), [["biber", false, true, 127]]);
   eq("no passes are spent waiting for citations that cannot come", result.passes.length, 1);
   eq("the document is not called converged", result.converged, false);
-  check("biber was never invoked", !guest.seen.some((c) => /biber '/.test(c)));
+  eq("found missing by running it once, not by asking first", guest.seen.filter((c) => /biber '/.test(c)).length, 1);
+  check("and nothing asks the old way", !guest.seen.some((c) => /command -v \$b/.test(c)));
+}
+{
+  // Any tool, the same way: the image has no makeglossaries command, though
+  // TeX Live's script may be on the disk. What it would have written owes no
+  // pass, and the machine is asked why it is missing only once a tool is.
+  const { emulator, guest } = toolGuest({ glo: d("a") }, {
+    biber: true, absent: ["makeglossaries"],
+    programs: "makeglossaries\t\t/usr/share/texmf-dist/scripts/glossaries/makeglossaries\tperl\t1\n"
+  });
+  const steps = [];
+  const result = await compile(guest, emulator, { onStep: (e) => steps.push(e) });
+  const reported = steps.find((e) => e.type === "tool-missing");
+  eq("makeglossaries is named missing, with its script on the disk",
+     reported && [reported.tool, reported.found && reported.found.script], ["makeglossaries", "/usr/share/texmf-dist/scripts/glossaries/makeglossaries"]);
+  eq("its outputs owe no pass", result.passes.length, 1);
+  const present = toolGuest({ idx: d("a") }, { biber: true });
+  await compile(present.guest, present.emulator, {});
+  check("a tool that is there costs no question about it",
+        !present.guest.seen.some((c) => /^sh '\/mnt\/script-[^']*' '\/disk' /.test(c)));
 }
 
 console.log("\na Stop ends the compile, including from inside a dependency");

@@ -73,7 +73,7 @@ import { parseBytes as parseSynctex } from "./synctex.js";
 import { readMany, list, write, quote, importLines, scriptOutput, shellPrograms, PROJECT_DIR, PROJECT_IN_CHROOT } from "./files.js";
 import { labelsFromAux, xrefFile, targets as xrefTargets, dependencies as xrefDependencies } from "./xref.js";
 import { checkJob, compilerSpec, BIBTEX, DEFAULT_COMPILER } from "./profile.js";
-import { planInstall, texImports, texFonts } from "./packages.js";
+import { planInstall, texImports, texFonts, texBiblatexStyles } from "./packages.js";
 
 /**
  * Compile a project until it settles, or until the pass limit says stop.
@@ -224,6 +224,7 @@ export async function compile(run, emulator, {
       map: autoInstall.map,
       imports: texImports(text).filter((name) => !shipped.has(name)),
       fonts: texFonts(text),
+      files: texBiblatexStyles(text),
       installable: autoInstall.installable
     });
     if (plan.packages.length) await install(plan, 0);
@@ -470,7 +471,13 @@ export async function compile(run, emulator, {
       const converted = await inside(
         run, `cd ${PROJECT_IN_CHROOT} && ${spec.pdfFrom} ${quote(`${job}.dvi`)}`, { timeoutMs }
       );
-      convert = { ran: true, code: converted.code, ms: Date.now() - convertStarted };
+      // Its name and its own last words travel with the exit code: a failed
+      // conversion was reported as the converter not being installed, whatever
+      // the code -- a missing font is a dvipdfmx failure too.
+      convert = {
+        ran: true, code: converted.code, ms: Date.now() - convertStarted,
+        engine: spec.pdfFrom.split(" ")[0], output: converted.code === 0 ? "" : converted.output.trim().slice(-300)
+      };
       if (converted.code === 0) {
         pdf = (await readMany(run, emulator, [`${job}.pdf`])).get(`${job}.pdf`) ?? null;
       }
@@ -665,9 +672,11 @@ function signatureIn(output) {
  *
  * biber is not in the TeX image (its Alpine package drags a Perl XS stack
  * the image does not carry, and rebuilding the image would change its
- * identity and refuse every branch built on the old one), so its absence is
- * reported with the fix rather than left as undefined citations. biblatex's
- * `backend=bibtex` writes \citation lines and goes through the bibtex step.
+ * identity and refuse every branch built on the old one), and the image has
+ * no makeglossaries command either. A tool that is not there is found so by
+ * running it (exit 127) and named with what the machine has of it, like any
+ * other (`tool-missing`, with shellPrograms()'s answer), rather than left as
+ * undefined citations or a bare exit code.
  */
 async function runTools(run, emulator, job, { timeoutMs, onStep, only = null, glossaries = null, before = null, bibtex = false }) {
   // What is there before any tool runs: pass 1's inputs, and the outputs
@@ -688,14 +697,28 @@ async function runTools(run, emulator, job, { timeoutMs, onStep, only = null, gl
 
   const tools = [];
   let citationsFinal = false;
+  // A tool the shell cannot find exits 127: it is missing, and nothing it
+  // would have read or written counts. Which tools are is asked of the
+  // machine afterwards, all in one question (shellPrograms()), so a missing
+  // tool is named with its reason -- no command, a TeX Live script never
+  // linked as one, an interpreter the machine lacks -- and a present one
+  // costs nothing. Only biber used to be asked about, before it ran.
+  const missing = [];
   const tool = async (name, command, toolReads, toolWrites) => {
     const started = Date.now();
     const result = await inside(run, `cd ${PROJECT_IN_CHROOT} && ${command}`, { timeoutMs });
+    if (result.code === 127) {
+      const record = { tool: name, ran: false, missing: true, code: 127, ms: Date.now() - started, program: command.split(" ")[0] };
+      tools.push(record);
+      missing.push(record);
+      return false;
+    }
     reads.push(...toolReads);
     writes.push(...toolWrites);
     const record = { tool: name, ran: true, code: result.code, ms: Date.now() - started };
     tools.push(record);
     onStep({ type: "tool", ...record });
+    return true;
   };
 
   let bib = null;
@@ -709,14 +732,8 @@ async function runTools(run, emulator, job, { timeoutMs, onStep, only = null, gl
     writes.push("bbl");
   }
 
-  if (input("bcf")) {
-    if (only || await hasBiber(run, { timeoutMs })) await tool("biber", `biber ${quote(job)}`, ["bcf"], ["bbl"]);
-    else {
-      citationsFinal = true;
-      tools.push({ tool: "biber", ran: false, missing: true, code: null, ms: 0 });
-      onStep({ type: "tool-missing", tool: "biber" });
-    }
-  }
+  // Without biber the citations stay as they are: no later pass changes them.
+  if (input("bcf") && !await tool("biber", `biber ${quote(job)}`, ["bcf"], ["bbl"])) citationsFinal = true;
   if (input("idx")) await tool("makeindex", `makeindex ${quote(`${job}.idx`)}`, ["idx"], ["ind"]);
   const ownGlossaries = glossaryFiles.filter((g) => input(g.reads));
   if (ownGlossaries.length) {
@@ -725,6 +742,13 @@ async function runTools(run, emulator, job, { timeoutMs, onStep, only = null, gl
   }
   if (input("nlo")) {
     await tool("nomencl", `makeindex ${quote(`${job}.nlo`)} -s nomencl.ist -o ${quote(`${job}.nls`)}`, ["nlo"], ["nls"]);
+  }
+  if (missing.length) {
+    const found = new Map((await shellPrograms(run, emulator, [...new Set(missing.map((m) => m.program))]))
+      .map((entry) => [entry.program, entry]));
+    for (const record of missing) {
+      onStep({ type: "tool-missing", tool: record.tool, program: record.program, found: found.get(record.program) || null });
+    }
   }
 
   let digests = new Map();
@@ -747,14 +771,6 @@ async function runTools(run, emulator, job, { timeoutMs, onStep, only = null, gl
 
 /** The glossaries' files when the .aux names none: the main glossary and the acronyms. */
 const DEFAULT_GLOSSARIES = [{ reads: "glo", writes: "gls" }, { reads: "acn", writes: "acr" }];
-
-/** Whether the machine has biber, asked inside the chroot where it would run. */
-async function hasBiber(run, { timeoutMs }) {
-  // The marker comes from a variable, so the echoed command (`has:$b`)
-  // cannot read as the answer.
-  const probe = await inside(run, "b=biber; command -v $b >/dev/null && echo \"has:$b\"", { timeoutMs });
-  return /has:biber/.test(String(probe.output));
-}
 
 /**
  * The tools' files as the guest has them: the content digest of each of the

@@ -56,6 +56,9 @@ eq("a bibliography style is its .bst", texNeeds("\\bibliographystyle{IEEEtran}")
 eq("a bibliography is each database, named with or without .bib",
    texNeeds("\\bibliography{IEEEabrv, refs.bib}"), [["IEEEabrv.bib"], ["refs.bib"]]);
 eq("a \\LoadClass is a .cls", texNeeds("\\LoadClassWithOptions{article}"), [["article.cls"]]);
+eq("a biblatex style is its .bbx and .cbx, beside biblatex itself",
+   texNeeds("\\usepackage[backend=biber,style=apa]{biblatex}"),
+   [["biblatex.sty", "biblatex.cls"], ["apa.bbx"], ["apa.cbx"]]);
 eq("a comment asks for nothing", texNeeds("% \\usepackage{old}\n"), []);
 eq("nor a load the source makes only when a file exists",
    texNeeds("\\IfFileExists{simpleiconsglyphs-pdftex.tex}{\\RequirePackage{simpleicons}}{}"), []);

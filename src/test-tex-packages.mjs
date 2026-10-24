@@ -8,7 +8,7 @@
 //
 // Run with: node src/test-tex-packages.mjs
 
-import { parseOwnerMap, texImports, texFonts, planInstall, mergeInstallIndex, packagesToFetch, fontPackageFiles } from "./tex/packages.js";
+import { parseOwnerMap, texImports, texFonts, planInstall, mergeInstallIndex, packagesToFetch, fontPackageFiles, familyFiles, texBiblatexStyles } from "./tex/packages.js";
 import { baseGeometry, bootState, IMAGE, PROFILE } from "./tex/profile.js";
 
 let passed = 0, failed = 0;
@@ -206,6 +206,41 @@ console.log("\nthe fonts a document names are read from it, before the pass");
   eq("the same for a family the log names", logged.packages, ["inriafonts"]);
   eq("a family no font file spells stays quiet",
      planInstall({ map, fonts: ["Inria Serif Display"] }).packages, []);
+}
+{
+  // The files a family's faces could be in: its OpenType and TrueType files
+  // alone, by the same stem match; metrics and virtual fonts are pdfTeX's.
+  const map = parseOwnerMap([
+    "FiraMono-Bold-sup-lgr--base.tfm fira",
+    "FiraMono-Bold.otf fira",
+    "FiraMono-Regular.otf fira",
+    "FiraMonoX-Regular.otf other",
+    "FiraSans-Regular.otf fira",
+    "InriaSans-Regular.otf inriafonts",
+    "InriaSans-Regular.ttf inriafonts",
+    "InriaSerif-Regular.otf inriafonts"
+  ].join("\n"));
+  eq("a family's font files, by its name with or without spaces",
+     familyFiles(map, "Fira Mono"), ["FiraMono-Bold.otf", "FiraMono-Regular.otf"]);
+  eq("both formats where a package ships both", familyFiles(map, "Inria Sans"), ["InriaSans-Regular.otf", "InriaSans-Regular.ttf"]);
+  eq("and none for a family it does not list", familyFiles(map, "Lato"), []);
+}
+
+console.log("\na biblatex style is its files");
+{
+  // The Inria poster's style=apa stopped on biblatex's "Style 'apa' not
+  // found", with biblatex-apa installable from the mirror all along.
+  eq("style= is the pair, bibstyle= and citestyle= one each",
+     texBiblatexStyles("\\usepackage[backend=biber, style=apa, citestyle={authoryear-comp}]{biblatex}\n" +
+                       "\\ExecuteBibliographyOptions{bibstyle=ieee}\n"),
+     ["apa.bbx", "apa.cbx", "authoryear-comp.cbx", "ieee.bbx"]);
+  eq("only biblatex's options count", texBiblatexStyles("\\usepackage[style=fancy]{caption}\n"), []);
+  eq("and a commented line does not", texBiblatexStyles("% \\usepackage[style=apa]{biblatex}\n"), []);
+  const map = parseOwnerMap(["apa.bbx biblatex-apa", "apa.cbx biblatex-apa"].join("\n"));
+  const plan = planInstall({ map, files: texBiblatexStyles("\\usepackage[style=apa]{biblatex}") });
+  eq("the planner installs the style's package", plan.packages, ["biblatex-apa"]);
+  eq("and a style the machine already has stays quiet",
+     planInstall({ map, files: ["numeric.bbx", "numeric.cbx"] }), { packages: [], reasons: new Map(), unresolved: [] });
 }
 
 console.log("\nwhen only some owners are installable, the repository decides");

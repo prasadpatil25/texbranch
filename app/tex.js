@@ -33,7 +33,7 @@ import { compile } from "../src/tex/compile.js";
 import * as preambleModule from "../src/tex/preamble.js";
 import { wasmCompiler } from "../src/tex/wasm.js";
 import { busytexCompiler } from "../src/tex/busytex.js";
-import { parseOwnerMap, mergeInstallIndex, planInstall, fontPackageFiles } from "../src/tex/packages.js";
+import { parseOwnerMap, mergeInstallIndex, planInstall, fontPackageFiles, familyFiles } from "../src/tex/packages.js";
 import * as manifestModule from "../src/core/manifest.js";
 import { toPdfPoint, fromPdfPoint, toPoints, SP_PER_POINT, tagForFile } from "../src/tex/synctex.js";
 import {
@@ -41,7 +41,7 @@ import {
   countWords, nonProse, COMMANDS, ENVIRONMENTS
 } from "../src/tex/assist.js";
 import { labelsFromAux } from "../src/tex/xref.js";
-import { shellEscapeNotes } from "../src/tex/log.js";
+import { shellEscapeNotes, machineReason, engineMismatch, collapseRepeats } from "../src/tex/log.js";
 import { chktexCommand, parseChktex, REPORT_ON_DISK } from "../src/tex/lint.js";
 import { SyncPlanner } from "../src/tex/syncplan.js";
 import {
@@ -2967,21 +2967,38 @@ async function runCompile() {
     planner.activity();
     if (state.dirty) await saveNow();
     const wasm = engineKind() === "wasm";
+    const compiler = $("compiler").value;
     // The WASM engine needs the project, not the guest's tools: no chroot, no
     // distribution probe, no fontconfig. The machine still holds the files, so
-    // the boot above and the save stay.
-    if (!wasm && !state.chrootReady) await ensureChroot();
-    if (!wasm && !state.provisioned) {
-      const ready = await hasTexlive();
-      if (!ready) throw new Error("this machine has no TeX yet — press Install TeX");
-      state.provisioned = true;
-    }
-    if (!wasm && !state.engines) await probeCompilers();
+    // the boot above and the save stay. A compile Tectonic crashes on comes
+    // here too, and runs on the machine instead (below).
+    const prepareMachine = async () => {
+      if (!state.chrootReady) await ensureChroot();
+      if (!state.provisioned) {
+        const ready = await hasTexlive();
+        if (!ready) throw new Error("this machine has no TeX yet — press Install TeX");
+        state.provisioned = true;
+      }
+      if (!state.engines) await probeCompilers();
+      // XeTeX finds a font a document names through fontconfig, and fontconfig
+      // has to be told where the TeX tree keeps fonts. Once per session is
+      // enough; the write is idempotent either way. It is written for lualatex
+      // too: luaotfload keeps its own database of what was on disk at bake
+      // time, and the registration is what its fontconfig-backed lookups read.
+      if ((compiler === "xelatex" || compiler === "lualatex") && !state.fontconfigReady) {
+        try {
+          await alpineModule.ensureTexmfFontconfig(guestRun);
+          state.fontconfigReady = true;
+        } catch (err) {
+          log("could not register the TeX font tree with fontconfig: " + err.message, "warn");
+        }
+      }
+    };
+    if (!wasm) await prepareMachine();
 
     clearTimeout(state.syncTimer);
 
-    const compiler = $("compiler").value;
-    const backend = wasm ? (compiler === "pdflatex" ? "busytex" : compiler === "xelatex" ? "tectonic" : null) : "machine";
+    let backend = wasm ? (compiler === "pdflatex" ? "busytex" : compiler === "xelatex" ? "tectonic" : null) : "machine";
     if (wasm && !backend) throw new Error(
       `the WASM engine does not run ${compiler}; choose pdfLaTeX (BusyTeX) or XeLaTeX (Tectonic)`
     );
@@ -2992,29 +3009,11 @@ async function runCompile() {
       log(`the compiler menu selects ${compiler}; it runs instead of pdflatex`);
     }
 
-    // XeTeX finds a font a document names through fontconfig, and fontconfig
-    // has to be told where the TeX tree keeps fonts. Once per session is
-    // enough; the write is idempotent either way. It is written for lualatex
-    // too: luaotfload keeps its own database of what was on disk at bake
-    // time, and the registration is what its fontconfig-backed lookups read.
-    if (!wasm && (compiler === "xelatex" || compiler === "lualatex") && !state.fontconfigReady) {
-      try {
-        await alpineModule.ensureTexmfFontconfig(guestRun);
-        state.fontconfigReady = true;
-      } catch (err) {
-        log("could not register the TeX font tree with fontconfig: " + err.message, "warn");
-      }
-    }
-
     // The compile's own runner: a Stop reaches its commands and nobody else's.
     // The WASM engine gets the same runner and emulator, so a Stop lands
     // between the share's file reads even though the engine run itself is one
     // synchronous call it cannot interrupt.
     let result;
-    // A preamble format this job can load, checked against the sources now;
-    // without one, the stock format's uncompressed copy.
-    const format = wasm ? null : await usablePreamble(job, compiler);
-    const baseFormat = wasm || format ? null : await usableBase(compiler);
     if (wasm && backend === "busytex") {
       result = await busytexCompiler.compile(cancellable(guestRun, token), state.emulator, {
         job,
@@ -3042,94 +3041,135 @@ async function runCompile() {
         }
       });
     } else if (wasm) {
-      result = await wasmCompiler.compile(cancellable(guestRun, token), state.emulator, {
+      try {
+        result = await wasmCompiler.compile(cancellable(guestRun, token), state.emulator, {
+          job,
+          // A package the namespace lacks comes whole (treeFiles() `packages`).
+          tree: machineTree(token, { progname: "xelatex", engine: "Tectonic", packages: true }),
+          onStep: (e) => {
+            if (e.type === "engine") {
+              log(`WASM engine ready: ${e.files} files in its namespace, loaded once per session`);
+            }
+            if (e.type === "tree" && e.files.length) {
+              const named = e.files.filter((name) => /\.(?:sty|cls|bst|bib|tex|def|cfg)$/i.test(name));
+              const rest = e.files.length - named.length;
+              log(`Tectonic takes ${named.join(", ") || "files"}${rest ? ` and ${rest} font and support files` : ""} ` +
+                  "from the machine -- its TeX tree, or a mirror container unpacked in its memory -- which its namespace lacks" +
+                  (e.missing ? `; the log named ${e.missing.join(", ")} missing, so it compiles again` : ""));
+            }
+            if (e.type === "fonts" || (e.type === "tree" && e.families && e.families.length)) {
+              for (const { family, files } of e.families) log(`Tectonic sets ${family} from its files: ${files.join(", ")}`);
+            }
+            if (e.type === "engine-missing") {
+              log(`the WASM engine has no file for ${e.files.join(", ")}`, "warn");
+            }
+            if (e.type === "pass") {
+              log(`compile: ${e.ms} ms, ${e.errors
+                ? `${e.errors} error${e.errors > 1 ? "s" : ""}`
+                : "no errors"}`);
+            }
+          }
+        });
+      } catch (err) {
+        // A trap inside the engine is the engine's fault, not the document's
+        // -- its \XeTeXglyphname traps depending on its memory, and
+        // fontawesome7 calls it on every glyph -- so the machine's own
+        // XeLaTeX compiles the document instead, whatever package it was.
+        // A machine without that compiler leaves the crash as the answer.
+        if (!err.engineCrashed || err.cancelled) throw err;
+        await prepareMachine();
+        if (state.engines && !state.engines.has(compiler)) throw err;
+        log(`Tectonic crashed on this document (${err.reason}), a fault inside the engine: ` +
+            `compiling it with the machine's ${compiler} instead`, "warn");
+        backend = "machine";
+        state.compileBackend = "machine";
+        result = await machineCompile();
+      }
+    } else result = await machineCompile();
+
+    // The machine's chain: the menu's choice, or the fallback for a document
+    // Tectonic crashed on. A preamble format this job can load, checked
+    // against the sources now; without one, the stock format's uncompressed copy.
+    async function machineCompile() {
+      const format = await usablePreamble(job, compiler);
+      const baseFormat = format ? null : await usableBase(compiler);
+      return compile(cancellable(guestRun, token), state.emulator, {
         job,
+        compiler,
+        autoInstall: await autoInstaller(),
+        format,
+        baseFormat,
         onStep: (e) => {
-          if (e.type === "engine") {
-            log(`WASM engine ready: ${e.files} files in its namespace, loaded once per session`);
-          }
-          if (e.type === "engine-missing") {
-            log(`the WASM engine has no file for ${e.files.join(", ")}`, "warn");
-          }
+          // Steps of a nested compile -- the other document of a cross-reference
+          // pair -- name that document on every line, so the console never
+          // reads as if this document's own passes ran twice.
+          const dep = e.dependency ? `${e.dependency}: ` : "";
           if (e.type === "pass") {
-            log(`compile: ${e.ms} ms, ${e.errors
-              ? `${e.errors} error${e.errors > 1 ? "s" : ""}`
-              : "no errors"}`);
+            log(`${dep}pass ${e.pass}: ${e.ms} ms, exit ${e.code}` +
+                (e.errors ? `, ${e.errors} error${e.errors > 1 ? "s" : ""}` : "") +
+                (e.attempts > 1 ? ` (${e.attempts} attempts)` : ""));
+          }
+          if (e.type === "bibtex") log(`${dep}bibtex: ${e.ms} ms, exit ${e.code}`);
+          if (e.type === "xref-build") {
+            log(`compiling ${e.job}.tex first — ${e.file} is missing or out of date`);
+          }
+          if (e.type === "xref") {
+            log(`${e.file}: ${e.labels} labels from ${e.from}.aux for ${e.reader}.tex`, "ok");
+          }
+          if (e.type === "xref-failed") {
+            log(`${e.file} could not be built from ${e.job}.tex — ` +
+                `pointers into it print ?? until it compiles` +
+                (e.message ? ` (${e.message})` : ""), "warn");
+          }
+          if (e.type === "convert") {
+            log(`${e.engine}: ${e.ms} ms, exit ${e.code}` +
+                (e.code === 0 ? " — the DVI became a PDF" : ""), e.code === 0 ? "" : "warn");
+          }
+          if (e.type === "installed") {
+            const what = e.added.length
+              ? `${e.added.length} installed`
+              : "already on the disk";
+            log(`${e.packages.join(", ")} for ${e.files.join(", ")} — ${what}`,
+                e.added.length ? "ok" : "");
+          }
+          if (e.type === "missing") {
+            log(`nothing in this image provides ${e.files.join(", ")}`, "warn");
+          }
+          if (e.type === "install-failed") {
+            log(`installing ${e.packages.join(", ")} failed: ${e.message}`, "bad");
+          }
+          if (e.type === "tool") {
+            log(`${dep}${e.tool}: ${e.ms} ms, exit ${e.code}`, e.code === 0 ? "" : "warn");
+          }
+          // Any between-passes tool the shell could not find, with what the
+          // machine has of it; a command that is there and still exited 127
+          // could not find a program of its own.
+          if (e.type === "tool-missing") {
+            const reason = machineReason(e.program, e.found) || (e.found && e.found.path
+              ? `${e.program} exited 127: a program it runs is not on the machine`
+              : `the machine has no ${e.program}`);
+            log(`${dep}this document needs ${e.tool}, and ${reason}`, "warn");
+          }
+          if (e.type === "tool-unchanged") {
+            log(`${dep}${e.tools.join(", ")} wrote the same ${e.outputs.map((x) => `.${x}`).join(", ")} ` +
+                "the last compile left, so no pass is owed for it");
+          }
+          if (e.type === "tool-rerun") {
+            log(`${dep}pass ${e.pass} changed the ${e.inputs.map((x) => `.${x}`).join(", ")} ` +
+                "the tools read, so they run again and one more pass follows");
+          }
+          if (e.type === "stale") {
+            log(`${dep}${e.file} was not rewritten by this compile, so it is not shown as this compile's`, "warn");
+          }
+          if (e.type === "unresolved") {
+            const names = [...e.references, ...e.citations];
+            log(`${dep}pass ${e.pass} left ${names.length} undefined (${names.slice(0, 5).join(", ")}` +
+                `${names.length > 5 ? ", …" : ""}) and changed nothing a further pass would read, ` +
+                "so none was run: the labels or keys are missing from the sources", "warn");
           }
         }
       });
-    } else result = await compile(cancellable(guestRun, token), state.emulator, {
-      job,
-      compiler,
-      autoInstall: await autoInstaller(),
-      format,
-      baseFormat,
-      onStep: (e) => {
-        // Steps of a nested compile -- the other document of a cross-reference
-        // pair -- name that document on every line, so the console never
-        // reads as if this document's own passes ran twice.
-        const dep = e.dependency ? `${e.dependency}: ` : "";
-        if (e.type === "pass") {
-          log(`${dep}pass ${e.pass}: ${e.ms} ms, exit ${e.code}` +
-              (e.errors ? `, ${e.errors} error${e.errors > 1 ? "s" : ""}` : "") +
-              (e.attempts > 1 ? ` (${e.attempts} attempts)` : ""));
-        }
-        if (e.type === "bibtex") log(`${dep}bibtex: ${e.ms} ms, exit ${e.code}`);
-        if (e.type === "xref-build") {
-          log(`compiling ${e.job}.tex first — ${e.file} is missing or out of date`);
-        }
-        if (e.type === "xref") {
-          log(`${e.file}: ${e.labels} labels from ${e.from}.aux for ${e.reader}.tex`, "ok");
-        }
-        if (e.type === "xref-failed") {
-          log(`${e.file} could not be built from ${e.job}.tex — ` +
-              `pointers into it print ?? until it compiles` +
-              (e.message ? ` (${e.message})` : ""), "warn");
-        }
-        if (e.type === "convert") {
-          log(`${e.engine}: ${e.ms} ms, exit ${e.code}` +
-              (e.code === 0 ? " — the DVI became a PDF" : ""), e.code === 0 ? "" : "warn");
-        }
-        if (e.type === "installed") {
-          const what = e.added.length
-            ? `${e.added.length} installed`
-            : "already on the disk";
-          log(`${e.packages.join(", ")} for ${e.files.join(", ")} — ${what}`,
-              e.added.length ? "ok" : "");
-        }
-        if (e.type === "missing") {
-          log(`nothing in this image provides ${e.files.join(", ")}`, "warn");
-        }
-        if (e.type === "install-failed") {
-          log(`installing ${e.packages.join(", ")} failed: ${e.message}`, "bad");
-        }
-        if (e.type === "tool") {
-          log(`${dep}${e.tool}: ${e.ms} ms, exit ${e.code}`, e.code === 0 ? "" : "warn");
-        }
-        if (e.type === "tool-missing" && e.tool === "biber") {
-          log(`${dep}this document uses biblatex with biber, and this machine has no biber, ` +
-              "so its citations stay undefined. bibtex is here: " +
-              "\\usepackage[backend=bibtex]{biblatex} compiles with it.", "warn");
-        }
-        if (e.type === "tool-unchanged") {
-          log(`${dep}${e.tools.join(", ")} wrote the same ${e.outputs.map((x) => `.${x}`).join(", ")} ` +
-              "the last compile left, so no pass is owed for it");
-        }
-        if (e.type === "tool-rerun") {
-          log(`${dep}pass ${e.pass} changed the ${e.inputs.map((x) => `.${x}`).join(", ")} ` +
-              "the tools read, so they run again and one more pass follows");
-        }
-        if (e.type === "stale") {
-          log(`${dep}${e.file} was not rewritten by this compile, so it is not shown as this compile's`, "warn");
-        }
-        if (e.type === "unresolved") {
-          const names = [...e.references, ...e.citations];
-          log(`${dep}pass ${e.pass} left ${names.length} undefined (${names.slice(0, 5).join(", ")}` +
-              `${names.length > 5 ? ", …" : ""}) and changed nothing a further pass would read, ` +
-              "so none was run: the labels or keys are missing from the sources", "warn");
-        }
-      }
-    });
+    }
 
     state.lastResult = result;
 
@@ -3153,13 +3193,14 @@ async function runCompile() {
     showDiagnostics(result.log, result.job);
     showPasses(result);
 
-    // Some failures are not about the machine. fontspec cannot run under
-    // pdflatex at all and no install changes that, so the console says what
-    // the fix is instead of leaving the fatal error as the last word.
-    if (result.log.errors.some((e) => /requires either XeTeX/.test(e.message))) {
-      log("fontspec needs XeLaTeX or LuaLaTeX, not pdfLaTeX — the compiler menu " +
-          "offers those engines where the machine carries them, and mathptmx " +
-          "gives a Times look under pdflatex", "warn");
+    // Some failures are not about the machine. A package that needs XeTeX or
+    // LuaTeX cannot run under pdflatex at all and no install changes that, so
+    // the console says what the fix is instead of leaving the fatal error as
+    // the last word (log.js engineMismatch(): any package, by its own error).
+    const unicodeOnly = engineMismatch(result.log);
+    if (unicodeOnly.length) {
+      log(`${unicodeOnly.join(", ")} need${unicodeOnly.length > 1 ? "" : "s"} XeLaTeX or LuaLaTeX, not pdfLaTeX — ` +
+          "the compiler menu offers those engines where the machine carries them", "warn");
     }
     // A program the document runs through shell escape that did not run: the
     // console shows only the shell's "not found", so the log's runsystem
@@ -3170,11 +3211,17 @@ async function runCompile() {
 
     // A DVI engine converts through dvipdfmx when the machine carries it --
     // the same move as Overleaf's LaTeX option, whose latexmk rule is -pdfdvi.
-    // Without a converter there is no PDF to show, and the DVI itself is what
-    // Download hands over.
+    // Without a PDF the DVI itself is what Download hands over. The exit code
+    // says why there is none: 127 is the shell finding no such program, and
+    // anything else the converter's own failure, in its own words.
     if (result.dvi && !result.pdf) {
-      log("latex wrote a DVI and this machine cannot turn it into a PDF — " +
-          "dvipdfmx is not installed; Download saves the DVI", "warn");
+      const convert = result.convert || {};
+      const converter = convert.engine || "the converter";
+      log(convert.code === 127
+        ? `latex wrote a DVI and the machine has no ${converter} to turn it into a PDF; Download saves the DVI`
+        : `latex wrote a DVI and ${converter} could not turn it into a PDF` +
+          (convert.code != null ? ` (exit ${convert.code}${convert.output ? `: ${convert.output}` : ""})` : "") +
+          "; Download saves the DVI", "warn");
     }
 
     // A compile that wrote no PDF leaves the last good one on screen, said to
@@ -3249,9 +3296,11 @@ async function runCompile() {
 }
 
 /**
- * The machine's own TeX tree, for the files BusyTeX's packs lack
- * (src/tex/busytex.js; files.js treeFiles()). Called with the guest held by
- * the compile; the chroot's mounts come back first if a sync took them down.
+ * The machine's own TeX tree, for the files BusyTeX's packs or Tectonic's
+ * namespace lack (src/tex/busytex.js, src/tex/wasm.js; files.js
+ * treeFiles()), looked up as the engine asking would (`progname`). Called
+ * with the guest held by the compile; the chroot's mounts come back first if
+ * a sync took them down.
  *
  * A file that belongs to a font package the machine has installed brings the
  * rest of that package (fontPackageFiles()): its .fd, metrics, fonts and
@@ -3263,54 +3312,73 @@ async function runCompile() {
  * needed the files and not the install. A pack of tracked copies used to
  * carry Lato.
  *
+ * With `packages` (Tectonic's), a package's .sty or .cls found in the tree
+ * brings the rest of its directory (files.js treeFiles()).
+ *
+ * `fonts(families)` is the same for a font family a XeLaTeX source names
+ * (\setmainfont{Inria Sans}): the family's OpenType and TrueType files, by
+ * the owner map (familyFiles()), and nothing more -- the rest of a font
+ * package is pdfTeX's metrics and maps.
+ *
  * A machine with no distribution or no TeX has nothing to give, and a
  * failure to ask is the same: the compile then reports the missing file, as
  * before. A Stop is a Stop.
  */
-function machineTree(token) {
+function machineTree(token, { progname = "pdflatex", engine = "BusyTeX", packages = false } = {}) {
   const run = cancellable(guestRun, token);
-  const read = (names) => texFiles.treeFiles(run, state.emulator, names);
-  return {
-    find: async (names) => {
-      try {
-        if (!state.chrootReady) await ensureChroot();
-        const found = await read(names);
-        const installer = await autoInstaller();
-        if (!installer) return found;
-        const companions = fontPackageFiles(installer.map, installer.fontPackage, found.keys())
-          .filter((name) => !found.has(name));
-        if (companions.length) for (const [name, bytes] of await read(companions)) found.set(name, bytes);
-        const absent = names.filter((name) => !found.has(name));
-        const plan = absent.length
-          ? planInstall({ map: installer.map, missingFiles: absent, installable: installer.installable })
-          : { packages: [], reasons: new Map() };
-        for (const pkg of plan.packages) {
-          // An APK entry is on the disk by definition; only a TeX Live
-          // package has a container to unpack.
-          const entry = installer.entry(pkg);
-          if (!entry || !entry.tl || !entry.file) continue;
-          try {
-            if (!await preambleModule.ensureFormatDir(run)) throw new Error("no tmpfs over the chroot's /run");
-            const onDisk = (await alpineModule.archivesPresent(run, [entry.file])).has(entry.file);
-            const bytes = onDisk ? null : new Uint8Array(await fetchArrayBuffer(PROFILE.tlnetPackagesUrl + entry.file));
-            const started = performance.now();
-            const unpacked = await texFiles.containerFiles(run, state.emulator, { file: entry.file, bytes });
-            for (const [name, data] of unpacked) if (!found.has(name)) found.set(name, data);
-            log(`BusyTeX unpacked ${entry.file} (${unpacked.size} files) in memory for ` +
-                `${(plan.reasons.get(pkg) || []).join(", ")}, without installing it ` +
-                `(${((performance.now() - started) / 1000).toFixed(1)} s)`);
-          } catch (err) {
-            // What was found still goes to the engine; the log names the rest.
-            if (err.cancelled) throw err;
-            log(`unpacking ${entry.file} for BusyTeX failed: ${err.message}`, "bad");
-          }
+  const read = (names, whole = false) => texFiles.treeFiles(run, state.emulator, names, { progname, packages: whole && packages });
+  const find = async (names, { whole = true } = {}) => {
+    try {
+      if (!state.chrootReady) await ensureChroot();
+      const found = await read(names, whole);
+      const installer = await autoInstaller();
+      if (!installer) return found;
+      const companions = whole ? fontPackageFiles(installer.map, installer.fontPackage, found.keys())
+        .filter((name) => !found.has(name)) : [];
+      if (companions.length) for (const [name, bytes] of await read(companions)) found.set(name, bytes);
+      const absent = names.filter((name) => !found.has(name));
+      const plan = absent.length
+        ? planInstall({ map: installer.map, missingFiles: absent, installable: installer.installable })
+        : { packages: [], reasons: new Map() };
+      for (const pkg of plan.packages) {
+        // An APK entry is on the disk by definition; only a TeX Live
+        // package has a container to unpack.
+        const entry = installer.entry(pkg);
+        if (!entry || !entry.tl || !entry.file) continue;
+        try {
+          if (!await preambleModule.ensureFormatDir(run)) throw new Error("no tmpfs over the chroot's /run");
+          const onDisk = (await alpineModule.archivesPresent(run, [entry.file])).has(entry.file);
+          const bytes = onDisk ? null : new Uint8Array(await fetchArrayBuffer(PROFILE.tlnetPackagesUrl + entry.file));
+          const started = performance.now();
+          const unpacked = await texFiles.containerFiles(run, state.emulator, { file: entry.file, bytes });
+          for (const [name, data] of unpacked) if (!found.has(name) && (whole || names.includes(name))) found.set(name, data);
+          log(`${engine} unpacked ${entry.file} (${unpacked.size} files) in memory for ` +
+              `${(plan.reasons.get(pkg) || []).join(", ")}, without installing it ` +
+              `(${((performance.now() - started) / 1000).toFixed(1)} s)`);
+        } catch (err) {
+          // What was found still goes to the engine; the log names the rest.
+          if (err.cancelled) throw err;
+          log(`unpacking ${entry.file} for ${engine} failed: ${err.message}`, "bad");
         }
-        return found;
-      } catch (err) {
-        if (err.cancelled) throw err;
-        log(`the machine's TeX tree could not be asked for ${names.join(", ")} (${err.message})`, "warn");
-        return new Map();
       }
+      return found;
+    } catch (err) {
+      if (err.cancelled) throw err;
+      log(`the machine's TeX tree could not be asked for ${names.join(", ")} (${err.message})`, "warn");
+      return new Map();
+    }
+  };
+  return {
+    find,
+    fonts: async (families) => {
+      const installer = await autoInstaller();
+      const names = installer ? [...new Set(families.flatMap((family) => familyFiles(installer.map, family)))] : [];
+      return names.length ? find(names, { whole: false }) : new Map();
+    },
+    // Which file names are dvips map fragments (repo.json's mapFiles).
+    maps: async () => {
+      const installer = await autoInstaller();
+      return installer ? installer.mapFragments : new Set();
     }
   };
 }
@@ -3421,6 +3489,10 @@ async function loadInstaller() {
         // A package's index entry ({file, tl, ...}): BusyTeX unpacks a TeX
         // Live package's container itself rather than install it (machineTree()).
         entry: (name) => repo.get(name) || null,
+        // Every dvips map fragment a TeX Live package ships, by file name: the
+        // .map files Tectonic folds into its pdftex.map when they reach it.
+        mapFragments: new Set([...repo.values()].flatMap((entry) =>
+          (entry.mapFiles || []).map((path) => path.slice(path.lastIndexOf("/") + 1)))),
         install: async (names) => {
           // The containers tlmgr is about to need, once the installed packages
           // are known (installFromTl's beforeInstall): what the disk already
@@ -3667,20 +3739,22 @@ function showDiagnostics(logResult, job) {
     if (warning.kind === "rerun" || warning.kind === "undefined") continue;
     items.push({ severity: "warning", line: warning.line, file: warning.file, message: warning.message });
   }
-  diagnosticsState.items = items;
+  // A cascade -- an error a character at a time -- is one row with a count.
+  const shown = collapseRepeats(items);
+  diagnosticsState.items = shown;
   diagnosticsState.main = `${job}.tex`;
   applyDiagnostics();
 
   const el = $("diagnostics");
   el.innerHTML = "";
-  if (!items.length) {
+  if (!shown.length) {
     const empty = document.createElement("div");
     empty.className = "d";
     empty.textContent = "No problems reported.";
     el.appendChild(empty);
     return;
   }
-  for (const item of items) {
+  for (const item of shown) {
     const row = document.createElement("div");
     row.className = `d ${item.severity}`;
     const where = document.createElement("span");
@@ -3691,7 +3765,7 @@ function showDiagnostics(logResult, job) {
     where.textContent = (item.line ? `line ${item.line}` : "—") +
                         (item.file ? ` · ${item.file}` : "");
     const message = document.createElement("span");
-    message.textContent = item.message;
+    message.textContent = item.count > 1 ? `${item.message} ×${item.count}` : item.message;
     row.append(where, message);
     row.addEventListener("click", async () => {
       // Same placement as the gutter: a project file opens at its line, a

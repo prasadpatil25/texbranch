@@ -575,6 +575,16 @@ console.log("\nfiles from the machine's own TeX tree, by name");
   }]], emulator);
   await treeFiles(guest, emulator, ["algorithm.sty", "../escape.sty", "-option", "a b.sty", "algorithm.sty", "IEEEtran.bst"]);
   eq("only file names reach kpsewhich, each once", list, "algorithm.sty\nIEEEtran.bst\n");
+  check("looked up as pdflatex would by default, file by file",
+        / pdflatex 0 2>\/dev\/null; true$/.test(guest.seen.filter((c) => /^sh '\/mnt\/tree-/.test(c)).at(-1)), guest.seen.at(-1));
+  await treeFiles(guest, emulator, ["fontspec.cfg"], { progname: "xelatex", packages: true });
+  check("and as xelatex for the XeLaTeX lane, whose search path differs, packages whole",
+        / xelatex 1 2>\/dev\/null; true$/.test(guest.seen.filter((c) => /^sh '\/mnt\/tree-/.test(c)).at(-1)), guest.seen.at(-1));
+  const sent = guest.seen.length;
+  let refused = null;
+  try { await treeFiles(guest, emulator, ["x.sty"], { progname: "x; rm -rf /" }); } catch (err) { refused = err; }
+  check("an engine name that is not one is refused before any command", refused && guest.seen.length === sent,
+        refused && refused.message);
 }
 {
   // The script itself, through a real shell: chroot and kpsewhich are stub
@@ -597,8 +607,15 @@ console.log("\nfiles from the machine's own TeX tree, by name");
         if (mode) chmodSync(join(dir, path), mode);
       };
       put("bin/chroot", '#!/bin/sh\ncd "$1" || exit 1\nshift\nexec "$@"\n', 0o755);
-      put("bin/kpsewhich", '#!/bin/sh\nfor f in "$@"; do\n  case "$f" in -*) continue;; esac\n' +
-        '  p=$(find usr/share/texmf-dist -type f -name "$f" 2>/dev/null | head -n 1)\n  [ -n "$p" ] && echo "/$p"\ndone\ntrue\n', 0o755);
+      // The program name picks the tree: tex/xelatex is searched only as xelatex.
+      put("bin/kpsewhich", '#!/bin/sh\nskip=tex/xelatex\nfor f in "$@"; do\n  case "$f" in -progname=xelatex) skip=; continue;; -*) continue;; esac\n' +
+        '  p=$(find usr/share/texmf-dist -type f -name "$f" 2>/dev/null | grep -v "${skip:-^$}" | head -n 1)\n  [ -n "$p" ] && echo "/$p"\ndone\ntrue\n', 0o755);
+      put("disk/usr/share/texmf-dist/tex/xelatex/xltxtra/xltxtra.sty", "\\ProvidesPackage{xltxtra}\n");
+      put("disk/usr/share/texmf-dist/tex/latex/tcolorbox/tcolorbox.sty", "\\ProvidesPackage{tcolorbox}\n");
+      put("disk/usr/share/texmf-dist/tex/latex/tcolorbox/tcbraster.code.tex", "% raster\n");
+      put("disk/usr/share/texmf-dist/tex/latex/tcolorbox/art/blueshade.png", "PNG");
+      put("disk/usr/share/texmf-dist/tex/latex/xcolor/xcolor.sty", "\\ProvidesPackage{xcolor}\n");
+      put("disk/usr/share/texmf-dist/tex/latex/xcolor/svgnam.def", "% svg names\n");
       put("disk/usr/share/texmf-dist/tex/latex/algorithms/algorithm.sty", "\\ProvidesPackage{algorithm}\n");
       put("disk/usr/share/texmf-dist/bibtex/bst/ieeetran/IEEEtran.bst", "ENTRY {} {} {}\n");
       mkdirSync(join(dir, "mnt"), { recursive: true });
@@ -619,6 +636,15 @@ console.log("\nfiles from the machine's own TeX tree, by name");
       eq("and reads it whole", new TextDecoder().decode(found.get("IEEEtran.bst")), "ENTRY {} {} {}\n");
       eq("and the share is empty again", readdirSync(join(dir, "mnt")), []);
       eq("a tree with none of them gives nothing, and no error", (await treeFiles(run, emulator, ["missing.sty"])).size, 0);
+      eq("a XeTeX-only file is not found as pdflatex", (await treeFiles(run, emulator, ["xltxtra.sty"])).size, 0);
+      eq("and is as xelatex", [...(await treeFiles(run, emulator, ["xltxtra.sty"], { progname: "xelatex" })).keys()], ["xltxtra.sty"]);
+      eq("a package's main file brings its directory, subdirectories and all",
+         [...(await treeFiles(run, emulator, ["tcolorbox.sty"], { packages: true })).keys()].sort(),
+         ["blueshade.png", "tcbraster.code.tex", "tcolorbox.sty"]);
+      eq("and so does any file of a package: the package comes whole, in one version",
+         [...(await treeFiles(run, emulator, ["svgnam.def"], { packages: true })).keys()].sort(), ["svgnam.def", "xcolor.sty"]);
+      eq("and nothing comes with a file unless asked to",
+         [...(await treeFiles(run, emulator, ["tcolorbox.sty"])).keys()], ["tcolorbox.sty"]);
     } finally {
       try { rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }); } catch { /* left in tmp */ }
     }

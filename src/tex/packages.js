@@ -51,16 +51,43 @@ const FONT_EXTENSIONS = [".ttf", ".otf", ".ttc", ".tfm", ".pfb", ".vf"];
  * map order, which is alphabetical, so the choice is deterministic.
  */
 function fontOwners(map, name) {
-  const needles = [...new Set([name.toLowerCase(), name.toLowerCase().replace(/\s+/g, "")])];
+  const needles = familyNeedles(name);
   for (const [base, owners] of map) {
     const dot = base.lastIndexOf(".");
     if (dot <= 0 || !FONT_EXTENSIONS.includes(base.slice(dot).toLowerCase())) continue;
-    const stem = base.slice(0, dot).toLowerCase();
-    if (needles.some((needle) => stem === needle || stem.startsWith(`${needle}-`) || stem.startsWith(`${needle}.`))) {
-      return owners;
-    }
+    if (stemOf(base.slice(0, dot), needles)) return owners;
   }
   return null;
+}
+
+/** A family as file stems spell it: lowercase, with its spaces and without. */
+function familyNeedles(name) {
+  return [...new Set([name.toLowerCase(), name.toLowerCase().replace(/\s+/g, "")])];
+}
+
+/** Whether a file stem is one of the family's: equal, or continued with `-` or `.`. */
+function stemOf(stem, needles) {
+  const lower = stem.toLowerCase();
+  return needles.some((needle) => lower === needle || lower.startsWith(`${needle}-`) || lower.startsWith(`${needle}.`));
+}
+
+/**
+ * The OpenType and TrueType files the owner map lists for a font family, by
+ * fontOwners()'s stem match: what the XeLaTeX lane asks the machine for when
+ * a document names a family its engine has no file of (src/tex/wasm.js).
+ * Which of them is the family's regular or bold face the files say
+ * themselves (src/tex/opentype.js), so all of them are asked for.
+ *
+ * @returns {string[]} file basenames, in the map's order
+ */
+export function familyFiles(map, family) {
+  const needles = familyNeedles(family);
+  const files = [];
+  for (const base of map.keys()) {
+    const dot = base.lastIndexOf(".");
+    if (dot > 0 && /^\.(?:otf|ttf)$/i.test(base.slice(dot)) && stemOf(base.slice(0, dot), needles)) files.push(base);
+  }
+  return files;
 }
 
 /**
@@ -170,6 +197,34 @@ export function texFonts(text) {
 }
 
 /**
+ * The style files biblatex will load for a source's options: `style=x` is
+ * x.bbx and x.cbx, `bibstyle=x` x.bbx, `citestyle=x` x.cbx, set in
+ * \usepackage[...]{biblatex} or \ExecuteBibliographyOptions. A style is a
+ * pair of files the way a package is a .sty, and the installer looked at
+ * package names alone: the Inria poster's `style=apa` stopped on biblatex's
+ * "Style 'apa' not found" with biblatex-apa installable from the mirror.
+ * The styles biblatex ships with itself are on the disk with it, and the
+ * planner passes over names the machine already has.
+ *
+ * @returns {string[]} file names, e.g. ["apa.bbx", "apa.cbx"]
+ */
+export function texBiblatexStyles(text) {
+  const code = (text || "").replace(/(^|[^\\])%.*$/gm, "$1");
+  const lists = [
+    ...[...code.matchAll(/\\(?:usepackage|RequirePackage)\s*\[([^\]]*)\]\s*\{biblatex\}/g)].map((m) => m[1]),
+    ...[...code.matchAll(/\\ExecuteBibliographyOptions\s*(?:\[[^\]]*\]\s*)?\{([^{}]*)\}/g)].map((m) => m[1])
+  ];
+  const files = [];
+  for (const list of lists) {
+    for (const m of list.matchAll(/(?:^|,)\s*(style|bibstyle|citestyle)\s*=\s*\{?\s*([A-Za-z0-9._-]+)\s*\}?/g)) {
+      const exts = m[1] === "style" ? [".bbx", ".cbx"] : m[1] === "bibstyle" ? [".bbx"] : [".cbx"];
+      for (const ext of exts) if (!files.includes(`${m[2]}${ext}`)) files.push(`${m[2]}${ext}`);
+    }
+  }
+  return files;
+}
+
+/**
  * Which packages a set of needs resolves to, and which the map cannot explain.
  *
  * An import is looked up as foo.sty then foo.cls; a missing file is looked up
@@ -191,11 +246,13 @@ export function texFonts(text) {
  * @param {Map<string, string[]>} options.map from parseOwnerMap
  * @param {string[]} [options.imports] from texImports
  * @param {string[]} [options.fonts] from texFonts
+ * @param {string[]} [options.files] file names a source will load, as
+ *   texBiblatexStyles() finds them: quiet when unknown, like imports
  * @param {string[]} [options.missingFiles] from the parsed log
  * @param {Set<string>} [options.installable] package names the repository carries
  * @returns {{packages: string[], reasons: Map<string, string[]>, unresolved: string[]}}
  */
-export function planInstall({ map, imports = [], fonts = [], missingFiles = [], installable = null } = {}) {
+export function planInstall({ map, imports = [], fonts = [], files = [], missingFiles = [], installable = null } = {}) {
   const packages = [];
   const reasons = new Map();
   const add = (pkg, why) => {
@@ -228,6 +285,11 @@ export function planInstall({ map, imports = [], fonts = [], missingFiles = [], 
     // does: the log path below will name it again if it really is missing.
     for (const name of fonts) {
       const owners = resolveName(name);
+      const owner = owners && pick(owners);
+      if (owner) add(owner, name);
+    }
+    for (const name of files) {
+      const owners = map.get(name);
       const owner = owners && pick(owners);
       if (owner) add(owner, name);
     }

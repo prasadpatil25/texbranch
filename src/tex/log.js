@@ -24,8 +24,25 @@ const LINE_REF = /^l\.(\d+)\s?(.*)$/;
 /** `Output written on main.pdf (12 pages, 276357 bytes).` and its empty cousin. */
 // The name is quoted when it has a space -- `Output written on "Resume
 // v0.2.pdf" (1 page, ...)` -- and a bare \S+ missed the page count for it.
-const OUTPUT_WRITTEN = /^Output written on (?:"[^"]+"|\S+) \((\d+) pages?, (\d+) bytes?\)\./;
+// XeTeX writing a PDF hands its pages to xdvipdfmx and never learns the
+// size: `Output written on main.pdf (1 page).` Required, the bytes left every
+// machine XeLaTeX compile without a page count.
+const OUTPUT_WRITTEN = /^Output written on (?:"[^"]+"|\S+) \((\d+) pages?(?:, (\d+) bytes?)?\)\./;
 const NO_PAGES = /^No pages of output\./;
+
+/**
+ * A program run through shell escape -- \write18, \ShellEscape, expl3's
+ * \sys_shell_now:n -- as TeX records it: `runsystem(<command>)...<status>.`,
+ * the status one of web2c's. `executed` is all TeX knows: the shell ran the
+ * line, and a program it could not find answers only on the console
+ * (`sh: latexminted: not found`), never in the log.
+ */
+const RUNSYSTEM = /^runsystem\((.*)\)\.\.\.(executed safely \(allowed\)|executed|disabled \(restricted\)|disabled|clobbered|quotation error in system command)\.$/;
+const SHELL_STATUS = {
+  "executed": "executed", "executed safely (allowed)": "allowed",
+  "disabled (restricted)": "restricted", "disabled": "disabled",
+  "clobbered": "clobbered", "quotation error in system command": "quotation"
+};
 
 /** A file being opened. TeX Live writes ./rel/path; MiKTeX writes C:\abs\path. */
 // A name can hold spaces, and TeX Live 2024 writes it bare: the image's own
@@ -49,7 +66,8 @@ const FILE_OPEN_ALL = new RegExp(FILE_OPEN.source, "g");
  *   warnings: Array<{kind: string, message: string, file: string|null, line: number|null}>,
  *   citations: Array<{name: string, page: number|null, line: number|null}>,
  *   references: Array<{name: string, page: number|null, line: number|null}>,
- *   missingFiles: string[]
+ *   missingFiles: string[],
+ *   shell: Array<{command: string, program: string|null, status: string|null}>
  * }}
  */
 export function parse(text) {
@@ -65,7 +83,8 @@ export function parse(text) {
     warnings: [],
     citations: [],
     references: [],
-    missingFiles: []
+    missingFiles: [],
+    shell: []
   };
 
   // The open-file stack. A `(` that names a file pushes with the nesting depth
@@ -112,7 +131,7 @@ export function parse(text) {
     const output = line.match(OUTPUT_WRITTEN);
     if (output) {
       result.pages = Number(output[1]);
-      result.outputBytes = Number(output[2]);
+      result.outputBytes = output[2] === undefined ? null : Number(output[2]);
     }
     if (NO_PAGES.test(line)) result.noPages = true;
     if (/^! ==> Fatal error occurred/.test(line) || /^! Emergency stop\./.test(line)) {
@@ -157,6 +176,23 @@ export function parse(text) {
     const fontspec = line.match(/^! Package fontspec Error: The font "([^"]+)" cannot be found/);
     if (fontspec) result.missingFiles.push(fontspec[1]);
 
+    // A long command wraps at 79 columns like any other line, its status
+    // lines below; the lines it took still count towards the file stack's
+    // depth, or a wrapped `runsystem(` would leave it one level deep.
+    if (line.startsWith("runsystem(")) {
+      const { entry, consumed } = runsystem(lines, i);
+      for (const taken of lines.slice(i + 1, i + 1 + consumed)) {
+        for (const ch of taken) {
+          if (ch === "(") depth++;
+          else if (ch === ")") depth--;
+        }
+      }
+      while (stack.length && stack[stack.length - 1].depth > depth) stack.pop();
+      i += consumed;
+      result.shell.push(entry);
+      continue;
+    }
+
     if (line.startsWith("! ")) {
       result.errors.push(parseError(lines, i, stack));
       continue;
@@ -189,6 +225,86 @@ export function parse(text) {
   // A file-not-found is both an error block and a missing-file entry; keep the
   // error list as the single place a UI reads failures from.
   return result;
+}
+
+/**
+ * One runsystem record, from line i: the command, the program it names and
+ * the status, joined across the lines a long command wrapped onto. TeX ends
+ * the record with an empty line, so the join stops there; a record whose
+ * status never arrives (a log cut short) keeps its program and a null status
+ * and takes no lines.
+ */
+function runsystem(lines, i) {
+  let text = lines[i];
+  for (let consumed = 0; consumed <= 40; consumed++) {
+    const match = text.match(RUNSYSTEM);
+    if (match) {
+      return { entry: { command: match[1], program: programOf(match[1]), status: SHELL_STATUS[match[2]] }, consumed };
+    }
+    const next = lines[i + consumed + 1];
+    if (!next || next.startsWith("runsystem(") || next.startsWith("! ")) break;
+    text += next;
+  }
+  const command = lines[i].slice("runsystem(".length);
+  return { entry: { command, program: programOf(command), status: null }, consumed: 0 };
+}
+
+/** The program a shell command line runs: its first word past any VAR=value, unquoted. */
+function programOf(command) {
+  const words = command.trim().split(/\s+/);
+  while (words.length > 1 && /^[A-Za-z_][A-Za-z0-9_]*=/.test(words[0])) words.shift();
+  return (words[0] || "").replace(/^["']+|["';]+$/g, "") || null;
+}
+
+/**
+ * Why the programs a compile ran through shell escape did not run, one note
+ * each, from the log's runsystem records and what the machine has of them
+ * (`programs`, from shellPrograms() in files.js: the command each name finds,
+ * a TeX Live script by that name when it finds none, and the interpreter the
+ * script's #! line names). A program that is there, with its interpreter,
+ * gets no note: it ran, and the log's own errors say what went wrong. The
+ * console shows only the shell's "not found", and before this the page knew
+ * one package's wording of it.
+ *
+ * @param {{shell?: Array<{program: string|null, status: string|null}>}|null} log from parse()
+ * @param {Array<{program: string, path: string|null, script: string|null,
+ *   interpreter: string|null, interpreterFound: boolean|null}>} [programs]
+ * @returns {string[]}
+ */
+export function shellEscapeNotes(log, programs = []) {
+  if (!log || !log.shell || !log.shell.length) return [];
+  const machine = new Map((programs || []).map((entry) => [entry.program, entry]));
+  const statuses = new Map();
+  for (const { program, status } of log.shell) {
+    if (!program) continue;
+    if (!statuses.has(program)) statuses.set(program, new Set());
+    statuses.get(program).add(status);
+  }
+  const notes = [];
+  for (const [program, seen] of statuses) {
+    const runs = `the document runs ${program} through shell escape`;
+    if (seen.has("executed") || seen.has("allowed")) {
+      const found = machine.get(program);
+      if (!found) continue;
+      const lacking = found.interpreter && found.interpreterFound === false ? found.interpreter : null;
+      if (found.path) {
+        if (lacking) notes.push(`${runs}, and ${found.path} is a ${lacking} script, but the machine has no ${lacking}`);
+      } else if (found.script) {
+        notes.push(`${runs}, and the machine has no ${program} command: TeX Live's ${found.script} is on the disk ` +
+          `but not installed as one` + (lacking ? `, and it runs under ${lacking}, which the machine does not have` : ""));
+      } else {
+        notes.push(`${runs}, and the machine has no ${program}`);
+      }
+    } else if (seen.has("restricted")) {
+      notes.push(`${runs}, and restricted shell escape refused it: TeX runs only the programs ` +
+        `texmf.cnf's shell_escape_commands names`);
+    } else if (seen.has("disabled")) {
+      notes.push(`${runs}, and shell escape is off in this engine, so it did not run`);
+    } else if (seen.has("clobbered") || seen.has("quotation")) {
+      notes.push(`${runs}, and TeX could not hand the command to the shell as written`);
+    }
+  }
+  return notes;
 }
 
 /** The engine and distribution, from the banner's first line. */
@@ -315,8 +431,15 @@ function classifyWarning(message, file) {
     };
   }
 
-  if (/Rerun to get cross-references right|There were undefined references/.test(message)) {
+  if (/Rerun to get cross-references right/.test(message)) {
     return { kind: "rerun", message, file, line: null };
+  }
+  // The end-of-run summary of the per-reference warnings above it. It is not
+  // a request for another pass -- LaTeX prints it while any reference is
+  // undefined, a \ref to a label that does not exist included -- and read as
+  // one, every pass asked for the next, up to the compile's ceiling.
+  if (/There were undefined (references|citations)/.test(message)) {
+    return { kind: "undefined", message, file, line: null };
   }
 
   return { kind: "other", message, file, line: null };

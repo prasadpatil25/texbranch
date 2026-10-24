@@ -126,6 +126,9 @@ Measured candidates left after the boot/compile pass (numbers in AGENTS.md).
 
 ### 7. Combine each chroot mount into one guest command
 
+**Done:** one command for all three mounts, and one for `release_()`; see
+AGENTS.md ("Boot does not rewrite").
+
 `alpine.prepare()` spends three round trips per mount (check, `mkdir`,
 `mount`), nine in all, and runs after every full sync before the next compile.
 One command per mount is ~0.25 s per compile-after-sync. The scripted guests in
@@ -135,6 +138,10 @@ assertion.
 
 ### 8. Fold `test -f` and `cp` in `read()`
 
+**Mostly done another way:** the compile chain and the page's boot and
+compile paths read through `readMany()` (one command); `read()` itself is
+unchanged, and the other callers still pay its two round trips.
+
 A read is `test -f`, `cp`, then the share drop; `cp` alone can report a
 missing file (classify "No such file" / "can't stat" / "omitting directory" as
 MISSING). One round trip less per read, ~5 per compile. Most of
@@ -142,6 +149,10 @@ MISSING). One round trip less per read, ~5 per compile. Most of
 `test -f`, so this is mostly test work.
 
 ### 9. Batch the post-pass reads in `compile()`
+
+**Done**, except the artifact's signature, still its own command: the PDF
+(or DVI), synctex, and -- for a reader -- the `.aux` and xref files are one
+`readMany()`; see AGENTS.md ("The machine chain reads in archives too").
 
 After the last pass the chain makes ~10 round trips: the artifact signature,
 the PDF, the synctex and the aux, each read separately. One guest command can

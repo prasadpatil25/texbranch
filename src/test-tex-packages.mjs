@@ -8,7 +8,7 @@
 //
 // Run with: node src/test-tex-packages.mjs
 
-import { parseOwnerMap, texImports, texFonts, planInstall, mergeInstallIndex, packagesToFetch } from "./tex/packages.js";
+import { parseOwnerMap, texImports, texFonts, planInstall, mergeInstallIndex, packagesToFetch, fontPackageFiles } from "./tex/packages.js";
 import { baseGeometry, bootState, IMAGE, PROFILE } from "./tex/profile.js";
 
 let passed = 0, failed = 0;
@@ -185,6 +185,28 @@ console.log("\nthe fonts a document names are read from it, before the pass");
   eq("with both reasons recorded", Object.fromEntries(both.reasons),
      { "texmf-dist-lato": ["lato", "Lato"] });
 }
+{
+  // A family's spaces are not in its files' names. The Inria poster names
+  // "Inria Sans" and "Fira Mono"; their files are InriaSans-*.otf and
+  // FiraMono-*.otf, and matched with the spaces neither was ever installed.
+  const map = parseOwnerMap([
+    "FiraMono-Bold-sup-lgr--base.tfm fira",
+    "FiraMono-Regular.otf fira",
+    "InriaSans-Regular.otf inriafonts",
+    "texgyretermes-regular.otf tex-gyre",
+    "inria.sty notafont"
+  ].join("\n"));
+  const plan = planInstall({ map, fonts: ["Inria Sans", "Fira Mono", "TeX Gyre Termes"] });
+  eq("a family with spaces resolves to the files that drop them",
+     plan.packages, ["inriafonts", "fira", "tex-gyre"]);
+  eq("and the reason is the family as the document spelled it",
+     Object.fromEntries(plan.reasons),
+     { inriafonts: ["Inria Sans"], fira: ["Fira Mono"], "tex-gyre": ["TeX Gyre Termes"] });
+  const logged = planInstall({ map, missingFiles: ["Inria Sans"] });
+  eq("the same for a family the log names", logged.packages, ["inriafonts"]);
+  eq("a family no font file spells stays quiet",
+     planInstall({ map, fonts: ["Inria Serif Display"] }).packages, []);
+}
 
 console.log("\nwhen only some owners are installable, the repository decides");
 {
@@ -329,6 +351,26 @@ console.log("\nrestoring the image's saved machine instead of booting");
   check("not when the file is not served", !bootState(record, { ...here, servedBytes: null }));
   check("nor served at another size", !bootState(record, { ...here, servedBytes: 1000 }));
   check("and never without a record", !bootState(null, here) && !bootState(undefined, here));
+}
+
+console.log("\na font package's other files, from the owner map");
+{
+  // BusyTeX takes a font package whole from the machine (app/tex.js
+  // machineTree()): its .fd, metrics, fonts and map are named by no source.
+  const map = parseOwnerMap([
+    "lato.sty lato", "T1LatoLight-TLF.fd lato", "LatoLight-tlf-t1.tfm lato", "Lato-Light.pfb lato", "lato.map lato",
+    "algorithm.sty texmf-dist-mathscience", "algorithmic.sty texmf-dist-mathscience",
+    "shared.enc lato other", "other.sty other"
+  ].join("\n"));
+  const font = (pkg) => pkg === "lato";
+  eq("a file of a font package brings the whole package",
+     fontPackageFiles(map, font, ["lato.sty"]),
+     ["Lato-Light.pfb", "LatoLight-tlf-t1.tfm", "T1LatoLight-TLF.fd", "lato.map", "lato.sty", "shared.enc"]);
+  eq("a file of any other package brings nothing more", fontPackageFiles(map, font, ["algorithm.sty"]), []);
+  eq("nor does a file the map does not know", fontPackageFiles(map, font, ["unknown.sty"]), []);
+  check("a file two packages share is the font package's too, not the other's whole",
+        !fontPackageFiles(map, font, ["shared.enc"]).includes("other.sty"));
+  eq("no map, nothing", fontPackageFiles(null, font, ["lato.sty"]), []);
 }
 
 console.log(`\n${passed} passed, ${failed} failed`);

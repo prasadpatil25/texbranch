@@ -44,16 +44,19 @@ const FONT_EXTENSIONS = [".ttf", ".otf", ".ttc", ".tfm", ".pfb", ".vf"];
  * The owners of the font family `name`, as the map's font files spell it:
  * a stem equal to the name, or continuing past it with `-` or `.` --
  * Lato has Lato-Regular.ttf and Lato-Bold.ttf, and the stem is Lato-Regular.
- * First match in map order, which is alphabetical, so the choice is
- * deterministic.
+ * A family's spaces are not in its files' names (a PostScript name has
+ * none): "Inria Sans" is InriaSans-Regular.otf, "Fira Mono" FiraMono-Bold.otf,
+ * "TeX Gyre Termes" texgyretermes-regular.otf. Matched with its spaces only,
+ * neither of the poster's two families was ever installed. First match in
+ * map order, which is alphabetical, so the choice is deterministic.
  */
 function fontOwners(map, name) {
-  const needle = name.toLowerCase();
+  const needles = [...new Set([name.toLowerCase(), name.toLowerCase().replace(/\s+/g, "")])];
   for (const [base, owners] of map) {
     const dot = base.lastIndexOf(".");
     if (dot <= 0 || !FONT_EXTENSIONS.includes(base.slice(dot).toLowerCase())) continue;
     const stem = base.slice(0, dot).toLowerCase();
-    if (stem === needle || stem.startsWith(`${needle}-`) || stem.startsWith(`${needle}.`)) {
+    if (needles.some((needle) => stem === needle || stem.startsWith(`${needle}-`) || stem.startsWith(`${needle}.`))) {
       return owners;
     }
   }
@@ -76,6 +79,32 @@ export function parseOwnerMap(text) {
     map.set(file, owners);
   }
   return map;
+}
+
+/**
+ * Every file of the font packages that own these files, from the owner map,
+ * which lists a package's fonts, metrics and maps as well as its .sty. A font
+ * package is more than the file a source names: lato.sty is no use without
+ * its .fd files -- whose absence LaTeX only warns about, while it sets
+ * another font -- and those need their .tfm, .vf, .pfb, .enc and .map.
+ * `isFontPackage` says which owners count (the page's: a TeX Live package
+ * with map files); any other package's files are taken a name at a time, as
+ * sources ask for them.
+ *
+ * @param {Map<string, string[]>} map from parseOwnerMap
+ * @param {(pkg: string) => boolean} isFontPackage
+ * @param {Iterable<string>} names files already in hand
+ * @returns {string[]} every file of those packages, sorted, these names included
+ */
+export function fontPackageFiles(map, isFontPackage, names) {
+  const packages = new Set();
+  for (const name of names) {
+    for (const owner of (map && map.get(name)) || []) if (isFontPackage(owner)) packages.add(owner);
+  }
+  if (!packages.size) return [];
+  const files = [];
+  for (const [file, owners] of map) if (owners.some((owner) => packages.has(owner))) files.push(file);
+  return files.sort();
 }
 
 /**

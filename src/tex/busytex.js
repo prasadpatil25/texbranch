@@ -1,4 +1,4 @@
-// Compiling in the tab with pdfLaTeX, through BusyTeX.
+// Compiling in the tab with pdfLaTeX and XeLaTeX, through BusyTeX.
 //
 // Tectonic and the machine's pdfLaTeX disagreed on fqdoa's page 13 because
 // microtype's automatic font expansion is a pdfTeX feature: Tectonic is XeTeX,
@@ -8,8 +8,22 @@
 // TeX Live 2024 PDF (pdfTeX 1.40.26), the BusyTeX build (TeX Live 2026,
 // pdfTeX 1.40.29) writes the same 13 pages: every page's extracted text is
 // identical, every sampled page's glyph positions agree to 0.00 pt, and the
-// line counts and column bounds match on all 13. That is why this lane exists
-// beside Tectonic rather than replacing it -- Tectonic still runs XeLaTeX.
+// line counts and column bounds match on all 13.
+//
+// XeLaTeX runs here too (DRIVERS), where it ran on Tectonic. Compared in one
+// headless Chrome on the same documents: Tectonic was 10-20 times faster on
+// small ones (0.15-0.6 s against 2.7-3 s) and a 41 MB download against this
+// release's pack, which the pdfLaTeX lane loads anyway; but its
+// \XeTeXglyphname traps the engine, so fontawesome7 -- which reads every
+// glyph's name as it loads -- crashed it, and the Inria poster with it, where
+// BusyTeX's XeTeX compiled both (the poster in 22.6 s, no errors). And
+// BusyTeX is TeX Live 2026, the machine's release, where Tectonic's bundle,
+// addons and packs were older releases of their own: a pack's tcolorbox
+// 6.10.0 refused the machine's 6.9.0 libraries. Its fontconfig finds a family
+// its packs carry (TeX Gyre Termes, Latin Modern) by name; one whose files
+// come from the project or the machine it does not see, and that family gets
+// fontspec's per-family defaults file naming them (src/tex/opentype.js), as
+// the Tectonic lane wrote them.
 //
 // The engine is not in this repository. The data packs are 636 MB unpacked
 // (498 MB as the release tarball) and the wasm is another 32 MB; they live
@@ -45,9 +59,10 @@
 // has not wired xref generation to this lane, so \Sref/\Mref print ?? here.
 
 import { readProject, apply } from "./files.js";
-import { parse as parseLog } from "./log.js";
+import { parse as parseLog, missingName } from "./log.js";
 import { parseBytes as parseSynctex } from "./synctex.js";
-import { texImports, texBiblatexStyles } from "./packages.js";
+import { texImports, texBiblatexStyles, texFonts, familyFiles } from "./packages.js";
+import { fontFace, familyFaces, fontspecFile, fontspecName } from "./opentype.js";
 
 /** Where spikes/tex/busytex.mjs puts the engine and packs. */
 export const ASSETS = new URL("../../spikes/tex/image/busytex/", import.meta.url);
@@ -71,7 +86,13 @@ export const ASSETS = new URL("../../spikes/tex/image/busytex/", import.meta.url
 export const PACKS = ["texlive-extra.js"];
 
 /** Compiler names this lane runs, and the BusyTeX driver each selects. */
-export const DRIVERS = { pdflatex: "pdftex_bibtex8" };
+export const DRIVERS = { pdflatex: "pdftex_bibtex8", xelatex: "xetex_bibtex8_dvipdfmx" };
+
+/** Files whose tables say which face of which family they are. */
+const FACE_FILE = /\.(?:otf|ttf)$/i;
+
+/** A font named as a file, which fontspec loads by its name; a family is anything else. */
+const FONT_FILE = /\.(?:otf|ttf|ttc|dfont|pfb|pfa|afm)$/i;
 
 /**
  * The file list of a pack, as the release ships it beside the pack
@@ -289,13 +310,21 @@ export class BusytexCompiler {
         fn(value);
       };
       const fail = (err) => finish(reject, err);
+      // The engine failing, not the document: marked, so the page compiles
+      // the document on the machine instead (app/tex.js runCompile()).
+      const crash = (message, reason) => {
+        const err = new Error(message);
+        err.engineCrashed = true;
+        err.reason = reason;
+        fail(err);
+      };
       const alive = () => {
         clearTimeout(idle);
         idle = setTimeout(() => {
           worker.terminate();
           if (this._worker === worker) this._worker = null;
           this._ready = null;
-          fail(new Error("BusyTeX stopped answering during the compile"));
+          crash("BusyTeX stopped answering during the compile", "no answer for ten minutes");
         }, 600000);
       };
       alive();
@@ -308,7 +337,7 @@ export class BusytexCompiler {
       worker.onerror = (event) => {
         event?.preventDefault?.();
         discard();
-        fail(new Error("the BusyTeX worker crashed during the compile"));
+        crash("the BusyTeX worker crashed during the compile", (event && event.message) || "the worker crashed");
       };
       worker.onmessage = ({ data }) => {
         if (data.print) {
@@ -322,7 +351,7 @@ export class BusytexCompiler {
           // The pipeline catches its own errors, so the module may now hold a
           // half-written run; the next compile starts a clean worker instead.
           discard();
-          fail(new Error(message));
+          crash(message, String(data.exception).split("\n")[0]);
           return;
         }
         if ("pdf" in data || "exit_code" in data || "log" in data) finish(resolve, data);
@@ -378,6 +407,18 @@ export class BusytexCompiler {
         found.set(name, bytes);
       }
     }
+    return found;
+  }
+
+  /**
+   * A family's font files from the machine (`tree.fonts`, the page's
+   * familyFiles() over the owner map), kept for the session with the rest of
+   * what the tree gave, so a later compile finds the family's faces among
+   * them and asks nothing.
+   */
+  async _fontsFromTree(families, tree) {
+    const found = await tree.fonts(families);
+    for (const [name, bytes] of found) this._tree.set(name, bytes);
     return found;
   }
 
@@ -443,9 +484,19 @@ export class BusytexCompiler {
     const tried = new Set();
     const fromTree = [];
     const latin1 = new TextDecoder("latin1");
+    // The faces among the font files this compile has -- the project's, and
+    // the machine's as they arrive -- for the families fontconfig cannot see.
+    const faces = [];
+    const addFace = (file, bytes) => {
+      if (!FACE_FILE.test(file)) return;
+      const face = fontFace(bytes);
+      if (face) faces.push({ file: file.split("/").pop(), ...face });
+    };
+    for (const [path, bytes] of project) addFace(path, bytes);
     const inject = (name, bytes, next) => {
       if (!addExtra(name, bytes)) return;
       fromTree.push(name);
+      addFace(name, bytes);
       if (/\.(?:sty|cls|tex|ltx|def|cfg|clo)$/i.test(name)) next.push(latin1.decode(bytes));
     };
     // What this session already took from the tree, all of it: a font
@@ -482,6 +533,43 @@ export class BusytexCompiler {
     }
     cancelled();
 
+    // XeLaTeX: a family BusyTeX's fontconfig cannot see -- its files the
+    // project's, or the machine's -- gets fontspec's defaults file naming
+    // them (header). One the packs carry, by its files' names, is left to
+    // fontconfig; one neither has is asked of the machine (`tree.fonts`), once
+    // a compile. A project's own file of the name wins.
+    const mapped = [];
+    const askedFamilies = new Set();
+    const packHas = (family) => packs && familyFiles(new Map([...packs].map((name) => [name, null])), family).length > 0;
+    const families = async (names) => {
+      if (compiler !== "xelatex") return [];
+      const added = [];
+      for (const family of new Set(names)) {
+        if (FONT_FILE.test(family) || /[*/\\]/.test(family) || mapped.some((entry) => entry.family === family)) continue;
+        const name = fontspecName(family);
+        if (own.has(name)) continue;
+        let picked = familyFaces(faces, family);
+        if (!picked && tree && tree.fonts && !packHas(family) && !askedFamilies.has(family)) {
+          askedFamilies.add(family);
+          for (const [file, bytes] of await this._fontsFromTree([family], tree)) inject(file, bytes, []);
+          picked = familyFaces(faces, family);
+        }
+        if (!picked) continue;
+        files.push({ path: name, contents: fontspecFile(family, picked).text });
+        own.add(name);
+        present.add(name);
+        const entry = { family, files: [picked.upright, picked.bold, picked.italic, picked.boldItalic]
+          .filter(Boolean).map((stem) => stem + picked.extension) };
+        mapped.push(entry);
+        added.push(entry);
+      }
+      return added;
+    };
+    const named = await families([...project].filter(([path]) => /\.(?:tex|sty|cls|ltx)$/i.test(path))
+      .flatMap(([, bytes]) => texFonts(latin1.decode(bytes))));
+    if (named.length) onStep({ type: "fonts", families: named });
+    cancelled();
+
     // The compile, and again for each round of files its log names missing
     // that the machine has: what the sources' text does not say -- a .def a
     // package loads, a file the scan above left to the log -- the log does.
@@ -502,12 +590,18 @@ export class BusytexCompiler {
     let result = await this._compile(worker, request(), onStep);
     let attempts = 1;
     for (let round = 0; tree && round < MISSING_ROUNDS; round++) {
-      const missing = parseLog(typeof result.log === "string" ? result.log : "").missingFiles;
+      const missing = [...new Set(parseLog(typeof result.log === "string" ? result.log : "").missingFiles.map(missingName))];
       if (!missing.length) break;
       const before = fromTree.length;
-      await take([], missing);
-      if (fromTree.length === before) break;
-      onStep({ type: "tree", files: fromTree.slice(before), missing });
+      // A font named without an extension is a family, or a TeX font whose
+      // metric is missing (`Font U/lasy/m/n/10=lasy10 ... Metric (TFM) file`).
+      const bare = missing.filter((name) => !/\.[A-Za-z0-9]+$/.test(name));
+      await take([], [...missing.filter((name) => /\.[A-Za-z0-9]+$/.test(name)),
+        ...bare.filter((name) => /^[A-Za-z0-9_-]+$/.test(name)).map((name) => `${name}.tfm`)]);
+      // A family the log names (fontspec's "The font ... cannot be found").
+      const more = await families(missing.filter((name) => !/\.[A-Za-z0-9]+$/.test(name)));
+      if (fromTree.length === before && !more.length) break;
+      onStep({ type: "tree", files: fromTree.slice(before), missing, families: more });
       cancelled();
       // A worker the last run discarded is started again (load()).
       result = await this._compile(await this.load(onStep), request(), onStep);
@@ -556,8 +650,10 @@ export class BusytexCompiler {
       backend: "busytex",
       engine: compiler,
       passes: [{ pass: 1, ms, code, attempts }],
-      // The files this compile took from the machine's tree, by name.
+      // The files this compile took from the machine's tree, by name, and
+      // the families mapped to their files (XeLaTeX).
       fromTree,
+      fonts: mapped,
       bibtex: null,
       convert: null,
       installs: [],

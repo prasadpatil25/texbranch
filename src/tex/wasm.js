@@ -66,13 +66,13 @@
 import { TexEngine, EnginePoisonedError, parsePackIndex, defaultPacks } from "../../vendor/tex-wasm/dist/index.js";
 import { gunzip, untar } from "./archive.js";
 import { readProject, apply } from "./files.js";
-import { parse as parseLog } from "./log.js";
+import { parse as parseLog, missingName } from "./log.js";
 import { parseBytes as parseSynctex } from "./synctex.js";
 import { texNeeds } from "./busytex.js";
 import { texFonts } from "./packages.js";
 import { fontFace, familyFaces, fontspecFile, fontspecName } from "./opentype.js";
 
-export { untar };
+export { untar, missingName };
 
 /** Where the vendored assets live, relative to this module. */
 export const ASSETS = new URL("../../vendor/tex-wasm/", import.meta.url);
@@ -112,19 +112,6 @@ export function stockFontspecCfg(text) {
 export function messageMissing(result) {
   const match = /failed to open input file "([^"]+)"/.exec(String((result && result.message) || ""));
   return match ? [match[1]] : [];
-}
-
-/**
- * The name a log's missing-file entry leaves: a XeTeX font spec is quoted
- * (`"[Foo-Regular.otf]/OT"` is the file, `"Lato/B:mapping=tex-text"` the
- * family), and anything else is a file or a family as it stands.
- */
-export function missingName(raw) {
-  const text = String(raw);
-  if (!/^".*"$/.test(text)) return text;
-  const bare = text.slice(1, -1);
-  const file = bare.match(/^\[([^\]]+)\]/);
-  return file ? file[1] : bare.replace(/[/:].*$/, "");
 }
 
 /** Default asset reader: fetch beside the page. */

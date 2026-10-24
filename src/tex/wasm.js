@@ -43,7 +43,7 @@
 
 import { TexEngine, EnginePoisonedError, parsePackIndex, defaultPacks } from "../../vendor/tex-wasm/dist/index.js";
 import { gunzip, untar } from "./archive.js";
-import { readProject, write } from "./files.js";
+import { readProject, apply } from "./files.js";
 import { parse as parseLog } from "./log.js";
 import { parseBytes as parseSynctex } from "./synctex.js";
 
@@ -175,11 +175,14 @@ export class WasmCompiler {
       throw err;
     }
 
+    // One archive and one guest command for all of them (files.js apply()).
+    const outputs = [];
     for (const output of result.outputs) {
       if (output.kind !== "pdf" && output.kind !== "log" && output.kind !== "synctex") continue;
       const ext = output.kind === "synctex" ? "synctex.gz" : output.kind;
-      await write(run, emulator, { path: `${job}.${ext}`, bytes: engine.output(output.name) });
+      outputs.push({ path: `${job}.${ext}`, bytes: engine.output(output.name) });
     }
+    await apply(run, emulator, { writes: outputs });
 
     const ms = Date.now() - started;
     const log = parseLog(engine.log());

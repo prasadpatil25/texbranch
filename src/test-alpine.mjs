@@ -9,9 +9,15 @@
 import {
   isInstalled, release, unpack, prepare, release_, inside,
   useLocalRepository, addLocal, installFromRepo, installFromTl, installed, bootstrap, stage,
-  installPackages, warmEngine, ensureTexmfFontconfig, installedTl, archivesPresent, RELEASE, TL_CACHE, TL_ARCHIVE, TL_LOCAL_DB
+  installPackages, warmEngine, ensureTexmfFontconfig, installedTl, archivesPresent, registerMapFiles,
+  RELEASE, TL_CACHE, TL_ARCHIVE, TL_LOCAL_DB
 } from "./guest/alpine.js";
 import { MountError, MISSING, UNKNOWN } from "./guest/fs.js";
+import { MAX_LINE_BYTES } from "./guest/runner.js";
+import { spawnSync } from "node:child_process";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 
 let passed = 0, failed = 0;
 const failures = [];
@@ -47,10 +53,42 @@ function scriptedGuest(replies) {
   return run;
 }
 
+/**
+ * prepare()'s one command, played against a set of mounts: each step is
+ * `{ mount | grep -q ' T ' && echo "$w:T" || { mkdir -p T && MOUNT 2>&1 &&
+ * echo "$n:T"; }; }`, chained with &&, so the chain stops at the first
+ * mount that fails (`failOn`, a target). And release_()'s, whose steps
+ * answer `down:T` for each target that was mounted.
+ */
+function mountReplies(mounts, { failOn = null } = {}) {
+  return [
+    [/^w=was; n=new; /, (cmd) => {
+      const lines = [];
+      for (const [, target, mount] of cmd.matchAll(/mount \| grep -q ' (\S+) ' && echo "\$w:\S+" \|\| \{ mkdir -p \S+ && (mount [^;]+?) 2>&1 && echo "\$n:\S+"; \}/g)) {
+        if (mounts.has(target)) { lines.push(`was:${target}`); continue; }
+        if (target === failOn) return [[...lines, `${mount.split(" ")[0]}: mounting ${target} failed: Permission denied`].join("\n"), 1];
+        mounts.add(target);
+        lines.push(`new:${target}`);
+      }
+      return [lines.join("\n"), 0];
+    }],
+    [/^d=down; /, (cmd) => {
+      const lines = [];
+      for (const [, target] of cmd.matchAll(/mount \| grep -q ' (\S+) ' && \{ umount \S+ 2>&1; echo "\$d:\S+"; \}/g)) {
+        if (!mounts.has(target)) continue;
+        mounts.delete(target);
+        lines.push(`down:${target}`);
+      }
+      return [lines.join("\n"), 0];
+    }]
+  ];
+}
+
 /** A guest whose disk state changes as commands run. */
-function livingGuest({ hasRelease = false } = {}) {
+function livingGuest({ hasRelease = false, failMount = null } = {}) {
   const state = { hasRelease, mounts: new Set(), repositories: null };
   const run = scriptedGuest([
+    ...mountReplies(state.mounts, { failOn: failMount }),
     [/test -f \/disk\/etc\/alpine-release/, () => ["", state.hasRelease ? 0 : 1]],
     [/test -f \/mnt\//, ["", 0]],
     [/^cat \/disk\/etc\/alpine-release/, () =>
@@ -219,18 +257,84 @@ console.log("\npreparing a chroot");
   const { mounted } = await prepare(guest);
   eq("proc, sys and dev are all mounted",
      mounted.map((m) => m.target), ["/disk/proc", "/disk/sys", "/disk/dev"]);
+  check("newly", mounted.every((m) => !m.alreadyMounted), JSON.stringify(mounted));
   check("dev is bound from the outer guest rather than created",
-        guest.seen.some((c) => /^mount --bind \/dev \/disk\/dev/.test(c)),
+        guest.seen.some((c) => /mount --bind \/dev \/disk\/dev/.test(c)),
         JSON.stringify(guest.seen.filter((c) => c.includes("dev"))));
+  // Three round trips a mount -- is it there, mkdir, mount -- were nine on
+  // every boot and on every compile after a sync.
+  eq("all three in one command", guest.seen.length, 1);
 
   // These stack like any other mount, so a second boot must not pile them up.
   const again = await prepare(guest);
   check("preparing twice mounts nothing again",
         again.mounted.every((m) => m.alreadyMounted), JSON.stringify(again.mounted));
+  eq("and asks once again", guest.seen.length, 2);
 
   const { released } = await release_(guest);
   eq("and they come down innermost first",
      released, ["/disk/dev", "/disk/sys", "/disk/proc"]);
+  eq("in one command too", guest.seen.length, 3);
+  check("and are down", guest.state.mounts.size === 0);
+  eq("taking down what is not mounted takes down nothing", (await release_(guest)).released, []);
+}
+{
+  // The chain stops at the first mount that fails, and that one is named.
+  const guest = livingGuest({ hasRelease: true, failMount: "/disk/sys" });
+  let err = null;
+  try { await prepare(guest); } catch (e) { err = e; }
+  check("a mount that fails is a MountError", err instanceof MountError, err && err.message);
+  check("naming the mount that failed", err && /preparing \/disk\/sys failed/.test(err.message), err && err.message);
+  check("with the guest's words", err && /Permission denied/.test(err.output || ""), err && err.output);
+  check("and the mounts after it were not attempted", !guest.state.mounts.has("/disk/dev"));
+}
+{
+  // The echoed command names every target too; only an answer on a line of
+  // its own counts. A guest that answers nothing has mounted nothing.
+  const guest = scriptedGuest([[/^w=was; n=new; /, ["", 1]]]);
+  let err = null;
+  try { await prepare(guest); } catch (e) { err = e; }
+  check("an echo alone is no answer", err instanceof MountError && /\/disk\/proc/.test(err.message), err && err.message);
+}
+{
+  // The same two commands through a real shell, with mount, umount and mkdir
+  // as functions over a file of mounts: the grouping, the && chain and the
+  // answers are the shell's, not this suite's reading of them. On stdin, not
+  // -c: an MSYS shell spawned from Windows halves a command line's backslashes.
+  const shell = [process.env.RRD_SH, "sh", "bash", "dash"].filter(Boolean).find((sh) => {
+    const probe = spawnSync(sh, ["-c", "command -v grep >/dev/null && echo ok"], { encoding: "utf8" });
+    return !probe.error && /ok\s*$/.test(String(probe.stdout));
+  });
+  if (!shell) {
+    console.log("  SKIP  no POSIX shell here to run the mount commands on");
+  } else {
+    const dir = mkdtempSync(join(tmpdir(), "rrd-mounts-"));
+    // Relative to a working directory: WSL's bash.exe, the bash on a
+    // PowerShell PATH, cannot open a C:/ path.
+    const stubs = [
+      `m=./mounts; [ -f "$m" ] || : > "$m"`,
+      `mount() { if [ $# -eq 0 ]; then cat "$m"; else eval "t=\\\${$#}"; [ "$t" = "$FAIL" ] && { echo "mount: $t: Permission denied"; return 1; }; echo "x on $t type x" >> "$m"; fi; }`,
+      `umount() { grep -v " $1 " "$m" > "$m.n"; mv "$m.n" "$m"; }`,
+      "mkdir() { :; }"
+    ].join("\n") + "\n";
+    const real = (fail = "") => async (command) =>
+      spawnSync(shell, [], { cwd: dir, encoding: "utf8", input: `FAIL='${fail}'\n${stubs}${command}\n` }).stdout;
+    try {
+      const first = await prepare(real());
+      eq("a real shell mounts all three", first.mounted.map((m) => [m.target, m.alreadyMounted]),
+         [["/disk/proc", false], ["/disk/sys", false], ["/disk/dev", false]]);
+      const second = await prepare(real());
+      check("and finds them there the second time", second.mounted.every((m) => m.alreadyMounted), JSON.stringify(second.mounted));
+      eq("takes them down innermost first", (await release_(real())).released, ["/disk/dev", "/disk/sys", "/disk/proc"]);
+      eq("and finds nothing to take down after", (await release_(real())).released, []);
+      let err = null;
+      try { await prepare(real("/disk/sys")); } catch (e) { err = e; }
+      check("a mount the shell refuses is named", err && /preparing \/disk\/sys failed/.test(err.message), err && err.message);
+      eq("the chain stopped there", (await release_(real())).released, ["/disk/proc"]);
+    } finally {
+      try { rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }); } catch { /* left in tmp */ }
+    }
+  }
 }
 {
   const guest = livingGuest({ hasRelease: true });
@@ -491,15 +595,16 @@ console.log("\ninstalling from the local repository by name");
         register.includes("cfg=$(kpsewhich updmap.cfg)"), register);
   check("the fragment is verified at the guest path repo.json recorded",
         Boolean(register) &&
-        register.includes('frag="/usr/share/texmf-dist/fonts/map/dvips/fontawesome5/fontawesome5.map"; test -r "$frag"'),
+        register.includes('for p in usr/share/texmf-dist/fonts/map/dvips/fontawesome5/fontawesome5.map; do f="/$p"') &&
+        register.includes('test -r "$f"'),
         register);
   check("its Map line is recorded in updmap.cfg when it is not already there",
-        Boolean(register) && register.includes('grep -qxF "Map fontawesome5.map" "$cfg"'),
+        Boolean(register) && register.includes('b="${p##*/}"') &&
+        register.includes('grep -qxF "Map $b" "$cfg" || echo "Map $b" >> "$cfg"'),
         register);
   check("and the fragment is appended to the map file once, behind a marker",
         Boolean(register) &&
-        register.includes('grep -qF "% tex-repo: usr/share/texmf-dist/fonts/map/dvips/fontawesome5/fontawesome5.map" "$pd"') &&
-        register.includes('{ echo "% tex-repo: usr/share/texmf-dist/fonts/map/dvips/fontawesome5/fontawesome5.map"; cat "$frag"; } >> "$pd"'),
+        register.includes('grep -qF "% tex-repo: $p" "$pd" || { echo "% tex-repo: $p"; cat "$f"; } >> "$pd"'),
         register);
   check("updmap-sys does not run for it",
         !guest.seen.some((c) => c.includes("updmap-sys")), JSON.stringify(guest.seen));
@@ -665,6 +770,26 @@ console.log("\nfrom a formatted disk to a working apk");
      steps, ["already-installed", "prepared", "ready"]);
   check("and is reported as already there", result.wasAlready === true);
   check("nothing was extracted", !guest.seen.some((c) => c.includes("tar -x")));
+  // Whether one is there and which was a test -f and then a cat.
+  eq("whether it is there and which is one question", guest.seen.filter((c) => /alpine-release/.test(c)).length, 1);
+}
+{
+  // A boot that already asked which release is there hands the answer over,
+  // and leaves the apk check for later, beside its own questions.
+  const guest = livingGuest({ hasRelease: true });
+  const steps = [];
+  const result = await bootstrap(guest, { name: "alpine.tar.gz", installed: "3.20.10", verify: false, onStep: (s) => steps.push(s.type) });
+  eq("the release it is handed is not asked again", guest.seen.filter((c) => /alpine-release/.test(c)).length, 0);
+  eq("the mounts are made, and that is all", steps, ["already-installed", "prepared"]);
+  eq("one command in all", guest.seen.length, 1);
+  eq("and the release is the one handed over, with no apk checked", [result.release, result.apk, result.wasAlready], ["3.20.10", null, true]);
+}
+{
+  // Handed "none", it unpacks as ever.
+  const guest = livingGuest();
+  const steps = [];
+  await bootstrap(guest, { name: "alpine.tar.gz", installed: null, onStep: (s) => steps.push(s.type) });
+  eq("a disk said to have none is unpacked and checked", steps, ["unpacking", "unpacked", "prepared", "ready"]);
 }
 {
   // Unpacked, but the binaries will not run: wrong architecture, or a musl
@@ -673,8 +798,7 @@ console.log("\nfrom a formatted disk to a working apk");
     [/test -f \/mnt\//, ["", 0]],
     [/test -f \/disk\/etc\/alpine-release/, ["", 0]],
     [/^cat \/disk\/etc\/alpine-release/, ["3.20.10", 0]],
-    [/mount \| grep -q/, ["", 1]],
-    [/^mount -t|^mount --bind/, ["", 0]],
+    ...mountReplies(new Set()),
     [/> \/disk\/etc\/apk\/repositories/, ["", 0]],
     [/apk --version/, ["chroot: can't execute '/bin/sh': Exec format error", 1]]
   ]);
@@ -858,9 +982,118 @@ console.log("\ninstalling from the TeX Live mirror with tlmgr");
   await installFromTl(guest, { names: ["font"], repo });
   const register = guest.seen.find((c) => c.includes("kpsewhich pdftex.map"));
   check("the fragment is registered in place", Boolean(register), JSON.stringify(guest.seen));
-  check("with its Map line", register.includes("Map font.map"), register);
+  check("with its Map line", register.includes("for p in usr/share/texmf-dist/fonts/map/dvips/font/font.map;") &&
+        register.includes('echo "Map $b"'), register);
   check("and no full updmap rebuild", !guest.seen.some((c) => c.includes("updmap-sys")),
         JSON.stringify(guest.seen));
+}
+{
+  // The Inria poster's four font packages: five map files. On one line, as
+  // the script was, two of them already made 1013 bytes, and the runner
+  // refused the command after tlmgr had installed the packages.
+  const maps = {
+    fontawesome7: ["usr/share/texmf-dist/fonts/map/dvips/fontawesome7/fontawesome7.map"],
+    mnsymbol: ["usr/share/texmf-dist/fonts/map/dvips/mnsymbol/MnSymbol.map"],
+    inriafonts: ["usr/share/texmf-dist/fonts/map/dvips/inriafonts/InriaSans.map",
+                 "usr/share/texmf-dist/fonts/map/dvips/inriafonts/InriaSerif.map"],
+    fira: ["usr/share/texmf-dist/fonts/map/dvips/fira/fira.map"]
+  };
+  const repo = new Map(Object.entries(maps).map(([name, mapFiles]) =>
+    [name, { file: `${name}.tar.xz`, deps: [], tl: true, maps: true, mapFiles }]));
+  const guest = scriptedGuest([
+    [/tlmgr --no-execute-actions install/, ["", 0]],
+    [/mktexlsr/, ["", 0]],
+    [/kpsewhich pdftex.map/, ["", 0]]
+  ]);
+  const sent = [];
+  const measured = async (command) => {
+    sent.push(new TextEncoder().encode(command).length);
+    if (sent.at(-1) > MAX_LINE_BYTES) throw new Error(`a ${sent.at(-1)}-byte command reached the console`);
+    return guest(command);
+  };
+  let err = null;
+  try { await installFromTl(measured, { names: Object.keys(maps), repo }); } catch (e) { err = e; }
+  check("the poster's five map files register without a command past the line", !err, err && err.message);
+  const registers = guest.seen.filter((c) => c.includes("kpsewhich pdftex.map"));
+  eq("every map file is registered once", registers.flatMap((c) => c.match(/for p in ([^;]*);/)[1].split(" ")),
+     Object.values(maps).flat());
+  check("and they share one command", registers.length === 1, JSON.stringify(registers));
+  check("with no full updmap rebuild", !guest.seen.some((c) => c.includes("updmap-sys")), JSON.stringify(guest.seen));
+}
+{
+  // More paths than one line holds go over several commands, none past it.
+  const paths = Array.from({ length: 24 }, (_, i) => `usr/share/texmf-dist/fonts/map/dvips/family${i}/family${i}-variant.map`);
+  const guest = scriptedGuest([[/kpsewhich pdftex.map/, ["", 0]]]);
+  const result = await registerMapFiles(guest, paths);
+  check("many map files register", result.ok, result.output);
+  const lengths = guest.seen.map((c) => new TextEncoder().encode(`${c}; echo rc=$?`).length);
+  check("over several commands", guest.seen.length > 1, String(guest.seen.length));
+  check("none of them past the console's line", lengths.every((n) => n <= MAX_LINE_BYTES), lengths.join(", "));
+  eq("each path once, in order", guest.seen.flatMap((c) => c.match(/for p in ([^;]*);/)[1].split(" ")), paths);
+
+  const stopped = scriptedGuest([[/kpsewhich pdftex.map/, (cmd, seen) => seen.length === 2 ? ["needs-updmap", 9] : ["", 0]]]);
+  const partly = await registerMapFiles(stopped, paths);
+  check("a command that stops is not ok, and the rest are not sent",
+        !partly.ok && stopped.seen.length === 2, `${partly.ok} after ${stopped.seen.length}`);
+
+  for (const [what, bad] of [
+    ["a path with a space", ["usr/share/texmf-dist/fonts/map/dvips/odd/odd name.map"]],
+    ["a path with a quote", ['usr/share/texmf-dist/fonts/map/dvips/odd/odd".map']],
+    ["a path too long for a line of its own", [`usr/${"x".repeat(MAX_LINE_BYTES)}.map`]],
+    ["no paths", []]
+  ]) {
+    const untouched = scriptedGuest([]);
+    const refused = await registerMapFiles(untouched, bad);
+    check(`${what} is left to the full rebuild, unsent`, !refused.ok && untouched.seen.length === 0,
+          JSON.stringify(untouched.seen));
+  }
+}
+{
+  // The script through a real shell, chroot and kpsewhich stubbed: the loop,
+  // ${p##*/}, the markers and the exits are the shell's. Twice, so the
+  // second run proves it appends nothing again. The fragments sit under the
+  // shell's own working directory, spelled as the shell spells it (WSL's
+  // bash and Git Bash disagree about C:).
+  const shell = [process.env.RRD_SH, "sh", "bash", "dash"].filter(Boolean).find((sh) => {
+    const probe = spawnSync(sh, ["-c", "command -v grep >/dev/null && echo ok"], { encoding: "utf8" });
+    return !probe.error && /ok\s*$/.test(String(probe.stdout));
+  });
+  if (!shell) {
+    console.log("  SKIP  no POSIX shell here to register maps on");
+  } else {
+    const dir = mkdtempSync(join(tmpdir(), "rrd-maps-"));
+    const sh = (input) => spawnSync(shell, [], { cwd: dir, encoding: "utf8", input }).stdout;
+    try {
+      const root = sh("pwd\n").trim();
+      const setup = [
+        "mkdir -p bin frags",
+        `printf '%s\\n' '#!/bin/sh' 'case "$1" in pdftex.map) echo ${root}/pdftex.map;; updmap.cfg) echo ${root}/updmap.cfg;; *) exit 1;; esac' > bin/kpsewhich`,
+        "chmod +x bin/kpsewhich",
+        "printf 'base map\\n' > pdftex.map",
+        "printf 'Map existing.map\\n' > updmap.cfg",
+        "printf 'fa7 row\\n' > frags/fontawesome7.map",
+        "printf 'mn row\\n' > frags/MnSymbol.map"
+      ].join("\n") + "\n";
+      sh(setup);
+      const stubs = `export PATH="${root}/bin:$PATH"\nchroot() { shift; "$@"; }\n`;
+      const real = async (command) => sh(`${stubs}${command}\n`);
+      const paths = [`${root.slice(1)}/frags/fontawesome7.map`, `${root.slice(1)}/frags/MnSymbol.map`];
+      const first = await registerMapFiles(real, paths);
+      const second = await registerMapFiles(real, paths);
+      const map = sh("cat pdftex.map\n");
+      const cfg = sh("cat updmap.cfg\n");
+      check("a real shell registers both fragments", first.ok, first.output);
+      check("and again, as a no-op", second.ok, second.output);
+      eq("each fragment is appended once, behind its marker", map.split("\n").filter(Boolean),
+         ["base map", `% tex-repo: ${paths[0]}`, "fa7 row", `% tex-repo: ${paths[1]}`, "mn row"]);
+      eq("and each Map line recorded once", cfg.split("\n").filter(Boolean),
+         ["Map existing.map", "Map fontawesome7.map", "Map MnSymbol.map"]);
+      const missing = await registerMapFiles(real, [`${root.slice(1)}/frags/absent.map`]);
+      check("a fragment that is not there stops the script", !missing.ok, missing.output);
+    } finally {
+      try { rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }); } catch { /* left in tmp */ }
+    }
+  }
 }
 {
   const repo = new Map([

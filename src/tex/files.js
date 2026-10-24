@@ -318,6 +318,215 @@ export async function readDiskMany(run, emulator, paths, {
 }
 
 /**
+ * Files from the machine's own TeX tree, by name: where kpsewhich finds each
+ * inside the chroot, read out in one archive.
+ *
+ * The WASM pdfLaTeX lane asks for what its packs lack (src/tex/busytex.js):
+ * the machine's tree is the same TeX Live release as those packs, so a file
+ * taken from it is the version the packs would have carried, and the
+ * machine is always running beside a WASM compile, which reads the project
+ * through it anyway. One guest command whatever the number: the names go to
+ * one kpsewhich through a list in the share (one process -- each is ~0.4 s
+ * of kpathsea start-up), the paths it prints to tar, and the archive back
+ * through the share. A name kpsewhich does not find is absent from the
+ * result, as is any the guest could not read; a machine with no TeX, or no
+ * distribution at all, finds nothing. Names are file names only (a word with
+ * an extension), so none can reach kpsewhich as an option or a path.
+ *
+ * @param {Function} run the guest runner
+ * @param {{create_file: Function, read_file: Function}} emulator the 9p side
+ * @param {string[]} names e.g. ["algorithm.sty", "IEEEtran.bst"]
+ * @returns {Promise<Map<string, Uint8Array>>} name -> bytes, for those found
+ */
+export async function treeFiles(run, emulator, names, {
+  mountpoint = MOUNTPOINT, transfer = TRANSFER
+} = {}) {
+  const wanted = [...new Set(names)].filter((name) => TREE_NAME.test(name));
+  if (!wanted.length) return new Map();
+  const list = shareName("names");
+  const paths = shareName("paths");
+  const archive = shareName("out");
+  const script = shareName("tree");
+  const share = (name) => quote(`${transfer}/${name}`);
+  try {
+    await emulator.create_file(list, new TextEncoder().encode(wanted.join("\n") + "\n"));
+    await emulator.create_file(script, new TextEncoder().encode(TREE_SCRIPT));
+    await rc(run, `sh ${share(script)} ${quote(mountpoint)} ${share(list)} ${share(paths)} ${share(archive)} 2>/dev/null; true`);
+    const asked = new Set(wanted);
+    const found = new Map();
+    for (const [path, bytes] of untar(await readBack(emulator, archive))) {
+      const name = path.split("/").pop();
+      if (asked.has(name) && !found.has(name)) found.set(name, bytes);
+    }
+    return found;
+  } finally {
+    for (const name of [list, paths, archive, script]) await dropShare(run, emulator, name, transfer);
+  }
+}
+
+/**
+ * Every file of a TeX Live package's container, unpacked in memory and never
+ * installed: what BusyTeX takes for a package the machine does not have
+ * (app/tex.js machineTree()).
+ *
+ * Installing it would have been simpler -- the machine's installer, once,
+ * the package on the disk for good -- and it was measured: Lato is 1,835
+ * files and 48 MB unpacked, the install wrote 470 chunks, and the next sync
+ * uploaded 117.5 MB to the branch for a compile that never needed the
+ * package on the disk. So the container (from the share, or from the disk's
+ * own archive cache when `bytes` is null) is copied into the tmpfs over the
+ * chroot's /run -- the one preamble formats use, which the caller mounts
+ * (preamble.js ensureFormatDir()); the script refuses to run without it, so
+ * nothing can land on the disk -- unpacked there by the chroot's xz (the
+ * outer guest has none), read back as one archive through the share, and
+ * removed. The container's tlpkg/ (its own metadata) is left out. A
+ * session pays the unpack again; the page keeps the files for the rest of it.
+ *
+ * @param {Function} run the guest runner
+ * @param {{create_file: Function, read_file: Function}} emulator the 9p side
+ * @param {{file: string, bytes: Uint8Array|null}} container its name
+ *   (`lato.tar.xz`), and its bytes, or null to use the disk's cached copy
+ * @returns {Promise<Map<string, Uint8Array>>} file name -> bytes, every file the package carries
+ * @throws {MountError} when the guest could not unpack it
+ */
+export async function containerFiles(run, emulator, { file, bytes = null }, {
+  mountpoint = MOUNTPOINT, transfer = TRANSFER
+} = {}) {
+  if (!CONTAINER_NAME.test(file || "")) throw new Error(`not a TeX Live container: ${JSON.stringify(file)}`);
+  const source = bytes ? shareName("in") : null;
+  const archive = shareName("out");
+  const script = shareName("unpack");
+  const share = (name) => quote(`${transfer}/${name}`);
+  try {
+    if (source) await emulator.create_file(source, bytes);
+    await emulator.create_file(script, new TextEncoder().encode(CONTAINER_SCRIPT));
+    const { ok, output } = await rc(run,
+      `sh ${share(script)} ${quote(mountpoint)} ${quote(file)} ${source ? share(source) : "''"} ${share(archive)} 2>&1`);
+    if (!ok) throw new MountError(UNKNOWN, `unpacking ${file} in memory failed.`, output);
+    const files = new Map();
+    for (const [path, data] of untar(await readBack(emulator, archive))) {
+      const name = path.split("/").pop();
+      if (name && !files.has(name)) files.set(name, data);
+    }
+    return files;
+  } finally {
+    for (const name of [source, archive, script].filter(Boolean)) await dropShare(run, emulator, name, transfer);
+  }
+}
+
+/** A TeX Live container's name, as repo.json gives it. */
+const CONTAINER_NAME = /^[A-Za-z0-9][A-Za-z0-9._+-]*\.tar\.xz$/;
+
+/**
+ * containerFiles()'s script, outside the chroot: $1 the disk's mount, $2 the
+ * container's name, $3 its copy in the share (or empty for the disk's own
+ * archive cache), $4 the archive to write. Every step must succeed; the
+ * tmpfs is cleared on the way out either way.
+ */
+const CONTAINER_SCRIPT = [
+  'root=$1; name=$2; src=$3; out=$4',
+  'd="$root/run/rrd-tl"',
+  // Memory only: without the tmpfs over /run this would unpack onto the disk.
+  'mount | grep -q " $root/run type tmpfs " || { echo "no tmpfs over $root/run"; exit 3; }',
+  'rm -rf "$d" && mkdir -p "$d/unpacked" || exit 1',
+  'if [ -n "$src" ]; then cp "$src" "$d/c.tar.xz"; else cp "$root/var/cache/tlnet/archive/$name" "$d/c.tar.xz"; fi || { rm -rf "$d"; exit 1; }',
+  "chroot \"$root\" /bin/sh -c 'cd /run/rrd-tl/unpacked && xz -dc ../c.tar.xz | tar -x' || { rm -rf \"$d\"; exit 1; }",
+  'rm -rf "$d/c.tar.xz" "$d/unpacked/tlpkg"',
+  '(cd "$d/unpacked" && tar -c -f "$out" .) 2>/dev/null; s=$?',
+  'rm -rf "$d"',
+  'exit $s',
+  ""
+].join("\n");
+
+/**
+ * What the machine has of the programs a compile ran through shell escape,
+ * for shellEscapeNotes() in log.js: the log says a program was run, never
+ * whether it was found, and the console's `sh: ...: not found` is gone by
+ * then. For each name, inside the chroot and with the compile's PATH: the
+ * command it finds; when it finds none, a TeX Live script by that name in
+ * the tree's scripts/ (a package's program kept there with no link in a bin
+ * directory: TeX Live puts the links in .ARCH packages, which installFromTl()
+ * skips); and the interpreter the #! line of either names, and whether the
+ * machine has it. One guest command, its answer through the share. Names
+ * that are not program names are not asked.
+ *
+ * @param {string[]} programs
+ * @returns {Promise<Array<{program: string, path: string|null, script: string|null,
+ *   interpreter: string|null, interpreterFound: boolean|null}>>} one entry
+ *   per name the machine answered for; none when it could not be asked
+ */
+export async function shellPrograms(run, emulator, programs, {
+  mountpoint = MOUNTPOINT, transfer = TRANSFER
+} = {}) {
+  const asked = [...new Set(programs)].filter((name) => PROGRAM_NAME.test(name));
+  if (!asked.length) return [];
+  const text = await scriptOutput(run, emulator, PROGRAMS_SCRIPT, [mountpoint, ...asked], {
+    input: new TextEncoder().encode(PROGRAMS_INNER), transfer
+  });
+  const wanted = new Set(asked);
+  const found = [];
+  for (const line of text.split("\n")) {
+    const [program, path, script, interpreter, flag] = line.split("\t");
+    if (!wanted.has(program) || flag === undefined) continue;
+    wanted.delete(program);
+    found.push({
+      program, path: path || null, script: script || null, interpreter: interpreter || null,
+      interpreterFound: flag === "1" ? true : flag === "0" ? false : null
+    });
+  }
+  return found;
+}
+
+/** A command's name, or an absolute path to one; never an option. */
+const PROGRAM_NAME = /^(?:(?:\/[A-Za-z0-9._+-]+)+|[A-Za-z0-9][A-Za-z0-9._+-]*)$/;
+
+/** shellPrograms()'s script, outside the chroot: the one inside arrives on stdin. */
+const PROGRAMS_SCRIPT = 'root=$1; shift\nexec chroot "$root" /bin/sh -s "$@"\n';
+
+/**
+ * Inside the chroot, one line a name: name, command, script, interpreter and
+ * 1/0 for whether the interpreter is there, tab-separated. A builtin answers
+ * with its own name and has no #! line to read.
+ */
+const PROGRAMS_INNER = [
+  "set -f",
+  'interp() { l=; IFS= read -r l < "$1" 2>/dev/null; case $l in "#!"*) ;; *) return 0;; esac',
+  '  set -- ${l#??}',
+  '  case $1 in */env) shift; while [ -n "$1" ] && [ "${1#-}" != "$1" ]; do shift; done;; esac',
+  '  printf %s "$1"; }',
+  'has() { case $1 in */*) [ -x "$1" ];; *) command -v "$1" >/dev/null 2>&1;; esac; }',
+  "d=$(kpsewhich -var-value TEXMFDIST 2>/dev/null)",
+  'for p in "$@"; do',
+  '  c=$(command -v "$p" 2>/dev/null) || c=',
+  "  s=",
+  '  if [ -z "$c" ] && [ -n "$d" ]; then',
+  '    s=$(find "$d/scripts" -type f \\( -name "$p" -o -name "$p.*" \\) 2>/dev/null | head -n 1); fi',
+  "  i=",
+  '  case ${c:-$s} in /*) i=$(interp "${c:-$s}");; esac',
+  '  f=; if [ -n "$i" ]; then if has "$i"; then f=1; else f=0; fi; fi',
+  "  printf '%s\\t%s\\t%s\\t%s\\t%s\\n' \"$p\" \"$c\" \"$s\" \"$i\" \"$f\"",
+  "done",
+  ""
+].join("\n");
+
+/** A TeX file's name and nothing more: a word, a dot, an extension. */
+const TREE_NAME = /^[A-Za-z0-9][A-Za-z0-9._+-]*\.[A-Za-z0-9]+$/;
+
+/**
+ * treeFiles()'s script, outside the chroot: kpsewhich runs inside it (where
+ * the distribution and its texmf.cnf are), as pdflatex would look the names
+ * up; its paths are absolute there, so they are made relative to the disk
+ * for the outer tar, which reads them from the disk's own mount.
+ */
+const TREE_SCRIPT = [
+  'root=$1; names=$2; paths=$3; out=$4',
+  `chroot "$root" /bin/sh -c 'exec xargs kpsewhich -progname=pdflatex' < "$names" 2>/dev/null | sed 's|^/||' > "$paths"`,
+  'tar -c --no-recursion -f "$out" -C "$root" -T "$paths" 2>/dev/null',
+  "true",
+  ""
+].join("\n");
+
+/**
  * Read a file back off the disk.
  *
  * @returns {Promise<Uint8Array>}
@@ -581,6 +790,13 @@ const projectCache = new WeakMap();
  * cache is keyed by the emulator, so another machine never sees this one's
  * bytes, and both WASM lanes share it.
  *
+ * The files that did move come back together, as one archive (readMany()),
+ * not one read() each: a session's first WASM compile reads the whole
+ * project, two round trips a file that way -- the ~3 s for forty files
+ * above, which this cache only spared later compiles. A file the scan
+ * listed and the read no longer finds was deleted in between, and is left
+ * out as the next scan would leave it out, where a read() of it threw.
+ *
  * @param {Function} run the guest runner
  * @param {Object} emulator the 9p side
  * @param {Object} [options]
@@ -593,24 +809,25 @@ export async function readProject(run, emulator, {
   skip = () => false, mountpoint = MOUNTPOINT, transfer = TRANSFER
 } = {}) {
   const signatures = await scan(run, emulator, { mountpoint, transfer });
-  const paths = [...signatures.keys()].sort();
   const cached = projectCache.get(emulator) || new Map();
+  const current = (path) => {
+    const hit = cached.get(path);
+    return hit && hit.signature === signatures.get(path) ? hit.bytes : null;
+  };
+  const stale = [...signatures.keys()].filter((path) => !skip(path) && !current(path));
+  const fetched = stale.length ? await readMany(run, emulator, stale, { mountpoint, transfer }) : new Map();
+  const paths = [...signatures.keys()].filter((path) => skip(path) || current(path) || fetched.has(path)).sort();
   const next = new Map();
   const files = new Map();
-  let fresh = 0;
   for (const path of paths) {
     if (skip(path)) continue;
-    const signature = signatures.get(path);
-    const hit = cached.get(path);
-    const bytes = hit && hit.signature === signature
-      ? hit.bytes
-      : (fresh++, await read(run, emulator, { path, mountpoint, transfer }));
-    next.set(path, { signature, bytes });
+    const bytes = current(path) || fetched.get(path);
+    next.set(path, { signature: signatures.get(path), bytes });
     files.set(path, bytes);
   }
   // Only what is listed now survives: a deleted file's bytes go with it.
   projectCache.set(emulator, next);
-  return { paths, files, read: fresh };
+  return { paths, files, read: fetched.size };
 }
 
 /**

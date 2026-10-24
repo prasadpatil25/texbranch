@@ -20,6 +20,7 @@
 // installed from local files the same way.
 
 import { MOUNTPOINT, TRANSFER, MountError, MISSING, UNKNOWN, rc } from "./fs.js";
+import { MAX_LINE_BYTES } from "./runner.js";
 
 /** Marker file that says a distribution is unpacked on the disk. */
 export const RELEASE = "etc/alpine-release";
@@ -134,36 +135,49 @@ export async function unpack(run, {
  * read its own environment, and without /dev it cannot write anything.
  *
  * Idempotent, because these stack the same way any other mount does.
+ *
+ * One console command for all three: each mount was three (is it there,
+ * mkdir, mount), nine round trips on a boot and on every compile after a
+ * sync, which takes them down. Each target answers with a line --
+ * `was:<target>` or `new:<target>`, the words held in variables so the
+ * echoed command cannot read as an answer -- and the chain stops at the
+ * first mount that fails, which is then the first target without one.
  */
 export async function prepare(run, { mountpoint = MOUNTPOINT } = {}) {
+  const targets = CHROOT_MOUNTS.map((spec) => `${mountpoint}/${spec.target}`);
+  const steps = CHROOT_MOUNTS.map((spec, i) => {
+    const target = targets[i];
+    const mount = spec.bind ? `mount --bind ${spec.bind} ${target}` : `mount -t ${spec.type} ${spec.source} ${target}`;
+    return `{ mount | grep -q ' ${target} ' && echo "$w:${target}" || { mkdir -p ${target} && ${mount} 2>&1 && echo "$n:${target}"; }; }`;
+  });
+  const { output } = await rc(run, `w=was; n=new; ${steps.join(" && ")}`);
   const mounted = [];
-  for (const spec of CHROOT_MOUNTS) {
-    const target = `${mountpoint}/${spec.target}`;
-    const already = await rc(run, `mount | grep -q ' ${target} '`);
-    if (already.ok) { mounted.push({ target, alreadyMounted: true }); continue; }
-
-    await rc(run, `mkdir -p ${target}`);
-    const command = spec.bind
-      ? `mount --bind ${spec.bind} ${target} 2>&1`
-      : `mount -t ${spec.type} ${spec.source} ${target} 2>&1`;
-    const { ok, output } = await rc(run, command);
-    if (!ok) throw new MountError(UNKNOWN, `preparing ${target} failed.`, output);
-    mounted.push({ target, alreadyMounted: false });
+  for (const target of targets) {
+    const answer = answerFor(output, target, ["was", "new"]);
+    if (!answer) throw new MountError(UNKNOWN, `preparing ${target} failed.`, output);
+    mounted.push({ target, alreadyMounted: answer === "was" });
   }
   return { mounted };
 }
 
-/** Take those mounts back down, innermost first. */
+/**
+ * Take those mounts back down, innermost first. One command, as prepare():
+ * each target that was mounted is unmounted and answers `down:<target>`,
+ * and one that will not unmount does not stop the others, as before.
+ */
 export async function release_(run, { mountpoint = MOUNTPOINT } = {}) {
-  const released = [];
-  for (const spec of [...CHROOT_MOUNTS].reverse()) {
-    const target = `${mountpoint}/${spec.target}`;
-    const mounted = await rc(run, `mount | grep -q ' ${target} '`);
-    if (!mounted.ok) continue;
-    await rc(run, `umount ${target} 2>&1`);
-    released.push(target);
-  }
-  return { released };
+  const targets = [...CHROOT_MOUNTS].reverse().map((spec) => `${mountpoint}/${spec.target}`);
+  const steps = targets.map((target) =>
+    `{ mount | grep -q ' ${target} ' && { umount ${target} 2>&1; echo "$d:${target}"; }; }`);
+  const { output } = await rc(run, `d=down; ${steps.join("; ")}`);
+  return { released: targets.filter((target) => answerFor(output, target, ["down"])) };
+}
+
+/** Which of `words` a command's output answered for `target` on a line of its own, or null. */
+function answerFor(output, target, words) {
+  const escaped = target.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  const match = String(output).match(new RegExp(`(?:^|\\n)(${words.join("|")}):${escaped}\\s*(?:\\n|$)`));
+  return match ? match[1] : null;
 }
 
 /**
@@ -181,8 +195,18 @@ export async function release_(run, { mountpoint = MOUNTPOINT } = {}) {
  * invocation; a read of stdin can only be a mistake, and EOF ends it.
  */
 export async function inside(run, command, { mountpoint = MOUNTPOINT, timeoutMs } = {}) {
+  return rc(run, chrootLine(command, mountpoint), timeoutMs);
+}
+
+/** The console line inside() hands rc() for a command. */
+function chrootLine(command, mountpoint) {
   const quoted = command.replace(/'/g, `'\\''`);
-  return rc(run, `chroot ${mountpoint} /bin/sh -c '${quoted}' </dev/null 2>&1`, timeoutMs);
+  return `chroot ${mountpoint} /bin/sh -c '${quoted}' </dev/null 2>&1`;
+}
+
+/** Whether inside() can send a command: its line, rc()'s suffix included, fits the console's. */
+function fitsLine(command, mountpoint) {
+  return new TextEncoder().encode(`${chrootLine(command, mountpoint)}; echo rc=$?`).length <= MAX_LINE_BYTES;
 }
 
 /**
@@ -414,14 +438,9 @@ export async function installFromRepo(run, {
   // says so and the full rebuild runs instead.
   const withMaps = wanted.filter((name) => repo.get(name).maps);
   if (withMaps.length) {
-    const fragments = [];
-    for (const name of withMaps) {
-      for (const path of repo.get(name).mapFiles || []) {
-        fragments.push({ path, base: path.slice(path.lastIndexOf("/") + 1) });
-      }
-    }
-    const registered = fragments.length
-      ? await inside(run, registerMaps(fragments), { mountpoint, timeoutMs: 300000 })
+    const mapFiles = withMaps.flatMap((name) => repo.get(name).mapFiles || []);
+    const registered = mapFiles.length
+      ? await registerMapFiles(run, mapFiles, { mountpoint })
       : { ok: false, output: "" };
     output += registered.output;
     if (!registered.ok) {
@@ -537,14 +556,9 @@ export async function installFromTl(run, {
 
   const withMaps = missing.filter((name) => repo.get(name).maps);
   if (withMaps.length) {
-    const fragments = [];
-    for (const name of withMaps) {
-      for (const path of repo.get(name).mapFiles || []) {
-        fragments.push({ path, base: path.slice(path.lastIndexOf("/") + 1) });
-      }
-    }
-    const registered = fragments.length
-      ? await inside(run, registerMaps(fragments), { mountpoint, timeoutMs: 300000 })
+    const mapFiles = withMaps.flatMap((name) => repo.get(name).mapFiles || []);
+    const registered = mapFiles.length
+      ? await registerMapFiles(run, mapFiles, { mountpoint })
       : { ok: false, output: "" };
     output += registered.output;
     if (!registered.ok) {
@@ -665,25 +679,59 @@ const NEEDS_UPDMAP = "needs-updmap";
  * behind a marker line. Any lookup that fails prints the marker and stops
  * with exit 9, which is what the caller tests instead of the output: the
  * console echoes the command itself, marker text included, whenever the
- * output is long enough that the echo cannot be told apart from it. One shell
- * line, so the whole registration is one round trip.
+ * output is long enough that the echo cannot be told apart from it. A write
+ * that fails stops it with exit 1, which the caller treats the same way.
  *
- * @param {{path: string, base: string}[]} fragments guest path and basename,
- *   as repo.json records them
+ * Each path is spelled once, in a loop. The script used to spell it three
+ * times, all fragments on one line, and the line outgrew the console's: the
+ * Inria poster's fontawesome7 and MnSymbol came to 1013 bytes, the runner
+ * refused the command after tlmgr had installed both, and the install
+ * failed with the packages on the disk and their maps unregistered -- which
+ * no later compile repaired, since the tlpdb then held them.
+ *
+ * @param {string[]} paths guest paths without the leading slash, as repo.json
+ *   records them
  */
-function registerMaps(fragments) {
+function registerMaps(paths) {
   const stop = `{ echo ${NEEDS_UPDMAP}; exit 9; }`;
-  const steps = [
+  return [
     `pd=$(kpsewhich pdftex.map) || ${stop}`,
-    `cfg=$(kpsewhich updmap.cfg) || ${stop}`
-  ];
-  for (const fragment of fragments) {
-    steps.push(`frag="/${fragment.path}"; test -r "$frag" || ${stop}`);
-    steps.push(`grep -qxF "Map ${fragment.base}" "$cfg" || echo "Map ${fragment.base}" >> "$cfg"`);
-    steps.push(`if ! grep -qF "% tex-repo: ${fragment.path}" "$pd"; then ` +
-      `{ echo "% tex-repo: ${fragment.path}"; cat "$frag"; } >> "$pd"; fi`);
+    `cfg=$(kpsewhich updmap.cfg) || ${stop}`,
+    `for p in ${paths.join(" ")}; do f="/$p"; b="\${p##*/}"; test -r "$f" || ${stop}`,
+    `grep -qxF "Map $b" "$cfg" || echo "Map $b" >> "$cfg" || exit 1`,
+    `grep -qF "% tex-repo: $p" "$pd" || { echo "% tex-repo: $p"; cat "$f"; } >> "$pd" || exit 1; done`
+  ].join("; ");
+}
+
+/**
+ * Register map fragments in place (registerMaps), in as few console commands
+ * as fit the line: as many paths to a command as its line holds, so seven or
+ * so TeX Live map paths ride one command and more ride several. A path the
+ * loop cannot carry unquoted, or one too long for a command of its own,
+ * answers not ok without running anything, and the caller rebuilds the map
+ * database instead -- as it does when a command finds a lookup failing.
+ *
+ * @param {string[]} paths guest paths without the leading slash
+ * @returns {Promise<{ok: boolean, output: string}>}
+ */
+export async function registerMapFiles(run, paths, { mountpoint = MOUNTPOINT, timeoutMs = 300000 } = {}) {
+  if (!paths.length || !paths.every((path) => /^[A-Za-z0-9][A-Za-z0-9+._\/-]*$/.test(path))) {
+    return { ok: false, output: "" };
   }
-  return steps.join("; ");
+  const batches = [];
+  for (const path of [...new Set(paths)]) {
+    const last = batches.at(-1);
+    if (last && fitsLine(registerMaps([...last, path]), mountpoint)) last.push(path);
+    else if (fitsLine(registerMaps([path]), mountpoint)) batches.push([path]);
+    else return { ok: false, output: "" };
+  }
+  let output = "";
+  for (const batch of batches) {
+    const result = await inside(run, registerMaps(batch), { mountpoint, timeoutMs });
+    output += result.output;
+    if (!result.ok) return { ok: false, output };
+  }
+  return { ok: true, output };
 }
 
 /** The dependency apk complained about, if that is what went wrong. */
@@ -806,14 +854,22 @@ export async function installedTl(run, { names, mountpoint = MOUNTPOINT, db = TL
 /**
  * Everything needed to go from a formatted disk to a usable Alpine: unpack,
  * mount what a chroot needs, and point apk somewhere that exists.
+ *
+ * Whether a distribution is there and which is one question (release()),
+ * where it was two. `installed` is the answer a caller already has -- the
+ * release, or null for none -- so a boot that asked it to decide whether to
+ * bootstrap at all does not ask again. `verify: false` leaves out the closing
+ * check that apk runs, for a caller that asks it later beside other questions
+ * in one chroot (the TeX page does, after its boot); `apk` is then null.
  */
 export async function bootstrap(run, {
-  name, mountpoint = MOUNTPOINT, transfer = TRANSFER, onStep = () => {}
+  name, mountpoint = MOUNTPOINT, transfer = TRANSFER, onStep = () => {}, installed = undefined, verify = true
 } = {}) {
-  const already = await isInstalled(run, { mountpoint });
+  const existing = installed !== undefined ? installed : await release(run, { mountpoint });
+  const already = existing !== null;
   let version;
   if (already) {
-    version = await release(run, { mountpoint });
+    version = existing;
     onStep({ type: "already-installed", release: version });
   } else {
     ({ release: version } = await unpack(run, { name, mountpoint, transfer, onStep }));
@@ -827,6 +883,7 @@ export async function bootstrap(run, {
   // installs name files), bringing back apk's warning about a directory with
   // no index.
   if (!already) await useLocalRepository(run, { mountpoint });
+  if (!verify) return { release: version, apk: null, wasAlready: already };
 
   const check = await inside(run, "apk --version", { mountpoint });
   if (!check.ok) {

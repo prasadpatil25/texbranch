@@ -88,6 +88,24 @@ export class SyncPlanner {
     if (this.machineOwed) this._armMachine();
   }
 
+  /**
+   * A project commit did not land, though the sync around it may have (the
+   * page reports it rather than throwing, so the machine lane is never
+   * undone by it). The dirty paths are kept, so the project lane is tried
+   * again -- after the idle stretch, not the short debounce: against a host
+   * that is down, the debounce would be a failing push every 15 s. Before
+   * this, a full sync's synced() cleared every timer, and the branch's
+   * project/ waited for the next edit. An edit meanwhile re-arms the short
+   * debounce, as ever.
+   */
+  projectFailed() {
+    this._clear("projectTimer");
+    this.projectTimer = this.setTimer(() => {
+      this.projectTimer = null;
+      this.run(this._fastKind());
+    }, this.machineIdleMs);
+  }
+
   /** Stop every timer (a closing machine). */
   stop() {
     this._clear("projectTimer");

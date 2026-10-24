@@ -51,15 +51,26 @@
 // document this one reads numbers from is compiled first when its xref file
 // is missing or older than that document's source (one level deep; the pair
 // is mutual and the recursion has to stop somewhere), and afterwards this
-// document's own labels are written out for the readers that name it. None
-// of that runs when no source in the project mentions xref, which is every
-// single-document project.
+// document's own labels are written out for the readers that name it. A
+// project whose sources never mention xref -- every single-document project
+// -- builds nothing first and writes nothing after, but finding that out is
+// not free: the scan lists the project and reads each of its root .tex files
+// on every compile.
+//
+// A pass is owed while one could change the page, and only then. The log
+// asks for one ("Label(s) may have changed"), or a tool between the passes
+// wrote an output the last pass did not read -- bibtex's .bbl among them:
+// a .bib edit used to stop after a clean pass 1 that typeset the previous
+// bibliography. Undefined references and citations ask for one too, unless
+// the pass wrote back the very .aux it read: the next pass would read the
+// same and print the same, so a draft's one dangling \ref used to cost
+// every compile the whole pass ceiling.
 
-import { MOUNTPOINT, rc } from "../guest/fs.js";
+import { MOUNTPOINT, MountError, MISSING, rc } from "../guest/fs.js";
 import { inside } from "../guest/alpine.js";
 import { parse as parseLog } from "./log.js";
 import { parseBytes as parseSynctex } from "./synctex.js";
-import { read, maybeRead, list, write, quote, importLines, scriptOutput, PROJECT_DIR, PROJECT_IN_CHROOT } from "./files.js";
+import { readMany, list, write, quote, importLines, scriptOutput, shellPrograms, PROJECT_DIR, PROJECT_IN_CHROOT } from "./files.js";
 import { labelsFromAux, xrefFile, targets as xrefTargets, dependencies as xrefDependencies } from "./xref.js";
 import { checkJob, compilerSpec, BIBTEX, DEFAULT_COMPILER } from "./profile.js";
 import { planInstall, texImports, texFonts } from "./packages.js";
@@ -103,6 +114,8 @@ import { planInstall, texImports, texFonts } from "./packages.js";
  *   synctex: Object|null,
  *   converged: boolean,
  *   format: {used: boolean, rejected: boolean},
+ *   programs: Array<Object>, what the machine has of the programs a failed
+ *     compile ran through shell escape (shellPrograms() in files.js)
  *   totalMs: number
  * }>}
  */
@@ -135,9 +148,13 @@ export async function compile(run, emulator, {
     ` ${quote(`${job}.tex`)} > /dev/null`,
     { timeoutMs }
   );
-  const readLog = async () => parseLog(
-    new TextDecoder().decode(await read(run, emulator, { path: `${job}.log` }))
-  );
+  // One command a read (files.js readMany()), where read() was a test -f and
+  // a cp: a log is read after every pass and every retry of one.
+  const readLog = async () => {
+    const bytes = (await readMany(run, emulator, [`${job}.log`])).get(`${job}.log`);
+    if (!bytes) throw new MountError(MISSING, `${job}.log is not in the project.`);
+    return parseLog(new TextDecoder().decode(bytes));
+  };
 
   /**
    * Install one plan and report it. Whether anything actually landed is the
@@ -161,21 +178,26 @@ export async function compile(run, emulator, {
     return record.added.length > 0;
   };
 
-  // A root source read before the passes is read once: the import plan and
-  // the xref scan below both want the document's own text, and each read is
-  // three guest round trips. Sources do not change during a compile (the
-  // xref files the chain writes are not sources).
-  const sourceReads = new Map();
-  const readSource = (path) => {
-    if (!sourceReads.has(path)) sourceReads.set(path, maybeRead(run, emulator, { path }));
-    return sourceReads.get(path);
-  };
-
   // The project's file list, read once: the import plan wants the names of
   // the packages and classes the project ships, and the xref scan below wants
   // its root documents.
   let listing = null;
   const projectList = () => (listing ??= list(run, emulator));
+
+  // The root .tex sources, read once and together: the import plan wants
+  // the document's own text and the xref scan every root document's, and
+  // they came off the disk one read() each -- two round trips a file, on
+  // every compile, for a scan that finds nothing in a single-document
+  // project. One archive now (readMany()), whatever their number. Sources do
+  // not change during a compile (the xref files the chain writes are not
+  // sources, and are not read here).
+  let rootReads = null;
+  const rootSources = () => (rootReads ??= (async () => {
+    const roots = (await projectList()).filter((file) => !file.includes("/") && /\.tex$/i.test(file));
+    const names = [...new Set([`${job}.tex`, ...roots.filter((file) => !file.startsWith("xref-"))])];
+    return readMany(run, emulator, names);
+  })());
+  const readSource = async (path) => (await rootSources()).get(path) ?? null;
 
   // The imports the project declares, and the font families it names, before
   // the first pass: a head start, not the authority. What packages pull in
@@ -238,8 +260,10 @@ export async function compile(run, emulator, {
       // document the user asked for: its pointers print ?? and the events
       // say why.
       try {
+        // The stock format's uncompressed copy is the compiler's, not the
+        // document's, so the other document's passes load it too.
         await compile(run, emulator, {
-          job: dep.job, compiler, maxPasses, wantBibtex, timeoutMs, autoInstall,
+          job: dep.job, compiler, maxPasses, wantBibtex, timeoutMs, autoInstall, baseFormat,
           buildDependencies: false,
           onStep: (event) => onStep({ ...event, dependency: dep.job })
         });
@@ -271,6 +295,10 @@ export async function compile(run, emulator, {
   let indexed = [];
   let digests = new Map();
   let glossaries = [];
+  // The digest of the .aux the next pass reads: the previous compile's
+  // before pass 1, then each pass's own. null is unknown, which never
+  // settles anything.
+  let auxRead = before.aux;
 
   for (let pass = 1; pass <= maxPasses; pass++) {
     rerun = false;
@@ -287,10 +315,13 @@ export async function compile(run, emulator, {
     // again the ordinary way. If that one is clean, the format was the
     // problem -- a package that does not survive a dump -- and the caller
     // hears it is rejected; if not, the error is the document's own. The rest
-    // of the compile goes on without the format either way.
+    // of the compile goes on without the format either way. Not for a file
+    // that is not installed: everything the dump read was on the disk, so the
+    // missing one is the body's, the install loop below is its answer, and
+    // the whole pass this spent without the format failed the same way.
     if (preamble) {
       formatOutcome.used = true;
-      if (log.errors.length) {
+      if (log.errors.length && !log.missingFiles.length) {
         preamble = null;
         result = await runPass();
         log = await readLog();
@@ -331,39 +362,36 @@ export async function compile(run, emulator, {
     // passes to confirm the compiler is consistent about it.
     if (log.errors.length) break;
 
-    // Bibtex once, after the first pass has recorded which citations the
-    // document uses. Its own exit code 1 is only warnings; code 2 means the
-    // .bib or a key is genuinely wrong, which the next pass will report as
-    // undefined citations -- there is nothing to gain by stopping here.
-    if (pass === 1 && wantBibtex && await hasCitations(run, job)) {
-      const bibStarted = Date.now();
-      const bib = await inside(run, `cd ${PROJECT_IN_CHROOT} && ${BIBTEX} ${quote(job)}`, { timeoutMs });
-      bibtex = { ran: true, code: bib.code, ms: Date.now() - bibStarted };
-      onStep({ type: "bibtex", code: bib.code, ms: bibtex.ms });
-    }
+    // The digest of the .aux this pass wrote, when a question below already
+    // asked for it; undefined when nothing has asked yet.
+    let auxWritten;
 
-    // The other programs a document can ask for between passes, the way
-    // latexmk runs them: biber for biblatex, makeindex for \makeindex,
-    // makeglossaries for glossaries, makeindex with nomencl's style for
-    // \makenomenclature. Each one's input exists after pass 1 only if pass 1
-    // wrote it (prepare() cleared the old ones), and a pass after the tool is
-    // owed whether or not the log asks for one -- an index changes no warning
-    // -- unless the tool wrote exactly the output pass 1 already read.
+    // The programs a document can ask for between passes, the way latexmk
+    // runs them: bibtex for \citation lines, biber for biblatex, makeindex
+    // for \makeindex, makeglossaries for glossaries, makeindex with nomencl's
+    // style for \makenomenclature. Each one's input exists after pass 1 only
+    // if pass 1 wrote it (prepare() cleared the old ones), and a pass after
+    // the tool is owed whether or not the log asks for one -- an index
+    // changes no warning, and neither does a .bib edit -- unless the tool
+    // wrote exactly the output pass 1 already read.
     if (pass === 1) {
-      const outcome = await runTools(run, emulator, job, { timeoutMs, onStep });
+      const outcome = await runTools(run, emulator, job, { timeoutMs, onStep, bibtex: wantBibtex });
       tools.push(...outcome.tools);
+      if (outcome.bibtex) bibtex = outcome.bibtex;
       rerun = outcome.changed;
       if (outcome.citationsFinal) citationsFinal = true;
       indexed = outcome.inputs;
       digests = outcome.digests;
       glossaries = outcome.glossaries;
+      auxWritten = outcome.aux;
     } else if (indexed.length) {
       // A later pass can move what the tools read: page numbers shift once a
       // table of contents or the index itself takes pages, and the .idx that
       // makeindex sorted names the old pages. latexmk reruns a tool whose
       // input changed; so does this. By content, not time -- every pass
       // rewrites the .idx, mostly with the same bytes.
-      const now = (await toolState(run, emulator, job, indexed)).digests;
+      const now = (await toolState(run, emulator, job, [...indexed, "aux"])).digests;
+      auxWritten = now.get("aux") ?? null;
       const moved = indexed.filter((ext) => now.get(ext) && now.get(ext) !== digests.get(ext));
       if (moved.length) {
         onStep({ type: "tool-rerun", pass, inputs: moved });
@@ -378,6 +406,25 @@ export async function compile(run, emulator, {
 
     if (!rerun && settled(log, { citationsFinal })) break;
     if (pass === maxPasses) break;
+
+    // Undefined references or citations are all that is left, and the next
+    // pass would read the .aux this one wrote. If that is the .aux this pass
+    // read, nothing it reads has moved -- the tools owe nothing, LaTeX asks
+    // for no rerun -- and it prints the same: a \ref to a label that does
+    // not exist, a key the .bib lacks. Asked only when something is
+    // unresolved, so a document that settles pays no round trip for it.
+    if (unresolved(log, { citationsFinal })) {
+      if (auxWritten === undefined) auxWritten = (await toolState(run, emulator, job, ["aux"])).digests.get("aux") ?? null;
+      if (!rerun && !asksRerun(log) && auxWritten !== null && auxWritten === auxRead) {
+        onStep({
+          type: "unresolved", pass,
+          references: log.references.map((r) => r.name),
+          citations: citationsFinal ? [] : log.citations.map((c) => c.name)
+        });
+        break;
+      }
+    }
+    auxRead = auxWritten ?? null;
   }
 
   // Artifacts come back through the share. The PDF and the synctex file may
@@ -398,14 +445,26 @@ export async function compile(run, emulator, {
   // current. The signature taken before pass 1 is the test: an artifact whose
   // size and nanosecond mtime did not move was not written now. Its synctex
   // is the same age and is left with it.
+  //
+  // What comes back comes back together (readMany()): the artifact and its
+  // synctex, and -- only when a document waits for this one's labels -- the
+  // .aux and the xref files as they stand. Each used to be a read() of its
+  // own, a test -f and a cp, and the .aux was read on every clean compile for
+  // a project that has no reader of it.
   let pdf = null;
   let dvi = null;
   let convert = null;
-  const stale = !await written(run, artifact, before);
+  const stale = !await written(run, artifact, before.signature);
+  const targets = !log.errors.length ? xrefTargets(await projectSources(), job) : [];
+  const wanted = [
+    ...(stale ? [] : [artifact, `${job}.synctex.gz`]),
+    ...(targets.length ? [`${job}.aux`, ...targets.map((target) => target.file)] : [])
+  ];
+  const outputs = wanted.length ? await readMany(run, emulator, [...new Set(wanted)]) : new Map();
   if (stale) {
     onStep({ type: "stale", file: artifact });
   } else if (spec.writes === "dvi") {
-    dvi = await maybeRead(run, emulator, { path: `${job}.dvi` });
+    dvi = outputs.get(`${job}.dvi`) ?? null;
     if (dvi) {
       const convertStarted = Date.now();
       const converted = await inside(
@@ -413,7 +472,7 @@ export async function compile(run, emulator, {
       );
       convert = { ran: true, code: converted.code, ms: Date.now() - convertStarted };
       if (converted.code === 0) {
-        pdf = await maybeRead(run, emulator, { path: `${job}.pdf` });
+        pdf = (await readMany(run, emulator, [`${job}.pdf`])).get(`${job}.pdf`) ?? null;
       }
       onStep({
         type: "convert", code: convert.code, ms: convert.ms,
@@ -421,24 +480,31 @@ export async function compile(run, emulator, {
       });
     }
   } else {
-    pdf = await maybeRead(run, emulator, { path: `${job}.pdf` });
+    pdf = outputs.get(`${job}.pdf`) ?? null;
   }
-  const synctexBytes = stale ? null : await maybeRead(run, emulator, { path: `${job}.synctex.gz` });
+  const synctexBytes = stale ? null : outputs.get(`${job}.synctex.gz`) ?? null;
   const synctex = synctexBytes ? await parseSynctex(synctexBytes) : null;
 
   // The labels this compile produced, for the documents that point in. A
   // failed run's aux is partial, so it replaces nothing; an unchanged file is
-  // left alone, so the project lane does not carry a rewrite whose only
-  // difference is a date.
-  if (log && !log.errors.length) {
-    const aux = await maybeRead(run, emulator, { path: `${job}.aux` });
+  // not rewritten, so the project lane does not carry a rewrite whose only
+  // difference is a date. It is touched, though: xrefFresh() calls it current
+  // only when it is newer than this document's source, and left at its old
+  // time after an edit that moved no label, it stayed "stale" -- and every
+  // compile of its reader compiled this document again first, and said the
+  // build had failed. A touch changes no blob, so no commit carries it.
+  if (targets.length) {
+    const aux = outputs.get(`${job}.aux`);
     const labels = aux ? labelsFromAux(new TextDecoder().decode(aux)) : new Map();
     if (labels.size) {
-      for (const target of xrefTargets(await projectSources(), job)) {
+      for (const target of targets) {
         const text = xrefFile(labels, target.prefix, `Generated from ${job}.aux by the compile chain`);
         const bytes = new TextEncoder().encode(text);
-        const current = await maybeRead(run, emulator, { path: target.file });
-        if (current && new TextDecoder().decode(current) === text) continue;
+        const current = outputs.get(target.file);
+        if (current && new TextDecoder().decode(current) === text) {
+          await rc(run, `touch -c ${quote(`${MOUNTPOINT}/${PROJECT_DIR}/${target.file}`)}`);
+          continue;
+        }
         await write(run, emulator, { path: target.file, bytes });
         xrefs.push({ file: target.file, from: job, labels: labels.size });
         onStep({
@@ -448,6 +514,15 @@ export async function compile(run, emulator, {
       }
     }
   }
+
+  // A program the document ran through shell escape may not be on the
+  // machine, and the log cannot say so: it records only that the shell ran
+  // the line. Asked after a compile that failed, and only of those programs
+  // (shellPrograms() in files.js); a compile that worked needs no reason.
+  const ran = [...new Set(log.shell
+    .filter((entry) => entry.program && (entry.status === "executed" || entry.status === "allowed"))
+    .map((entry) => entry.program))];
+  const programs = ran.length && (log.errors.length || !(pdf || dvi)) ? await shellPrograms(run, emulator, ran) : [];
 
   const totalMs = Date.now() - started;
   onStep({ type: "done", totalMs, pages: log.pages, errors: log.errors.length });
@@ -468,6 +543,7 @@ export async function compile(run, emulator, {
     stale,
     converged: settled(log),
     format: formatOutcome,
+    programs,
     totalMs
   };
 }
@@ -485,7 +561,18 @@ function settled(log, { citationsFinal = false } = {}) {
   return log.errors.length === 0 &&
          (citationsFinal || log.citations.length === 0) &&
          log.references.length === 0 &&
-         !log.warnings.some((w) => w.kind === "rerun");
+         !asksRerun(log);
+}
+
+/** Whether LaTeX itself asked for another pass ("Label(s) may have changed"). */
+function asksRerun(log) {
+  return log.warnings.some((w) => w.kind === "rerun");
+}
+
+/** A clean pass that left references, or citations that can still come, undefined. */
+function unresolved(log, { citationsFinal = false } = {}) {
+  return log.errors.length === 0 &&
+         (log.references.length > 0 || (!citationsFinal && log.citations.length > 0));
 }
 
 /** The tool inputs pass 1 writes, which prepare() clears before it. */
@@ -504,19 +591,26 @@ const TOOL_OUTPUTS = { bcf: "bbl", idx: "ind", glo: "gls", acn: "acr", nlo: "nls
  * makeindex forever, and a stale .bcf would ask for biber on behalf of a
  * document that moved to natbib; removing them means what exists after pass 1
  * is pass 1's (they are build outputs, regenerated by the pass that needs
- * them). One console command for both jobs. The signature -- size and
+ * them). One console command for all three jobs. The signature -- size and
  * nanosecond mtime, from the guest's busybox stat -- is null when the
  * artifact is absent or the answer cannot be read; null never counts as
- * stale, so a guest that cannot say keeps the old behaviour.
+ * stale, so a guest that cannot say keeps the old behaviour. The .aux's
+ * digest is the one pass 1 reads, for the fixed-point test after it; null
+ * when there is none, which never settles a compile. md5sum's stderr is
+ * redirected ahead of its input, so the missing .aux of a first compile
+ * prints nothing (redirections apply left to right).
+ *
+ * @returns {Promise<{signature: string|null, aux: string|null}>}
  */
 async function prepare(run, job, artifact) {
   const project = `${MOUNTPOINT}/${PROJECT_DIR}`;
   const { output } = await rc(
     run,
     `cd ${quote(project)} && j=${quote(job)} && for e in ${TOOL_INPUTS.join(" ")}; do rm -f "$j.$e"; done; ` +
-    `echo "sig:$(stat -c '%s %y' ${quote(artifact)} 2>/dev/null)"`
+    `echo "sig:$(stat -c '%s %y' ${quote(artifact)} 2>/dev/null)"; echo "aux:$(2>/dev/null md5sum<"$j.aux")"`
   );
-  return signatureIn(output);
+  const aux = String(output).match(/aux:([0-9a-f]{32})/);
+  return { signature: signatureIn(output), aux: aux ? aux[1] : null };
 }
 
 /** Whether the artifact was written since prepare() looked (unknown counts as yes). */
@@ -559,16 +653,28 @@ function signatureIn(output) {
  * learned: the glossaries the document declares, and `before`, the digests
  * the last run of the tools left.
  *
+ * bibtex is one of these tools (`bibtex`, pass 1 only), run once the first
+ * pass has recorded which citations the document uses, and judged like the
+ * rest: its .bbl is compared with the one pass 1 typeset. It used to run
+ * apart, before the digests, and owe nothing of its own -- so an edit to the
+ * .bib (an author's name, a title) after a clean pass 1 stopped the compile
+ * there, with the previous bibliography in the PDF. Its exit code 1 is only
+ * warnings; code 2 means the .bib or a key is genuinely wrong, which the
+ * next pass reports as undefined citations. It reports apart too (`bibtex`
+ * in the result, a "bibtex" step), as it always has.
+ *
  * biber is not in the TeX image (its Alpine package drags a Perl XS stack
  * the image does not carry, and rebuilding the image would change its
  * identity and refuse every branch built on the old one), so its absence is
  * reported with the fix rather than left as undefined citations. biblatex's
  * `backend=bibtex` writes \citation lines and goes through the bibtex step.
  */
-async function runTools(run, emulator, job, { timeoutMs, onStep, only = null, glossaries = null, before = null }) {
+async function runTools(run, emulator, job, { timeoutMs, onStep, only = null, glossaries = null, before = null, bibtex = false }) {
   // What is there before any tool runs: pass 1's inputs, and the outputs
-  // pass 1 typeset -- the previous compile's -- to compare afterwards.
-  const state = only ? null : await toolState(run, emulator, job, [...TOOL_INPUTS, ...Object.values(TOOL_OUTPUTS)]);
+  // pass 1 typeset -- the previous compile's -- to compare afterwards. And
+  // the .aux pass 1 wrote, which no tool reads but the pass loop compares
+  // (`aux` in the answer), in the same question.
+  const state = only ? null : await toolState(run, emulator, job, [...TOOL_INPUTS, ...Object.values(TOOL_OUTPUTS), "aux"]);
   const declared = glossaries ?? state.glossaries;
   // A document's .aux names its glossaries' files; without one, the main
   // glossary and the acronyms under their default names.
@@ -592,6 +698,17 @@ async function runTools(run, emulator, job, { timeoutMs, onStep, only = null, gl
     onStep({ type: "tool", ...record });
   };
 
+  let bib = null;
+  if (bibtex && !only && await hasCitations(run, job)) {
+    const started = Date.now();
+    const result = await inside(run, `cd ${PROJECT_IN_CHROOT} && ${BIBTEX} ${quote(job)}`, { timeoutMs });
+    bib = { ran: true, code: result.code, ms: Date.now() - started };
+    onStep({ type: "bibtex", code: result.code, ms: bib.ms });
+    // What it wrote decides the pass; what it read is the .aux, which every
+    // pass rewrites, so it is not one of the inputs a later pass reruns on.
+    writes.push("bbl");
+  }
+
   if (input("bcf")) {
     if (only || await hasBiber(run, { timeoutMs })) await tool("biber", `biber ${quote(job)}`, ["bcf"], ["bbl"]);
     else {
@@ -612,14 +729,20 @@ async function runTools(run, emulator, job, { timeoutMs, onStep, only = null, gl
 
   let digests = new Map();
   let changed = false;
-  if (reads.length) {
+  if (writes.length) {
     const outputs = [...new Set(writes)];
     digests = (await toolState(run, emulator, job, [...new Set([...reads, ...outputs])])).digests;
     const moved = outputs.filter((ext) => !digests.get(ext) || digests.get(ext) !== previous.get(ext));
     changed = moved.length > 0;
-    if (!changed) onStep({ type: "tool-unchanged", tools: tools.filter((t) => t.ran).map((t) => t.tool), outputs });
+    if (!changed) {
+      const ran = [...(bib ? ["bibtex"] : []), ...tools.filter((t) => t.ran).map((t) => t.tool)];
+      onStep({ type: "tool-unchanged", tools: ran, outputs });
+    }
   }
-  return { tools, citationsFinal, inputs: [...new Set(reads)], digests, changed, glossaries: declared };
+  return {
+    tools, bibtex: bib, citationsFinal, inputs: [...new Set(reads)], digests, changed, glossaries: declared,
+    aux: state ? state.digests.get("aux") ?? null : undefined
+  };
 }
 
 /** The glossaries' files when the .aux names none: the main glossary and the acronyms. */
@@ -693,11 +816,26 @@ async function xrefFresh(run, dep) {
   return ok;
 }
 
-/** Whether the first pass recorded any citations, which is what bibtex reads. */
+/**
+ * Whether the first pass recorded any citations, which is what bibtex reads:
+ * in the job's .aux, or in an .aux it names. \include writes a chapter's
+ * \citation lines into that chapter's own .aux and leaves only
+ * `\@input{chap1.aux}` in the main one, so a thesis whose citations all sit
+ * in chapters never got bibtex, and every compile ran to the pass ceiling
+ * waiting for citations that could not come. bibtex itself follows the same
+ * \@input lines. The names are relative to the project, where the engine
+ * ran, so sed puts the project's disk path in front of each.
+ */
 async function hasCitations(run, job) {
-  // Outside the chroot, so the disk path: the aux file is one of the project's
-  // own files, which both views see.
-  const aux = `${MOUNTPOINT}/${PROJECT_DIR}/${job}.aux`;
-  const { ok } = await rc(run, `grep -q '^\\\\citation' ${quote(aux)} 2>/dev/null`);
+  // Outside the chroot, so the disk path: the aux files are the project's
+  // own, which both views see. -s keeps a named .aux that is not there off
+  // the console; grep still answers 2 for it, which is not 0, so not a
+  // citation -- unless another file has one (-q stops at the first match).
+  const project = `${MOUNTPOINT}/${PROJECT_DIR}`;
+  const aux = quote(`${project}/${job}.aux`);
+  const { ok } = await rc(
+    run,
+    `grep -q -s '^\\\\citation' ${aux} $(sed -n 's|^\\\\@input{\\(.*\\)}$|${project}/\\1|p' ${aux} 2>/dev/null)`
+  );
   return ok;
 }

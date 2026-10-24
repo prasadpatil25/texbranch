@@ -25,33 +25,32 @@
 // uses and writes the PDF, log and synctex back through them.
 //
 // The TL2026 packs omit collection-publishers and collection-science, and they
-// do not carry Lato from collection-fontsextra. IEEEtran.cls and algorithm2e.sty
-// are the two files fqdoa needs that the packs do not carry; lato.sty (with its
-// fonts and maps) is the resume's. They are layered in from
-// spikes/tex/busytex-extra/ and a tar built by spikes/tex/busytex.mjs from the
-// tracked TeX image APKs. The packs do carry Font Awesome 5, but the tar pins
-// the TL2024 copy so the resume matches the machine. A project's own file of
-// that name wins. A document needing another package outside the packs and the
-// extras still fails as it would under Tectonic, which is why the machine
-// remains the complete engine.
+// do not carry Lato from collection-fontsextra. What a document needs from
+// those comes from the machine's own TeX tree (files.js treeFiles()), which is
+// the same TeX Live release: before the compile, every package, class,
+// bibliography style and database the project's sources ask for, and what
+// those ask for in turn, that neither the packs (their own file list, beside
+// them) nor the project carries; after it, any file the log still names as
+// missing, and the compile again. A file the machine does not have yet its
+// installer puts there, from its mirror, as a machine compile would; and a
+// file of a font package brings the whole package, since its .fd files,
+// metrics and fonts are named by no source (the page's tree, app/tex.js
+// machineTree()). Lists kept in the repository did this first -- copies of
+// IEEEtran.cls and the algorithm styles, and a tar of Lato and Font Awesome
+// 5 from tracked APKs -- and each paper beyond them stopped at its first
+// \usepackage they lacked. A project's own file of a name wins.
 //
 // The cross-document machinery is VM-only for now, as it is under Tectonic:
 // BusyTeX's worker can return the project's files after a compile, but the app
 // has not wired xref generation to this lane, so \Sref/\Mref print ?? here.
 
-import { gunzip, untar } from "./archive.js";
-import { readProject, write } from "./files.js";
+import { readProject, apply } from "./files.js";
 import { parse as parseLog } from "./log.js";
 import { parseBytes as parseSynctex } from "./synctex.js";
+import { texImports } from "./packages.js";
 
 /** Where spikes/tex/busytex.mjs puts the engine and packs. */
 export const ASSETS = new URL("../../spikes/tex/image/busytex/", import.meta.url);
-
-/** The support files the packs omit; spikes/tex/busytex.mjs builds this directory. */
-export const EXTRA_ASSETS = new URL("extra/", ASSETS);
-
-/** The packed font files (Lato and Font Awesome 5) built from the image APKs. */
-export const EXTRA_PACK = "texmf.tar.gz";
 
 /**
  * The packs to preload and to offer to BusyTeX's package resolver.
@@ -74,8 +73,44 @@ export const PACKS = ["texlive-extra.js"];
 /** Compiler names this lane runs, and the BusyTeX driver each selects. */
 export const DRIVERS = { pdflatex: "pdftex_bibtex8" };
 
-/** Files the data packs omit; the project's copy wins if it has one. */
-export const EXTRA_FILES = ["IEEEtran.cls", "algorithm2e.sty"];
+/**
+ * The file list of a pack, as the release ships it beside the pack
+ * (texlive-extra.txt: one path a line). What a pack carries is what a
+ * compile does not ask the machine for.
+ */
+export function packListUrl(pack, assets = ASSETS) {
+  return new URL(pack.replace(/\.js$/, ".txt"), assets).href;
+}
+
+/** How many rounds a compile follows what fetched files load, and retries what its log says is missing. */
+const TREE_ROUNDS = 8;
+const MISSING_ROUNDS = 3;
+
+/**
+ * What a source asks TeX to load, as the files that would satisfy each ask:
+ * a package or class (texImports(): `name.sty` or `name.cls`, whichever
+ * exists), a \LoadClass, the style a \bibliographystyle names and the
+ * databases a \bibliography names. A line with \IfFileExists is left out --
+ * its load is the source's own fallback, altacv.cls's simpleicons -- and so
+ * is one that defines a macro, whose loads run only when the macro does
+ * (IEEEtran's newtxmath, for its comsoc option alone). Asking for too much
+ * costs a lookup; what this misses the log names, and the compile asks then.
+ *
+ * @param {string} text a .tex, .sty or .cls source
+ * @returns {string[][]} each ask's acceptable files, e.g. [["algorithm.sty", "algorithm.cls"]]
+ */
+export function texNeeds(text) {
+  const lines = String(text).split("\n")
+    .filter((line) => !/\\IfFileExists|\\def\b|\\(?:re)?newcommand|\\providecommand|\\DeclareRobustCommand/.test(line));
+  const code = lines.join("\n").replace(/(^|[^\\])%.*$/gm, "$1");
+  const needs = texImports(code).map((name) => [`${name}.sty`, `${name}.cls`]);
+  for (const m of code.matchAll(/\\LoadClass(?:WithOptions)?\s*(?:\[[^\]]*\]\s*)?\{([^}]+)\}/g)) needs.push([`${m[1].trim()}.cls`]);
+  for (const m of code.matchAll(/\\bibliographystyle\s*\{([^}]+)\}/g)) needs.push([`${m[1].trim()}.bst`]);
+  for (const m of code.matchAll(/\\bibliography\s*\{([^}]+)\}/g)) {
+    for (const name of m[1].split(",")) if (name.trim()) needs.push([`${name.trim().replace(/\.bib$/i, "")}.bib`]);
+  }
+  return needs;
+}
 
 /** Build artifacts from this job never travel back into the engine. */
 const JOB_OUTPUTS = /\.(?:pdf|log|xdv|synctex\.gz|fls|fdb_latexmk|aux|out|toc)$/i;
@@ -99,14 +134,6 @@ export function workerUrl(assets = ASSETS) {
   return new URL("busytex_worker.js", assets).href;
 }
 
-export function extraUrl(name, assets = EXTRA_ASSETS) {
-  return new URL(name, assets).href;
-}
-
-export function extraPackUrl(assets = EXTRA_ASSETS) {
-  return extraUrl(EXTRA_PACK, assets);
-}
-
 export function isTextPath(path) {
   return TEXT.test(path);
 }
@@ -124,20 +151,23 @@ export function isJobOutput(path, job) {
 export class BusytexCompiler {
   constructor({
     assets = ASSETS,
-    extra = EXTRA_ASSETS,
     WorkerImpl = globalThis.Worker,
     fetchImpl = globalThis.fetch
   } = {}) {
     this.assets = assets instanceof URL ? assets : new URL(assets, import.meta.url);
-    this.extra = extra instanceof URL ? extra : new URL(extra, import.meta.url);
     this.WorkerImpl = WorkerImpl;
     this.fetch = fetchImpl ? fetchImpl.bind(globalThis) : null;
     this._worker = null;
     this._ready = null;
     this._rejectLoad = null;
     this._pending = null;
-    this._extras = new Map();
-    this._extraPack = null;
+    // What the packs carry, by file name (packNames()), and the files this
+    // session took from the machine's tree, by name -- a font package's
+    // metrics and fonts among them, which no source names, so every compile
+    // is handed them all again. The tree does not change under a session
+    // but for an install, which adds names.
+    this._packNames = null;
+    this._tree = new Map();
     this._prints = [];
     this._lastPercent = -1;
     this._generation = 0;
@@ -298,49 +328,54 @@ export class BusytexCompiler {
     });
   }
 
-  async _extraFile(name) {
-    if (!this._extras.has(name)) {
+  /**
+   * Every file name the packs carry, from the lists the release ships beside
+   * them, once a session; null when a list cannot be read, and then nothing
+   * is asked of the machine before a compile -- only what the log names
+   * after one. A failure is not kept, so the next compile tries again.
+   */
+  packNames() {
+    if (!this._packNames) {
       const pending = (async () => {
-        if (!this.fetch) throw new Error("BusyTeX extras need fetch");
-        const response = await this.fetch(extraUrl(name, this.extra));
-        if (!response.ok) throw new Error(
-          `could not fetch ${name} (HTTP ${response.status}); run node spikes/tex/busytex.mjs`
-        );
-        return new Uint8Array(await response.arrayBuffer());
+        if (!this.fetch) return null;
+        const names = new Set();
+        for (const pack of PACKS) {
+          const response = await this.fetch(packListUrl(pack, this.assets));
+          if (!response.ok) return null;
+          for (const line of (await response.text()).split(/\r?\n/)) {
+            const name = line.slice(line.lastIndexOf("/") + 1).trim();
+            if (name) names.add(name);
+          }
+        }
+        return names;
       })();
-      this._extras.set(name, pending);
-      // A dropped connection should not make every later compile fail from a
-      // cached rejection; the next compile tries the fetch again.
-      pending.catch(() => {
-        if (this._extras.get(name) === pending) this._extras.delete(name);
-      });
+      this._packNames = pending;
+      pending.then((names) => { if (!names && this._packNames === pending) this._packNames = null; },
+        () => { if (this._packNames === pending) this._packNames = null; });
     }
-    return this._extras.get(name);
+    return this._packNames;
   }
 
   /**
-   * The font pack, if this asset directory has one.
-   *
-   * It is optional so a checkout built before the pack existed still compiles
-   * documents that do not need Lato or Font Awesome. A 404 is cached as an
-   * empty list; a network or decode failure is dropped from the cache so the
-   * next compile can retry it.
+   * Files from the machine's tree (`tree.find`, files.js treeFiles() in the
+   * page), kept for the session: a name found once is not asked again, and a
+   * name not found is asked again next time -- an install may have put it
+   * there since.
    */
-  async _packedExtras() {
-    if (!this._extraPack) {
-      const pending = (async () => {
-        if (!this.fetch) return [];
-        const response = await this.fetch(extraPackUrl(this.extra));
-        if (!response.ok) return [];
-        const bytes = new Uint8Array(await response.arrayBuffer());
-        return [...untar(await gunzip(bytes))].map(([path, contents]) => ({ path, contents }));
-      })();
-      this._extraPack = pending;
-      pending.catch(() => {
-        if (this._extraPack === pending) this._extraPack = null;
-      });
+  async _fromTree(names, tree) {
+    const found = new Map();
+    const ask = [];
+    for (const name of names) {
+      if (this._tree.has(name)) found.set(name, this._tree.get(name));
+      else ask.push(name);
     }
-    return this._extraPack;
+    if (ask.length) {
+      for (const [name, bytes] of await tree.find(ask)) {
+        this._tree.set(name, bytes);
+        found.set(name, bytes);
+      }
+    }
+    return found;
   }
 
   /**
@@ -350,8 +385,12 @@ export class BusytexCompiler {
    * the parsed log, the PDF bytes, the parsed synctex, and pass fields the
    * panel reads. BusyTeX runs its own passes and bibtex internally, so the
    * panel shows one row for the whole run.
+   *
+   * `tree` is the machine's TeX tree, `{ find(names) -> Map<name, bytes> }`,
+   * for the files the packs lack (header); without one, a document needing
+   * such a file fails on it, as it always did.
    */
-  async compile(run, emulator, { job, compiler = "pdflatex", onStep = () => {} } = {}) {
+  async compile(run, emulator, { job, compiler = "pdflatex", onStep = () => {}, tree = null } = {}) {
     if (!job) throw new Error("a job name is required");
     const driver = driverFor(compiler);
     if (!driver) {
@@ -374,33 +413,76 @@ export class BusytexCompiler {
     for (const [path, bytes] of project) {
       files.push({ path, contents: isTextPath(path) ? new TextDecoder().decode(bytes) : bytes });
     }
-    const injected = [];
     const present = new Set(paths);
+    // A file a TeX lookup by name finds: the project's at any depth, and
+    // whatever is added below.
+    const own = new Set(paths.map((path) => path.split("/").pop()));
     const addExtra = (path, bytes) => {
-      if (present.has(path)) return;
+      if (present.has(path)) return false;
       files.push({ path, contents: isTextPath(path) ? new TextDecoder().decode(bytes) : bytes });
       present.add(path);
-      injected.push(path);
+      own.add(path.split("/").pop());
+      return true;
     };
-    for (const name of EXTRA_FILES) {
-      if (!present.has(name)) addExtra(name, await this._extraFile(name));
-    }
-    const packed = await this._packedExtras();
-    for (const file of packed) addExtra(file.path, file.contents);
-    if (injected.length) {
-      onStep({
-        type: "extras", files: injected,
-        packages: [...EXTRA_FILES, ...(packed.length ? ["lato", "fontawesome5"] : [])]
-      });
-    }
-    if (this._generation !== generation) {
+    const cancelled = () => {
+      if (this._generation === generation) return;
       const err = new Error("compile cancelled");
       err.cancelled = true;
       throw err;
-    }
+    };
 
-    this._prints = [];
-    const result = await this._compile(worker, {
+    // What the packs lack, from the machine's tree (header): the names the
+    // sources ask for that neither the packs nor the project carry, then the
+    // names those files ask for, round by round. A name is asked once a
+    // compile; a file is read as text only to find what it loads.
+    const packs = tree ? await this.packNames().catch(() => null) : null;
+    const carried = (name) => own.has(name) || (packs ? packs.has(name) : true);
+    const tried = new Set();
+    const fromTree = [];
+    const latin1 = new TextDecoder("latin1");
+    const inject = (name, bytes, next) => {
+      if (!addExtra(name, bytes)) return;
+      fromTree.push(name);
+      if (/\.(?:sty|cls|tex|ltx|def|cfg|clo)$/i.test(name)) next.push(latin1.decode(bytes));
+    };
+    // What this session already took from the tree, all of it: a font
+    // package's .fd files, metrics and fonts are named by no source, so a
+    // lookup by name would not bring them back.
+    if (tree) for (const [name, bytes] of this._tree) inject(name, bytes, []);
+    const take = async (texts, names = []) => {
+      let queue = texts;
+      let ask = new Set(names.filter((name) => !tried.has(name) && !own.has(name)));
+      for (let round = 0; round < TREE_ROUNDS; round++) {
+        const next = [];
+        for (const text of queue) {
+          for (const choices of texNeeds(text)) {
+            if (choices.some(carried)) continue;
+            // Found by an earlier compile this session: not asked again, and
+            // nor is the other choice, which the machine did not have.
+            const kept = choices.find((name) => this._tree.has(name));
+            if (kept) { inject(kept, this._tree.get(kept), next); continue; }
+            for (const name of choices) if (!tried.has(name)) ask.add(name);
+          }
+        }
+        if (ask.size) {
+          for (const name of ask) tried.add(name);
+          for (const [name, bytes] of await this._fromTree([...ask], tree)) inject(name, bytes, next);
+          ask = new Set();
+        }
+        if (!next.length) return;
+        queue = next;
+      }
+    };
+    if (tree && packs) {
+      await take([...project].filter(([path]) => /\.(?:tex|sty|cls|ltx)$/i.test(path)).map(([, bytes]) => latin1.decode(bytes)));
+      if (fromTree.length) onStep({ type: "tree", files: [...fromTree] });
+    }
+    cancelled();
+
+    // The compile, and again for each round of files its log names missing
+    // that the machine has: what the sources' text does not say -- a .def a
+    // package loads, a file the scan above left to the log -- the log does.
+    const request = () => ({
       files,
       main_tex_path: `${job}.tex`,
       // null lets BusyTeX decide from the source's \bibliography, the same
@@ -412,7 +494,22 @@ export class BusytexCompiler {
       verbose: "info",
       driver,
       data_packages_js: packUrls(this.assets)
-    }, onStep);
+    });
+    this._prints = [];
+    let result = await this._compile(worker, request(), onStep);
+    let attempts = 1;
+    for (let round = 0; tree && round < MISSING_ROUNDS; round++) {
+      const missing = parseLog(typeof result.log === "string" ? result.log : "").missingFiles;
+      if (!missing.length) break;
+      const before = fromTree.length;
+      await take([], missing);
+      if (fromTree.length === before) break;
+      onStep({ type: "tree", files: fromTree.slice(before), missing });
+      cancelled();
+      // A worker the last run discarded is started again (load()).
+      result = await this._compile(await this.load(onStep), request(), onStep);
+      attempts++;
+    }
 
     const bytesOf = (value) => {
       if (value instanceof Uint8Array) return value;
@@ -424,9 +521,13 @@ export class BusytexCompiler {
     const logText = typeof result.log === "string" ? result.log : "";
     const ms = Date.now() - started;
 
-    if (pdf) await write(run, emulator, { path: `${job}.pdf`, bytes: pdf });
-    if (logText) await write(run, emulator, { path: `${job}.log`, bytes: new TextEncoder().encode(logText) });
-    if (synctexBytes) await write(run, emulator, { path: `${job}.synctex.gz`, bytes: synctexBytes });
+    // One archive and one guest command for all three (files.js apply()),
+    // where a write() each was a command each.
+    const outputs = [];
+    if (pdf) outputs.push({ path: `${job}.pdf`, bytes: pdf });
+    if (logText) outputs.push({ path: `${job}.log`, bytes: new TextEncoder().encode(logText) });
+    if (synctexBytes) outputs.push({ path: `${job}.synctex.gz`, bytes: synctexBytes });
+    await apply(run, emulator, { writes: outputs });
 
     const log = parseLog(logText);
     if (result.exit_code !== 0 && !log.errors.length) {
@@ -436,7 +537,7 @@ export class BusytexCompiler {
       });
     }
     const code = result.exit_code === 0 ? 0 : 1;
-    onStep({ type: "pass", pass: 1, ms, code, errors: log.errors.length, attempts: 1 });
+    onStep({ type: "pass", pass: 1, ms, code, errors: log.errors.length, attempts });
     onStep({ type: "done", totalMs: ms, pages: log.pages, errors: log.errors.length });
 
     // Synctex is a convenience: a file the parser does not understand must not
@@ -451,7 +552,9 @@ export class BusytexCompiler {
       compiler: "wasm",
       backend: "busytex",
       engine: compiler,
-      passes: [{ pass: 1, ms, code, attempts: 1 }],
+      passes: [{ pass: 1, ms, code, attempts }],
+      // The files this compile took from the machine's tree, by name.
+      fromTree,
       bibtex: null,
       convert: null,
       installs: [],

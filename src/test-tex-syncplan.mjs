@@ -181,5 +181,40 @@ console.log("\na sync that failed is tried again after the next idle stretch");
   eq("and leaves no timer", t.pending(), 0);
 }
 
+console.log("\na project commit that did not land is tried again");
+{
+  // The full sync's machine commit landed and the project commit after it
+  // did not. synced() cleared every timer, and the branch's project/ waited
+  // for the next edit.
+  const t = planned();
+  t.planner.changed();
+  t.planner.hidden();
+  eq("the full sync ran", t.runs.map(([k]) => k), ["full"]);
+  t.planner.synced();
+  const failedAt = t.at();
+  t.planner.projectFailed();
+  t.advance(PROJECT_DELAY_MS);
+  eq("not on the short debounce, which against a host that is down is a push every 15 s", t.runs.length, 1);
+  t.advance(MACHINE_IDLE_MS);
+  eq("but after the idle stretch, down the project lane", t.runs.at(-1), ["project", failedAt + MACHINE_IDLE_MS]);
+  t.advance(10 * MACHINE_IDLE_MS);
+  eq("once", t.runs.length, 2);
+  eq("leaving no timer", t.pending(), 0);
+}
+{
+  const t = planned({ vouched: false });
+  t.planner.projectFailed();
+  t.advance(MACHINE_IDLE_MS);
+  eq("without the lease vouched for, the retry is a full sync", t.runs.map(([k]) => k), ["full"]);
+}
+{
+  const t = planned();
+  t.planner.projectFailed();
+  t.advance(1000);
+  t.planner.changed();
+  t.advance(PROJECT_DELAY_MS);
+  eq("an edit meanwhile brings it forward to the short debounce", t.runs, [["project", 1000 + PROJECT_DELAY_MS]]);
+}
+
 console.log(`\n${passed} passed, ${failed} failed`);
 if (failed) { console.log("failures: " + failures.join("; ")); process.exit(1); }

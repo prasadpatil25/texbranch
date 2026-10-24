@@ -9,8 +9,14 @@
 //
 // Run with: node src/test-tex-compile.mjs
 
-import { readFileSync } from "node:fs";
+import { readFileSync, mkdtempSync, writeFileSync, rmSync } from "node:fs";
+import { spawnSync } from "node:child_process";
+import { createHash } from "node:crypto";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { compile } from "./tex/compile.js";
+import { labelsFromAux, xrefFile } from "./tex/xref.js";
+import { tar } from "./tex/archive.js";
 import { parseOwnerMap } from "./tex/packages.js";
 import { cancellable } from "./guest/runner.js";
 
@@ -72,6 +78,10 @@ function tested(command) {
  */
 function scriptedGuest(replies, emulator) {
   const seen = [];
+  // Every project file a readMany() asked for, in order, found or not; and
+  // the names each one asked for together.
+  const tarred = [];
+  const tarCalls = [];
   const run = async (command) => {
     const bare = command.replace(/; echo rc=\$\?$/, "");
     seen.push(bare);
@@ -104,6 +114,18 @@ function scriptedGuest(replies, emulator) {
       const name = argv[1].slice("/disk/project/".length);
       if (emulator.assets[name]) emulator.files.set(argv[2].slice("/mnt/".length), emulator.assets[name]);
     }
+    // files.readMany(): the named files the fake disk has, tarred into the
+    // share, the way busybox answers `tar -c -T` (a missing name is left out).
+    if (argv[0] === "tar" && argv[1] === "-c") {
+      const share = (flag) => argv[argv.indexOf(flag) + 1].slice("/mnt/".length);
+      const names = new TextDecoder().decode(emulator.files.get(share("-T"))).split("\n").filter(Boolean);
+      const project = names.filter((name) => name.startsWith("project/")).map((name) => name.slice("project/".length));
+      tarred.push(...project);
+      tarCalls.push(project);
+      emulator.files.set(share("-f"), tar(project.filter((name) => emulator.assets[name])
+        .map((name) => ({ path: `project/${name}`, bytes: emulator.assets[name] }))));
+      return `${echoed}\nrc=0`;
+    }
     if (argv[0] === "mkdir" && argv.includes("&&")) {
       const at = argv.indexOf("cp");
       const target = argv[at + 2].slice("/disk/project/".length);
@@ -124,6 +146,8 @@ function scriptedGuest(replies, emulator) {
     return `${body}\nrc=${code}`;
   };
   run.seen = seen;
+  run.tarred = tarred;
+  run.tarCalls = tarCalls;
   return run;
 }
 
@@ -365,6 +389,46 @@ console.log("\na hard error stops after the pass that found it");
   check("but the PDF it still wrote came back", result.pdf instanceof Uint8Array);
 }
 
+console.log("\na failed compile asks the machine about the programs it ran");
+{
+  // The log says a program ran through shell escape, never whether the shell
+  // found it; after a compile that failed, the chain asks the machine
+  // (shellPrograms() in files.js), and only about those programs.
+  const ran = (log, record) => new TextEncoder().encode(new TextDecoder().decode(log) + record);
+  const allowed = "runsystem(latexminted batch x)...executed safely (allowed).\n\n";
+  const answer = "latexminted\t\t/usr/share/texmf-dist/scripts/minted/latexminted.py\tpython3\t0\n";
+  const setup = (log, code) => {
+    const emulator = fakeEmulator({ "main.log": log, "main.pdf": new Uint8Array([1]) });
+    const guest = scriptedGuest([
+      [/pdflatex/, ["", code]],
+      [/^grep -q .*citation/, ["", 1]],
+      [/^sh '\/mnt\/script-.*'latexminted'/, (bare) => {
+        const argv = words(bare);
+        emulator.files.set(argv[argv.indexOf(">") + 1].slice("/mnt/".length), new TextEncoder().encode(answer));
+        return ["", 0];
+      }],
+      [/^test -f /, (cmd) => { const p = tested(cmd); return ["", p && emulator.assets[p] ? 0 : 1]; }]
+    ], emulator);
+    return { emulator, guest };
+  };
+  const asks = (guest) => guest.seen.filter((c) => /^sh '\/mnt\/script-.*'latexminted'/.test(c)).length;
+
+  const failed = setup(ran(errLog, allowed), 1);
+  const result = await compile(failed.guest, failed.emulator, {});
+  eq("the machine's answer comes back with the result",
+     result.programs.map((p) => [p.program, p.path, p.script, p.interpreter, p.interpreterFound]),
+     [["latexminted", null, "/usr/share/texmf-dist/scripts/minted/latexminted.py", "python3", false]]);
+  eq("asked once", asks(failed.guest), 1);
+
+  const clean = setup(ran(cleanLog, allowed), 0);
+  const worked = await compile(clean.guest, clean.emulator, {});
+  eq("a compile that worked asks nothing", [asks(clean.guest), worked.programs], [0, []]);
+
+  const off = setup(ran(errLog, "runsystem(latexminted batch x)...disabled.\n\n"), 1);
+  const refused = await compile(off.guest, off.emulator, {});
+  eq("nor one whose programs TeX never ran", [asks(off.guest), refused.programs], [0, []]);
+}
+
 console.log("\nthe engine being missing says so");
 {
   const emulator = fakeEmulator({});
@@ -529,8 +593,7 @@ console.log("\na job name with spaces and dots compiles as itself");
   eq("the result names the job", result.job, "Resume v0.2");
   eq("one pass settled it", result.passes.length, 1);
   check("the xref scan reads a source the old alphabet skipped",
-        guest.seen.some((c) => c.includes("cp '/disk/project/Resume v0.2.tex'")),
-        JSON.stringify(guest.seen));
+        guest.tarred.includes("Resume v0.2.tex"), JSON.stringify(guest.tarred));
 
   for (const bad of ["a/b", "-dash", "main.tex", "a\nb"]) {
     let threw = null;
@@ -572,10 +635,11 @@ console.log("\nimports the document declares are installed before the first pass
   eq("and the pass itself needed no retries", result.passes[0].attempts, 1);
   check("an installed event was emitted", steps.some((e) => e.type === "installed"));
   eq("pdflatex ran exactly once", guest.seen.filter((c) => c.includes("pdflatex")).length, 1);
-  // The import plan and the xref scan both read the document; three guest
-  // round trips each, so the second reuses the first.
-  eq("and the document was copied out once, for the plan and the xref scan alike",
-     guest.seen.filter((c) => /^cp '\/disk\/project\/main\.tex'/.test(c)).length, 1);
+  // The import plan and the xref scan both read the document; the second
+  // reuses the first, and every root source comes in the same one command.
+  eq("and the document was read out once, for the plan and the xref scan alike",
+     guest.tarred.filter((name) => name === "main.tex").length, 1);
+  check("by no cp of its own", !guest.seen.some((c) => /^cp '\/disk\/project\/main\.tex'/.test(c)));
 }
 
 console.log("\na preamble format rides every pass");
@@ -867,16 +931,21 @@ const stateCalls = (guest) => guest.seen.filter((c) => /^sh '\/mnt\/script-/.tes
  * A guest for the between-passes tools: `files` as stateReply() takes them,
  * and whether the machine has biber. The pass, bibtex and tool commands are
  * recorded. The log is clean from the first pass on, so any pass after the
- * first is one the tools asked for.
+ * first is one the tools asked for -- unless `log` says otherwise.
+ * `citations`: the .aux records some, so bibtex runs; `auxBefore`: the
+ * digest of the .aux the previous compile left, as prepare() reads it.
  */
-function toolGuest(files = {}, { log = cleanLog, sig = null, biber = false, glossaries = [] } = {}) {
+function toolGuest(files = {}, {
+  log = cleanLog, sig = null, biber = false, glossaries = [], citations = false, auxBefore = null
+} = {}) {
   const emulator = fakeEmulator({ "main.log": log, "main.pdf": new TextEncoder().encode("%PDF-1.5\n") });
+  const prepared = [sig ? `sig:${sig.before}` : "", auxBefore ? `aux:${auxBefore}  -` : ""].filter(Boolean).join("\n");
   const guest = scriptedGuest([
     [/pdflatex/, ["", 0]],
-    [/^grep -q .*citation/, ["", 1]],
+    [/^grep -q .*citation/, ["", citations ? 0 : 1]],
     [/^sh '\/mnt\/script-/, stateReply(emulator, files, glossaries)],
     [/command -v \$b/, [biber ? "has:biber" : "", 0]],
-    [/for e in bcf idx glo acn nlo; do rm -f/, sig ? [`sig:${sig.before}`, 0] : ["", 0]],
+    [/for e in bcf idx glo acn nlo; do rm -f/, [prepared, 0]],
     [/^echo "sig:/, sig ? [`sig:${sig.after}`, 0] : ["", 0]],
     [/^test -f /, (cmd) => { const p = tested(cmd); return ["", p && emulator.assets[p] ? 0 : 1]; }]
   ], emulator);
@@ -1135,7 +1204,8 @@ console.log("\na PDF this compile did not write is not this compile's");
   eq("the result says why", result.stale, true);
   check("and a step says which file", steps.some((e) => e.type === "stale" && e.file === "main.pdf"));
   eq("its synctex is not read either", result.synctex, null);
-  check("the PDF was never copied out", !guest.seen.some((c) => /^cp '\/disk\/project\/main\.pdf'/.test(c)));
+  check("the PDF was never read out", !guest.tarred.includes("main.pdf") &&
+        !guest.seen.some((c) => /^cp '\/disk\/project\/main\.pdf'/.test(c)), JSON.stringify(guest.tarred));
 }
 {
   const { emulator, guest } = toolGuest({}, {
@@ -1149,6 +1219,355 @@ console.log("\na PDF this compile did not write is not this compile's");
   const { emulator, guest } = toolGuest({}, { sig: { before: "", after: "9 2026-10-18 16:30:04.7 +0000" } });
   const result = await compile(guest, emulator, {});
   check("a first PDF is fresh", result.pdf && !result.stale);
+}
+
+// ------------------------------------------------------- bibtex's own output
+
+console.log("\nbibtex's .bbl is judged like any tool's output");
+{
+  // The previous compile left its .aux and .bbl, so pass 1 is clean; then an
+  // author's name was fixed in the .bib. bibtex rewrote the .bbl after pass 1,
+  // and the old chain stopped there: the PDF kept the previous bibliography.
+  const { emulator, guest } = toolGuest((call) => ({ bbl: call === 0 ? d(1) : d(2) }), { citations: true });
+  const result = await compile(guest, emulator, {});
+  eq("a .bbl that moved owes the pass", result.passes.length, 2);
+  eq("bibtex ran once", guest.seen.filter((c) => /&& bibtex/.test(c)).length, 1);
+  eq("and is reported as it always was", result.bibtex && result.bibtex.ran, true);
+  eq("not as one of the other tools", result.tools, []);
+  const calls = guest.seen.map((c, i) => [c, i]).filter(([c]) => /^sh '\/mnt\/script-/.test(c)).map(([, i]) => i);
+  const bib = guest.seen.findIndex((c) => /&& bibtex/.test(c));
+  check("the .bbl is digested before bibtex and after it",
+        calls.length === 2 && calls[0] < bib && calls[1] > bib, JSON.stringify({ calls, bib }));
+  eq("the question after asks for the .bbl alone", words(guest.seen[calls[1]]).slice(4, -4), ["bbl"]);
+}
+{
+  const { emulator, guest } = toolGuest({ bbl: d(1) }, { citations: true });
+  const steps = [];
+  const result = await compile(guest, emulator, { onStep: (e) => steps.push(e) });
+  eq("a .bbl bibtex wrote again byte for byte owes nothing", result.passes.length, 1);
+  check("and a step names bibtex as the tool",
+        steps.some((e) => e.type === "tool-unchanged" && e.tools.join() === "bibtex" && e.outputs.join() === "bbl"));
+}
+{
+  const { emulator, guest } = toolGuest((call) => (call === 0 ? {} : { bbl: d(1) }), { citations: true });
+  const result = await compile(guest, emulator, {});
+  eq("a first .bbl owes the pass", result.passes.length, 2);
+}
+
+/** A POSIX shell with grep, sed and md5sum, to run the chain's own command lines; null for none. */
+function findShell() {
+  for (const shell of [process.env.RRD_SH, "sh", "bash", "dash"].filter(Boolean)) {
+    const probe = spawnSync(shell, ["-c", "command -v grep && command -v sed && command -v md5sum && echo ok"], { encoding: "utf8" });
+    if (!probe.error && /ok\s*$/.test(String(probe.stdout))) return shell;
+  }
+  return null;
+}
+const shell = findShell();
+
+/**
+ * Run a command the chain sent, in a scratch directory standing for the
+ * project. On stdin, not as `-c`'s argument: an MSYS shell spawned from
+ * Windows re-parses its command line and halves the backslashes the
+ * command's own quoting carries, which the guest's shell never sees.
+ */
+function inProject(files, command) {
+  const dir = mkdtempSync(join(tmpdir(), "rrd-compile-"));
+  try {
+    for (const [name, text] of Object.entries(files)) writeFileSync(join(dir, name), text);
+    // Relative to the scratch directory, so a temp path with spaces cannot
+    // split where the guest's /disk/project never would.
+    return spawnSync(shell, [], { cwd: dir, encoding: "utf8", input: command.replaceAll("/disk/project", ".") + "\n" });
+  } finally {
+    // WSL's bash.exe -- the only bash on a PowerShell PATH -- holds its
+    // working directory for a moment after it exits (EBUSY). A scratch
+    // directory left behind is not a failure of the chain.
+    try { rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }); } catch { /* left in tmp */ }
+  }
+}
+
+console.log("\ncitations in an \\include'd chapter's .aux still get bibtex");
+{
+  // \include writes a chapter's \citation lines into its own .aux and leaves
+  // \@input{chap1.aux} in the main one. Asked of the main .aux alone, a
+  // thesis cited nothing, never got bibtex, and ran every pass to the ceiling.
+  const { emulator, guest } = toolGuest({});
+  await compile(guest, emulator, {});
+  const asked = guest.seen.find((c) => /^grep -q -s /.test(c));
+  check("the question reads the .aux files the job's .aux inputs", asked && asked.includes("\\\\@input{"), asked);
+  if (!shell) {
+    console.log("  SKIP  no POSIX shell with grep and sed here to run it on");
+  } else if (asked) {
+    const ask = (files) => inProject(files, asked).status;
+    eq("a citation in the main .aux", ask({ "main.aux": "\\relax\n\\citation{knuth84}\n" }), 0);
+    eq("a citation only in a chapter's .aux, as \\include leaves it",
+       ask({ "main.aux": "\\relax\n\\@input{chap1.aux}\n\\bibdata{refs}\n", "chap1.aux": "\\relax\n\\citation{knuth84}\n" }), 0);
+    eq("chapters that cite nothing are no citation",
+       ask({ "main.aux": "\\relax\n\\@input{chap1.aux}\n", "chap1.aux": "\\relax\n" }), 1);
+    // grep says 2 for a file it cannot open, -s or not; the chain asks only
+    // whether the answer is 0.
+    check("an input .aux that is not there is no citation",
+          ask({ "main.aux": "\\relax\n\\@input{chap1.aux}\n" }) !== 0);
+    eq("and does not hide one elsewhere",
+       ask({ "main.aux": "\\relax\n\\citation{knuth84}\n\\@input{chap2.aux}\n" }), 0);
+    check("no .aux at all is no citation", ask({}) !== 0);
+  }
+}
+
+// ------------------------------------------- what another pass cannot define
+
+const unresolvedLog = new TextEncoder().encode(
+  "This is pdfTeX, Version 3.141592653-2.6-1.55.0 (TeX Live 2024)\n" +
+  "LaTeX Warning: Reference `sec:todo' on page 1 undefined on input line 7.\n\n" +
+  "LaTeX Warning: There were undefined references.\n\n" +
+  "Output written on main.pdf (1 page, 9123 bytes).\n"
+);
+
+console.log("\na reference no pass can define ends the compile once the .aux stands still");
+{
+  // Pass 1 wrote back the .aux the previous compile left, so pass 2 would
+  // read the same and print the same. The old chain read "There were
+  // undefined references" as a rerun request and ran to the ceiling.
+  const { emulator, guest } = toolGuest({ aux: d("c") }, { log: unresolvedLog, auxBefore: d("c") });
+  const steps = [];
+  const result = await compile(guest, emulator, { onStep: (e) => steps.push(e) });
+  eq("one pass, where four ran", result.passes.length, 1);
+  const step = steps.find((e) => e.type === "unresolved");
+  eq("a step names what stays undefined", step && [step.pass, step.references, step.citations], [1, ["sec:todo"], []]);
+  eq("the .aux came with the tools' question after pass 1, not one of its own", stateCalls(guest).length, 1);
+  check("the tools' question asked for it", words(stateCalls(guest)[0]).includes("aux"), stateCalls(guest)[0]);
+  eq("and the compile is not called converged", result.converged, false);
+}
+{
+  // A first compile has no .aux before it; pass 2 reads pass 1's and writes it back.
+  const { emulator, guest } = toolGuest({ aux: d("c") }, { log: unresolvedLog });
+  const result = await compile(guest, emulator, {});
+  eq("a first compile stops after pass 2", result.passes.length, 2);
+  eq("whose question asked for the .aux alone", words(stateCalls(guest)[1]).slice(4, -4), ["aux"]);
+}
+{
+  const { emulator, guest } = toolGuest((call) => ({ aux: d(call) }), { log: unresolvedLog, auxBefore: d("c") });
+  const result = await compile(guest, emulator, { maxPasses: 4 });
+  eq("an .aux that keeps moving still runs to the ceiling", result.passes.length, 4);
+}
+{
+  const rerunLog = new TextEncoder().encode(
+    "This is pdfTeX, Version 3.141592653-2.6-1.55.0 (TeX Live 2024)\n" +
+    "LaTeX Warning: Reference `sec:todo' on page 1 undefined on input line 7.\n\n" +
+    "LaTeX Warning: Label(s) may have changed. Rerun to get cross-references right.\n\n"
+  );
+  const { emulator, guest } = toolGuest({ aux: d("c") }, { log: rerunLog, auxBefore: d("c") });
+  const result = await compile(guest, emulator, { maxPasses: 3 });
+  eq("a rerun LaTeX asks for is run whatever the digest says", result.passes.length, 3);
+}
+{
+  const { emulator, guest } = toolGuest({}, { log: unresolvedLog });
+  const result = await compile(guest, emulator, { maxPasses: 4 });
+  eq("a guest that cannot say gets the old behaviour", result.passes.length, 4);
+}
+{
+  // A key the .bib lacks: bibtex's new .bbl still gets its pass, and then
+  // the citation that stays undefined ends the compile.
+  const citationLog = new TextEncoder().encode(
+    "This is pdfTeX, Version 3.141592653-2.6-1.55.0 (TeX Live 2024)\n" +
+    "LaTeX Warning: Citation `nokey' on page 1 undefined on input line 5.\n\n" +
+    "LaTeX Warning: There were undefined references.\n\n" +
+    "Output written on main.pdf (1 page, 9123 bytes).\n"
+  );
+  const { emulator, guest } = toolGuest((call) => (call === 0 ? { aux: d("c") } : { aux: d("c"), bbl: d(1) }),
+                                         { log: citationLog, citations: true, auxBefore: d("c") });
+  const steps = [];
+  const result = await compile(guest, emulator, { onStep: (e) => steps.push(e) });
+  eq("bibtex's pass ran, and no more", result.passes.length, 2);
+  const step = steps.find((e) => e.type === "unresolved");
+  eq("the key that stays undefined is named", step && step.citations, ["nokey"]);
+}
+if (shell) {
+  // prepare()'s digest, as the guest's shell answers it.
+  const { emulator, guest } = toolGuest({});
+  await compile(guest, emulator, {});
+  const asked = guest.seen.find((c) => /for e in bcf idx glo acn nlo; do rm -f/.test(c));
+  const aux = "\\relax\n\\newlabel{sec:a}{{1}{1}}\n";
+  const answer = inProject({ "main.aux": aux }, asked);
+  eq("the .aux before pass 1 is digested by the guest's shell",
+     (answer.stdout.match(/aux:([0-9a-f]{32})/) || [])[1], createHash("md5").update(aux).digest("hex"));
+  const none = inProject({}, asked);
+  check("and with none, there is no digest and nothing on stderr",
+        /aux:\s*$/m.test(none.stdout) && none.stderr === "", JSON.stringify(none));
+} else {
+  console.log("  SKIP  no POSIX shell here to run prepare()'s command on");
+}
+
+// ------------------------------------------------ an xref file that stands
+
+/**
+ * scriptedGuest() with modification times: a write onto the disk and a
+ * `touch -c` move a file's time on, and xrefFresh()'s question is answered
+ * from them -- newer than the source, and written from its .aux.
+ */
+function timedGuest(replies, emulator, mtime) {
+  let clock = 100;
+  const project = (path) => path.slice("/disk/project/".length);
+  const inner = scriptedGuest([
+    [/-newer/, (bare) => {
+      const argv = words(bare);
+      const file = argv[argv.indexOf("-name") + 1];
+      const source = project(argv[argv.indexOf("-newer") + 1]);
+      const bytes = emulator.assets[file];
+      const header = bytes ? new TextDecoder().decode(bytes).split("\n")[0] : "";
+      return ["", bytes && mtime[file] > mtime[source] && header.includes(argv[argv.indexOf("-qF") + 1]) ? 0 : 1];
+    }],
+    [/^touch -c /, (bare) => { mtime[project(words(bare)[2])] = ++clock; return ["", 0]; }],
+    ...replies
+  ], emulator);
+  const run = async (command, options) => {
+    const answer = await inner(command, options);
+    const argv = words(command.replace(/; echo rc=\$\?$/, ""));
+    if (argv[0] === "mkdir" && argv.includes("&&")) mtime[project(argv[argv.indexOf("cp") + 2])] = ++clock;
+    return answer;
+  };
+  run.seen = inner.seen;
+  return run;
+}
+
+console.log("\nan xref file whose labels did not move is touched, so its reader does not rebuild it");
+{
+  // The supplement's prose was edited and none of its labels moved. Its
+  // compile wrote nothing, so the file stayed older than its source, and
+  // every compile of the main text compiled the supplement again first --
+  // and said the build had failed.
+  const supplementAux = "\\newlabel{sup:capabilities}{{S-XIV}{9}{Provider Capabilities}{section.14}{}}\n";
+  const current = xrefFile(labelsFromAux(supplementAux), "S", "Generated from supplement.aux by the compile chain");
+  const emulator = fakeEmulator({
+    "repo-as-root-disk.tex": new TextEncoder().encode(
+      "\\makeatletter\n\\newcommand{\\Sref}[1]{\\@ifundefined{xr@S@#1}{??}{\\@nameuse{xr@S@#1}}}\n\\makeatother\n" +
+      "\\InputIfFileExists{xref-supplement.tex}{}{}\n"),
+    "supplement.tex": new TextEncoder().encode(
+      "\\makeatletter\n\\newcommand{\\Mref}[1]{\\@ifundefined{xr@M@#1}{??}{\\@nameuse{xr@M@#1}}}\n\\makeatother\n" +
+      "\\InputIfFileExists{xref-main.tex}{}{}\n"),
+    "repo-as-root-disk.log": cleanLog,
+    "repo-as-root-disk.aux": new TextEncoder().encode("\\newlabel{sec:loop}{{VII}{12}{The Loop}{section.7}{}}\n"),
+    "repo-as-root-disk.pdf": new Uint8Array([1]),
+    "supplement.log": cleanLog,
+    "supplement.aux": new TextEncoder().encode(supplementAux),
+    "supplement.pdf": new Uint8Array([1]),
+    "xref-supplement.tex": new TextEncoder().encode(current)
+  });
+  const mtime = { "repo-as-root-disk.tex": 1, "xref-supplement.tex": 5, "supplement.tex": 10 };
+  const replies = [
+    [/pdflatex/, ["", 0]],
+    [/^grep -q .*citation/, ["", 1]],
+    [/^test -f /, (cmd) => { const p = tested(cmd); return ["", p && emulator.assets[p] ? 0 : 1]; }]
+  ];
+  const rounds = [];
+  for (let round = 0; round < 2; round++) {
+    const guest = timedGuest(replies, emulator, mtime);
+    const steps = [];
+    await compile(guest, emulator, { job: "repo-as-root-disk", onStep: (e) => steps.push(e) });
+    rounds.push({ guest, steps });
+  }
+  const nested = ({ guest }) => guest.seen.filter((c) => c.includes("pdflatex") && c.includes("supplement.tex")).length;
+  eq("the compile after the edit builds the supplement once", nested(rounds[0]), 1);
+  check("whose unchanged file is touched", rounds[0].guest.seen.includes("touch -c '/disk/project/xref-supplement.tex'"),
+        JSON.stringify(rounds[0].guest.seen.filter((c) => /touch/.test(c))));
+  eq("and not rewritten", new TextDecoder().decode(emulator.assets["xref-supplement.tex"]), current);
+  check("no build is reported failed", rounds.every(({ steps }) => !steps.some((e) => e.type === "xref-failed")));
+  eq("the next compile finds it current, and builds nothing first", nested(rounds[1]), 0);
+}
+
+// ---------------------------------------------- what a compile reads, and how
+
+console.log("\nwhat a compile reads comes back in few commands");
+{
+  // Every read was a test -f and a cp: the root sources one by one, the log
+  // after each pass, then the PDF, its synctex and the .aux. Now an archive
+  // each time (files.js readMany()), and the .aux only for a reader.
+  const gz = readFileSync(new URL("./testdata/tex/warn.synctex.gz", import.meta.url));
+  const emulator = fakeEmulator({
+    "main.tex": new TextEncoder().encode("\\documentclass{article}\n\\input{intro}\n"),
+    "intro.tex": new TextEncoder().encode("Intro.\n"),
+    "main.log": cleanLog, "main.pdf": new Uint8Array([1]), "main.synctex.gz": new Uint8Array(gz),
+    "main.aux": new TextEncoder().encode("\\relax\n")
+  });
+  const guest = scriptedGuest([[/pdflatex/, ["", 0]], [/^grep -q .*citation/, ["", 1]]], emulator);
+  const result = await compile(guest, emulator, {});
+  check("the PDF and its synctex came back", result.pdf instanceof Uint8Array && result.synctex !== null);
+  eq("no test -f was sent", guest.seen.filter((c) => /^test -f/.test(c)).length, 0);
+  eq("no project file was copied out on its own", guest.seen.filter((c) => /^cp '\/disk\/project\//.test(c)).length, 0);
+  eq("the root sources, the log and the outputs: three reads",
+     guest.tarCalls, [["main.tex", "intro.tex"], ["main.log"], ["main.pdf", "main.synctex.gz"]]);
+  check("the .aux is not read when no document waits for its labels", !guest.tarred.includes("main.aux"));
+}
+{
+  // A reader waits for this document's labels: the .aux and the xref file as
+  // it stands come with the PDF.
+  const emulator = fakeEmulator({
+    "repo-as-root-disk.tex": new TextEncoder().encode(
+      "\\makeatletter\n\\newcommand{\\Sref}[1]{\\@ifundefined{xr@S@#1}{}{}}\n\\makeatother\n" +
+      "\\InputIfFileExists{xref-supplement.tex}{}{}\n"),
+    "supplement.tex": new TextEncoder().encode(
+      "\\makeatletter\n\\newcommand{\\Mref}[1]{\\@ifundefined{xr@M@#1}{}{}}\n\\makeatother\n" +
+      "\\InputIfFileExists{xref-main.tex}{}{}\n"),
+    "repo-as-root-disk.log": cleanLog,
+    "repo-as-root-disk.aux": new TextEncoder().encode("\\newlabel{sec:loop}{{VII}{12}{The Loop}{section.7}{}}\n"),
+    "repo-as-root-disk.pdf": new Uint8Array([1]),
+    "xref-supplement.tex": new TextEncoder().encode("% current\n")
+  });
+  const guest = scriptedGuest([
+    [/pdflatex/, ["", 0]], [/^grep -q .*citation/, ["", 1]], [/-newer/, ["xref-supplement.tex", 0]],
+    [/^test -f /, (cmd) => { const p = tested(cmd); return ["", p && emulator.assets[p] ? 0 : 1]; }]
+  ], emulator);
+  const result = await compile(guest, emulator, { job: "repo-as-root-disk" });
+  eq("the artifact, its synctex, the .aux and the reader's xref file are one read",
+     guest.tarCalls.at(-1),
+     ["repo-as-root-disk.pdf", "repo-as-root-disk.synctex.gz", "repo-as-root-disk.aux", "xref-main.tex"]);
+  eq("and the labels still travel", result.xrefs.map((x) => x.file), ["xref-main.tex"]);
+}
+
+console.log("\na file the body needs is installed, not blamed on the preamble format");
+{
+  // Everything the dump read was on the disk, so a missing file is the
+  // body's. The pass used to run again without the format first -- a whole
+  // pass, failing the same way -- before the install that fixes it.
+  let installed = false;
+  const emulator = fakeEmulator({ "main.tex": new TextEncoder().encode("\\documentclass{article}\n"),
+    "main.pdf": new Uint8Array([1]), "main.log": missingLog });
+  const guest = scriptedGuest([
+    [/pdflatex/, () => { emulator.assets["main.log"] = installed ? cleanLog : missingLog; return ["", installed ? 0 : 1]; }],
+    [/^grep -q .*citation/, ["", 1]],
+    [/^test -f /, (cmd) => { const p = tested(cmd); return ["", p && emulator.assets[p] ? 0 : 1]; }]
+  ], emulator);
+  const result = await compile(guest, emulator, {
+    format: "/run/rrd-fmt/pre-1",
+    autoInstall: {
+      map: parseOwnerMap("newpkg.sty texmf-dist-newpkg\n"),
+      install: async (names) => { installed = true; return { added: names }; }
+    }
+  });
+  const passes = guest.seen.filter((c) => c.includes("pdflatex"));
+  eq("two engine runs: the one that met the missing file, and the one after the install", passes.length, 2);
+  check("both loaded the format", passes.every((c) => c.includes("-fmt=")), JSON.stringify(passes));
+  eq("which is used and not rejected", result.format, { used: true, rejected: false });
+  eq("and the compile is clean", result.log.errors.length, 0);
+}
+
+console.log("\nthe other document's passes load the stock format's uncompressed copy too");
+{
+  const emulator = fakeEmulator({
+    "repo-as-root-disk.tex": new TextEncoder().encode(
+      "\\makeatletter\n\\newcommand{\\Sref}[1]{\\@ifundefined{xr@S@#1}{}{}}\n\\makeatother\n" +
+      "\\InputIfFileExists{xref-supplement.tex}{}{}\n"),
+    "supplement.tex": new TextEncoder().encode(
+      "\\makeatletter\n\\newcommand{\\Mref}[1]{\\@ifundefined{xr@M@#1}{}{}}\n\\makeatother\n" +
+      "\\InputIfFileExists{xref-main.tex}{}{}\n"),
+    "repo-as-root-disk.log": cleanLog, "repo-as-root-disk.pdf": new Uint8Array([1]),
+    "supplement.log": cleanLog, "supplement.pdf": new Uint8Array([1])
+  });
+  const guest = scriptedGuest([[/pdflatex/, ["", 0]], [/^grep -q .*citation/, ["", 1]], [/-newer/, ["", 1]],
+    [/^test -f /, (cmd) => { const p = tested(cmd); return ["", p && emulator.assets[p] ? 0 : 1]; }]], emulator);
+  await compile(guest, emulator, { job: "repo-as-root-disk", baseFormat: "/run/rrd-fmt/base-pdflatex" });
+  const nested = guest.seen.filter((c) => c.includes("pdflatex") && c.includes("supplement.tex"));
+  check("the dependency's pass names the base format",
+        nested.length > 0 && nested.every((c) => c.includes("/run/rrd-fmt/base-pdflatex")), JSON.stringify(nested));
 }
 
 console.log(`\n${passed} passed, ${failed} failed`);

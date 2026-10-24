@@ -9,7 +9,7 @@
 // Run with: node src/test-tex-log.mjs
 
 import { readFileSync } from "node:fs";
-import { parse } from "./tex/log.js";
+import { parse, shellEscapeNotes } from "./tex/log.js";
 
 let passed = 0, failed = 0;
 const failures = [];
@@ -62,6 +62,15 @@ console.log("\na log whose only fault is warnings");
   eq("overfull line (detected at line)", overfull.line, 7);
   eq("overfull points at the source file", overfull.file, "warn.tex");
   eq("rerun warning classified", log.warnings.some((w) => w.kind === "rerun"), true);
+  // The summary is its own kind: it is printed while any reference is
+  // undefined, a \ref to a label that exists nowhere included, and as a
+  // rerun request it held every such compile to the pass ceiling.
+  eq("the rerun request is the label warning, not the summary",
+     log.warnings.filter((w) => w.kind === "rerun").map((w) => w.message),
+     ["LaTeX Warning: Label(s) may have changed. Rerun to get cross-references right."]);
+  eq("the summary is classified apart",
+     log.warnings.filter((w) => w.kind === "undefined").map((w) => w.message),
+     ["LaTeX Warning: There were undefined references."]);
   eq("pages", log.pages, 1);
   eq("exit-code story: no errors but the PDF is wrong", log.errors.length === 0 && log.citations.length > 0, true);
 }
@@ -98,6 +107,19 @@ console.log("\na TeX Live log that wraps warnings at 79 columns");
   eq("TeX Live overfull end line", overfull.endLine, 90);
   eq("pages", log.pages, 12);
   eq("bytes", log.outputBytes, 270123);
+}
+{
+  // XeTeX hands its pages to xdvipdfmx and never learns the PDF's size, so
+  // its line has no bytes. Required, they left every machine XeLaTeX compile
+  // (the Inria poster's among them) without a page count.
+  const xetex = parse("This is XeTeX, Version 3.141592653-2.6-0.999997 (TeX Live 2026)\n" +
+    "(./inria-poster.tex)\nOutput written on inria-poster.pdf (1 page).\n");
+  eq("XeTeX's output line gives the page count", xetex.pages, 1);
+  eq("and no size, rather than a wrong one", xetex.outputBytes, null);
+  eq("in the plural too", parse("Output written on main.pdf (3 pages).\n").pages, 3);
+  eq("its .xdv line, with -no-pdf, still has both",
+     [parse("Output written on main.xdv (3 pages, 9312 bytes).\n").pages,
+      parse("Output written on main.xdv (3 pages, 9312 bytes).\n").outputBytes], [3, 9312]);
 }
 
 // -------------------------------------------------------------- file stack
@@ -229,6 +251,76 @@ console.log("\nfile names with spaces, from the image's own pdflatex");
      two.errors[0].file, "chapters/a b.tex");
   const closed = parse("(./main.tex (./a.tex) (./b.sty)\n! Undefined control sequence.\nl.5 \\z\n");
   eq("and files closed on the same line come off again", closed.errors[0].file, "main.tex");
+}
+
+console.log("\nprograms run through shell escape");
+{
+  // TeX's record of each, wrapped at 79 columns like any line and ended by an
+  // empty one. The program's own failure is not in the log: `executed` only
+  // says the shell ran the line.
+  const record = (command, status) =>
+    `runsystem(${command})...${status}.`.match(/.{1,79}/g).join("\n") + "\n\n";
+  const long = "latexminted batch --timestamp 20261024101500 _minted-inria-poster/_C0FFEE.data.minted";
+  const log = parse(
+    "This is XeTeX, Version 3.141592653-2.6-0.999997 (TeX Live 2026)\n" +
+    "(./inria-poster.tex\n" +
+    record(long, "executed safely (allowed)") +
+    record("inkscape --export-filename=fig.pdf fig.svg", "disabled (restricted)") +
+    record("TEXINPUTS=.: \"gnuplot\" plot.gnuplot", "executed") +
+    record("epstopdf a.eps", "disabled") +
+    "! Undefined control sequence.\nl.4 \\x\n" +
+    ")\n! Emergency stop.\n");
+  eq("each record is read, a wrapped one whole",
+     log.shell.map((s) => [s.program, s.status]),
+     [["latexminted", "allowed"], ["inkscape", "restricted"], ["gnuplot", "executed"], ["epstopdf", "disabled"]]);
+  eq("with its command as TeX logged it", log.shell[0].command, long);
+  eq("the lines a wrapped record took keep the file stack right", log.errors[0].file, "inria-poster.tex");
+  eq("and the file still closes after it", log.errors[1].file, null);
+  const cut = parse("runsystem(latexminted batch --timestamp 20261024101500 _minted-inria-poster/_C0F\n");
+  eq("a record the log was cut short in keeps its program, with no status",
+     cut.shell.map((s) => [s.program, s.status]), [["latexminted", null]]);
+  eq("a log with none has none", parse("Output written on x.pdf (1 page, 2 bytes).\n").shell, []);
+}
+{
+  // The notes: what the log says ran, read against what the machine has.
+  const log = parse([
+    "runsystem(latexminted batch x)...executed safely (allowed).", "",
+    "runsystem(latexminted cleanfile x)...executed safely (allowed).", "",
+    "runsystem(gnuplot plot.gnuplot)...executed.", "",
+    "runsystem(pygmentize -V)...executed.", "",
+    "runsystem(kpsewhich x.sty)...executed.", "",
+    "runsystem(inkscape fig.svg)...disabled (restricted).", "",
+    "runsystem(epstopdf a.eps)...disabled.", "",
+    "runsystem(unasked x)...executed.", ""
+  ].join("\n"));
+  const notes = shellEscapeNotes(log, [
+    { program: "latexminted", path: null, script: "/usr/share/texmf-dist/scripts/minted/latexminted.py",
+      interpreter: "python3", interpreterFound: false },
+    { program: "gnuplot", path: null, script: null, interpreter: null, interpreterFound: null },
+    { program: "pygmentize", path: "/usr/bin/pygmentize", script: null, interpreter: "python3", interpreterFound: false },
+    { program: "kpsewhich", path: "/usr/bin/kpsewhich", script: null, interpreter: null, interpreterFound: null }
+  ]);
+  eq("one note a program that did not run, in the log's order", notes.length, 5);
+  check("a missing command whose TeX Live script is on the disk names the script and its missing interpreter",
+        /runs latexminted through shell escape, and the machine has no latexminted command: TeX Live's \/usr\/share\/texmf-dist\/scripts\/minted\/latexminted\.py is on the disk but not installed as one, and it runs under python3, which the machine does not have/.test(notes[0]),
+        notes[0]);
+  check("a program with no command and no script is named as missing",
+        /runs gnuplot through shell escape, and the machine has no gnuplot$/.test(notes[1]), notes[1]);
+  check("a command whose interpreter is missing names both",
+        /\/usr\/bin\/pygmentize is a python3 script, but the machine has no python3/.test(notes[2]), notes[2]);
+  check("restricted shell escape is named as the refusal",
+        /runs inkscape through shell escape, and restricted shell escape refused it/.test(notes[3]), notes[3]);
+  check("and shell escape that is off, as off",
+        /runs epstopdf through shell escape, and shell escape is off in this engine/.test(notes[4]), notes[4]);
+  check("a program that is there, interpreter and all, gets no note", !notes.some((n) => /kpsewhich/.test(n)), notes.join(" | "));
+  check("nor one the machine was not asked about", !notes.some((n) => /unasked/.test(n)), notes.join(" | "));
+  const script = shellEscapeNotes(parse("runsystem(foo x)...executed.\n\n"),
+    [{ program: "foo", path: null, script: "/t/scripts/foo/foo.lua", interpreter: "texlua", interpreterFound: true }]);
+  check("a script whose interpreter is there is still not a command",
+        script.length === 1 && /no foo command: TeX Live's \/t\/scripts\/foo\/foo\.lua is on the disk but not installed as one$/.test(script[0]),
+        script.join(" | "));
+  eq("no records, no notes", shellEscapeNotes(parse("! Undefined control sequence.\nl.4 \\x\n"), []), []);
+  eq("nor with no log at all", shellEscapeNotes(null), []);
 }
 
 console.log(`\n${passed} passed, ${failed} failed`);

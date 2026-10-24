@@ -24,8 +24,25 @@
 //                                            node spikes/tex/busytex.mjs
 //   node tools/smoke-tex.mjs --resume        the above, then upload
 //                                            texs/resume and compile it; the
-//                                            check for Lato and Font Awesome 5
-//   node tools/smoke-tex.mjs --install       also compile a document whose
+//                                            check for Lato and Font Awesome 5:
+//                                            BusyTeX unpacks Lato's container
+//                                            in the machine's memory
+//   node tools/smoke-tex.mjs --rrd           with --busytex, upload texs/rrd and
+//                                            compile its main paper under
+//                                            BusyTeX: IEEEtran, the algorithm
+//                                            styles and IEEEtran.bst from the
+//                                            machine's TeX tree, which the
+//                                            packs lack
+//   node tools/smoke-tex.mjs --inria         upload texs/inria and compile the
+//                                            poster with XeLaTeX on the
+//                                            machine: its fonts and packages
+//                                            installed from the mirror, code
+//                                            by listings, citations by bibtex
+//   node tools/smoke-tex.mjs --shell         compile a document whose package
+//                                            runs a program the machine cannot
+//                                            (minted's), and check the page
+//                                            names the program and why
+//   node tools/smoke-tex.mjs --install      also compile a document whose
 //                                            package is absent from the image,
 //                                            so tlmgr installs it from the
 //                                            baked TeX Live mirror
@@ -39,7 +56,7 @@
 // handle on the editor and state the driver reads and types through.
 
 import http from "node:http";
-import { createReadStream, existsSync, readFileSync, statSync, mkdtempSync, rmSync } from "node:fs";
+import { createReadStream, existsSync, readFileSync, readdirSync, statSync, mkdtempSync, rmSync } from "node:fs";
 import { join, extname, dirname, normalize } from "node:path";
 import { tmpdir } from "node:os";
 import { spawn } from "node:child_process";
@@ -51,7 +68,10 @@ const REAL = process.argv.includes("--real");
 const KEEP = process.argv.includes("--keep");
 const RESUME = process.argv.includes("--resume");
 const INSTALL = process.argv.includes("--install");
-const BUSYTEX = RESUME || process.argv.includes("--busytex");
+const RRD = process.argv.includes("--rrd");
+const INRIA = process.argv.includes("--inria");
+const SHELL = process.argv.includes("--shell");
+const BUSYTEX = RESUME || RRD || process.argv.includes("--busytex");
 const PORT = Number(process.env.SMOKE_PORT || 8017);
 const CDP_PORT = Number(process.env.SMOKE_CDP_PORT || 9337);
 const CHROME = process.env.CHROME ||
@@ -418,6 +438,41 @@ async function run() {
     await page(`__smoke.setMain("main.tex", { remember: false }); __smoke.refreshFiles()`);
   }
 
+  if (SHELL) {
+    // A program run through shell escape that the machine cannot run. The
+    // compile fails, the chain asks the machine about the programs the log
+    // says ran (shellPrograms()), and the page says which and why. minted is
+    // the document at hand -- the Inria poster used it -- but the page knows
+    // no package by name: the note comes from the log and the machine.
+    console.log("\na program run through shell escape that the machine cannot run");
+    const source = "\\documentclass{article}\n\\usepackage{minted}\n\\begin{document}\n" +
+      "\\begin{minted}{latex}\n\\section{Hello}\n\\end{minted}\n\\end{document}\n";
+    await page(`(async () => {
+      await __smoke.texFiles.write(__smoke.guestRun, __smoke.state.emulator, {
+        path: "shell-escape.tex", bytes: new TextEncoder().encode(${JSON.stringify(source)})
+      });
+      if (__smoke.state.project) __smoke.state.project.dirty.mark("shell-escape.tex");
+      await __smoke.refreshFiles();
+      __smoke.setMain("shell-escape.tex", { remember: false });
+    })()`);
+    await page(`__smoke.state.lastResult = null; document.getElementById("compile").click()`);
+    await waitFor("the shell-escape compile to start", `__smoke.state.compiling`, MIN).catch(() => {});
+    const shellDone = await waitFor("the shell-escape compile to finish",
+      `!__smoke.state.compiling && !!__smoke.state.lastResult && __smoke.state.lastResult.job === "shell-escape"`, 15 * MIN);
+    record("the compile finishes", shellDone === true, String(shellDone));
+    const shellResult = await page(`(() => { const r = __smoke.state.lastResult;
+      return { errors: r.log.errors.map((e) => e.message).slice(0, 3), shell: r.log.shell, programs: r.programs,
+        notes: [...document.querySelectorAll("#log > div")].map((d) => d.textContent).filter((t) => /through shell escape, and/.test(t)) };
+    })()`);
+    record("it fails, and the log records what it ran", shellResult.errors.length > 0 && shellResult.shell.length > 0,
+      JSON.stringify(shellResult));
+    record("the machine is asked about each program", shellResult.programs.length > 0 &&
+      shellResult.programs.every((p) => shellResult.shell.some((s) => s.program === p.program)), JSON.stringify(shellResult.programs));
+    record("and the page names the program and why it did not run", shellResult.notes.length > 0, JSON.stringify(shellResult));
+    for (const note of shellResult.notes) console.log(`      | ${note.trim()}`);
+    await page(`__smoke.setMain("main.tex", { remember: false }); __smoke.refreshFiles()`);
+  }
+
   // The other lane: the same project, compiled by the WASM engine in the tab.
   // This is where the vendored assets are actually fetched over HTTP (the
   // suite reads them from disk), decoded in the browser, and driven through
@@ -453,7 +508,12 @@ async function run() {
   }
 
   if (RESUME) {
-    console.log("\nresume: Lato and Font Awesome 5 from the extra pack");
+    // Lato is in neither the image nor the packs: BusyTeX unpacks the
+    // mirror's container in memory on the machine and takes the whole
+    // package from there, never installing it (app/tex.js machineTree(),
+    // files.js containerFiles()). Font Awesome 5 the packs carry, so it is
+    // not asked for.
+    console.log("\nresume: Lato and Font Awesome 5 from the machine's TeX tree");
     const seeded = await page(`(async () => {
       const names = ["Prasad_Patil_Resume_altacv.tex", "altacv.cls"];
       for (const name of names) {
@@ -480,8 +540,13 @@ async function run() {
     record("BusyTeX compiles the resume", resumeDone === true, String(resumeDone));
     const resume = await page(`(() => { const r = __smoke.state.lastResult;
       return { job: r.job, backend: r.backend, pdf: !!r.pdf, pages: r.log.pages,
-        errors: r.log.errors.length, shown: __smoke.viewer.pages.length };
+        errors: r.log.errors.length, shown: __smoke.viewer.pages.length,
+        fromTree: (r.fromTree || []).length, packages: ["lato.sty", "lato.map", "fontawesome5.sty"]
+          .filter((name) => (r.fromTree || []).includes(name)) };
     })()`);
+    record("Lato came whole from the machine's tree, its map included, and Font Awesome 5 from the packs",
+      resume.packages.join() === "lato.sty,lato.map" && resume.fromTree > 100,
+      JSON.stringify({ fromTree: resume.fromTree, packages: resume.packages }));
     record("with Lato and Font Awesome 5 available", resume.pdf && resume.errors === 0, JSON.stringify(resume));
     record("and the viewer shows its pages", resume.shown >= 1 && resume.shown === resume.pages, JSON.stringify(resume));
     const fonts = await page(`(() => {
@@ -529,6 +594,115 @@ async function run() {
     record("with Lato and Font Awesome 5", xfonts.some((name) => /lato/i.test(name)) &&
       xfonts.some((name) => /fontawesome/i.test(name)), xfonts.join(", "));
   }
+
+  if (RRD) {
+    // The packs lack collection-science and collection-publishers: this paper
+    // stopped at its \usepackage{algorithm}, and its bibliography would have
+    // waited on IEEEtran.bst after it. They come from the machine's own TeX
+    // tree now (src/tex/busytex.js). Its \Sref pointers print ?? here, as
+    // xref is the machine's alone.
+    console.log("\nthe rrd paper with BusyTeX pdfLaTeX: IEEEtran, the algorithm styles and IEEEtran.bst from the machine's TeX tree");
+    const dir = join(ROOT, "texs/rrd");
+    const walk = (at) => readdirSync(join(dir, at), { withFileTypes: true }).flatMap((entry) =>
+      entry.isDirectory() ? walk(at ? `${at}/${entry.name}` : entry.name) : [at ? `${at}/${entry.name}` : entry.name]);
+    const names = walk("").filter((name) => /\.(tex|bib)$/.test(name));
+    const seeded = await page(`(async () => {
+      const writes = [];
+      for (const name of ${JSON.stringify(names)}) {
+        const response = await fetch("/texs/rrd/" + name.split("/").map(encodeURIComponent).join("/"));
+        if (!response.ok) throw new Error(name + " answered HTTP " + response.status);
+        writes.push({ path: name, bytes: new Uint8Array(await response.arrayBuffer()) });
+        if (__smoke.state.project) __smoke.state.project.dirty.mark(name);
+      }
+      await __smoke.texFiles.apply(__smoke.guestRun, __smoke.state.emulator, { writes });
+      await __smoke.refreshFiles();
+      __smoke.setMain("repo-as-root-disk.tex", { remember: false });
+      return writes.length;
+    })()`);
+    record("the paper and its generated tables are on the project", seeded === names.length, `${seeded} of ${names.length}`);
+
+    await page(`(() => {
+      const c = document.getElementById("compiler");
+      c.value = "pdflatex"; c.dispatchEvent(new Event("change"));
+    })()`);
+    await page(`__smoke.state.lastResult = null; document.getElementById("compile").click()`);
+    await waitFor("the rrd compile to start", `__smoke.state.compiling`, MIN).catch(() => {});
+    const rrdDone = await waitFor("the rrd compile to finish",
+      `!__smoke.state.compiling && __smoke.state.lastResult &&
+       __smoke.state.lastResult.backend === "busytex" && __smoke.state.lastResult.job === "repo-as-root-disk"`,
+      20 * MIN);
+    record("BusyTeX compiles the rrd paper", rrdDone === true, String(rrdDone));
+    const rrd = await page(`(() => { const r = __smoke.state.lastResult;
+      return { pdf: !!r.pdf, pages: r.log.pages, errors: r.log.errors.map((e) => e.message),
+        citations: r.log.citations.map((c) => c.name), shown: __smoke.viewer.pages.length, fromTree: r.fromTree || [] };
+    })()`);
+    record("the files the packs lack came from the machine's tree",
+      ["IEEEtran.cls", "IEEEtran.bst", "algorithm.sty", "algpseudocode.sty", "algorithmicx.sty"].every((name) => rrd.fromTree.includes(name)),
+      JSON.stringify(rrd.fromTree));
+    record("with no errors: algorithm and algpseudocode load", rrd.pdf && rrd.errors.length === 0, JSON.stringify(rrd));
+    record("and every citation resolves: bibtex8 read IEEEtran.bst", rrd.citations.length === 0, JSON.stringify(rrd.citations.slice(0, 5)));
+    record("and the viewer shows its pages", rrd.shown >= 1 && rrd.shown === rrd.pages, JSON.stringify(rrd));
+  }
+
+  if (INRIA) {
+    // XeLaTeX on the machine, with fonts and packages the image lacks
+    // (fontawesome7, MnSymbol, Inria Sans, Fira Mono), which the installer
+    // fetches from the mirror. The poster used minted, which needs a Python
+    // the machine lacks, and biber, which it lacks too; it now uses listings
+    // and biblatex's bibtex backend.
+    console.log("\nthe inria poster with XeLaTeX on the machine");
+    const dir = join(ROOT, "texs/inria");
+    const walk = (at) => readdirSync(join(dir, at), { withFileTypes: true }).flatMap((entry) =>
+      entry.isDirectory() ? walk(at ? `${at}/${entry.name}` : entry.name) : [at ? `${at}/${entry.name}` : entry.name]);
+    const names = walk("").filter((name) => !/(^README\.md$|demo\.png$)/.test(name));
+    const seeded = await page(`(async () => {
+      const writes = [];
+      for (const name of ${JSON.stringify(names)}) {
+        const response = await fetch("/texs/inria/" + name.split("/").map(encodeURIComponent).join("/"));
+        if (!response.ok) throw new Error(name + " answered HTTP " + response.status);
+        writes.push({ path: name, bytes: new Uint8Array(await response.arrayBuffer()) });
+        if (__smoke.state.project) __smoke.state.project.dirty.mark(name);
+      }
+      await __smoke.texFiles.apply(__smoke.guestRun, __smoke.state.emulator, { writes });
+      await __smoke.refreshFiles();
+      __smoke.setMain("inria-poster.tex", { remember: false });
+      return writes.length;
+    })()`);
+    record("the poster and its theme are on the project", seeded === names.length, `${seeded} of ${names.length}`);
+    await page(`(() => {
+      const s = document.getElementById("engineKind");
+      s.value = "machine"; s.dispatchEvent(new Event("change"));
+      const c = document.getElementById("compiler");
+      c.value = "xelatex"; c.dispatchEvent(new Event("change"));
+    })()`);
+    await page(`__smoke.state.lastResult = null; document.getElementById("compile").click()`);
+    await waitFor("the poster compile to start", `__smoke.state.compiling`, MIN).catch(() => {});
+    const posterDone = await waitFor("the poster compile to finish",
+      `!__smoke.state.compiling && __smoke.state.lastResult && __smoke.state.lastResult.job === "inria-poster"`, 30 * MIN);
+    record("the machine compiles the poster with XeLaTeX", posterDone === true, String(posterDone));
+    const poster = await page(`(() => { const r = __smoke.state.lastResult;
+      return { compiler: r.compiler, pdf: !!r.pdf, pages: r.log.pages, errors: r.log.errors.map((e) => e.message).slice(0, 5),
+        citations: r.log.citations.map((c) => c.name), installed: (r.installs || []).flatMap((i) => i.added),
+        shown: __smoke.viewer.pages.length };
+    })()`);
+    const written = await page(`(async () => {
+      const bytes = await __smoke.texFiles.read(__smoke.guestRun, __smoke.state.emulator, { path: "inria-poster.log" });
+      return (new TextDecoder().decode(bytes).match(/^Output written on .*$/m) || ["no output line"])[0];
+    })()`);
+    console.log(`      | its log: ${written}`);
+    record("with no errors: listings, not minted", poster.pdf && poster.errors.length === 0, JSON.stringify(poster));
+    record("and every citation resolves through bibtex", poster.citations.length === 0, JSON.stringify(poster.citations));
+    record("and the viewer shows its pages", poster.shown >= 1 && poster.shown === poster.pages, JSON.stringify(poster));
+    console.log(`      installed for it: ${poster.installed.join(", ") || "nothing"}`);
+    // What follows compiles main.tex with pdfLaTeX: the reboot's first compile
+    // is checked for the preamble format the first session kept, which an
+    // XeLaTeX compile never has.
+    await page(`(() => {
+      const c = document.getElementById("compiler");
+      c.value = "pdflatex"; c.dispatchEvent(new Event("change"));
+      __smoke.setMain("main.tex", { remember: false });
+    })()`);
+  }
   await page(`(() => {
     const s = document.getElementById("engineKind");
     s.value = "machine"; s.dispatchEvent(new Event("change"));
@@ -546,6 +720,15 @@ async function run() {
   record("and nothing is owed after it", await page(`!__smoke.planner.machineOwed`));
   record("the tree still carries both lanes",
     synced.paths.includes("manifest.json") && synced.paths.includes("project/main.tex"));
+  // The WASM lanes put nothing on the disk: installing Lato for BusyTeX made
+  // this sync 470 chunks, 117.5 MB; unpacked in memory it is a few chunks.
+  const uploads = (await logLines()).map((l) => l.match(/(\d+) chunks, (\d+) uploaded, ([\d.]+) MB/)).filter(Boolean);
+  const last = uploads.at(-1);
+  // The poster's packages are installed onto the disk by tlmgr, so that sync
+  // is large by design.
+  if (INRIA) console.log(`      the upload, with the poster's installs: ${last ? last[0] : "no sync line"}`);
+  else record("and its upload is small: the WASM lanes wrote nothing big onto the disk",
+    !!last && Number(last[3]) < 20, last ? last[0] : "no sync line");
 
   console.log("\nhistory");
   await page(`document.getElementById("history").click()`);
@@ -601,8 +784,10 @@ async function run() {
   const restored = lines.map((l) => l.match(/restored (\d+) chunks in [\d.]+ s: (\d+) from this browser's copy, (\d+) downloaded/)).find(Boolean);
   record("its chunks are restored", !!restored && Number(restored[1]) > 0, restored ? restored[0] : "no restore line");
   if (restored) {
+    // The copy is counted by object, and chunks with the same bytes share one
+    // (a TeX install's disk has some), so "none downloaded" is the test.
     record("every one from this browser's copy, none downloaded",
-      Number(restored[2]) === Number(restored[1]) && Number(restored[3]) === 0, restored[0]);
+      Number(restored[2]) > 0 && Number(restored[2]) <= Number(restored[1]) && Number(restored[3]) === 0, restored[0]);
   }
   record("the project pull finds the disk already the branch's",
     !lines.some((l) => /files? pulled from the branch/.test(l)),

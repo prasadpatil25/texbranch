@@ -8,100 +8,41 @@
 //
 //   node spikes/tex/busytex.mjs [--force]
 //
-// It writes spikes/tex/image/busytex/, copies the two LPPL files from
-// spikes/tex/busytex-extra/ into extra/, and packs Lato and Font Awesome 5
-// from the tracked TeX image APKs into extra/texmf.tar.gz. The archive's
-// SHA-256 is pinned: a changed release at the same URL is a different engine,
-// and the parity measurement in src/tex/busytex.js was made against these
-// bytes.
+// It writes spikes/tex/image/busytex/. The archive's SHA-256 is pinned: a
+// changed release at the same URL is a different engine, and the parity
+// measurement in src/tex/busytex.js was made against these bytes. What the
+// packs lack -- collection-science, collection-publishers, most fonts -- is
+// not packed here: the page takes it from the machine's own TeX tree, the
+// same TeX Live release (src/tex/busytex.js).
 
 import { createHash } from "node:crypto";
 import {
-  createReadStream, createWriteStream, existsSync, mkdirSync, mkdtempSync,
-  readdirSync, rmSync, statSync, copyFileSync, writeFileSync
+  createReadStream, createWriteStream, existsSync, mkdirSync, rmSync, statSync, copyFileSync, writeFileSync
 } from "node:fs";
 import { Readable } from "node:stream";
 import { pipeline } from "node:stream/promises";
 import { spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
-import { dirname, basename, join, normalize } from "node:path";
-import { tmpdir } from "node:os";
+import { dirname, join, normalize } from "node:path";
 
 const ROOT = normalize(join(dirname(fileURLToPath(import.meta.url)), "..", ".."));
 const IMAGE = join(ROOT, "spikes/tex/image");
 const TARGET = join(IMAGE, "busytex");
 const ARCHIVE = join(IMAGE, "busytex-assets.tar.gz");
-const EXTRA = join(ROOT, "spikes/tex/busytex-extra");
-const EXTRAS = join(ROOT, "spikes/tex/extras");
 const URL = "https://github.com/TeXlyre/texlyre-busytex/releases/download/assets-v1.4.1/busytex-assets.tar.gz";
 const SHA256 = "4f63731fe4ec9238d877846074ab424350add6f6e956944def389e6752d2c78b";
-const EXTRA_FILES = ["IEEEtran.cls", "algorithm2e.sty"];
-const EXTRA_PACK = join(TARGET, "extra", "texmf.tar.gz");
-const EXTRA_PACKAGES = [
-  "texmf-dist-lato-2024.0-r0.apk",
-  "texmf-dist-fontawesome5-2024.0-r0.apk"
-];
 
 const force = process.argv.includes("--force");
 const mb = (bytes) => `${(bytes / 1024 / 1024).toFixed(1)} MB`;
 
-function runTar(args) {
-  const tar = spawnSync("tar", args, { stdio: "inherit" });
-  if (tar.error) throw tar.error;
-  if (tar.status !== 0) throw new Error(`tar exited ${tar.status}`);
-}
-
-function filesUnder(dir) {
-  const files = [];
-  for (const entry of readdirSync(dir, { withFileTypes: true })) {
-    const path = join(dir, entry.name);
-    if (entry.isDirectory()) files.push(...filesUnder(path));
-    else if (entry.isFile()) files.push(path);
-  }
-  return files;
-}
-
 /**
- * Lato and Font Awesome 5 are in the machine's `texmf-dist-*` APKs but not in
- * the BusyTeX packs. Flatten the package trees into one tar: BusyTeX's
- * namespace has no directories, and a single request is cheaper than 1,800.
+ * extra/ held what the packs lack: copies of single files (IEEEtran.cls, the
+ * algorithm styles), then a tar of Lato and Font Awesome 5 from tracked
+ * APKs. The machine's tree supplies all of it now, so an older run's extra/
+ * is removed rather than left to look current.
  */
-function buildExtraPack() {
-  const staging = mkdtempSync(join(tmpdir(), "busytex-extra-"));
-  const flat = join(staging, "flat");
-  const names = new Set();
-  mkdirSync(flat, { recursive: true });
-  try {
-    for (const apk of EXTRA_PACKAGES) {
-      const source = join(EXTRAS, apk);
-      if (!existsSync(source)) throw new Error(`missing ${source}; it is tracked in spikes/tex/extras`);
-      const root = join(staging, apk);
-      mkdirSync(root, { recursive: true });
-      runTar(["-xf", source, "-C", root]);
-      const tree = join(root, "usr", "share", "texmf-dist");
-      if (!existsSync(tree)) throw new Error(`${apk} has no usr/share/texmf-dist tree`);
-      for (const file of filesUnder(tree)) {
-        const name = basename(file);
-        if (names.has(name)) throw new Error(`extra packages both carry ${name}`);
-        names.add(name);
-        copyFileSync(file, join(flat, name));
-      }
-    }
-    rmSync(EXTRA_PACK, { force: true });
-    runTar(["-czf", EXTRA_PACK, "-C", flat, "."]);
-  } finally {
-    rmSync(staging, { recursive: true, force: true });
-  }
-  console.log(`  extra pack: ${names.size} files, ${mb(statSync(EXTRA_PACK).size)}`);
-}
-
-function copyExtras() {
-  const dir = join(TARGET, "extra");
-  mkdirSync(dir, { recursive: true });
-  for (const name of EXTRA_FILES) {
-    copyFileSync(join(EXTRA, name), join(dir, name));
-  }
-  buildExtraPack();
+function clearExtras() {
+  rmSync(join(TARGET, "extra"), { recursive: true, force: true });
 }
 
 function complete() {
@@ -114,9 +55,7 @@ function complete() {
 function writeSource() {
   writeFileSync(join(TARGET, "SOURCE.txt"),
     `BusyTeX assets-v1.4.1\n${URL}\nSHA-256 ${SHA256}\n` +
-    "Data packs: TeX Live 2026 (TeXlyre build).\n" +
-    "extra/: IEEEtran.cls and algorithm2e.sty from spikes/tex/busytex-extra (LPPL).\n" +
-    "extra/texmf.tar.gz: Lato and Font Awesome 5 from spikes/tex/extras/*.apk (licences in the packages).\n");
+    "Data packs: TeX Live 2026 (TeXlyre build); a file they lack is taken from the machine's TeX tree.\n");
 }
 
 async function digest(file) {
@@ -171,7 +110,7 @@ async function extract() {
 }
 
 if (!force && complete()) {
-  copyExtras();
+  clearExtras();
   writeSource();
   console.log(`BusyTeX is already in ${TARGET} (${mb(statSync(join(TARGET, "busytex.wasm")).size)} wasm)`);
   process.exit(0);
@@ -190,10 +129,9 @@ await extract();
 for (const name of ["busytex.wasm", "busytex.js", "busytex_worker.js", "texlive-basic.js", "texlive-basic.data", "texlive-recommended.data", "texlive-extra.data"]) {
   if (!existsSync(join(TARGET, name))) throw new Error(`the BusyTeX release did not contain ${name}`);
 }
-copyExtras();
+clearExtras();
 writeSource();
 
 const bytes = ["busytex.wasm", "texlive-basic.data", "texlive-recommended.data", "texlive-extra.data"]
-  .reduce((sum, name) => sum + statSync(join(TARGET, name)).size, 0) +
-  statSync(EXTRA_PACK).size;
+  .reduce((sum, name) => sum + statSync(join(TARGET, name)).size, 0);
 console.log(`BusyTeX ready in ${TARGET}: ${mb(bytes)} of engine and packs`);

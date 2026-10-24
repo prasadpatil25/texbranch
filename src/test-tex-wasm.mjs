@@ -19,6 +19,7 @@ import { gunzipSync } from "node:zlib";
 import { fileURLToPath } from "node:url";
 import { WasmCompiler, untar, mergeMap, engineJob, ASSETS } from "./tex/wasm.js";
 import { readProject } from "./tex/files.js";
+import { tar } from "./tex/archive.js";
 
 let passed = 0, failed = 0;
 const failures = [];
@@ -63,11 +64,13 @@ function stamp(bytes) {
 /**
  * A guest that keeps its disk in memory and answers the exact command shapes
  * src/tex/files.js builds: find into the share (bare, or through stat),
- * test -f, cp in and out, rm. Anything else is a test bug and throws rather
- * than answering rc=0.
+ * test -f, cp in and out, rm, readMany()'s tar into the share and apply()'s
+ * script. Anything else is a test bug and throws rather than answering rc=0.
+ * `read` lists the project files copied or tarred out, in order.
  */
 function memoryGuest(disk, emulator) {
   const seen = [];
+  const read = [];
   const quoted = (command) => [...command.matchAll(/'([^']*)'/g)].map((m) => m[1]);
   const run = async (command) => {
     const bare = command.replace(/; echo rc=\$\?$/, "");
@@ -107,7 +110,24 @@ function memoryGuest(disk, emulator) {
       const [source, target] = paths;
       const bytes = disk.get(source);
       if (!bytes) return reply(1);
+      read.push(source.replace("/disk/project/", ""));
       await emulator.create_file(target.replace("/mnt/", ""), bytes);
+      return reply(0);
+    }
+    if (/^tar -c --no-recursion -f '\/mnt\//.test(bare)) {
+      const [archive, root, names] = paths;
+      const wanted = decode(emulator.files.get(names.replace("/mnt/", ""))).split("\n").filter(Boolean);
+      const found = wanted.filter((name) => disk.has(`${root}/${name}`));
+      read.push(...found.map((name) => name.replace(/^project\//, "")));
+      await emulator.create_file(archive.replace("/mnt/", ""),
+        tar(found.map((name) => ({ path: name, bytes: disk.get(`${root}/${name}`) }))));
+      return reply(0);
+    }
+    if (/^sh '\/mnt\/apply-/.test(bare)) {
+      for (const line of decode(emulator.files.get(paths[0].replace("/mnt/", ""))).split("\n")) {
+        const unpack = line.match(/^tar -x -m -o -f '\/mnt\/([^']+)' -C '([^']*)'$/);
+        if (unpack) for (const [name, bytes] of untar(emulator.files.get(unpack[1]))) disk.set(`${unpack[2]}/${name}`, bytes);
+      }
       return reply(0);
     }
     if (/^rm -f '\/mnt\//.test(bare)) {
@@ -117,6 +137,7 @@ function memoryGuest(disk, emulator) {
     throw new Error(`memory guest asked something it does not speak: ${bare}`);
   };
   run.seen = seen;
+  run.read = read;
   return run;
 }
 
@@ -232,6 +253,8 @@ console.log("\ncompiling a project through the guest share");
   check("the disk holds this compile's PDF", disk.has("/disk/project/main.pdf"));
   check("the disk holds the log", disk.has("/disk/project/main.log"));
   check("the disk holds the synctex", disk.has("/disk/project/main.synctex.gz"));
+  eq("all three went back in one command, not a write each",
+     guest.seen.filter((c) => /^sh '\/mnt\/apply-|^mkdir -p '[^']*' && cp '\/mnt\//.test(c)).length, 1);
   check("the pass panel gets one pass", result.passes.length === 1 && result.passes[0].code === 0);
   check("the engine step reports the namespace", steps.some((e) => e.type === "engine" && e.files > 3000),
         JSON.stringify(steps.find((e) => e.type === "engine")));
@@ -295,40 +318,58 @@ console.log("\nreading the project: only what changed crosses the share");
   ]);
   const emulator = fakeEmulator();
   const guest = memoryGuest(disk, emulator);
-  // The project files a run of commands copied out, by project path.
-  const copies = (from) => guest.seen.slice(from)
-    .map((c) => c.match(/^cp '\/disk\/project\/([^']+)' '\/mnt\//))
-    .filter(Boolean).map((m) => m[1]).sort();
+  // The project files a run of commands read out, by project path, and the
+  // commands that did the reading.
+  const copies = (from) => guest.read.slice(from).sort();
+  const readers = (from) => guest.seen.slice(from).filter((c) => /^tar -c |^cp '\/disk/.test(c)).length;
   const skip = (path) => path === "main.pdf";
 
-  let mark = guest.seen.length;
+  let mark = guest.read.length;
+  let sent = guest.seen.length;
   const first = await readProject(guest, emulator, { skip });
   eq("every path is listed, sorted", first.paths, ["ch/intro.tex", "fig.png", "main.pdf", "main.tex"]);
   eq("a skipped path is listed but not read", [...first.files.keys()], ["ch/intro.tex", "fig.png", "main.tex"]);
   eq("the first call reads every file it keeps", copies(mark), ["ch/intro.tex", "fig.png", "main.tex"]);
+  // Two round trips a file was ~3 s for a forty-file project's first compile.
+  eq("in one command, not a test -f and a cp each", readers(sent), 1);
+  eq("with no test -f at all", guest.seen.slice(sent).filter((c) => /^test -f/.test(c)).length, 0);
   eq("and counts them", first.read, 3);
   eq("the bytes are the disk's", decode(first.files.get("ch/intro.tex")), "b");
 
-  mark = guest.seen.length;
+  mark = guest.read.length;
+  sent = guest.seen.length;
   const second = await readProject(guest, emulator, { skip });
   eq("an unchanged project reads nothing", copies(mark), []);
-  eq("not even a test -f", guest.seen.slice(mark).filter((c) => /^test -f/.test(c)).length, 0);
+  eq("and sends no read at all", readers(sent), 0);
   eq("and says so", second.read, 0);
   eq("the bytes come from memory", decode(second.files.get("main.tex")), "a");
 
   disk.set("/disk/project/main.tex", enc("a, edited"));
   disk.delete("/disk/project/fig.png");
   disk.set("/disk/project/new.sty", enc("c"));
-  mark = guest.seen.length;
+  mark = guest.read.length;
   const third = await readProject(guest, emulator, { skip });
   eq("an edited file and a new one are read, nothing else", copies(mark), ["main.tex", "new.sty"]);
   eq("with the edited bytes", decode(third.files.get("main.tex")), "a, edited");
   check("a deleted file is gone", !third.files.has("fig.png") && !third.paths.includes("fig.png"));
 
   disk.set("/disk/project/fig.png", new Uint8Array([1, 2, 3]));
-  mark = guest.seen.length;
+  mark = guest.read.length;
   await readProject(guest, emulator, { skip });
   eq("a file deleted and put back is read again, not served from memory", copies(mark), ["fig.png"]);
+
+  // Deleted after the scan listed it and before the read: left out, as the
+  // next scan would leave it, where a read() of it used to throw.
+  const vanishing = memoryGuest(disk, emulator);
+  const vanish = async (command, options) => {
+    if (/^tar -c /.test(command)) disk.delete("/disk/project/new.sty");
+    return vanishing(command, options);
+  };
+  disk.set("/disk/project/new.sty", enc("c, again"));
+  const fourth = await readProject(vanish, emulator, { skip });
+  check("a file gone between the scan and the read is left out, not an error",
+        !fourth.paths.includes("new.sty") && !fourth.files.has("new.sty"), JSON.stringify(fourth.paths));
+  eq("and the rest still comes back", decode(fourth.files.get("main.tex")), "a, edited");
 
   // The cache belongs to the emulator: another machine reads its own disk.
   const otherEmulator = fakeEmulator();

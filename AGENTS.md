@@ -43,8 +43,8 @@ spikes/tex/       TeX image pipeline: prepare.mjs, tlnet.mjs (the TeX Live 2026
                   warm-image.mjs (records the image's first reads),
                   boot-state.mjs (the machine saved at its prompt),
                   pack-image.mjs (the image as zstd parts, booted when current); busytex.mjs
-                  fetches the BusyTeX packs; busytex-extra/ holds the two LPPL
-                  files, extras/ the APKs for the font pack
+                  fetches the BusyTeX packs; extras/ holds the Lato and
+                  Font Awesome 5 APKs vendor/tex-wasm's addons came from
 texs/             sample documents baked into the TeX image's /project
 tools/            bridge.mjs (loopback reach into a machine), fake-github.mjs
 traces/, spikes/*.csv   captured measurements; do not regenerate casually
@@ -84,11 +84,12 @@ paper/            the manuscript, gitignored, under review -- never publish or m
   three records plus the index digests, and the page uses each only when it
   names this build.
 - Build the BusyTeX assets: `node spikes/tex/busytex.mjs` downloads 498 MB and
-  unpacks 637 MB beside the image (gitignored), verifies the pinned SHA-256,
-  copies the two LPPL extras and builds `busytex/extra/texmf.tar.gz` (Lato and
-  Font Awesome 5) from the tracked `spikes/tex/extras/*.apk`. The page's WASM
-  pdfLaTeX lane needs them; a checkout with the TeX image can still run every
-  other lane without them.
+  unpacks 637 MB beside the image (gitignored) and verifies the pinned SHA-256;
+  what the packs lack the page takes from the machine's TeX tree, so nothing
+  else is built (a `busytex/extra/` an older run left is removed). Run it from
+  PowerShell: Git Bash's GNU tar reads `C:\...` as a remote host. The page's
+  WASM pdfLaTeX lane needs it; a checkout with the TeX image can still run
+  every other lane without it.
 - Tokens are read from the environment only, never from arguments. Nothing loads
   the root `.env` automatically. Its `GITHUB_TOKEN` has been stale in the past;
   for GitHub work prefer `gh auth token` (see "Verifying against a real host").
@@ -106,7 +107,7 @@ Get-ChildItem src/test*.mjs | ForEach-Object { node $_.FullName }   # all of the
 Each prints `N passed, 0 failed` and exits non-zero on failure. There is no
 shared test library: each file defines its own `check(name, ok, detail)` /
 `eq` / `same` helpers and a header comment saying why the suite exists. Follow
-that shape when adding one. Current state: 39 suites, 2680 assertions, no
+that shape when adding one. Current state: 39 suites, 2894 assertions, no
 network, no tokens (`test-fake-github.mjs` self-skips with a reason when there
 is no POSIX shell; `test-tex-wasm.mjs` reads the vendored archives from disk).
 
@@ -307,7 +308,12 @@ answers both directions, what a compile writes and what its reader waits
 for. An xref file counts as current only when it is newer than its
 document's source **and** its first line names that document's `.aux`
 (`xrefFresh()`): a file another document wrote under the same name was
-otherwise taken for current and kept its wrong numbers. Do not make passes change to chase `\Sref` warnings: they
+otherwise taken for current and kept its wrong numbers. A compile whose
+labels did not move does not rewrite its xref file but **touches** it
+(`touch -c`, no blob changes): left at its old time after an edit to the
+document's prose, the file stayed older than its source, and every compile
+of its reader compiled the document again first and reported the build
+failed. Do not make passes change to chase `\Sref` warnings: they
 are not rerun-fixable, only data-fixable.
 
 The guest has `rrd` (a shell script over wget, baked onto the TeX disk) for
@@ -332,6 +338,14 @@ from an image that baked them finds them all present.
 `i386-pc-linux-gnu` stub. A package that carries map fragments gets them
 appended to the installed `pdftex.map` in place; only a lookup failure pays for
 `yes 2>/dev/null | updmap-sys --syncwithtrees && updmap-sys`.
+The registration (`registerMapFiles()`) spells each path once, in a shell
+loop, and splits the paths over as many commands as the console's 900-byte
+line needs: it was one line spelling each path three times, and the Inria
+poster's fontawesome7 and MnSymbol made it 1013 bytes. The runner refused it
+after tlmgr had installed both, so the packages were on the disk with their
+maps unregistered, and no later compile repaired that -- the tlpdb held them,
+so nothing was installed again. A machine that hit it before the fix keeps
+those two maps unregistered until an `updmap-sys`.
 
 Two stages find what to install (`src/tex/compile.js`). Before the first pass,
 the imports and font families of the whole project -- every `.tex`, `.sty` and
@@ -342,7 +356,14 @@ installed, minus any package or class the project ships itself (a résumé's own
 found` in the log is installed and the pass rerun, up to 3 rounds; that catches
 what packages pull in transitively. Scanning only the main document used to
 leave an `\input` chapter's import to the log loop, one failed pass per
-package, since nonstop TeX stops at the first missing file.
+package, since nonstop TeX stops at the first missing file. A font family
+(`\setmainfont{Inria Sans}`, or one a XeTeX log names) is matched against the
+owner map's font file stems with and without its spaces (`fontOwners()` in
+`src/tex/packages.js`): the files are `InriaSans-*.otf` and `FiraMono-*.otf`,
+and matched with the spaces neither of the poster's families was installed.
+XeTeX's last log line has no byte count (`Output written on x.pdf (1 page).`
+-- xdvipdfmx writes the PDF), and the parser used to require one, so no
+machine XeLaTeX compile had a page count.
 
 **Nothing already installed is installed again.** `installFromTl()` asks the
 local tlpdb (`/usr/share/tlpkg/texlive.tlpdb`, `installedTl()`) first and runs
@@ -366,10 +387,45 @@ suite checks it against the unpacked release). The packs' own loaders cache
 them in IndexedDB (`EM_PRELOAD_CACHE`), so only the first session downloads;
 the page starts that load in the background after boot when the tab's
 choice is WASM pdfLaTeX (`preloadBusytex()`). Those packs omit collection-publishers, collection-science and
-Lato from collection-fontsextra, so `IEEEtran.cls` and `algorithm2e.sty` are
-layered in from `spikes/tex/busytex-extra/`, and Lato (plus the machine's Font
-Awesome 5, which the packs do carry) from the tracked TeX image APKs in a
-generated `extra/texmf.tar.gz`; a project's own copy wins. The machine still holds
+Lato from collection-fontsextra. **What a document needs from those comes from
+the machine's own TeX tree**, which is the same TeX Live 2026 release: before
+the compile, every package, class, `\bibliographystyle` and `\bibliography`
+the project's sources ask for (`texNeeds()`), and what those files ask for in
+turn, that neither the packs nor the project carries -- the packs' contents
+are the release's own file list beside them (`texlive-extra.txt`, read once a
+session) -- is looked up with one `kpsewhich` inside the chroot and read out
+in one `tar` (`treeFiles()` in `src/tex/files.js`), one guest command a
+round; after it, any file the log still names as missing, and the compile
+again (at most three times). A file of a **font package** the machine has
+installed -- a TeX Live package with map files (`repo.json`'s `maps`) --
+brings the whole package (`fontPackageFiles()` over the owner map): its
+`.fd` files, metrics, fonts, encodings and `.map`, which no source names and
+whose absence LaTeX only warns about while it sets another font. A file the
+machine does **not** have, from a TeX Live package its index names
+(`planInstall()`), comes with its whole package from the mirror's container,
+**unpacked in memory and never installed** (`containerFiles()` in
+`src/tex/files.js`): the container -- the disk's cached copy, or fetched
+from the app's origin -- is unpacked by the chroot's `xz` into the tmpfs
+over its `/run` (the preamble formats' tmpfs; the script refuses to run
+without it), read back as one archive and removed. Installing was tried
+first and measured: Lato through the machine's installer wrote 470 chunks,
+and the next sync uploaded **117.5 MB** to the branch, for a compile that
+needed the files and not the install. Both paths are `machineTree()` in the
+page. Everything a session took is kept and handed to every later compile,
+so a recompile asks the machine for nothing; a new session unpacks again. A load inside `\IfFileExists`, or in a macro's body, is not
+followed (altacv's simpleicons, IEEEtran's comsoc-only newtxmath); the log
+catches what that misses. This replaced two lists kept in the repository:
+copies of single files in `spikes/tex/busytex-extra/` (IEEEtran.cls,
+algorithm2e.sty), where every paper beyond the list stopped at its first
+`\usepackage` the list lacked -- `texs/rrd` at `algorithm`, then
+`algpseudocode`, then `IEEEtran.bst` -- and an `extra/texmf.tar.gz` of Lato
+and Font Awesome 5 from tracked TL2024 APKs, pinned "to match the machine"
+long after the machine moved to TL2026. The resume's first BusyTeX compile
+of a session now waits for Lato's container (11.8 MB, 48 MB unpacked, 1,835
+files) to be unpacked on the machine; Font Awesome 5 the packs carry, in
+their own TL2026 version. The flattened files reach pdfTeX the way the
+tar's did, map included; that is verified for Lato only. A project's own
+copy of a name wins. The machine still holds
 the project; both WASM lanes read and write files through the same 9p share
 helpers as the VM chain, so the viewer, lanes and history do not know which
 engine ran. Four Tectonic behaviours are load-bearing and easy to break: it
@@ -403,6 +459,24 @@ compiles through Tectonic, BusyTeX and the machine; `--resume` adds the
 `texs/resume` document and compiles it through the machine, BusyTeX and
 Tectonic, which needs Lato and Font Awesome 5 in both WASM lanes.
 
+**Programs run through shell escape.** The machine compiles with TeX Live's
+default restricted shell escape (no `-shell-escape`), whose allowed list
+includes a few package programs (minted's `latexminted`). TeX logs each call
+as `runsystem(<command>)...<status>` -- `executed`, `executed safely
+(allowed)`, `disabled (restricted)`, `disabled` -- and `parse()` in
+`src/tex/log.js` reads them into `log.shell`, joined across the 79-column
+wrap. `executed` is all the log knows: a program the shell could not find
+shows only on the console (`sh: latexminted: not found`, `system returned
+with code 32512`). So after a compile that **failed**, and only for the
+programs it ran, the chain asks the machine (`shellPrograms()` in
+`src/tex/files.js`, one script through the share, inside the chroot): the
+command each name finds; when none, a TeX Live script by that name under
+`TEXMFDIST/scripts` (installFromTl() skips the `.ARCH` packages that carry
+the `bin/` links); and the interpreter either's `#!` line names, and whether
+the machine has it. `shellEscapeNotes()` turns that into one console note a
+program. Nothing names a package: the page used to match minted's own error
+text and assert that the machine has no Python 3.
+
 Compiling fqdoa through Tectonic and the machine (the parity check the SC fix
 came from) shows the remaining gap is the engine core, not the assets: same
 page count, same fonts, same text; but Tectonic's XeTeX-core microtype uses
@@ -433,7 +507,10 @@ node tools/smoke-tex.mjs            # in-memory GitHub (tools/fake-git-host.mjs)
 node tools/smoke-tex.mjs --real     # github.com: GITHUB_TOKEN + RRD_REPO=owner/repo
 node tools/smoke-tex.mjs --busytex  # the above, plus the BusyTeX pdfLaTeX lane
 node tools/smoke-tex.mjs --resume   # the above, plus the Lato/Font Awesome resume
+node tools/smoke-tex.mjs --rrd      # --busytex, plus texs/rrd's IEEE paper under BusyTeX
 node tools/smoke-tex.mjs --install  # plus tlmgr installing fontawesome5 from the mirror
+node tools/smoke-tex.mjs --inria    # plus texs/inria's poster, XeLaTeX on the machine
+node tools/smoke-tex.mjs --shell    # plus a document running a program the machine lacks
 ```
 
 It serves the repo with Range support, boots the page in headless Chrome from
@@ -449,12 +526,30 @@ and an edit reaches only the machine lane; a fourth finds that edit newer on
 the disk and commits it.
 `--busytex` adds a BusyTeX compile (about 340 MB of packs, loaded in the tab);
 it needs `node spikes/tex/busytex.mjs` to have run. `--resume` implies
-`--busytex` and also uploads `texs/resume` and compiles it. `--real` uses a throwaway
+`--busytex` and also uploads `texs/resume` and compiles it, BusyTeX taking
+Lato whole from its container unpacked in the machine's memory (Font
+Awesome 5 the packs carry), and checks the machine sync after stays small; `--rrd` implies it
+too and compiles `texs/rrd/repo-as-root-disk.tex` under BusyTeX, which needs
+IEEEtran, the algorithm styles and `IEEEtran.bst` from the machine's TeX tree,
+and checks that they came from there and that no citation is left undefined.
+`--inria` uploads `texs/inria` and compiles its beamerposter with XeLaTeX on
+the machine, which installs fontawesome7, mnsymbol, inriafonts and fira (and
+logreq, etoolbox) from the mirror -- so the machine sync after it is large and
+not checked for size: 671 chunks, 167.75 MB, measured -- and checks for a PDF
+with no errors and no undefined citation (two passes and bibtex, ~10 minutes). The poster is
+edited from its upstream for this machine: `listings` for `minted` (minted v3
+runs `latexminted`, a Python program, and the image has no Python 3),
+biblatex's `bibtex` backend and `numeric` style for biber and APA, and Fira
+Mono for Fira Code, which TeX Live does not carry. `--shell` compiles a
+one-file `minted` document on the machine and checks that it fails with the
+page naming the program it ran and why that did not work (see "Programs run
+through shell escape"). `--real` uses a throwaway
 `opencode-smoke-*` branch and deletes it (and its `-lease`) at the end. It needs
 `spikes/tex/image/tex-disk.img` and Chrome (`CHROME` to override the path).
 It ends with a `timings` block -- boot click-to-running, the first and second
 machine compile click-to-PDF beside the chain's own total and pass times, and
-the Tectonic compile. Those are the numbers a boot or compile change is judged
+the Tectonic compile (the session's first, so the engine's load is in it).
+Each boot also logs its own `booted in N s: ...` line, step by step. Those are the numbers a boot or compile change is judged
 by; the host's load moves them by tens of percent, so compare runs made on a
 quiet machine, not one with an image build running.
 
@@ -479,6 +574,51 @@ Measured, so do not undo these without measuring again:
   next sync (smoke syncs went from 7 chunks to 4-5).
 - **Boot does not rewrite `/etc/apk/repositories`** on an installed disk
   (`bootstrap()`); a repeat `ensureChroot()` only remounts proc/sys/dev.
+  `prepare()` mounts all three in **one** console command and `release_()`
+  takes them down in one (each target answers `was:`/`new:`/`down:` on a
+  line of its own, the words in shell variables so the echo cannot answer);
+  they were three round trips a mount, nine on every boot and on every
+  compile after a sync. `src/test-alpine.mjs` runs both through a real
+  shell with stub `mount`/`umount`, as well as through its fake.
+- **A boot waits only for what it needs.** The page logs where each boot's
+  time went (`booted in N s: branch, image, state, emulator, ...`,
+  `stepTimes()` in the page), and the smoke test echoes it. Measured
+  before/after in the smoke test (in-memory host, localhost; one run
+  before, two after): reboots of a branch 5.5-5.8 s → 3.3-5.4 s (median
+  3.6), a new branch's first boot 17.2 s → 7.9-10.2 s.
+  What moved off the path:
+  - *The lease.* The guest waited for `lease.acquire()` beside the restore;
+    on github.com that is ~8 requests in a row, and on a new branch or a
+    restore from the browser's copy it was the longest wait. The guest now
+    waits for the restore only, and the lease is awaited just before the
+    adoption commit, the boot's first write to the branch.
+  - *What the machine can run.* `apk --version`, `pdflatex --version` and
+    the engine probe were three chroots on the path, each a program's first
+    start in the session: 2.8 s of a 5.5 s reboot. Boot now asks only the
+    release (`alpine.release()`, one question where `isInstalled()` and
+    `release()` were two, handed to `bootstrap({ installed, verify: false })`)
+    and makes the mounts; `probeMachine()` asks the rest in one chroot once
+    the page is running (1.4-2.3 s, in the background), then the install
+    index and the warm-up start. A compile clicked first waits for the
+    probe's lock or asks its own (`hasTexlive()`, `probeCompilers()`). A
+    disk whose apk will not run now boots with a warning; it used to fail
+    the boot, though only an install needs apk.
+  - *The ring buffer.* `dmesg` into the Boot log (two commands and a read)
+    runs when that tab is first shown (`captureDmesgOnce()`).
+  - *Beside the branch's reads:* the holder name (`uniqueHolderName()`
+    always waits its 250 ms when no tab answers), the v86 version, and the
+    saved machine itself (~24 MB), fetched as soon as `image.json` names one
+    and handed to v86 as `initial_state: { buffer }` -- v86's loader treats a
+    buffer and a URL's download alike (raw zstd, same `restore_state`), and a
+    buffer of the recorded size cannot be the missing file v86 retries
+    forever. Not restored, the fetch is aborted.
+  - *A second scan.* `openFile()` rescanned the project right after boot's
+    own scan; boot opens with `{ refresh: false }`.
+  The first boot of a smoke run has one stall of ~5 s that lands in
+  whichever step is running at the time -- `image` (the image's HEAD and
+  `image.json`) in two runs, `mount` in a third -- and in no later boot of
+  the run: a fresh headless profile's first seconds, by every sign, not a
+  step of the page. Not measured further.
 - **`guest/init` has no `sleep 1`.** `loglevel=1` keeps kernel chatter off the
   console; three boots sat at a clean prompt for 3 s afterwards.
 - **The install index** comes from `owner.map`/`repo.json` beside the image when
@@ -488,7 +628,7 @@ Measured, so do not undo these without measuring again:
   4.7 s inside the first compile: 4.5 MB copied through the share, then the
   same bytes fetched and parsed again.
 - **The engine is warmed after boot** (`alpine.warmEngine`, `warmEngine()` in
-  the page): one pass of a one-line document in a tmpfs over the chroot's
+  the page, once `probeMachine()` has said TeX runs): one pass of a one-line document in a tmpfs over the chroot's
   `/run`, so nothing reaches the disk. A cold pass is 2-2.5x a warm one, and the
   difference is execution (v86 compiling the guest's hot code, page faults),
   not I/O: with every chunk pre-cached the cold pass was still 7.1 s against
@@ -559,6 +699,27 @@ Measured, so do not undo these without measuring again:
   `.slo`/`.sls` and a document's own `\newglossary` are run and compared,
   where only `.gls`/`.acr` were. The image has **no makeglossaries** (perl
   is there), so a glossaries document's tool exits 127 on the machine.
+  **bibtex is one of these tools**: its `.bbl` is digested before and after
+  like the rest. It used to run apart and owe nothing, so a `.bib` edit after
+  a clean pass 1 (the previous compile's `.aux` and `.bbl` still there)
+  stopped the compile with the old bibliography in the PDF. Whether it runs
+  is asked of the job's `.aux` **and every `.aux` it `\@input`s**
+  (`hasCitations()`): `\include` writes a chapter's `\citation` lines into
+  the chapter's own `.aux`, and a thesis citing only in chapters never got
+  bibtex and ran every compile to the pass ceiling.
+- **Undefined references alone do not hold the chain to the ceiling.**
+  `There were undefined references` is LaTeX's end-of-run summary, printed
+  while any reference is undefined, and the log parser classified it as a
+  rerun request (`kind: "rerun"`; it is `"undefined"` now -- the rerun
+  request is `Label(s) may have changed`). With it, a draft's one `\ref` to
+  a label that exists nowhere cost 4 passes on every compile (fqdoa: two
+  wasted passes of 90-120 s). Unresolved references or citations still owe
+  a pass, unless the pass wrote back the very `.aux` it read, the tools owe
+  nothing and LaTeX asks for no rerun: then the next pass would print the
+  same, and the chain stops with an `unresolved` step naming them. The
+  `.aux` digest before pass 1 rides `prepare()`'s command, after pass 1 the
+  tools' question, and after a later pass is asked only while something is
+  unresolved, so a document that settles pays no round trip for it.
 - **Many files reach the disk as one tar archive** (`apply()` in
   `src/tex/files.js`, `tar()` in `src/tex/archive.js`); restoring a version
   uses it. Measured on the guest, thirty small files: 2.7-5.0 s as one
@@ -589,6 +750,28 @@ Measured, so do not undo these without measuring again:
   `cp -p`) is not seen -- make's trade. Both engines copy what they are
   given (Tectonic into WASM memory, BusyTeX through a `postMessage` with no
   transfer list), so the cached buffers are never detached; keep it that way.
+  The files that moved come back as **one archive** (`readMany()`), where
+  the first compile of a session read them a file at a time, and the PDF,
+  log and synctex go back as one (`apply()`). A file the scan listed and
+  the archive lacks was deleted in between and is left out.
+- **The machine chain reads in archives too** (`readMany()` in
+  `src/tex/compile.js`): the root `.tex` sources in one command before the
+  passes (they were a `read()` each, for an xref scan that finds nothing in
+  a single-document project), the log after each pass in one where `read()`
+  was two, and after the passes the artifact and its synctex together --
+  with the `.aux` and the readers' xref files only when a document waits
+  for this one's labels; the `.aux` used to be read on every clean compile.
+  The page's own single reads on the boot and compile paths (`openFile()`,
+  `usablePreamble()`, `resolveMain()`'s candidates, `commitProject()`) go the
+  same way. **`readMany()` leaves out whatever tar could not read, for any
+  reason**, so absence is not proof a file is gone: `commitProject()` asks
+  `maybeRead()` about each path the archive lacks before sending it as a
+  removal, since a removal deletes the file from the branch. Measured in
+  the smoke test, the chain's own overhead (its total less its passes)
+  went from 1.2-1.5 s to 1.0-1.1 s a compile. And a pass that fails with
+  the preamble format is not run again without it when the failure is a
+  missing file: everything the dump read was there, the install loop is
+  the answer, and the format-less pass failed the same way, a whole pass.
 - **The TeX tree is not trimmed for start-up -- measured and rejected.** Every
   engine, bibtex or makeindex process pays ~0.4 s of kpathsea start-up, but
   `kpsewhich -var-value TEXMFDIST` (no index search) costs the same as a real
@@ -752,6 +935,16 @@ to shrink them. Use a repo you do not mind filling with junk.
   so a biblatex `backend=biber` project under WASM pdfLaTeX falls back to
   bibtex8 and prints undefined citations. Xref is VM-only under both WASM
   lanes.
+- BusyTeX compiles with what the machine has or the mirror's containers
+  carry, and no more. On the `texs/` samples: `uniTS`'s physics and
+  interval and `inria`'s multiobjective are in the image's tree; `inria`'s
+  MnSymbol and fontawesome7, `cv`'s raleway, `template`'s sourcesans and
+  `personal`'s simpleicons and fontawesome are font packages outside the
+  image (collection-fontsextra) whose containers would be unpacked whole --
+  verified for Lato only, whose map pdfTeX found. Not measured for the
+  others, whether pdfTeX finds their maps included. A container is unpacked
+  again each session: the tmpfs is memory, and the page keeps nothing
+  between sessions.
 - The image has no chktexrc. chktex runs on built-in defaults, so three of its
   checks that misfire on correct LaTeX are switched off (`src/tex/lint.js`).
 - `spikes/tex/image/` (including `image.json`, `parts/`, `boot-state.zst`,

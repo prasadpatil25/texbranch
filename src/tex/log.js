@@ -383,6 +383,20 @@ function parseError(lines, i, stack) {
 }
 
 /**
+ * The name a log's missing-file entry leaves: a XeTeX font spec is quoted
+ * (`"[Foo-Regular.otf]/OT"` is the file, `"Lato/B:mapping=tex-text"` the
+ * family), and anything else is a file or a family as it stands. Both WASM
+ * lanes read their retries' names through it.
+ */
+export function missingName(raw) {
+  const text = String(raw);
+  if (!/^".*"$/.test(text)) return text;
+  const bare = text.slice(1, -1);
+  const file = bare.match(/^\[([^\]]+)\]/);
+  return file ? file[1] : bare.replace(/[/:].*$/, "");
+}
+
+/**
  * Diagnostics as the panel lists them: a run of entries at one place -- same
  * severity, file and line -- whose messages differ at most in a closing
  * parenthetical is one entry with a count. TeX reports a cascade a token at

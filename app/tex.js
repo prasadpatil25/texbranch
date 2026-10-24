@@ -31,8 +31,7 @@ import * as texFiles from "../src/tex/files.js";
 import * as projectModule from "../src/tex/project.js";
 import { compile } from "../src/tex/compile.js";
 import * as preambleModule from "../src/tex/preamble.js";
-import { wasmCompiler } from "../src/tex/wasm.js";
-import { busytexCompiler } from "../src/tex/busytex.js";
+import { busytexCompiler, driverFor } from "../src/tex/busytex.js";
 import { parseOwnerMap, mergeInstallIndex, planInstall, fontPackageFiles, familyFiles } from "../src/tex/packages.js";
 import * as manifestModule from "../src/core/manifest.js";
 import { toPdfPoint, fromPdfPoint, toPoints, SP_PER_POINT, tagForFile } from "../src/tex/synctex.js";
@@ -171,7 +170,7 @@ function stepTimes() {
 }
 
 // The compiler menu has two shapes: the machine's four Overleaf names, and the
-// two engines the tab can run for WASM (BusyTeX pdfLaTeX and Tectonic XeLaTeX).
+// two engines the tab can run for WASM (BusyTeX's pdfLaTeX and XeLaTeX).
 // They are separate settings, so switching engines does not overwrite the
 // other lane's choice.
 const MACHINE_COMPILERS = Object.keys(COMPILERS).map((value) => ({
@@ -180,7 +179,7 @@ const MACHINE_COMPILERS = Object.keys(COMPILERS).map((value) => ({
 }));
 const WASM_COMPILERS = [
   { value: "pdflatex", label: "pdfLaTeX (BusyTeX)" },
-  { value: "xelatex", label: "XeLaTeX (Tectonic)" }
+  { value: "xelatex", label: "XeLaTeX (BusyTeX)" }
 ];
 const compilerChoices = (kind) => kind === "wasm" ? WASM_COMPILERS : MACHINE_COMPILERS;
 const compilerKey = (kind) => kind === "wasm" ? "tex.compilerWasm" : "tex.compiler";
@@ -249,10 +248,12 @@ $("compiler").addEventListener("change", () => {
 });
 
 // Where the compile runs, per browser like the compiler: the machine's own
-// LaTeX over the guest, or a WASM engine in this tab. WASM has two backends,
-// chosen by the compiler menu: BusyTeX is the machine's pdfLaTeX behaviour
-// (microtype expansion included), Tectonic is XeLaTeX. The menu is rebuilt
-// per lane so neither choice overwrites the other.
+// LaTeX over the guest, or a WASM engine in this tab. WASM is BusyTeX, TeX
+// Live 2026 like the machine, its driver chosen by the compiler menu:
+// pdfTeX (microtype expansion included) or XeTeX. XeLaTeX ran on Tectonic
+// until a side-by-side measurement (src/tex/busytex.js): faster, but its
+// \XeTeXglyphname traps the engine and its packages were other releases.
+// The menu is rebuilt per lane so neither choice overwrites the other.
 function engineKind() {
   return $("engineKind").value === "wasm" ? "wasm" : "machine";
 }
@@ -263,7 +264,7 @@ function applyEngineKind() {
   showCompiler(wasm ? "wasm" : "machine");
   $("compiler").disabled = false;
   $("compiler").title = wasm
-    ? "pdfLaTeX runs BusyTeX, which downloads about 340 MB the first time it is chosen (later sessions read it from the browser's cache); XeLaTeX runs Tectonic. DVI and LuaLaTeX are machine-only for now."
+    ? "pdfLaTeX and XeLaTeX run BusyTeX, which downloads about 340 MB the first time it is chosen (later sessions read it from the browser's cache). DVI and LuaLaTeX are machine-only for now."
     : "The engine the compile runs, under the names Overleaf offers. LaTeX writes a DVI (turned into a PDF when the machine can); XeLaTeX and LuaLaTeX are greyed out when this machine does not carry them.";
 }
 
@@ -285,12 +286,11 @@ function busytexAssetStep(e) {
  * app's origin; later sessions read the packs back from the IndexedDB cache
  * their loaders keep, which still takes seconds and the memory they occupy.
  * Either way it used to sit inside the first compile. Started only after
- * boot, so it never competes with the image's prefetch, and only for the
- * WASM pdfLaTeX choice: nobody on the machine lane pays for it. The choice
- * is read again after a short wait, because switching the engine to WASM
- * lands on pdfLaTeX, its default, a moment before someone picks XeLaTeX. A
- * failure here is only a warning -- the compile loads again and reports
- * properly.
+ * boot, so it never competes with the image's prefetch, and only for a WASM
+ * choice -- pdfLaTeX and XeLaTeX share the packs: nobody on the machine lane
+ * pays for it. The choice is read again after a short wait, so a passing
+ * switch of the menu starts nothing. A failure here is only a warning -- the
+ * compile loads again and reports properly.
  */
 function preloadBusytex() {
   clearTimeout(state.busytexTimer);
@@ -299,9 +299,9 @@ function preloadBusytex() {
 
 function startBusytexPreload() {
   if (!state.bootDone || state.busytexPreload || state.compiling || busytexCompiler.started) return;
-  if (engineKind() !== "wasm" || $("compiler").value !== "pdflatex") return;
+  if (engineKind() !== "wasm" || !driverFor($("compiler").value)) return;
   const started = Date.now();
-  log("loading BusyTeX's packs in the background, so the first pdfLaTeX compile does not wait for them");
+  log("loading BusyTeX's packs in the background, so the first compile does not wait for them");
   state.busytexPreload = busytexCompiler.load(busytexAssetStep).then(
     () => log(`BusyTeX's packs are loaded (${((Date.now() - started) / 1000).toFixed(1)} s)`, "ok"),
     (err) => {
@@ -316,7 +316,7 @@ $("engineKind").addEventListener("change", () => {
   applyEngineKind();
   preloadBusytex();
   if (engineKind() === "wasm") {
-    log("engine set to WASM: pdfLaTeX runs BusyTeX in this tab, XeLaTeX runs Tectonic; the machine's compilers are not used");
+    log("engine set to WASM: pdfLaTeX and XeLaTeX run BusyTeX in this tab; the machine's compilers are not used");
   } else {
     log(`engine set to the machine: compiles run ${$("compiler").value} inside the guest`);
   }
@@ -2970,8 +2970,8 @@ async function runCompile() {
     const compiler = $("compiler").value;
     // The WASM engine needs the project, not the guest's tools: no chroot, no
     // distribution probe, no fontconfig. The machine still holds the files, so
-    // the boot above and the save stay. A compile Tectonic crashes on comes
-    // here too, and runs on the machine instead (below).
+    // the boot above and the save stay. A compile the in-browser engine fails
+    // on comes here too, and runs on the machine instead (below).
     const prepareMachine = async () => {
       if (!state.chrootReady) await ensureChroot();
       if (!state.provisioned) {
@@ -2998,9 +2998,9 @@ async function runCompile() {
 
     clearTimeout(state.syncTimer);
 
-    let backend = wasm ? (compiler === "pdflatex" ? "busytex" : compiler === "xelatex" ? "tectonic" : null) : "machine";
+    let backend = wasm ? (driverFor(compiler) ? "busytex" : null) : "machine";
     if (wasm && !backend) throw new Error(
-      `the WASM engine does not run ${compiler}; choose pdfLaTeX (BusyTeX) or XeLaTeX (Tectonic)`
+      `the WASM engine does not run ${compiler}; choose pdfLaTeX or XeLaTeX (BusyTeX)`
     );
     state.compileBackend = backend;
     const job = jobName();
@@ -3014,54 +3014,30 @@ async function runCompile() {
     // between the share's file reads even though the engine run itself is one
     // synchronous call it cannot interrupt.
     let result;
-    if (wasm && backend === "busytex") {
-      result = await busytexCompiler.compile(cancellable(guestRun, token), state.emulator, {
-        job,
-        compiler,
-        tree: machineTree(token),
-        onStep: (e) => {
-          if (e.type === "asset") busytexAssetStep(e);
-          if (e.type === "engine") {
-            $("compilestate").textContent = "compiling.";
-            log(`BusyTeX ready: ${e.driver}, ${e.files} project files`);
-          }
-          if (e.type === "tree") {
-            // A font package is hundreds of files: the sources are named, the rest counted.
-            const named = e.files.filter((name) => /\.(?:sty|cls|bst|bib|tex|def|cfg)$/i.test(name));
-            const rest = e.files.length - named.length;
-            log(`BusyTeX takes ${named.join(", ") || "files"}${rest ? ` and ${rest} font and support files` : ""} ` +
-                "from the machine -- its TeX tree, or a mirror container unpacked in its memory -- which its packs lack" +
-                (e.missing ? `; the log named ${e.missing.join(", ")} missing, so it compiles again` : ""));
-          }
-          if (e.type === "pass") {
-            log(`compile: ${e.ms} ms, ${e.errors
-              ? `${e.errors} error${e.errors > 1 ? "s" : ""}`
-              : "no errors"}`);
-          }
-        }
-      });
-    } else if (wasm) {
+    if (wasm) {
       try {
-        result = await wasmCompiler.compile(cancellable(guestRun, token), state.emulator, {
+        result = await busytexCompiler.compile(cancellable(guestRun, token), state.emulator, {
           job,
-          // A package the namespace lacks comes whole (treeFiles() `packages`).
-          tree: machineTree(token, { progname: "xelatex", engine: "Tectonic", packages: true }),
+          compiler,
+          // Looked up as the engine running would: XeTeX-only files sit
+          // under tex/xelatex/ (files.js treeFiles()).
+          tree: machineTree(token, { progname: compiler }),
           onStep: (e) => {
+            if (e.type === "asset") busytexAssetStep(e);
             if (e.type === "engine") {
-              log(`WASM engine ready: ${e.files} files in its namespace, loaded once per session`);
+              $("compilestate").textContent = "compiling.";
+              log(`BusyTeX ready: ${e.driver}, ${e.files} project files`);
             }
             if (e.type === "tree" && e.files.length) {
+              // A font package is hundreds of files: the sources are named, the rest counted.
               const named = e.files.filter((name) => /\.(?:sty|cls|bst|bib|tex|def|cfg)$/i.test(name));
               const rest = e.files.length - named.length;
-              log(`Tectonic takes ${named.join(", ") || "files"}${rest ? ` and ${rest} font and support files` : ""} ` +
-                  "from the machine -- its TeX tree, or a mirror container unpacked in its memory -- which its namespace lacks" +
+              log(`BusyTeX takes ${named.join(", ") || "files"}${rest ? ` and ${rest} font and support files` : ""} ` +
+                  "from the machine -- its TeX tree, or a mirror container unpacked in its memory -- which its packs lack" +
                   (e.missing ? `; the log named ${e.missing.join(", ")} missing, so it compiles again` : ""));
             }
             if (e.type === "fonts" || (e.type === "tree" && e.families && e.families.length)) {
-              for (const { family, files } of e.families) log(`Tectonic sets ${family} from its files: ${files.join(", ")}`);
-            }
-            if (e.type === "engine-missing") {
-              log(`the WASM engine has no file for ${e.files.join(", ")}`, "warn");
+              for (const { family, files } of e.families) log(`BusyTeX sets ${family} from its files: ${files.join(", ")}`);
             }
             if (e.type === "pass") {
               log(`compile: ${e.ms} ms, ${e.errors
@@ -3071,15 +3047,14 @@ async function runCompile() {
           }
         });
       } catch (err) {
-        // A trap inside the engine is the engine's fault, not the document's
-        // -- its \XeTeXglyphname traps depending on its memory, and
-        // fontawesome7 calls it on every glyph -- so the machine's own
-        // XeLaTeX compiles the document instead, whatever package it was.
-        // A machine without that compiler leaves the crash as the answer.
+        // The engine failing -- its worker crashing, throwing, or going
+        // silent -- is not the document's fault, so the machine's own
+        // compiler compiles the document instead, whatever it uses. A
+        // machine without that compiler leaves the failure as the answer.
         if (!err.engineCrashed || err.cancelled) throw err;
         await prepareMachine();
         if (state.engines && !state.engines.has(compiler)) throw err;
-        log(`Tectonic crashed on this document (${err.reason}), a fault inside the engine: ` +
+        log(`BusyTeX failed on this document (${err.reason}), a fault inside the engine: ` +
             `compiling it with the machine's ${compiler} instead`, "warn");
         backend = "machine";
         state.compileBackend = "machine";
@@ -3088,8 +3063,9 @@ async function runCompile() {
     } else result = await machineCompile();
 
     // The machine's chain: the menu's choice, or the fallback for a document
-    // Tectonic crashed on. A preamble format this job can load, checked
-    // against the sources now; without one, the stock format's uncompressed copy.
+    // the in-browser engine failed on. A preamble format this job can load,
+    // checked against the sources now; without one, the stock format's
+    // uncompressed copy.
     async function machineCompile() {
       const format = await usablePreamble(job, compiler);
       const baseFormat = format ? null : await usableBase(compiler);
@@ -3296,11 +3272,10 @@ async function runCompile() {
 }
 
 /**
- * The machine's own TeX tree, for the files BusyTeX's packs or Tectonic's
- * namespace lack (src/tex/busytex.js, src/tex/wasm.js; files.js
- * treeFiles()), looked up as the engine asking would (`progname`). Called
- * with the guest held by the compile; the chroot's mounts come back first if
- * a sync took them down.
+ * The machine's own TeX tree, for the files BusyTeX's packs lack
+ * (src/tex/busytex.js; files.js treeFiles()), looked up as the engine asking
+ * would (`progname`: pdflatex or xelatex). Called with the guest held by the
+ * compile; the chroot's mounts come back first if a sync took them down.
  *
  * A file that belongs to a font package the machine has installed brings the
  * rest of that package (fontPackageFiles()): its .fd, metrics, fonts and
@@ -3312,9 +3287,6 @@ async function runCompile() {
  * needed the files and not the install. A pack of tracked copies used to
  * carry Lato.
  *
- * With `packages` (Tectonic's), a package's .sty or .cls found in the tree
- * brings the rest of its directory (files.js treeFiles()).
- *
  * `fonts(families)` is the same for a font family a XeLaTeX source names
  * (\setmainfont{Inria Sans}): the family's OpenType and TrueType files, by
  * the owner map (familyFiles()), and nothing more -- the rest of a font
@@ -3324,13 +3296,13 @@ async function runCompile() {
  * failure to ask is the same: the compile then reports the missing file, as
  * before. A Stop is a Stop.
  */
-function machineTree(token, { progname = "pdflatex", engine = "BusyTeX", packages = false } = {}) {
+function machineTree(token, { progname = "pdflatex", engine = "BusyTeX" } = {}) {
   const run = cancellable(guestRun, token);
-  const read = (names, whole = false) => texFiles.treeFiles(run, state.emulator, names, { progname, packages: whole && packages });
+  const read = (names) => texFiles.treeFiles(run, state.emulator, names, { progname });
   const find = async (names, { whole = true } = {}) => {
     try {
       if (!state.chrootReady) await ensureChroot();
-      const found = await read(names, whole);
+      const found = await read(names);
       const installer = await autoInstaller();
       if (!installer) return found;
       const companions = whole ? fontPackageFiles(installer.map, installer.fontPackage, found.keys())
@@ -3374,11 +3346,6 @@ function machineTree(token, { progname = "pdflatex", engine = "BusyTeX", package
       const installer = await autoInstaller();
       const names = installer ? [...new Set(families.flatMap((family) => familyFiles(installer.map, family)))] : [];
       return names.length ? find(names, { whole: false }) : new Map();
-    },
-    // Which file names are dvips map fragments (repo.json's mapFiles).
-    maps: async () => {
-      const installer = await autoInstaller();
-      return installer ? installer.mapFragments : new Set();
     }
   };
 }
@@ -3489,10 +3456,6 @@ async function loadInstaller() {
         // A package's index entry ({file, tl, ...}): BusyTeX unpacks a TeX
         // Live package's container itself rather than install it (machineTree()).
         entry: (name) => repo.get(name) || null,
-        // Every dvips map fragment a TeX Live package ships, by file name: the
-        // .map files Tectonic folds into its pdftex.map when they reach it.
-        mapFragments: new Set([...repo.values()].flatMap((entry) =>
-          (entry.mapFiles || []).map((path) => path.slice(path.lastIndexOf("/") + 1)))),
         install: async (names) => {
           // The containers tlmgr is about to need, once the installed packages
           // are known (installFromTl's beforeInstall): what the disk already

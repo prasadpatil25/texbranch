@@ -19,7 +19,8 @@
 //                                            opencode-smoke-* branch, deleted
 //                                            at the end with its -lease
 //   node tools/smoke-tex.mjs --busytex       also compile the same project
-//                                            with BusyTeX pdfLaTeX; needs
+//                                            in the tab, with BusyTeX's
+//                                            XeLaTeX and pdfLaTeX; needs
 //                                            spikes/tex/image/busytex/ from
 //                                            node spikes/tex/busytex.mjs
 //   node tools/smoke-tex.mjs --resume        the above, then upload
@@ -33,11 +34,13 @@
 //                                            styles and IEEEtran.bst from the
 //                                            machine's TeX tree, which the
 //                                            packs lack
-//   node tools/smoke-tex.mjs --inria         upload texs/inria and compile the
-//                                            poster with XeLaTeX on the
-//                                            machine: its fonts and packages
-//                                            installed from the mirror, code
-//                                            by listings, citations by bibtex
+//   node tools/smoke-tex.mjs --inria         with --busytex, upload texs/inria
+//                                            and compile the poster with
+//                                            BusyTeX's XeLaTeX, its fonts and
+//                                            packages from the machine, then
+//                                            with XeLaTeX on the machine,
+//                                            which installs them; code by
+//                                            listings, citations by bibtex
 //   node tools/smoke-tex.mjs --shell         compile a document whose package
 //                                            runs a program the machine cannot
 //                                            (minted's), and check the page
@@ -71,7 +74,7 @@ const INSTALL = process.argv.includes("--install");
 const RRD = process.argv.includes("--rrd");
 const INRIA = process.argv.includes("--inria");
 const SHELL = process.argv.includes("--shell");
-const BUSYTEX = RESUME || RRD || process.argv.includes("--busytex");
+const BUSYTEX = RESUME || RRD || INRIA || process.argv.includes("--busytex");
 const PORT = Number(process.env.SMOKE_PORT || 8017);
 const CDP_PORT = Number(process.env.SMOKE_CDP_PORT || 9337);
 const CHROME = process.env.CHROME ||
@@ -132,7 +135,7 @@ function smokeScript() {
   const keep = "const KEEP_FORMAT_MS = 8000;";
   if (!js.includes(keep)) throw new Error("tex.js no longer sets KEEP_FORMAT_MS where the smoke test expects");
   js = js.replace(keep, "const KEEP_FORMAT_MS = 0;");
-  return js + "\nwindow.__smoke = { view, state, viewer, historyView, planner, texFiles, guestRun, refreshFiles, setMain, wasmCompiler, objectCache };\n";
+  return js + "\nwindow.__smoke = { view, state, viewer, historyView, planner, texFiles, guestRun, refreshFiles, setMain, busytexCompiler, objectCache };\n";
 }
 
 // Static files with Range and HEAD, the way serve.py serves them: v86 streams
@@ -473,25 +476,25 @@ async function run() {
     await page(`__smoke.setMain("main.tex", { remember: false }); __smoke.refreshFiles()`);
   }
 
-  // The other lane: the same project, compiled by the WASM engine in the tab.
-  // This is where the vendored assets are actually fetched over HTTP (the
-  // suite reads them from disk), decoded in the browser, and driven through
-  // the page's own engine switch.
-  console.log("\ncompile with the WASM engine (Tectonic XeLaTeX)");
-  await page(`(() => {
-    const s = document.getElementById("engineKind");
-    s.value = "wasm"; s.dispatchEvent(new Event("change"));
-    const c = document.getElementById("compiler");
-    c.value = "xelatex"; c.dispatchEvent(new Event("change"));
-  })()`);
-  const wasmDone = await timed("Tectonic compile: click to result", `document.getElementById("compile").click()`,
-    `!__smoke.state.compiling && __smoke.state.lastResult && __smoke.state.lastResult.compiler === "wasm" && __smoke.state.lastResult.backend !== "busytex"`, 10 * MIN);
-  record("the WASM engine compiles the project", wasmDone === true, String(wasmDone));
-  const wasm = await page(`(() => { const r = __smoke.state.lastResult;
-    return { compiler: r.compiler, backend: r.backend, pdf: !!r.pdf, pages: r.log.pages, errors: r.log.errors.length, shown: __smoke.viewer.pages.length }; })()`);
-  record("writes a PDF with no errors", wasm.pdf && wasm.errors === 0, JSON.stringify(wasm));
-  record("and the viewer shows its pages", wasm.shown >= 1 && wasm.shown === wasm.pages, JSON.stringify(wasm));
+  // The other lane: the same project, compiled by the WASM engine in the tab,
+  // BusyTeX's XeTeX and then its pdfTeX, driven through the page's own engine
+  // switch. Both need BusyTeX's packs beside the image.
   if (BUSYTEX) {
+    console.log("\ncompile with the WASM engine (BusyTeX XeLaTeX)");
+    await page(`(() => {
+      const s = document.getElementById("engineKind");
+      s.value = "wasm"; s.dispatchEvent(new Event("change"));
+      const c = document.getElementById("compiler");
+      c.value = "xelatex"; c.dispatchEvent(new Event("change"));
+    })()`);
+    const wasmDone = await timed("BusyTeX XeLaTeX compile: click to result", `document.getElementById("compile").click()`,
+      `!__smoke.state.compiling && __smoke.state.lastResult && __smoke.state.lastResult.backend === "busytex" && __smoke.state.lastResult.engine === "xelatex"`, 20 * MIN);
+    record("BusyTeX's XeTeX compiles the project", wasmDone === true, String(wasmDone));
+    const wasm = await page(`(() => { const r = __smoke.state.lastResult;
+      return { compiler: r.compiler, backend: r.backend, engine: r.engine, pdf: !!r.pdf, pages: r.log.pages, errors: r.log.errors.length, shown: __smoke.viewer.pages.length }; })()`);
+    record("writes a PDF with no errors", wasm.pdf && wasm.errors === 0, JSON.stringify(wasm));
+    record("and the viewer shows its pages", wasm.shown >= 1 && wasm.shown === wasm.pages, JSON.stringify(wasm));
+
     console.log("\ncompile with the WASM engine (BusyTeX pdfLaTeX)");
     await page(`(() => {
       const c = document.getElementById("compiler");
@@ -559,7 +562,9 @@ async function run() {
     })()`);
     record("the PDF embeds Lato", fonts.some((name) => /lato/i.test(name)), fonts.join(", "));
 
-    console.log("\nresume with Tectonic XeLaTeX");
+    // XeLaTeX: BusyTeX's fontconfig sees its packs' fonts, not Lato's files
+    // from the machine, so Lato gets the .fontspec naming them (busytex.js).
+    console.log("\nresume with BusyTeX XeLaTeX");
     await page(`(() => {
       const c = document.getElementById("compiler");
       c.value = "xelatex"; c.dispatchEvent(new Event("change"));
@@ -568,20 +573,18 @@ async function run() {
     await waitFor("the XeLaTeX resume compile to start", `__smoke.state.compiling`, MIN).catch(() => {});
     const xetexDone = await waitFor("the XeLaTeX resume compile to finish",
       `!__smoke.state.compiling && __smoke.state.lastResult &&
-       __smoke.state.lastResult.backend !== "busytex" &&
+       __smoke.state.lastResult.backend === "busytex" && __smoke.state.lastResult.engine === "xelatex" &&
        __smoke.state.lastResult.job === "Prasad_Patil_Resume_altacv"`,
       20 * MIN);
-    record("Tectonic compiles the resume under XeLaTeX", xetexDone === true, String(xetexDone));
+    record("BusyTeX's XeTeX compiles the resume", xetexDone === true, String(xetexDone));
     const xetex = await page(`(() => { const r = __smoke.state.lastResult;
-      return { compiler: r.compiler, backend: r.backend, pdf: !!r.pdf, pages: r.log.pages,
+      return { compiler: r.compiler, backend: r.backend, engine: r.engine, pdf: !!r.pdf, pages: r.log.pages,
         errors: r.log.errors.length, messages: r.log.errors.map((e) => e.message),
-        contexts: r.log.errors.map((e) => e.context), shown: __smoke.viewer.pages.length };
+        contexts: r.log.errors.map((e) => e.context), shown: __smoke.viewer.pages.length,
+        fonts: (r.fonts || []).map((f) => f.family) };
     })()`);
     record("with no errors", xetex.pdf && xetex.errors === 0, JSON.stringify(xetex));
-    if (xetex.errors) {
-      const raw = await page(`__smoke.wasmCompiler._engine ? __smoke.wasmCompiler._engine.log() : ""`);
-      console.log(raw.split(/\r?\n/).filter((line) => /Version mismatch|hyperref|psdextra|hxetex|pdfx|afterpage|CreationDate|ifmtarg/i.test(line)).join("\n"));
-    }
+    record("Lato set from its files", xetex.fonts.includes("Lato"), JSON.stringify(xetex.fonts));
     record("and the viewer shows its pages", xetex.shown >= 1 && xetex.shown === xetex.pages, JSON.stringify(xetex));
     const xfonts = await page(`(() => {
       const bytes = __smoke.state.lastResult.pdf;
@@ -670,49 +673,50 @@ async function run() {
     })()`);
     record("the poster and its theme are on the project", seeded === names.length, `${seeded} of ${names.length}`);
 
-    // Tectonic first, while the machine has none of the poster's fonts or
-    // packages: what its namespace lacks comes from the machine's tree or a
-    // mirror container unpacked in memory, and Inria Sans and Fira Mono are
-    // set from their files (src/tex/wasm.js).
-    await page(`(() => {
-      const s = document.getElementById("engineKind");
-      s.value = "wasm"; s.dispatchEvent(new Event("change"));
-      const c = document.getElementById("compiler");
-      c.value = "xelatex"; c.dispatchEvent(new Event("change"));
-    })()`);
-    await page(`__smoke.state.lastResult = null; document.getElementById("compile").click()`);
-    await waitFor("the Tectonic poster compile to start", `__smoke.state.compiling`, MIN).catch(() => {});
-    // A crash falls back to the machine's XeLaTeX, which installs what the
-    // poster needs: the first time, minutes.
-    const tectonicDone = await waitFor("the Tectonic poster compile to finish", `!__smoke.state.compiling`, 30 * MIN);
-    record("Tectonic's poster compile ends", tectonicDone === true, String(tectonicDone));
-    const tectonic = await page(`(() => { const r = __smoke.state.lastResult;
-      const lines = [...document.querySelectorAll("#log > div")].map((d) => d.textContent);
-      return { job: r && r.job, compiler: r && r.compiler,
-        pdf: !!(r && r.pdf), errors: r ? r.log.errors.map((e) => e.message).slice(0, 5) : [],
-        fellBack: lines.some((l) => /Tectonic crashed on this document .*compiling it with the machine's xelatex instead/.test(l)),
-        families: lines.filter((l) => /Tectonic sets .* from its files/.test(l)).map((l) => l.replace(/^.*Tectonic sets (.*) from its files.*$/, "$1")),
-        took: lines.some((l) => /Tectonic takes .*beamerposter\\.sty/.test(l)) };
-    })()`);
-    record("Inria Sans and Fira Mono set from their files",
-      ["Inria Sans", "Fira Mono"].every((family) => tectonic.families.includes(family)), JSON.stringify(tectonic.families));
-    record("what its namespace lacks came from the machine", tectonic.took, JSON.stringify(tectonic));
-    // fontawesome7's load-time glyph-name scan crashes Tectonic itself (its
-    // \\XeTeXglyphname traps depending on its memory, measured in Node): the
-    // page then compiles the document with the machine's XeLaTeX instead.
-    const clean = tectonic.job === "inria-poster" && tectonic.pdf && tectonic.errors.length === 0;
-    record("and it compiles: in Tectonic, or on the machine after the engine's own crash",
-      clean && (tectonic.compiler === "wasm" || (tectonic.fellBack && tectonic.compiler === "xelatex")), JSON.stringify(tectonic));
-    console.log(`      | ${tectonic.fellBack ? "Tectonic crashed, and the machine compiled it" : clean ? "compiled" : "stopped"}`);
-    if (!clean) {
-      // What stopped it, from its own log: each error with what follows, and the end.
-      const tail = await page(`(async () => {
-        const bytes = await __smoke.texFiles.read(__smoke.guestRun, __smoke.state.emulator, { path: "inria-poster.log" });
-        const lines = new TextDecoder().decode(bytes).split("\\n");
-        const marks = lines.flatMap((l, i) => /^!|Enter file name|terminal|^\\*\\*/.test(l) ? [lines.slice(i, i + 5).join(" / ")] : []);
-        return [...marks.slice(0, 8), "-- last lines --", ...lines.slice(-25)];
-      })()`).catch((err) => [`the log could not be read: ${err.message}`]);
-      for (const line of tail) console.log(`      : ${String(line).slice(0, 300)}`);
+    // BusyTeX's XeTeX first, while the machine has none of the poster's fonts
+    // or packages: what its packs lack -- MnSymbol, fontawesome7, the Inria
+    // and Fira fonts -- comes from the machine's tree or a mirror container
+    // unpacked in memory, and Inria Sans and Fira Mono are set from their
+    // files (src/tex/busytex.js). Tectonic crashed here, on fontawesome7's
+    // glyph-name scan; BusyTeX's XeTeX does not.
+    if (BUSYTEX) {
+      await page(`(() => {
+        const s = document.getElementById("engineKind");
+        s.value = "wasm"; s.dispatchEvent(new Event("change"));
+        const c = document.getElementById("compiler");
+        c.value = "xelatex"; c.dispatchEvent(new Event("change"));
+      })()`);
+      await page(`__smoke.state.lastResult = null; document.getElementById("compile").click()`);
+      await waitFor("the BusyTeX poster compile to start", `__smoke.state.compiling`, MIN).catch(() => {});
+      // A failure of the engine would fall back to the machine, which installs
+      // what the poster needs: the first time, minutes.
+      const posterWasmDone = await waitFor("the BusyTeX poster compile to finish", `!__smoke.state.compiling`, 30 * MIN);
+      record("BusyTeX's poster compile ends", posterWasmDone === true, String(posterWasmDone));
+      const busy = await page(`(() => { const r = __smoke.state.lastResult;
+        const lines = [...document.querySelectorAll("#log > div")].map((d) => d.textContent);
+        return { job: r && r.job, backend: r && r.backend, engine: r && r.engine,
+          pdf: !!(r && r.pdf), errors: r ? r.log.errors.map((e) => e.message).slice(0, 5) : [],
+          fellBack: lines.some((l) => /BusyTeX failed on this document/.test(l)),
+          families: ((r && r.fonts) || []).map((f) => f.family),
+          took: ((r && r.fromTree) || []).filter((n) => /\\.(sty|cls)$/.test(n)) };
+      })()`);
+      record("Inria Sans and Fira Mono set from their files",
+        ["Inria Sans", "Fira Mono"].every((family) => busy.families.includes(family)), JSON.stringify(busy.families));
+      record("what its packs lack came from the machine",
+        ["fontawesome7.sty", "MnSymbol.sty"].every((name) => busy.took.includes(name)), JSON.stringify(busy.took));
+      const clean = busy.job === "inria-poster" && busy.backend === "busytex" && busy.engine === "xelatex" && busy.pdf && busy.errors.length === 0;
+      record("and BusyTeX's XeTeX compiles it, fontawesome7 and all", clean, JSON.stringify(busy));
+      console.log(`      | ${busy.fellBack ? "BusyTeX failed, and the machine compiled it" : clean ? "compiled in the tab" : "stopped"}`);
+      if (!clean) {
+        // What stopped it, from its own log: each error with what follows, and the end.
+        const tail = await page(`(async () => {
+          const bytes = await __smoke.texFiles.read(__smoke.guestRun, __smoke.state.emulator, { path: "inria-poster.log" });
+          const lines = new TextDecoder().decode(bytes).split("\\n");
+          const marks = lines.flatMap((l, i) => /^!|Enter file name|terminal|^\\*\\*/.test(l) ? [lines.slice(i, i + 5).join(" / ")] : []);
+          return [...marks.slice(0, 8), "-- last lines --", ...lines.slice(-25)];
+        })()`).catch((err) => [`the log could not be read: ${err.message}`]);
+        for (const line of tail) console.log(`      : ${String(line).slice(0, 300)}`);
+      }
     }
 
     await page(`(() => {

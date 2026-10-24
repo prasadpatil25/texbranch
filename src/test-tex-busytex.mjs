@@ -12,6 +12,7 @@
 
 import { existsSync, readFileSync, readdirSync } from "node:fs";
 import { fileURLToPath } from "node:url";
+import { gunzipSync } from "node:zlib";
 import { join } from "node:path";
 import {
   driverFor, packUrls, workerUrl, isTextPath, isJobOutput,
@@ -34,7 +35,8 @@ const base = new URL("https://example.test/busytex/");
 const packs = packUrls(base);
 
 eq("pdfLaTeX selects BusyTeX's pdftex+bibtex8 driver", driverFor("pdflatex"), "pdftex_bibtex8");
-eq("XeLaTeX is not a BusyTeX driver in this lane", driverFor("xelatex"), null);
+eq("XeLaTeX is BusyTeX's XeTeX", driverFor("xelatex"), "xetex_bibtex8_dvipdfmx");
+eq("and LuaLaTeX is not a driver of this lane yet", driverFor("lualatex"), null);
 eq("LuaLaTeX is not exposed here", driverFor("lualatex"), null);
 eq("one pack, texlive-extra, is preloaded and catalogued", packs.map((url) => url.split("/").pop()), ["texlive-extra.js"]);
 check("the pack URLs are absolute .js files", packs.every((url) => url.startsWith("https://example.test/busytex/") && url.endsWith(".js")));
@@ -409,6 +411,92 @@ console.log("\nwhat the packs lack comes from the machine's TeX tree");
   await compiler.compile(memoryGuest(disk, emulator), emulator, { job: "main", tree });
   eq("no pack list, no lookup before the compile", tree.asks, []);
   compiler.stop();
+}
+
+console.log("\nXeLaTeX on BusyTeX's XeTeX, and its families by their files");
+{
+  // Real Lato files, for their tables: which face is which is read from them.
+  const addons = untar(gunzipSync(readFileSync(fileURLToPath(new URL("../vendor/tex-wasm/addons.tar.gz", import.meta.url)))));
+  const lato = new Map([...addons].filter(([name]) => /^Lato-.*\.ttf$/.test(name)));
+  const fonts = (families) => families.includes("Lato") ? lato : new Map();
+  const doc = (body) => new Map([["/disk/project/main.tex", new TextEncoder().encode(
+    `\\documentclass{article}\n\\usepackage{fontspec}\n${body}\n\\begin{document}x\\end{document}\n`)]]);
+  const run = async (disk, { tree, list = listed("article.cls", "fontspec.sty", "texgyretermes-regular.otf"), compiler: name = "xelatex" } = {}) => {
+    const emulator = fakeEmulator();
+    const compiler = new BusytexCompiler({ WorkerImpl: FakeWorker, assets: base, fetchImpl: packFetch(list) });
+    const steps = [];
+    const result = await compiler.compile(memoryGuest(disk, emulator), emulator, { job: "main", compiler: name, tree, onStep: (s) => steps.push(s) });
+    compiler.stop();
+    return { result, steps, sent: filesOf(FakeWorker.last.posted.at(-1)), request: FakeWorker.last.posted.at(-1) };
+  };
+  const asked = [];
+  const tree = { find: async () => new Map(), fonts: async (families) => { asked.push(...families); return fonts(families); } };
+
+  const latoRun = await run(doc("\\setmainfont{Lato}"), { tree });
+  eq("XeLaTeX runs BusyTeX's XeTeX driver", latoRun.request.driver, "xetex_bibtex8_dvipdfmx");
+  eq("a family its packs lack is asked of the machine by its name", asked, ["Lato"]);
+  check("and the engine gets fontspec's defaults file naming the files",
+        String(latoRun.sent.get("Lato.fontspec")).includes("\\defaultfontfeatures[Lato]{Extension=.ttf, UprightFont=Lato-Regular, BoldFont=Lato-Bold"),
+        String(latoRun.sent.get("Lato.fontspec")));
+  check("with the files themselves", latoRun.sent.get("Lato-Regular.ttf") instanceof Uint8Array);
+  eq("which the result and a step name", [latoRun.result.fonts[0].family, latoRun.steps.find((s) => s.type === "fonts")?.families[0].family], ["Lato", "Lato"]);
+
+  asked.length = 0;
+  const termes = await run(doc("\\setmainfont{TeX Gyre Termes}"), { tree });
+  eq("a family its packs carry is fontconfig's: nothing asked, nothing written", [asked, termes.sent.has("TeXGyreTermes.fontspec")], [[], false]);
+
+  const ownDisk = doc("\\setmainfont{Lato}");
+  ownDisk.set("/disk/project/Lato.fontspec", new TextEncoder().encode("% mine\n"));
+  const own = await run(ownDisk, { tree });
+  const mine = own.sent.get("Lato.fontspec");
+  check("a project's own defaults file wins",
+        (typeof mine === "string" ? mine : new TextDecoder().decode(mine)).includes("% mine") && !own.result.fonts.length, String(mine));
+
+  asked.length = 0;
+  const shipped = doc("\\setmainfont{Lato}");
+  for (const [name, bytes] of lato) shipped.set(`/disk/project/fonts/${name}`, bytes);
+  const fromProject = await run(shipped, { tree });
+  eq("a family whose files the project ships is mapped to them, the machine not asked",
+     [asked, fromProject.result.fonts.length], [[], 1]);
+
+  asked.length = 0;
+  const pdf = await run(doc("\\setmainfont{Lato}"), { tree, compiler: "pdflatex" });
+  eq("under pdfLaTeX no family is mapped", [asked, pdf.sent.has("Lato.fontspec"), pdf.request.driver], [[], false, "pdftex_bibtex8"]);
+
+  // A family only the log names -- set in a theme the machine sends -- is
+  // the retry's: the first run's fontspec error, then its files and again.
+  asked.length = 0;
+  const themed = new Map([["/disk/project/main.tex", new TextEncoder().encode("\\documentclass{article}\n\\usepackage{mytheme}\n\\begin{document}x\\end{document}\n")]]);
+  const themeTree = {
+    find: async (names) => new Map(names.includes("mytheme.sty") ? [["mytheme.sty", new TextEncoder().encode("\\RequirePackage{fontspec}\n\\newcommand\\usetheme{\\setmainfont{Lato}}\n")]] : []),
+    fonts: tree.fonts
+  };
+  let calls = 0;
+  FakeWorker.respond = (message) => ({
+    pdf: new Uint8Array([37, 80, 68, 70]),
+    log: ++calls === 1 ? "! Package fontspec Error: The font \"Lato\" cannot be found.\n\nl.3 x\n" : "Output written on main.pdf (1 page).",
+    exit_code: calls === 1 ? 1 : 0, logs: [], files: message.files
+  });
+  const retried = await run(themed, { tree: themeTree });
+  FakeWorker.respond = null;
+  eq("the log's family is asked for, and the compile runs again with it",
+     [asked, retried.result.passes[0].attempts, retried.sent.has("Lato.fontspec")], [["Lato"], 2, true]);
+}
+{
+  // The worker failing is the engine's fault, marked for the page's fallback.
+  class CrashingWorker extends FakeWorker {
+    postMessage(message) {
+      if (message.busytex_wasm) return super.postMessage(message);
+      queueMicrotask(() => this.onerror?.({ message: "RuntimeError: memory access out of bounds", preventDefault() {} }));
+    }
+  }
+  const disk = new Map([["/disk/project/main.tex", new TextEncoder().encode("\\documentclass{article}\\begin{document}x\\end{document}\n")]]);
+  const emulator = fakeEmulator();
+  const compiler = new BusytexCompiler({ WorkerImpl: CrashingWorker, assets: base, fetchImpl: packFetch(null) });
+  let crash = null;
+  try { await compiler.compile(memoryGuest(disk, emulator), emulator, { job: "main", compiler: "xelatex" }); } catch (err) { crash = err; }
+  check("a worker that crashes is an engine crash, with its words", !!crash && crash.engineCrashed === true && /out of bounds/.test(crash.reason),
+        crash && `${crash.message} / ${crash.reason}`);
 }
 
 console.log("\na font package comes whole, and every compile of the session gets all of it");

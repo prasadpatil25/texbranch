@@ -29,7 +29,8 @@ src/tex/          project.js (the project lane), files.js (workspace), compile,
                   viewer (PDF viewer layout, zoom, search), assist (completion,
                   outline, word count, spellcheck exclusions), history (versions,
                   line diffs), lint (chktex), syncplan (which lane syncs when),
-                  wasm (Tectonic XeLaTeX), busytex (BusyTeX pdfLaTeX),
+                  busytex (BusyTeX: the WASM pdfLaTeX and XeLaTeX),
+                  wasm (Tectonic XeLaTeX, no longer routed),
                   preamble (a document's preamble dumped as a format),
                   opentype (what a font file says its family and face are)
 src/ui/           terminal renderer and keyboard mapping
@@ -108,7 +109,7 @@ Get-ChildItem src/test*.mjs | ForEach-Object { node $_.FullName }   # all of the
 Each prints `N passed, 0 failed` and exits non-zero on failure. There is no
 shared test library: each file defines its own `check(name, ok, detail)` /
 `eq` / `same` helpers and a header comment saying why the suite exists. Follow
-that shape when adding one. Current state: 39 suites, 2981 assertions, no
+that shape when adding one. Current state: 39 suites, 2993 assertions, no
 network, no tokens (`test-fake-github.mjs` self-skips with a reason when there
 is no POSIX shell; `test-tex-wasm.mjs` reads the vendored archives from disk).
 
@@ -383,10 +384,26 @@ already present" (first install 96 s); measured after: 0.1 s, and a whole
 second compile 4.3 s.
 
 The engine menu (machine/WASM, `#engineKind`) picks where a compile runs.
-WASM has two lanes: pdfLaTeX runs BusyTeX (`src/tex/busytex.js`), XeLaTeX runs
-Tectonic (`src/tex/wasm.js`). Tectonic is loaded once per session from
-`vendor/tex-wasm/` (engine, bundle, 10 packs, and an addons archive of fonts
-and packages from the TeX image and the tracked Lato APK -- all offline).
+**WASM is BusyTeX** (`src/tex/busytex.js`), its driver picked by the compiler
+menu: pdfLaTeX runs its pdfTeX (`pdftex_bibtex8`), XeLaTeX its XeTeX
+(`xetex_bibtex8_dvipdfmx`). XeLaTeX ran on Tectonic (`src/tex/wasm.js`,
+`vendor/tex-wasm/`) until a side-by-side measurement in one headless Chrome:
+Tectonic was 10-20 times faster on small documents (0.15-0.6 s against
+2.7-3 s) and a 41 MB download, but its `\XeTeXglyphname` traps the engine
+(Known gaps), so fontawesome7 and the Inria poster crashed it, where
+BusyTeX's XeTeX compiled both (the poster in 22.6 s); and BusyTeX is TeX Live
+2026, the machine's release, where Tectonic's bundle, addons and packs were
+releases of their own. The Tectonic lane and its suite are kept, routed by
+nothing; the paragraphs on it below describe that lane. Under XeLaTeX,
+BusyTeX's fontconfig finds a family its packs carry by name (TeX Gyre Termes,
+Latin Modern); a family whose files come from the project or the machine it
+does not see, and that family gets the same `<Family>.fontspec` naming them
+the Tectonic lane wrote (`families()` in `compile()`; `fonts()` in the page's
+`machineTree()` for the files, looked up as `xelatex`), also when only the
+log names it. A failure of the engine itself -- the worker crashing,
+throwing or silent for ten minutes -- is marked (`engineCrashed`), and the
+page compiles the document with the machine's own compiler instead
+(`prepareMachine()`, `machineCompile()` in `runCompile()`), saying so.
 BusyTeX's engine, worker and TL2026 data packs live beside the TeX image in
 `spikes/tex/image/busytex/` (gitignored, 636 MB; `node spikes/tex/busytex.mjs`
 builds them). The page loads only `texlive-extra` (341 MB): the release's
@@ -512,13 +529,13 @@ and it loads xmpincl at top level because current kernels refuse a package in a
 group. `psdextra.def` must be the version matching the bundle's hyperref -- a
 stale one is a hard error -- so `src/test-tex-wasm.mjs` compares them.
 
-No shell-escape under WASM. Tectonic has no biber; BusyTeX ships the biber
-assets but this lane sends `biber: false`, so a `backend=biber` project falls
-back to bibtex8 and prints undefined citations. Neither WASM lane builds xref,
-so \Sref/\Mref projects print ?? there. `tools/smoke-tex.mjs --busytex`
-compiles through Tectonic, BusyTeX and the machine; `--resume` adds the
-`texs/resume` document and compiles it through the machine, BusyTeX and
-Tectonic, which needs Lato and Font Awesome 5 in both WASM lanes.
+No shell-escape under WASM. BusyTeX ships the biber assets but this lane
+sends `biber: false`, so a `backend=biber` project falls back to bibtex8 and
+prints undefined citations. The WASM lane builds no xref, so \Sref/\Mref
+projects print ?? there. `tools/smoke-tex.mjs --busytex` compiles through
+BusyTeX's XeTeX and pdfTeX and the machine; `--resume` adds the `texs/resume`
+document and compiles it through the machine and BusyTeX's pdfTeX and XeTeX,
+which need Lato and Font Awesome 5.
 
 **Programs run through shell escape.** The machine compiles with TeX Live's
 default restricted shell escape (no `-shell-escape`), whose allowed list
@@ -581,11 +598,11 @@ change to `app/` or anything the page drives, run the smoke test:
 ```
 node tools/smoke-tex.mjs            # in-memory GitHub (tools/fake-git-host.mjs)
 node tools/smoke-tex.mjs --real     # github.com: GITHUB_TOKEN + RRD_REPO=owner/repo
-node tools/smoke-tex.mjs --busytex  # the above, plus the BusyTeX pdfLaTeX lane
+node tools/smoke-tex.mjs --busytex  # the above, plus the WASM lane: BusyTeX XeLaTeX and pdfLaTeX
 node tools/smoke-tex.mjs --resume   # the above, plus the Lato/Font Awesome resume
 node tools/smoke-tex.mjs --rrd      # --busytex, plus texs/rrd's IEEE paper under BusyTeX
 node tools/smoke-tex.mjs --install  # plus tlmgr installing fontawesome5 from the mirror
-node tools/smoke-tex.mjs --inria    # plus texs/inria's poster, XeLaTeX on the machine
+node tools/smoke-tex.mjs --inria    # --busytex, plus texs/inria's poster: BusyTeX XeLaTeX, then the machine
 node tools/smoke-tex.mjs --shell    # plus a document running a program the machine lacks
 ```
 
@@ -600,20 +617,20 @@ editor before the reload is owed to the branch and sent, and nothing else is.
 A third boot makes its pull fail and checks that nothing is committed at boot
 and an edit reaches only the machine lane; a fourth finds that edit newer on
 the disk and commits it.
-`--busytex` adds a BusyTeX compile (about 340 MB of packs, loaded in the tab);
-it needs `node spikes/tex/busytex.mjs` to have run. `--resume` implies
+`--busytex` adds BusyTeX compiles, XeLaTeX and pdfLaTeX (about 340 MB of
+packs, loaded in the tab); it needs `node spikes/tex/busytex.mjs` to have run,
+and without it the smoke compiles nothing in the tab. `--resume` implies
 `--busytex` and also uploads `texs/resume` and compiles it, BusyTeX taking
 Lato whole from its container unpacked in the machine's memory (Font
 Awesome 5 the packs carry), and checks the machine sync after stays small; `--rrd` implies it
 too and compiles `texs/rrd/repo-as-root-disk.tex` under BusyTeX, which needs
 IEEEtran, the algorithm styles and `IEEEtran.bst` from the machine's TeX tree,
 and checks that they came from there and that no citation is left undefined.
-`--inria` uploads `texs/inria` and compiles its beamerposter through Tectonic
-first, while the machine has none of its packages: it checks that Inria Sans
-and Fira Mono are set from their files and that packages came from the
-machine, and that the poster compiles -- in Tectonic, or, after the engine's
-own crash on fontawesome7 (Known gaps), on the machine the page falls back
-to. Then with XeLaTeX on
+`--inria` implies `--busytex`, uploads `texs/inria` and compiles its
+beamerposter through BusyTeX's XeTeX first, while the machine has none of its
+packages: it checks that Inria Sans and Fira Mono are set from their files,
+that fontawesome7 and MnSymbol came from the machine, and that the poster
+compiles in the tab with no errors. Then with XeLaTeX on
 the machine, which installs fontawesome7, mnsymbol, inriafonts and fira (and
 logreq, etoolbox) from the mirror -- so the machine sync after it is large and
 not checked for size: 671 chunks, 167.75 MB, measured -- and checks for a PDF
@@ -1030,12 +1047,10 @@ to shrink them. Use a repo you do not mind filling with junk.
   stand-in for the primitive avoids it (the primitive is expanded once by
   `\tl_set:No`). The vendored `fontawesome5-utex-helper.sty` has the scan
   commented out by hand; patching fontawesome7's the same way leaves the
-  `\faXxx` commands the scan defines undefined. **So a compile Tectonic
-  crashes on runs on the machine instead**: the lane marks the crash
-  (`engineCrashed`), and the page's `runCompile()` compiles the document with
-  the machine's own XeLaTeX (`prepareMachine()`, `machineCompile()`), saying
-  so, unless the machine lacks that compiler. The Inria poster goes that way:
-  the first time, minutes and the installs the machine needs.
+  `\faXxx` commands the scan defines undefined. This is why XeLaTeX no longer
+  runs on Tectonic: BusyTeX's XeTeX compiles fontawesome7 and the Inria
+  poster (see the engine menu above). The crash marking and the fallback to
+  the machine built for it now serve the BusyTeX lane.
 - The BusyTeX lane ships biber assets but does not wire them (`biber: false`),
   so a biblatex `backend=biber` project under WASM pdfLaTeX falls back to
   bibtex8 and prints undefined citations. Xref is VM-only under both WASM

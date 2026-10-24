@@ -47,7 +47,7 @@
 import { readProject, apply } from "./files.js";
 import { parse as parseLog } from "./log.js";
 import { parseBytes as parseSynctex } from "./synctex.js";
-import { texImports } from "./packages.js";
+import { texImports, texBiblatexStyles } from "./packages.js";
 
 /** Where spikes/tex/busytex.mjs puts the engine and packs. */
 export const ASSETS = new URL("../../spikes/tex/image/busytex/", import.meta.url);
@@ -89,8 +89,9 @@ const MISSING_ROUNDS = 3;
 /**
  * What a source asks TeX to load, as the files that would satisfy each ask:
  * a package or class (texImports(): `name.sty` or `name.cls`, whichever
- * exists), a \LoadClass, the style a \bibliographystyle names and the
- * databases a \bibliography names. A line with \IfFileExists is left out --
+ * exists), a \LoadClass, the style a \bibliographystyle names, the
+ * databases a \bibliography names, and the .bbx/.cbx of a biblatex style its
+ * options name (texBiblatexStyles()). A line with \IfFileExists is left out --
  * its load is the source's own fallback, altacv.cls's simpleicons -- and so
  * is one that defines a macro, whose loads run only when the macro does
  * (IEEEtran's newtxmath, for its comsoc option alone). Asking for too much
@@ -109,6 +110,8 @@ export function texNeeds(text) {
   for (const m of code.matchAll(/\\bibliography\s*\{([^}]+)\}/g)) {
     for (const name of m[1].split(",")) if (name.trim()) needs.push([`${name.trim().replace(/\.bib$/i, "")}.bib`]);
   }
+  // A biblatex style's files, from its options (texBiblatexStyles()).
+  for (const file of texBiblatexStyles(code)) needs.push([file]);
   return needs;
 }
 

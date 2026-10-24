@@ -15,9 +15,10 @@
 // Run with: node src/test-tex-wasm.mjs
 
 import { readFileSync, existsSync } from "node:fs";
-import { gunzipSync } from "node:zlib";
+import { gunzipSync, gzipSync } from "node:zlib";
 import { fileURLToPath } from "node:url";
-import { WasmCompiler, untar, mergeMap, engineJob, ASSETS } from "./tex/wasm.js";
+import { WasmCompiler, untar, mergeMap, engineJob, stockFontspecCfg, missingName, messageMissing, ASSETS } from "./tex/wasm.js";
+import { fontFace, familyFaces, fontspecFile } from "./tex/opentype.js";
 import { readProject } from "./tex/files.js";
 import { tar } from "./tex/archive.js";
 
@@ -290,6 +291,244 @@ console.log("\ncompiling a project through the guest share");
   const resume = await compiler.compile(memoryGuest(resumeDisk, resumeEmulator), resumeEmulator, { job: "main" });
   eq("the Lato family resolves to its files", resume.log.errors.length, 0);
   check("the Lato/pdfx compile produced a PDF", resume.pdf && resume.pdf.length > 0);
+}
+
+console.log("\nfonts by what their files say they are");
+{
+  const addons = untar(gunzipSync(readFileSync(path("addons.tar.gz"))));
+  const face = (name) => fontFace(addons.get(name));
+  eq("a TrueType file names its family, weight and slant",
+     [face("Lato-Regular.ttf").family, face("Lato-Regular.ttf").weight, face("Lato-Regular.ttf").italic], ["Lato", 400, false]);
+  eq("and its bold italic says so", [face("Lato-BoldItalic.ttf").weight, face("Lato-BoldItalic.ttf").italic], [700, true]);
+  eq("what is not a font is nothing", [fontFace(new TextEncoder().encode("\\ProvidesPackage{x}")), fontFace(null)], [null, null]);
+  const ttc = new Uint8Array(addons.get("Lato-Regular.ttf"));
+  ttc.set(new TextEncoder().encode("ttcf"), 0);
+  eq("nor is a collection, which fontspec loads only by index", fontFace(ttc), null);
+
+  const faces = [...addons].filter(([name]) => /\.(otf|ttf)$/.test(name))
+    .map(([file, bytes]) => ({ file, ...fontFace(bytes) })).filter((f) => f.family);
+  eq("Lato's four faces, out of its eighteen files",
+     familyFaces(faces, "Lato"),
+     { extension: ".ttf", upright: "Lato-Regular", bold: "Lato-Bold", italic: "Lato-Italic", boldItalic: "Lato-BoldItalic" });
+  eq("the family is matched as fontconfig would, case and spacing aside", familyFaces(faces, "  lato ")?.upright, "Lato-Regular");
+  eq("a family no file is of is null", familyFaces(faces, "Inria Sans"), null);
+  // An oblique family with a Medium between: Fira Mono's files, as faces.
+  const fira = [["FiraMono-Regular.otf", 400, false], ["FiraMono-Medium.otf", 500, false], ["FiraMono-Bold.otf", 700, false],
+    ["FiraMono-Oblique.otf", 400, true], ["FiraMono-MediumOblique.otf", 500, true], ["FiraMono-BoldOblique.otf", 700, true],
+    ["FiraMono-Regular.ttf", 400, false]]
+    .map(([file, weight, italic]) => ({ file, family: "Fira Mono", families: ["Fira Mono"], weight, width: 5, italic }));
+  eq("weights between are passed over, and OpenType is preferred to TrueType", familyFaces(fira, "Fira Mono"),
+     { extension: ".otf", upright: "FiraMono-Regular", bold: "FiraMono-Bold", italic: "FiraMono-Oblique", boldItalic: "FiraMono-BoldOblique" });
+  const file = fontspecFile("Fira Mono", familyFaces(fira, "Fira Mono"));
+  eq("the defaults file is named as fontspec looks for it", file.name, "FiraMono.fontspec");
+  check("and names the faces as files for the family as the document spells it",
+        file.text.includes("\\defaultfontfeatures[Fira Mono]{Extension=.otf, UprightFont=FiraMono-Regular, BoldFont=FiraMono-Bold, " +
+          "ItalicFont=FiraMono-Oblique, BoldItalicFont=FiraMono-BoldOblique}"), file.text);
+
+  const cfg = decode(addons.get("fontspec.cfg"));
+  const stock = stockFontspecCfg(cfg);
+  check("the cfg loses its Lato alias", !stock.includes("Lato") && !stock.includes("WASM FONT ALIASES"), stock.slice(-200));
+  check("and keeps fontspec's own defaults", stock.includes("\\defaultfontfeatures") && stock.includes("Ligatures=TeX"));
+  eq("a cfg with no alias is left alone", stockFontspecCfg("% plain\n"), "% plain\n");
+
+  eq("a missing font's file, out of XeTeX's spec", missingName('"[InriaSans-Regular.otf]/OT"'), "InriaSans-Regular.otf");
+  eq("its family, out of a spec with features", missingName('"Inria Sans/B:mapping=tex-text"'), "Inria Sans");
+  eq("and a missing file as it stands, path and all", missingName("sample-figs/a.tex"), "sample-figs/a.tex");
+}
+
+console.log("\nthe engine loads the faces the files name");
+{
+  // Which font TeX loaded for each shape, from TeX itself: the PDF's fonts
+  // sit in compressed object streams.
+  const compiler = new WasmCompiler({ read: reader });
+  const probe = (setup) => "\\documentclass{article}\n\\usepackage{fontspec}\n" + setup + "\n\\begin{document}\n" +
+    "\\typeout{FACE:\\fontname\\font}\\textbf{\\typeout{FACE:\\fontname\\font}}" +
+    "\\textit{\\typeout{FACE:\\fontname\\font}}\\textbf{\\textit{\\typeout{FACE:\\fontname\\font}}}x\n\\end{document}\n";
+  const loaded = (log) => [...log.matchAll(/^FACE:"\[([^\]]+)\]/gm)].map((m) => m[1]);
+  const disk = new Map([["/disk/project/main.tex", new TextEncoder().encode(probe("\\setmainfont{Lato}"))]]);
+  const emulator = fakeEmulator();
+  const result = await compiler.compile(memoryGuest(disk, emulator), emulator, { job: "main" });
+  eq("Lato, through its .fontspec and no alias", loaded(decode(disk.get("/disk/project/main.log"))),
+     ["Lato-Regular.ttf", "Lato-Bold.ttf", "Lato-Italic.ttf", "Lato-BoldItalic.ttf"]);
+  eq("and the result says which family went to which files", result.fonts,
+     [{ family: "Lato", files: ["Lato-Regular.ttf", "Lato-Bold.ttf", "Lato-Italic.ttf", "Lato-BoldItalic.ttf"] }]);
+  const own = new Map([
+    ["/disk/project/main.tex", new TextEncoder().encode(probe("\\setmainfont{Lato}"))],
+    ["/disk/project/Lato.fontspec", new TextEncoder().encode("\\defaultfontfeatures[Lato]{Extension=.ttf, UprightFont=Lato-Bold}\n")]
+  ]);
+  const ownEmulator = fakeEmulator();
+  const mine = await compiler.compile(memoryGuest(own, ownEmulator), ownEmulator, { job: "main" });
+  eq("a project's own .fontspec wins", [mine.fonts, loaded(decode(own.get("/disk/project/main.log")))[0]], [[], "Lato-Bold.ttf"]);
+}
+
+console.log("\nwhat the namespace lacks, from the machine");
+{
+  // An engine whose addons lack Lato and arydshln, as the namespace lacks
+  // Inria Sans and IEEEtran: the machine (a stand-in for machineTree() in the
+  // page) has them, and a chapter the sources \input but no scan can see.
+  const real = untar(gunzipSync(readFileSync(path("addons.tar.gz"))));
+  const kept = [...real].filter(([name]) => !/^Lato-.*\.ttf$/.test(name) && name !== "arydshln.sty");
+  const lean = new Uint8Array(gzipSync(tar(kept.map(([name, bytes]) => ({ path: name, bytes })))));
+  let loads = 0;
+  const leanReader = async (name) => {
+    if (name === "tectonic_wasm.wasm") loads++;
+    return name === "addons.tar.gz" ? lean : vendored(name);
+  };
+  const machine = new Map([...real].filter(([name]) => /^Lato-.*\.ttf$/.test(name) || name === "arydshln.sty"));
+  machine.set("chapter.tex", new TextEncoder().encode("From the machine's tree.\n"));
+  const asked = { files: [], fonts: [] };
+  const tree = {
+    find: async (names) => { asked.files.push(...names); return new Map(names.filter((n) => machine.has(n)).map((n) => [n, machine.get(n)])); },
+    fonts: async (families) => {
+      asked.fonts.push(...families);
+      return new Map(families.includes("Lato") ? [...machine].filter(([n]) => n.startsWith("Lato-")) : []);
+    }
+  };
+  const source = "\\documentclass{article}\n\\usepackage{arydshln}\n\\usepackage{fontspec}\n\\setmainfont{Lato}\n" +
+    "\\begin{document}\n\\typeout{FACE:\\fontname\\font}\\input{chapter}\n\\end{document}\n";
+  const compiler = new WasmCompiler({ read: leanReader });
+  const disk = new Map([["/disk/project/main.tex", new TextEncoder().encode(source)]]);
+  const emulator = fakeEmulator();
+  const steps = [];
+  const result = await compiler.compile(memoryGuest(disk, emulator), emulator, { job: "main", tree, onStep: (e) => steps.push(e) });
+  eq("the document compiles", [result.log.errors.map((e) => e.message), !!result.pdf], [[], true]);
+  check("its package came from the machine before the compile", asked.files.includes("arydshln.sty") &&
+        steps.findIndex((e) => e.type === "tree") < steps.findIndex((e) => e.type === "pass"), JSON.stringify(asked));
+  eq("and the family's files, asked for by the family", asked.fonts, ["Lato"]);
+  check("which TeX loaded", /^FACE:"\[Lato-Regular\.ttf\]/m.test(decode(disk.get("/disk/project/main.log"))));
+  check("the chapter only the log named was asked for after the compile, and it compiled again",
+        asked.files.includes("chapter.tex") && result.passes[0].attempts === 2, JSON.stringify(result.passes));
+  eq("on a fresh engine, since the first run failed", loads, 2);
+  check("everything taken is listed", ["arydshln.sty", "Lato-Regular.ttf", "chapter.tex"].every((n) => result.fromTree.includes(n)),
+        JSON.stringify(result.fromTree));
+  check("nothing the namespace carries is asked for", !asked.files.some((n) => n === "fontspec.sty" || n === "article.cls"),
+        JSON.stringify(asked.files));
+
+  const before = { ...asked, files: [...asked.files], fonts: [...asked.fonts] };
+  const again = await compiler.compile(memoryGuest(disk, emulator), emulator, { job: "main", tree });
+  eq("a second compile asks the machine nothing it already gave",
+     [again.log.errors.length, asked.files.length, asked.fonts.length], [0, before.files.length, before.fonts.length]);
+  eq("and loads no engine", loads, 2);
+
+  const none = new Map([["/disk/project/main.tex", new TextEncoder().encode(
+    "\\documentclass{article}\n\\usepackage{fontspec}\n\\setmainfont{No Such Family}\n\\begin{document}\nx\n\\end{document}\n")]]);
+  const noneEmulator = fakeEmulator();
+  const noneSteps = [];
+  const missing = await compiler.compile(memoryGuest(none, noneEmulator), noneEmulator, { job: "main", tree, onStep: (e) => noneSteps.push(e) });
+  check("a family neither has stays an error", missing.log.errors.some((e) => /No Such Family/.test(e.message)));
+  eq("asked of the machine once, not again for the log", asked.fonts.filter((f) => f === "No Such Family").length, 1);
+  eq("and named as missing", noneSteps.filter((e) => e.type === "engine-missing").map((e) => e.files), [["No Such Family"]]);
+}
+
+console.log("\na package comes whole, and only a file the compile stopped on replaces");
+{
+  // A namespace that carries part of a package, v1 of rrdpkg.sty, whose
+  // library it lacks: the machine has v2 whole, and its library refuses v1 --
+  // tcolorbox's case, a vendored pack's 6.10.0 beside the machine's 6.9.0.
+  // And a package only the scan asks for, whose directory carries a file the
+  // namespace has: that one must stay the namespace's, or the machine's
+  // tex/latex/base replaces the kernel's own files.
+  const enc = (s) => new TextEncoder().encode(s);
+  const real = untar(gunzipSync(readFileSync(path("addons.tar.gz"))));
+  const extra = [
+    { path: "rrdpkg.sty", bytes: enc("\\ProvidesPackage{rrdpkg}[2020/01/01 v1]\n\\def\\rrdversion{1}\n\\@@input rrdpkg-lib.code.tex \n") }
+  ];
+  const lean = new Uint8Array(gzipSync(tar([...[...real].map(([name, bytes]) => ({ path: name, bytes })), ...extra])));
+  let loads = 0;
+  const leanReader = async (name) => {
+    if (name === "tectonic_wasm.wasm") loads++;
+    return name === "addons.tar.gz" ? lean : vendored(name);
+  };
+  const lasy6 = untar(gunzipSync(readFileSync(path("packs/pack-review.tar.gz")))).get("lasy6.tfm");
+  const machine = {
+    "rrdpkg-lib.code.tex": {
+      "rrdpkg-lib.code.tex": enc("\\ifnum\\rrdversion<2 \\errmessage{library v2 refused by package v\\rrdversion}\\fi\n"),
+      "rrdpkg.sty": enc("\\ProvidesPackage{rrdpkg}[2026/01/01 v2]\n\\def\\rrdversion{2}\n\\@@input rrdpkg-lib.code.tex \n"),
+      // The package's fonts' map lines: xdvipdfmx has no physical font for rrdmetric without them.
+      "rrdpkg.map": enc("rrdmetric LASY6 <lasy6.pfb\n")
+    },
+    "rrdother.sty": {
+      "rrdother.sty": enc("\\ProvidesPackage{rrdother}\n"),
+      "size10.clo": enc("\\errmessage{the machine's size10.clo replaced the namespace's}\n")
+    },
+    // lasy6's metric under a name the namespace lacks, as lasy10's was: what
+    // is tested is that a font named without its extension is asked for as one.
+    "rrdmetric.tfm": { "rrdmetric.tfm": lasy6 }
+  };
+  const asked = [];
+  const tree = {
+    find: async (names) => {
+      asked.push(...names);
+      return new Map(names.flatMap((name) => Object.entries(machine[name] || {})));
+    },
+    fonts: async () => new Map(),
+    maps: async () => new Set(["rrdpkg.map"])
+  };
+  const source = "\\documentclass{article}\n\\usepackage{rrdother}\n\\usepackage{rrdpkg}\n" +
+    "\\begin{document}\n\\typeout{VERSION:\\rrdversion}\\font\\x=rrdmetric at 10pt {\\x a}\n\\end{document}\n";
+  const compiler = new WasmCompiler({ read: leanReader });
+  const disk = new Map([["/disk/project/main.tex", enc(source)]]);
+  const emulator = fakeEmulator();
+  const result = await compiler.compile(memoryGuest(disk, emulator), emulator, { job: "main", tree });
+  const log = decode(disk.get("/disk/project/main.log"));
+  eq("the document compiles", [result.log.errors.map((e) => e.message), !!result.pdf], [[], true]);
+  check("on the machine's whole package, which replaced the namespace's part of it", /^VERSION:2$/m.test(log), log.slice(-400));
+  check("the library TeX's \\input stopped on was asked for by name", asked.includes("rrdpkg-lib.code.tex"), JSON.stringify(asked));
+  check("as was the metric of a font named without its extension", asked.includes("rrdmetric.tfm"), JSON.stringify(asked));
+  check("while the scan's package filled names and replaced none: the kernel's size10.clo stayed",
+        asked.includes("rrdother.sty") && !/replaced the namespace's/.test(log));
+  eq("a retry for each round of stops, on a fresh engine only after the run that failed",
+     [result.passes[0].attempts, loads], [3, 2]);
+  check("the package's map fragment joined the engine's pdftex.map, so its font reached the PDF",
+        decode(compiler._mapFile()).includes("% from the machine: rrdpkg.map\nrrdmetric LASY6 <lasy6.pfb"));
+  check("after the namespace's own entries", decode(compiler._mapFile()).indexOf("rrdmetric") > decode(compiler._mapFile()).indexOf("ptmr8r"));
+
+  eq("what TeX's \\input could not open, out of the engine's message",
+     [messageMissing({ message: 'XeTeX failed: failed to open input file "tcbraster.code.tex"' }), messageMissing({ message: "XeTeX failed: x" }),
+      messageMissing(null)], [["tcbraster.code.tex"], [], []]);
+}
+
+console.log("\na second job on one engine gets its own outputs");
+{
+  // The engine keeps every job's outputs and lists them all, and its log()
+  // defaults to whichever job's came first: the starter's clean log was read
+  // as the Inria poster's, so the poster's missing file was never asked for.
+  const compiler = new WasmCompiler({ read: reader });
+  const disk = new Map([
+    ["/disk/project/main.tex", new TextEncoder().encode("\\documentclass{article}\n\\begin{document}\nOne.\n\\end{document}\n")],
+    ["/disk/project/other.tex", new TextEncoder().encode("\\documentclass{article}\n\\begin{document}\n\\undefinedmacro Two.\n\\end{document}\n")]
+  ]);
+  const emulator = fakeEmulator();
+  const guest = memoryGuest(disk, emulator);
+  const first = await compiler.compile(guest, emulator, { job: "main" });
+  const second = await compiler.compile(guest, emulator, { job: "other" });
+  eq("the second job's errors are its own", second.log.errors.map((e) => e.message), ["Undefined control sequence."]);
+  check("and so is the log it writes", decode(disk.get("/disk/project/other.log")).includes("\\undefinedmacro"));
+  check("and its PDF is not the first job's", !!second.pdf && decode(second.pdf) !== decode(first.pdf));
+  eq("while the first job's log still says it was clean", first.log.errors, []);
+}
+
+console.log("\na crash inside the engine is marked as one");
+{
+  // \XeTeXglyphname traps the engine depending on its memory -- on a fresh
+  // engine, Latin Modern's first glyph name does -- and fontawesome7 calls it
+  // on every glyph. The page tells the engine's fault from the document's by
+  // the mark, and compiles on the machine instead.
+  const compiler = new WasmCompiler({ read: reader });
+  const disk = new Map([["/disk/project/main.tex", new TextEncoder().encode(
+    "\\documentclass{article}\n\\begin{document}\n\\font\\x=\"[lmroman10-regular.otf]\"\\typeout{\\XeTeXglyphname\\x 1}x\n\\end{document}\n")]]);
+  const emulator = fakeEmulator();
+  let crash = null;
+  try { await compiler.compile(memoryGuest(disk, emulator), emulator, { job: "main" }); } catch (err) { crash = err; }
+  check("the trap comes back as a crash, marked for the page", !!crash && crash.engineCrashed === true, crash && crash.message);
+  check("with the engine's own words", !!crash && /memory access out of bounds|unreachable/.test(crash.reason), crash && crash.reason);
+  disk.set("/disk/project/main.tex", new TextEncoder().encode("\\documentclass{article}\n\\begin{document}\nAfter.\n\\end{document}\n"));
+  const after = await compiler.compile(memoryGuest(disk, emulator), emulator, { job: "main" });
+  eq("and the next compile runs on a fresh engine", [after.log.errors.length, !!after.pdf], [0, true]);
+  let plain = null;
+  try { await new WasmCompiler({ read: reader }).compile(memoryGuest(new Map(), fakeEmulator()), fakeEmulator(), { job: "main" }); }
+  catch (err) { plain = err; }
+  check("while a document's own problem is not a crash", !!plain && !plain.engineCrashed, plain && plain.message);
 }
 
 console.log("\na project without the main document");

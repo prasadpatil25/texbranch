@@ -331,16 +331,30 @@ export async function readDiskMany(run, emulator, paths, {
  * through the share. A name kpsewhich does not find is absent from the
  * result, as is any the guest could not read; a machine with no TeX, or no
  * distribution at all, finds nothing. Names are file names only (a word with
- * an extension), so none can reach kpsewhich as an option or a path.
+ * an extension), so none can reach kpsewhich as an option or a path. The
+ * XeLaTeX lane (src/tex/wasm.js) asks the same way, as `xelatex`, and with
+ * `packages`: a file found in its package's directory of the tree
+ * (tex/latex/tcolorbox/) comes with every file of that directory, so the
+ * package reaches the engine whole and in one version. File by file, it came
+ * a fatal error at a time -- tcolorbox's libraries are \input by name as
+ * \tcbuselibrary needs them, fifteen of them for the Inria poster's `[most]`
+ * -- and joined to whatever part of the package the engine already had: a
+ * vendored pack's tcolorbox.sty 6.10.0 refused the machine's 6.9.0
+ * libraries.
  *
  * @param {Function} run the guest runner
  * @param {{create_file: Function, read_file: Function}} emulator the 9p side
  * @param {string[]} names e.g. ["algorithm.sty", "IEEEtran.bst"]
+ * @param {Object} [options]
+ * @param {string} [options.progname] the engine kpsewhich looks up for
+ * @param {boolean} [options.packages] whether a package file brings its directory
  * @returns {Promise<Map<string, Uint8Array>>} name -> bytes, for those found
+ *   (and, with `packages`, the files of their directories, by name)
  */
 export async function treeFiles(run, emulator, names, {
-  mountpoint = MOUNTPOINT, transfer = TRANSFER
+  mountpoint = MOUNTPOINT, transfer = TRANSFER, progname = "pdflatex", packages = false
 } = {}) {
+  if (!/^[a-z]+$/.test(progname)) throw new Error(`${JSON.stringify(progname)} is not an engine name`);
   const wanted = [...new Set(names)].filter((name) => TREE_NAME.test(name));
   if (!wanted.length) return new Map();
   const list = shareName("names");
@@ -351,12 +365,13 @@ export async function treeFiles(run, emulator, names, {
   try {
     await emulator.create_file(list, new TextEncoder().encode(wanted.join("\n") + "\n"));
     await emulator.create_file(script, new TextEncoder().encode(TREE_SCRIPT));
-    await rc(run, `sh ${share(script)} ${quote(mountpoint)} ${share(list)} ${share(paths)} ${share(archive)} 2>/dev/null; true`);
+    await rc(run, `sh ${share(script)} ${quote(mountpoint)} ${share(list)} ${share(paths)} ${share(archive)} ` +
+      `${progname} ${packages ? 1 : 0} 2>/dev/null; true`);
     const asked = new Set(wanted);
     const found = new Map();
     for (const [path, bytes] of untar(await readBack(emulator, archive))) {
       const name = path.split("/").pop();
-      if (asked.has(name) && !found.has(name)) found.set(name, bytes);
+      if ((packages || asked.has(name)) && !found.has(name)) found.set(name, bytes);
     }
     return found;
   } finally {
@@ -514,13 +529,23 @@ const TREE_NAME = /^[A-Za-z0-9][A-Za-z0-9._+-]*\.[A-Za-z0-9]+$/;
 
 /**
  * treeFiles()'s script, outside the chroot: kpsewhich runs inside it (where
- * the distribution and its texmf.cnf are), as pdflatex would look the names
- * up; its paths are absolute there, so they are made relative to the disk
- * for the outer tar, which reads them from the disk's own mount.
+ * the distribution and its texmf.cnf are), as the engine that asks would look
+ * the names up -- its program name picks the search path, and XeLaTeX's
+ * reaches tex/xelatex/, which pdflatex's does not; its paths are absolute
+ * there, so they are made relative to the disk for the outer tar, which reads
+ * them from the disk's own mount.
  */
 const TREE_SCRIPT = [
-  'root=$1; names=$2; paths=$3; out=$4',
-  `chroot "$root" /bin/sh -c 'exec xargs kpsewhich -progname=pdflatex' < "$names" 2>/dev/null | sed 's|^/||' > "$paths"`,
+  'root=$1; names=$2; paths=$3; out=$4; prog=$5; whole=$6',
+  `chroot "$root" /bin/sh -c "exec xargs kpsewhich -progname=$prog" < "$names" 2>/dev/null | sed 's|^/||' > "$paths"`,
+  // A file found in its package's own directory (tex/<format>/<package>/)
+  // brings that directory with it, after the files kpsewhich chose, so the
+  // first copy of a name in the archive is still kpsewhich's.
+  'if [ "$whole" = 1 ]; then',
+  "  sed -n 's#^\\(.*/tex/[^/]*/[^/]*\\)/.*#\\1#p' \"$paths\" | sort -u | while read -r d; do",
+  '    (cd "$root" && find "$d" -type f)',
+  '  done >> "$paths"',
+  "fi",
   'tar -c --no-recursion -f "$out" -C "$root" -T "$paths" 2>/dev/null',
   "true",
   ""
@@ -685,7 +710,7 @@ export async function list(run, emulator, {
  * command: the scan below is grep, and what matters is that the line comes back.
  */
 const IMPORT_LINE = "\\\\(usepackage|RequirePackage|documentclass|setmainfont|setsansfont|" +
-  "setmonofont|setmathfont|newfontfamily|newfontface|fontspec)";
+  "setmonofont|setmathfont|newfontfamily|newfontface|fontspec|ExecuteBibliographyOptions)";
 
 /**
  * Every line in the project's sources -- .tex, .sty and .cls, at any depth --

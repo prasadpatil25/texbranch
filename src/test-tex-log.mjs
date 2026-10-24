@@ -9,7 +9,7 @@
 // Run with: node src/test-tex-log.mjs
 
 import { readFileSync } from "node:fs";
-import { parse, shellEscapeNotes } from "./tex/log.js";
+import { parse, shellEscapeNotes, machineReason, engineMismatch, collapseRepeats } from "./tex/log.js";
 
 let passed = 0, failed = 0;
 const failures = [];
@@ -320,6 +320,63 @@ console.log("\nprograms run through shell escape");
         script.length === 1 && /no foo command: TeX Live's \/t\/scripts\/foo\/foo\.lua is on the disk but not installed as one$/.test(script[0]),
         script.join(" | "));
   eq("no records, no notes", shellEscapeNotes(parse("! Undefined control sequence.\nl.4 \\x\n"), []), []);
+  // The same reasons, for a between-passes tool the shell could not find.
+  eq("a tool's reason, the same words", machineReason("makeglossaries",
+     { program: "makeglossaries", path: null, script: "/t/scripts/glossaries/makeglossaries", interpreter: "perl", interpreterFound: true }),
+     "the machine has no makeglossaries command: TeX Live's /t/scripts/glossaries/makeglossaries is on the disk but not installed as one");
+  eq("nothing to say of a program that is there", machineReason("makeindex",
+     { program: "makeindex", path: "/usr/bin/makeindex", script: null, interpreter: null, interpreterFound: null }), null);
+  eq("nor of one the machine was not asked about", machineReason("biber", null), null);
+}
+
+console.log("\npackages that need another engine");
+{
+  // Each package words it its own way, and the engines can be on the line the
+  // error goes on in: what is matched is a package error naming XeTeX or
+  // LuaTeX, under pdfTeX.
+  const pdftex = "This is pdfTeX, Version 3.141592653-2.6-1.55.0 (TeX Live 2026)\n";
+  const log = parse(pdftex +
+    "! Fatal Package fontspec Error: The fontspec package requires either XeTeX or\n" +
+    "(fontspec)                      LuaTeX.\n\nl.10 \\setmainfont\n" +
+    "! Package unicode-math Error: Cannot be run with pdfLaTeX!\n" +
+    "(unicode-math)                Use XeLaTeX or LuaLaTeX instead.\n\nl.11 x\n" +
+    "! Package fontspec Error: something else entirely\n\nl.12 x\n" +
+    "! Package other Error: Wrong option.\n\nl.13 x\n");
+  eq("both packages, each named once, by their own errors", engineMismatch(log), ["fontspec", "unicode-math"]);
+  eq("the lines an error goes on in are kept beside it", log.errors[1].more, "Use XeLaTeX or LuaLaTeX instead.");
+  eq("and its first line is still the message", log.errors[1].message, "Package unicode-math Error: Cannot be run with pdfLaTeX!");
+  eq("under XeTeX there is nothing to say",
+     engineMismatch(parse("This is XeTeX, Version 3.141592653-2.6-0.999997 (TeX Live 2026)\n! Package x Error: needs XeTeX\n\nl.1 x\n")), []);
+  eq("nor with no log at all", engineMismatch(null), []);
+}
+
+console.log("\nbiblatex's missing style, as the files it is");
+{
+  const log = parse("! Package biblatex Error: Style 'apa' not found.\n\nl.46 x\n" +
+    "! Package biblatex Error: Bibliography style 'ieee' not found.\n\nl.47 x\n" +
+    "! Package biblatex Error: Citation style 'chicago' not found.\n\nl.48 x\n");
+  eq("each style is the files biblatex looked for", log.missingFiles, ["apa.bbx", "apa.cbx", "ieee.bbx", "chicago.cbx"]);
+}
+
+console.log("\na cascade is one row");
+{
+  // One family that never loaded, under a \url: an error a character.
+  const at = (line, ch) => ({ severity: "error", file: "inria-poster.tex", line, message: `\\textfont 0 is undefined (character ${ch}).` });
+  const items = [
+    { severity: "error", file: "inria-poster.tex", line: null, message: "Package fontspec Error:" },
+    { severity: "error", file: "inria-poster.tex", line: null, message: "Package fontspec Error:" },
+    ...[..."https"].map((ch) => at(146, ch)),
+    ...[..."ab"].map((ch) => at(147, ch)),
+    at(146, "x"),
+    { severity: "warning", file: "inria-poster.tex", line: 146, message: "\\textfont 0 is undefined (character y)." }
+  ];
+  const rows = collapseRepeats(items);
+  eq("neighbours that differ only in their closing detail are one row, counted",
+     rows.map((r) => [r.line, r.message, r.count]),
+     [[null, "Package fontspec Error:", 2], [146, "\\textfont 0 is undefined (…)", 5], [147, "\\textfont 0 is undefined (…)", 2],
+      [146, "\\textfont 0 is undefined (character x).", 1], [146, "\\textfont 0 is undefined (character y).", 1]]);
+  eq("so order and every distinct place stay, and a warning is not an error", rows.length, 5);
+  eq("nothing to merge is nothing merged", collapseRepeats([at(1, "a")]).map((r) => r.count), [1]);
   eq("nor with no log at all", shellEscapeNotes(null), []);
 }
 

@@ -30,7 +30,8 @@ src/tex/          project.js (the project lane), files.js (workspace), compile,
                   outline, word count, spellcheck exclusions), history (versions,
                   line diffs), lint (chktex), syncplan (which lane syncs when),
                   wasm (Tectonic XeLaTeX), busytex (BusyTeX pdfLaTeX),
-                  preamble (a document's preamble dumped as a format)
+                  preamble (a document's preamble dumped as a format),
+                  opentype (what a font file says its family and face are)
 src/ui/           terminal renderer and keyboard mapping
 src/analysis/     measurement harnesses behind the paper's tables (some need tokens)
 app/tex.html+tex.js    the LaTeX app (the main thing being built)
@@ -107,7 +108,7 @@ Get-ChildItem src/test*.mjs | ForEach-Object { node $_.FullName }   # all of the
 Each prints `N passed, 0 failed` and exits non-zero on failure. There is no
 shared test library: each file defines its own `check(name, ok, detail)` /
 `eq` / `same` helpers and a header comment saying why the suite exists. Follow
-that shape when adding one. Current state: 39 suites, 2894 assertions, no
+that shape when adding one. Current state: 39 suites, 2981 assertions, no
 network, no tokens (`test-fake-github.mjs` self-skips with a reason when there
 is no POSIX shell; `test-tex-wasm.mjs` reads the vendored archives from disk).
 
@@ -361,6 +362,14 @@ package, since nonstop TeX stops at the first missing file. A font family
 owner map's font file stems with and without its spaces (`fontOwners()` in
 `src/tex/packages.js`): the files are `InriaSans-*.otf` and `FiraMono-*.otf`,
 and matched with the spaces neither of the poster's families was installed.
+A biblatex style is its files, planned like an import: `style=x` is
+`x.bbx` and `x.cbx`, `bibstyle=`/`citestyle=` one each, from
+`\usepackage[...]{biblatex}` or `\ExecuteBibliographyOptions`
+(`texBiblatexStyles()`; the `files` of `planInstall()`, quiet for a style
+the image has), and biblatex's own `Style 'x' not found` is those files
+missing in the log. The upstream Inria poster's `style=apa` stopped there
+with `biblatex-apa` in the mirror. (It then needs biber, which the image
+lacks: see Known gaps.) The WASM lanes' `texNeeds()` asks the same.
 XeTeX's last log line has no byte count (`Output written on x.pdf (1 page).`
 -- xdvipdfmx writes the PDF), and the parser used to require one, so no
 machine XeLaTeX compile had a page count.
@@ -442,9 +451,61 @@ first compile. It truncates a jobname at the last dot, so dots become
 underscores and outputs are written back under the project's name.
 
 Tectonic's fontconfig cannot see the virtual filesystem, so a font named by
-family (`\setmainfont{Lato}`) fails unless it is mapped: `fontspec.cfg` in the
-addons maps Lato to the shipped TTF files, and the project's own copy of a file
-still wins because project files are added last. The addons also carry
+family (`\setmainfont{Lato}`) fails unless it is mapped. **Every family a
+source names is mapped by its files** (`src/tex/wasm.js`): which file is a
+family's regular, bold, italic and bold italic face is read from the files'
+own `name` and `OS/2` tables (`src/tex/opentype.js`), and a
+`<Family>.fontspec` -- fontspec's own per-family defaults file, which every
+setter reads, spaces dropped from the name -- names them as files. The
+addons' `fontspec.cfg` mapped Lato alone, by patching two fontspec setters;
+that alias section is cut at load (`stockFontspecCfg()`), so Lato goes the
+same way as the rest. Measured in the engine: Lato, Inria Sans and Fira Mono
+each loaded the four right files, through `\setmainfont`, `\setmonofont` and
+`\newfontfamily`. A family whose files the namespace lacks is asked of the
+machine by its owner-map files (`familyFiles()`, `fonts()` in the page's
+`machineTree()`). **What else the namespace lacks comes from the machine's
+TeX tree too**, as for BusyTeX: what the sources load, what that loads, and
+what the log names missing, looked up as `xelatex` (`treeFiles()`'s
+`progname`; XeTeX-only files sit under `tex/xelatex/`). Rules, each from a
+measured failure on the Inria poster (reproduced in Node against the image's
+own TL2026 `texmf-dist` APKs as the tree):
+- **A package comes whole** (`treeFiles()`'s `packages`, Tectonic's only): a
+  file found in `tex/<format>/<package>/` brings that directory. File by file,
+  tcolorbox's libraries -- `\input` by name as `\tcbuselibrary` needs them --
+  came one fatal stop at a time.
+- **Only a file the compile stopped on replaces the namespace's copy**, with
+  its package: a vendored pack carries a partial tcolorbox (6.10.0, three of
+  its libraries), and the machine's 6.9.0 libraries beside it were refused by
+  tcolorbox's own version check. What the *scan* asks for only fills absent
+  names: a package's embedded documentation naming `ltxdoc.cls` brought the
+  kernel's `tex/latex/base`, and its 48 files over the namespace's crashed the
+  engine.
+- **Stops come from the log and the engine's message**: the log's missing
+  files and fonts, and `failed to open input file "x"` (TeX's `\input`
+  primitive; `messageMissing()`), which no log line says. The engine's own
+  `missingFiles` is every name kpathsea tried (`main.aux.cls`, a font's
+  `/rsrc` forks) and is neither reported nor retried.
+- **A font named without an extension is asked for as `<name>.tfm` too**,
+  besides as a family: latexsym's `lasy10`, whose Type 1 file and map line the
+  namespace has and whose metric not.
+- **A font package's map fragment joins the engine's `pdftex.map`**
+  (`_mapFile()`; which names are fragments is repo.json's `mapFiles`,
+  `maps()` in `machineTree()`), as the machine's installer appends them:
+  without MnSymbol's lines, xdvipdfmx had its metrics and no physical font.
+- **A job's outputs are read by its own names.** The engine keeps every
+  job's outputs between compiles and lists them all, and its `log()`
+  defaults to whichever job's came first: in a session that compiled the
+  starter document first, the poster was judged by the starter's clean log
+  -- no missing file, so no retry -- and the lane could hand the viewer the
+  starter's PDF. Any session compiling two documents through Tectonic had it.
+- A retry after a compile that **failed** runs on a fresh engine
+  (`_reload()`), for the poisoning above; after one with errors only, on the
+  same. **Any trap** (`WebAssembly.RuntimeError`, "memory access out of
+  bounds" as well as "unreachable") is a crash that reloads the next compile.
+With those, and with fontawesome7's scan (below) left out, the whole poster
+compiled in Node through Tectonic: four runs, one page, every citation
+resolved. The project's own copy of a file still wins because project files
+are added last, a project's own `<Family>.fontspec` included. The addons also carry
 extsizes, pdfx/xmpincl and their dependencies, with two load-time patches:
 pdfx gets the constant creation date it otherwise only gets with shell escape,
 and it loads xmpincl at top level because current kernels refuse a package in a
@@ -476,6 +537,21 @@ the `bin/` links); and the interpreter either's `#!` line names, and whether
 the machine has it. `shellEscapeNotes()` turns that into one console note a
 program. Nothing names a package: the page used to match minted's own error
 text and assert that the machine has no Python 3.
+
+The page's other notes on a failed compile go by what the run reports, not
+by a package's wording. **A DVI that did not become a PDF** says why from the
+converter's exit code (`convert` in the result carries `engine`, `code` and
+the converter's last words): 127 is "the machine has no dvipdfmx", anything
+else dvipdfmx's own failure, which used to be called "not installed" too.
+**A package that needs XeTeX or LuaTeX** under pdfTeX is any package error
+naming those engines, on its first line or the `(name)` lines it goes on in
+(`engineMismatch()`; `more` on a parsed error) -- fontspec, unicode-math --
+named from its own error; the page knew fontspec's wording alone and
+recommended mathptmx by name. **A cascade is one row** in the diagnostics
+panel (`collapseRepeats()`): neighbouring entries at one place whose messages
+differ only in a closing parenthetical merge with a count -- one family that
+never loaded under a `\url` made some three hundred `\textfont 0 is
+undefined (character h)` errors of the upstream poster's log, each a row.
 
 Compiling fqdoa through Tectonic and the machine (the parity check the SC fix
 came from) shows the remaining gap is the engine core, not the assets: same
@@ -532,7 +608,12 @@ Awesome 5 the packs carry), and checks the machine sync after stays small; `--rr
 too and compiles `texs/rrd/repo-as-root-disk.tex` under BusyTeX, which needs
 IEEEtran, the algorithm styles and `IEEEtran.bst` from the machine's TeX tree,
 and checks that they came from there and that no citation is left undefined.
-`--inria` uploads `texs/inria` and compiles its beamerposter with XeLaTeX on
+`--inria` uploads `texs/inria` and compiles its beamerposter through Tectonic
+first, while the machine has none of its packages: it checks that Inria Sans
+and Fira Mono are set from their files and that packages came from the
+machine, and that the poster compiles -- in Tectonic, or, after the engine's
+own crash on fontawesome7 (Known gaps), on the machine the page falls back
+to. Then with XeLaTeX on
 the machine, which installs fontawesome7, mnsymbol, inriafonts and fira (and
 logreq, etoolbox) from the mirror -- so the machine sync after it is large and
 not checked for size: 671 chunks, 167.75 MB, measured -- and checks for a PDF
@@ -699,6 +780,14 @@ Measured, so do not undo these without measuring again:
   `.slo`/`.sls` and a document's own `\newglossary` are run and compared,
   where only `.gls`/`.acr` were. The image has **no makeglossaries** (perl
   is there), so a glossaries document's tool exits 127 on the machine.
+  **No tool is asked about before it runs**: one that exits 127 is missing
+  (`tool-missing`), what it would have written owes no pass, and the machine
+  is asked why, all missing tools in one `shellPrograms()` question -- no
+  command, a TeX Live script never linked as one, an interpreter it lacks --
+  which the page says with `machineReason()` in `src/tex/log.js`, the words
+  the shell-escape notes use. Only biber used to be asked about, by a
+  `command -v` before every run, and its note recommended `backend=bibtex`;
+  a missing biber still ends the wait for citations (`citationsFinal`).
   **bibtex is one of these tools**: its `.bbl` is digested before and after
   like the rest. It used to run apart and owe nothing, so a `.bib` edit after
   a clean pass 1 (the previous compile's `.aux` and `.bbl` still there)
@@ -929,8 +1018,24 @@ to shrink them. Use a repo you do not mind filling with junk.
 - The boot "-site" publish lane and the machine lane must never share a ref.
 - No biber. The prepared Alpine 3.24 image and its rootfs ship no biber
   package for x86, so it cannot be installed from the baked mirror either.
-  Documents that need it are detected and told to use `backend=bibtex`.
+  A document that needs it runs it, gets exit 127, and the page names it
+  missing with the machine's reason (see the tools above).
   Getting it means adding biber (and its Perl dependencies) to the image.
+- **Tectonic's `\XeTeXglyphname` traps** ("memory access out of bounds"),
+  and fontawesome7 calls it on every glyph as it loads. Measured one call per
+  fresh engine: Latin Modern trapped on glyphs 1 and 5, academicons' TrueType
+  on 1 and not on 5, Font Awesome 5 on neither -- but a loop over its glyphs
+  always; Lato, whose file holds no glyph names, never. So it is the engine's
+  memory, not a property of a font file, and no font transform or TeX-level
+  stand-in for the primitive avoids it (the primitive is expanded once by
+  `\tl_set:No`). The vendored `fontawesome5-utex-helper.sty` has the scan
+  commented out by hand; patching fontawesome7's the same way leaves the
+  `\faXxx` commands the scan defines undefined. **So a compile Tectonic
+  crashes on runs on the machine instead**: the lane marks the crash
+  (`engineCrashed`), and the page's `runCompile()` compiles the document with
+  the machine's own XeLaTeX (`prepareMachine()`, `machineCompile()`), saying
+  so, unless the machine lacks that compiler. The Inria poster goes that way:
+  the first time, minutes and the installs the machine needs.
 - The BusyTeX lane ships biber assets but does not wire them (`biber: false`),
   so a biblatex `backend=biber` project under WASM pdfLaTeX falls back to
   bibtex8 and prints undefined citations. Xref is VM-only under both WASM

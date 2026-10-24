@@ -669,6 +669,52 @@ async function run() {
       return writes.length;
     })()`);
     record("the poster and its theme are on the project", seeded === names.length, `${seeded} of ${names.length}`);
+
+    // Tectonic first, while the machine has none of the poster's fonts or
+    // packages: what its namespace lacks comes from the machine's tree or a
+    // mirror container unpacked in memory, and Inria Sans and Fira Mono are
+    // set from their files (src/tex/wasm.js).
+    await page(`(() => {
+      const s = document.getElementById("engineKind");
+      s.value = "wasm"; s.dispatchEvent(new Event("change"));
+      const c = document.getElementById("compiler");
+      c.value = "xelatex"; c.dispatchEvent(new Event("change"));
+    })()`);
+    await page(`__smoke.state.lastResult = null; document.getElementById("compile").click()`);
+    await waitFor("the Tectonic poster compile to start", `__smoke.state.compiling`, MIN).catch(() => {});
+    // A crash falls back to the machine's XeLaTeX, which installs what the
+    // poster needs: the first time, minutes.
+    const tectonicDone = await waitFor("the Tectonic poster compile to finish", `!__smoke.state.compiling`, 30 * MIN);
+    record("Tectonic's poster compile ends", tectonicDone === true, String(tectonicDone));
+    const tectonic = await page(`(() => { const r = __smoke.state.lastResult;
+      const lines = [...document.querySelectorAll("#log > div")].map((d) => d.textContent);
+      return { job: r && r.job, compiler: r && r.compiler,
+        pdf: !!(r && r.pdf), errors: r ? r.log.errors.map((e) => e.message).slice(0, 5) : [],
+        fellBack: lines.some((l) => /Tectonic crashed on this document .*compiling it with the machine's xelatex instead/.test(l)),
+        families: lines.filter((l) => /Tectonic sets .* from its files/.test(l)).map((l) => l.replace(/^.*Tectonic sets (.*) from its files.*$/, "$1")),
+        took: lines.some((l) => /Tectonic takes .*beamerposter\\.sty/.test(l)) };
+    })()`);
+    record("Inria Sans and Fira Mono set from their files",
+      ["Inria Sans", "Fira Mono"].every((family) => tectonic.families.includes(family)), JSON.stringify(tectonic.families));
+    record("what its namespace lacks came from the machine", tectonic.took, JSON.stringify(tectonic));
+    // fontawesome7's load-time glyph-name scan crashes Tectonic itself (its
+    // \\XeTeXglyphname traps depending on its memory, measured in Node): the
+    // page then compiles the document with the machine's XeLaTeX instead.
+    const clean = tectonic.job === "inria-poster" && tectonic.pdf && tectonic.errors.length === 0;
+    record("and it compiles: in Tectonic, or on the machine after the engine's own crash",
+      clean && (tectonic.compiler === "wasm" || (tectonic.fellBack && tectonic.compiler === "xelatex")), JSON.stringify(tectonic));
+    console.log(`      | ${tectonic.fellBack ? "Tectonic crashed, and the machine compiled it" : clean ? "compiled" : "stopped"}`);
+    if (!clean) {
+      // What stopped it, from its own log: each error with what follows, and the end.
+      const tail = await page(`(async () => {
+        const bytes = await __smoke.texFiles.read(__smoke.guestRun, __smoke.state.emulator, { path: "inria-poster.log" });
+        const lines = new TextDecoder().decode(bytes).split("\\n");
+        const marks = lines.flatMap((l, i) => /^!|Enter file name|terminal|^\\*\\*/.test(l) ? [lines.slice(i, i + 5).join(" / ")] : []);
+        return [...marks.slice(0, 8), "-- last lines --", ...lines.slice(-25)];
+      })()`).catch((err) => [`the log could not be read: ${err.message}`]);
+      for (const line of tail) console.log(`      : ${String(line).slice(0, 300)}`);
+    }
+
     await page(`(() => {
       const s = document.getElementById("engineKind");
       s.value = "machine"; s.dispatchEvent(new Event("change"));
@@ -714,7 +760,10 @@ async function run() {
   // The status is written before the project lane's follow-up commit and
   // planner.synced(); wait for the whole sync, or the assertion below races it.
   await waitFor("the sync",
-    `/^(Synced to|Nothing to sync)/.test(document.getElementById("status").textContent) && !__smoke.planner.machineOwed`, 8 * MIN);
+    `/^(Synced to|Nothing to sync)/.test(document.getElementById("status").textContent) && !__smoke.planner.machineOwed`,
+    // With --inria this sync carries the poster's installed fonts, ~285 MB: 470 s in
+    // one run, past 480 s in the next.
+    INRIA ? 25 * MIN : 8 * MIN);
   const synced = await branchState(branch);
   record("Sync commits the machine lane", machineCommits(synced) > machineBefore, `${machineCommits(synced)} vs ${machineBefore}`);
   record("and nothing is owed after it", await page(`!__smoke.planner.machineOwed`));

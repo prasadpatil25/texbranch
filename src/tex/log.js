@@ -157,6 +157,14 @@ export function parse(text) {
       if (language) result.missingFiles.push(language[1]);
     }
 
+    // biblatex names a missing style, not its files: `Style 'apa' not found`
+    // is apa.bbx and apa.cbx, a bibliography or citation style one of them.
+    const style = line.match(/^! Package biblatex Error: (Style|Bibliography style|Citation style) '([^']+)' not found/);
+    if (style) {
+      const exts = style[1] === "Style" ? [".bbx", ".cbx"] : style[1] === "Bibliography style" ? [".bbx"] : [".cbx"];
+      for (const ext of exts) result.missingFiles.push(`${style[2]}${ext}`);
+    }
+
     // XeTeX and LuaLaTeX name a font, not a file, when the machine does not
     // have it. The run beneath a document that named one:
     //   ! Font TU/Lato(0)/m/n/14.4=Lato at 14.4pt not loadable: Metric (TFM)
@@ -284,17 +292,8 @@ export function shellEscapeNotes(log, programs = []) {
   for (const [program, seen] of statuses) {
     const runs = `the document runs ${program} through shell escape`;
     if (seen.has("executed") || seen.has("allowed")) {
-      const found = machine.get(program);
-      if (!found) continue;
-      const lacking = found.interpreter && found.interpreterFound === false ? found.interpreter : null;
-      if (found.path) {
-        if (lacking) notes.push(`${runs}, and ${found.path} is a ${lacking} script, but the machine has no ${lacking}`);
-      } else if (found.script) {
-        notes.push(`${runs}, and the machine has no ${program} command: TeX Live's ${found.script} is on the disk ` +
-          `but not installed as one` + (lacking ? `, and it runs under ${lacking}, which the machine does not have` : ""));
-      } else {
-        notes.push(`${runs}, and the machine has no ${program}`);
-      }
+      const reason = machineReason(program, machine.get(program));
+      if (reason) notes.push(`${runs}, and ${reason}`);
     } else if (seen.has("restricted")) {
       notes.push(`${runs}, and restricted shell escape refused it: TeX runs only the programs ` +
         `texmf.cnf's shell_escape_commands names`);
@@ -305,6 +304,25 @@ export function shellEscapeNotes(log, programs = []) {
     }
   }
   return notes;
+}
+
+/**
+ * Why a program cannot run, from what the machine has of it (shellPrograms()
+ * in files.js): no command of its name, TeX Live's script for it on the disk
+ * but never linked as one, or a script whose interpreter the machine lacks.
+ * null when it is there, interpreter and all, and when the machine was not
+ * asked. The shell-escape notes above say it of a document's programs, and
+ * the page of a between-passes tool that exited 127 (biber, makeglossaries).
+ */
+export function machineReason(program, found) {
+  if (!found) return null;
+  const lacking = found.interpreter && found.interpreterFound === false ? found.interpreter : null;
+  if (found.path) return lacking ? `${found.path} is a ${lacking} script, but the machine has no ${lacking}` : null;
+  if (found.script) {
+    return `the machine has no ${program} command: TeX Live's ${found.script} is on the disk but not installed as one` +
+      (lacking ? `, and it runs under ${lacking}, which the machine does not have` : "");
+  }
+  return `the machine has no ${program}`;
 }
 
 /** The engine and distribution, from the banner's first line. */
@@ -327,6 +345,17 @@ function parseError(lines, i, stack) {
   let line = null;
   let context = "";
   let consumed = 0;
+  // A package error goes on in lines of its own prefixed `(name)`:
+  //   ! Package unicode-math Error: Cannot be run with pdfLaTeX!
+  //   (unicode-math)                Use XeLaTeX or LuaLaTeX instead.
+  // kept as `more`, beside the first line the panel shows.
+  const pkg = message.match(/^(?:Fatal )?Package (\S+) Error:/);
+  const more = [];
+  for (let j = i + 1; pkg && j < lines.length && j <= i + 6; j++) {
+    const go = lines[j].match(/^\((\S+)\)\s+(.*)$/);
+    if (!go || go[1] !== pkg[1]) break;
+    more.push(go[2].trim());
+  }
 
   for (let j = i + 1; j < lines.length && j <= i + 6; j++) {
     const next = lines[j];
@@ -348,7 +377,62 @@ function parseError(lines, i, stack) {
     if (next.startsWith("! ") || /^LaTeX Warning:/.test(next)) break;
   }
 
-  return { message, file: currentFile(stack), line, context };
+  const error = { message, file: currentFile(stack), line, context };
+  if (more.length) error.more = more.join(" ");
+  return error;
+}
+
+/**
+ * Diagnostics as the panel lists them: a run of entries at one place -- same
+ * severity, file and line -- whose messages differ at most in a closing
+ * parenthetical is one entry with a count. TeX reports a cascade a token at
+ * a time: one family that never loaded (Fira Code, under a \url) made the
+ * Inria poster's log some three hundred `\textfont 0 is undefined (character
+ * h)` errors, each its own row. Only neighbours merge, so the order and
+ * every distinct problem stay.
+ *
+ * @param {Array<{severity: string, line: number|null, file: string|null, message: string}>} items
+ * @returns {Array<{severity: string, line: number|null, file: string|null, message: string, count: number}>}
+ */
+export function collapseRepeats(items) {
+  const detail = /\s*\([^()]*\)\.?$/;
+  const key = (item) => [item.severity, item.file, item.line, String(item.message).replace(detail, "")].join("\n");
+  const out = [];
+  for (const item of items) {
+    const last = out.at(-1);
+    if (last && key(last.first) === key(item)) {
+      last.count++;
+      if (item.message !== last.first.message) last.varies = true;
+      continue;
+    }
+    out.push({ first: item, count: 1, varies: false });
+  }
+  return out.map(({ first, count, varies }) => ({
+    ...first,
+    message: varies ? `${String(first.message).replace(detail, "")} (…)` : first.message,
+    count
+  }));
+}
+
+/**
+ * The packages that stopped a pdfTeX run because they need XeTeX or LuaTeX:
+ * any package error under pdfTeX that names one of those engines, its first
+ * line or the lines it goes on in. fontspec says "requires either XeTeX or
+ * LuaTeX", unicode-math "Cannot be run with pdfLaTeX! Use XeLaTeX or LuaLaTeX
+ * instead"; the page used to know fontspec's wording alone, and to recommend
+ * mathptmx by name. No install helps such a package, so the page says what
+ * does: another engine.
+ *
+ * @returns {string[]} package names, in the log's order
+ */
+export function engineMismatch(log) {
+  if (!log || !/pdftex/i.test(log.engine || "")) return [];
+  const names = [];
+  for (const error of log.errors || []) {
+    const pkg = error.message.match(/^(?:Fatal )?Package (\S+) Error:/);
+    if (pkg && /\b(?:Xe|Lua)(?:La)?TeX\b/.test(`${error.message} ${error.more || ""}`) && !names.includes(pkg[1])) names.push(pkg[1]);
+  }
+  return names;
 }
 
 /**

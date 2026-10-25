@@ -8,7 +8,7 @@
 //
 // Run with: node src/test-tex-packages.mjs
 
-import { parseOwnerMap, texImports, texFonts, planInstall, mergeInstallIndex, packagesToFetch, fontPackageFiles, familyFiles, texBiblatexStyles } from "./tex/packages.js";
+import { parseOwnerMap, texImports, texFonts, planInstall, mergeInstallIndex, packagesToFetch, fontPackageFiles, familyFiles, texBiblatexStyles, texBabelLanguages } from "./tex/packages.js";
 import { baseGeometry, bootState, IMAGE, PROFILE } from "./tex/profile.js";
 
 let passed = 0, failed = 0;
@@ -241,6 +241,28 @@ console.log("\na biblatex style is its files");
   eq("the planner installs the style's package", plan.packages, ["biblatex-apa"]);
   eq("and a style the machine already has stays quiet",
      planInstall({ map, files: ["numeric.bbx", "numeric.cbx"] }), { packages: [], reasons: new Map(), unresolved: [] });
+}
+
+console.log("\na babel language is its .ldf");
+{
+  // The ETSII thesis template: \usepackage[spanish,es-tabla]{babel} under
+  // \documentclass[a4paper, 11pt, spanish, twoside]{article}. spanish.ldf is
+  // babel-spanish, which neither BusyTeX's packs nor the image carries.
+  const etsii = "\\documentclass[a4paper, 11pt, spanish, twoside]{article}\n" +
+    "\\usepackage[utf8]{inputenc}\n\\usepackage[spanish,es-tabla]{babel}\n";
+  eq("the language, once, without the class's own options or the modifier",
+     texBabelLanguages(etsii), ["spanish.ldf"]);
+  eq("main= names a language, babel's keys do not",
+     texBabelLanguages("\\usepackage[english, main=ngerman, shorthands=off, KeepShorthandsActive]{babel}"),
+     ["english.ldf", "ngerman.ldf"]);
+  eq("a class's languages count only where babel is loaded",
+     texBabelLanguages("\\documentclass[spanish]{article}\n\\usepackage{geometry}\n"), []);
+  eq("and babel loaded beside other packages still is",
+     texBabelLanguages("\\documentclass[french]{article}\n\\usepackage{amsmath,babel}\n"), ["french.ldf"]);
+  eq("a commented babel is not", texBabelLanguages("% \\usepackage[spanish]{babel}\n"), []);
+  const map = parseOwnerMap(["spanish.ldf babel-spanish"].join("\n"));
+  const plan = planInstall({ map, files: texBabelLanguages(etsii) });
+  eq("the planner installs the language's package", plan.packages, ["babel-spanish"]);
 }
 
 console.log("\nwhen only some owners are installable, the repository decides");

@@ -61,6 +61,9 @@ eq("a \\LoadClass is a .cls", texNeeds("\\LoadClassWithOptions{article}"), [["ar
 eq("a biblatex style is its .bbx and .cbx, beside biblatex itself",
    texNeeds("\\usepackage[backend=biber,style=apa]{biblatex}"),
    [["biblatex.sty", "biblatex.cls"], ["apa.bbx"], ["apa.cbx"]]);
+eq("a babel language is its .ldf, beside babel itself",
+   texNeeds("\\usepackage[spanish,es-tabla]{babel}"),
+   [["babel.sty", "babel.cls"], ["spanish.ldf"]]);
 eq("a comment asks for nothing", texNeeds("% \\usepackage{old}\n"), []);
 eq("nor a load the source makes only when a file exists",
    texNeeds("\\IfFileExists{simpleiconsglyphs-pdftex.tex}{\\RequirePackage{simpleicons}}{}"), []);

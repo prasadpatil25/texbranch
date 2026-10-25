@@ -61,7 +61,7 @@
 import { readProject, apply } from "./files.js";
 import { parse as parseLog, missingName } from "./log.js";
 import { parseBytes as parseSynctex } from "./synctex.js";
-import { texImports, texBiblatexStyles, texFonts, familyFiles } from "./packages.js";
+import { texImports, texBiblatexStyles, texBabelLanguages, texFonts, familyFiles } from "./packages.js";
 import { fontFace, familyFaces, fontspecFile, fontspecName } from "./opentype.js";
 
 /** Where spikes/tex/busytex.mjs puts the engine and packs. */
@@ -133,6 +133,8 @@ export function texNeeds(text) {
   }
   // A biblatex style's files, from its options (texBiblatexStyles()).
   for (const file of texBiblatexStyles(code)) needs.push([file]);
+  // A babel language's definition file (texBabelLanguages()): spanish.ldf.
+  for (const file of texBabelLanguages(code)) needs.push([file]);
   return needs;
 }
 

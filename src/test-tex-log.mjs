@@ -198,6 +198,29 @@ console.log("\nlogs with nothing to show");
   );
   eq("a babel error with no missing file installs nothing",
      babelPlain.missingFiles, []);
+
+  // babel 26 (TeX Live 2026's errbabel.def) names no file. The ETSII thesis
+  // template's \usepackage[spanish,es-tabla]{babel} stopped here under
+  // BusyTeX with nothing recorded, so babel-spanish was never fetched.
+  const babel26 = parse(
+    "(/texlive/texmf-dist/tex/generic/babel/babel.sty\n" +
+    "! Package babel Error: Unknown option 'spanish'.\n" +
+    "(babel)                Suggested actions:\n" +
+    "(babel)                * Make sure you haven’t misspelled it\n" +
+    "(babel)                * Check in the babel manual that it's supported\n" +
+    "(babel)                * If supported and it's a language, you may\n" +
+    "(babel)                  need in some distributions a separate\n" +
+    "(babel)                  installation\n" +
+    "(babel)                * If installed, check there isn’t an old\n"
+  );
+  eq("babel 26's unknown option is its language's .ldf", babel26.missingFiles, ["spanish.ldf"]);
+  eq("still one error", babel26.errors.length, 1);
+  const babel26Key = parse(
+    "! Package babel Error: Unknown option 'main=spanish'.\n" +
+    "(babel)                Suggested actions:\n" +
+    "(babel)                * If supported and it's a language, you may\n"
+  );
+  eq("an option that cannot be a file name records nothing", babel26Key.missingFiles, []);
 }
 
 // ------------------------------------------------------------- missing fonts

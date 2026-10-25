@@ -73,7 +73,7 @@ import { parseBytes as parseSynctex } from "./synctex.js";
 import { readMany, list, write, quote, importLines, scriptOutput, shellPrograms, PROJECT_DIR, PROJECT_IN_CHROOT } from "./files.js";
 import { labelsFromAux, xrefFile, targets as xrefTargets, dependencies as xrefDependencies } from "./xref.js";
 import { checkJob, compilerSpec, BIBTEX, DEFAULT_COMPILER } from "./profile.js";
-import { planInstall, texImports, texFonts, texBiblatexStyles } from "./packages.js";
+import { planInstall, texImports, texFonts, texBiblatexStyles, texBabelLanguages } from "./packages.js";
 
 /**
  * Compile a project until it settles, or until the pass limit says stop.
@@ -224,7 +224,7 @@ export async function compile(run, emulator, {
       map: autoInstall.map,
       imports: texImports(text).filter((name) => !shipped.has(name)),
       fonts: texFonts(text),
-      files: texBiblatexStyles(text),
+      files: [...texBiblatexStyles(text), ...texBabelLanguages(text)],
       installable: autoInstall.installable
     });
     if (plan.packages.length) await install(plan, 0);

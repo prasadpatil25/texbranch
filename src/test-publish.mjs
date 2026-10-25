@@ -82,6 +82,75 @@ async function siteAt(host, branch) {
   return out;
 }
 
+/**
+ * A host shaped like GitLab/Forgejo: one batch commit per publish, a tree that
+ * is inherited rather than replaced, and a file API that refuses a create over
+ * an existing path (the lock every republish must respect). No parentless
+ * commit.
+ */
+class BatchHost {
+  static get capabilities() {
+    return { orphanCommit: false, casRef: false, batchCommit: true,
+             replaceTree: false, maxBodyBytes: 1e9 };
+  }
+  constructor() {
+    this.objects = new Map();
+    this.trees = new Map();
+    this.commits = new Map();
+    this.branches = new Map();
+    this.calls = [];
+    this.requestCount = 0;
+    this._n = 0;
+  }
+  async resolveRef(branch) {
+    this.requestCount++;
+    const head = this.branches.get(branch);
+    return head
+      ? { commit: head, tree: this.commits.get(head).tree, message: this.commits.get(head).message }
+      : null;
+  }
+  async readTree(tree) {
+    this.requestCount++;
+    return [...(this.trees.get(tree) || new Map())].map(([path, id]) => ({ path, id, size: 0 }));
+  }
+  async readObject(id) { this.requestCount++; return this.objects.get(id); }
+  async commit({ branch, message, files, removed = [], parent = null, orphan = false }) {
+    if (orphan) throw new Error("this host cannot create a parentless commit");
+    const before = this.requestCount;
+    this.requestCount++; // the one batch request
+    const head = this.branches.get(branch);
+    const tree = new Map(head ? this.trees.get(this.commits.get(head).tree) : []);
+    const actions = [];
+    for (const file of files) {
+      if (file.skipUpload) continue;
+      const exists = tree.has(file.path);
+      // As GitLab and Forgejo answer: a create over an existing path and an
+      // update of a missing one are both refused.
+      if (exists && !file.replaces) throw new Error(`create over an existing path: ${file.path}`);
+      if (!exists && file.replaces) throw new Error(`update of a missing path: ${file.path}`);
+      this.objects.set(file.id, file.bytes);
+      tree.set(file.path, file.id);
+      actions.push({ path: file.path, action: exists ? "update" : "create" });
+    }
+    for (const entry of removed) {
+      if (!tree.has(entry.path)) throw new Error(`delete of a missing path: ${entry.path}`);
+      tree.delete(entry.path);
+      actions.push({ path: entry.path, action: "delete" });
+    }
+    const treeId = `t${++this._n}`;
+    this.trees.set(treeId, tree);
+    const commitId = `c${++this._n}`;
+    this.commits.set(commitId, { tree: treeId, parents: parent ? [parent] : [], message });
+    this.branches.set(branch, commitId);
+    this.calls.push({ branch, message, parent, actions });
+    return { commit: commitId, requests: this.requestCount - before };
+  }
+  paths(branch) {
+    const head = this.branches.get(branch);
+    return head ? [...this.trees.get(this.commits.get(head).tree).keys()].sort() : [];
+  }
+}
+
 // ------------------------------------------------------------------ preparing
 
 console.log("\nputting a collected site in order");
@@ -205,6 +274,55 @@ console.log("\npublishing");
   });
   eq("an orphan publish commits even when nothing changed", host.calls.length, commits + 2);
   eq("and is an orphan around the same bytes", host.commits.get(orphaned.commit).parents, []);
+}
+{
+  // A batch host: one commit, but its file API must be told update from
+  // create, and a dropped path must be deleted explicitly. Without a tree
+  // read every republish was refused as a create over an existing path, and a
+  // dropped file stayed on the branch.
+  const host = new BatchHost();
+  const original = [file("index.html", "one"), file("style.css", "body{}")];
+  const first = await publish({ host, branch: "site", files: original });
+  check("a first publish creates the site", !!first.commit);
+  eq("both files are creates", host.calls[0].actions,
+     [{ path: "index.html", action: "create" }, { path: "style.css", action: "create" }]);
+
+  const calls = host.calls.length;
+  const again = await publish({ host, branch: "site", files: original });
+  eq("an identical republish makes no commit", host.calls.length, calls);
+  check("and says so", again.unchanged === true);
+  eq("it still pays the ref and tree reads", again.requests, 2);
+
+  const edited = await publish({
+    host, branch: "site",
+    files: [file("index.html", "one"), file("style.css", "body{color:red}")]
+  });
+  eq("an edit is an update, not a create", host.calls[calls].actions,
+     [{ path: "style.css", action: "update" }]);
+  eq("and the unchanged file is not sent",
+     host.calls[calls].actions.some((action) => action.path === "index.html"), false);
+  eq("the branch holds the edit",
+     (await siteAt(host, "site"))["style.css"], "body{color:red}");
+
+  const grown = await publish({
+    host, branch: "site",
+    files: [file("index.html", "one"), file("style.css", "body{color:red}"), file("new.html", "new")]
+  });
+  eq("a new path is a create", host.calls.at(-1).actions,
+     [{ path: "new.html", action: "create" }]);
+  eq("the commit is the one batch request", grown.requests, 1);
+
+  await publish({ host, branch: "site", files: [file("index.html", "one")] });
+  eq("a dropped path is deleted explicitly", host.calls.at(-1).actions,
+     [{ path: "style.css", action: "delete" }, { path: "new.html", action: "delete" }]);
+  eq("and gone from the branch", Object.keys(await siteAt(host, "site")), ["index.html"]);
+
+  let refused = null;
+  try {
+    await publish({ host, branch: "site", files: original, orphan: true });
+  } catch (err) { refused = err; }
+  check("an orphan publish is refused where the host cannot replace history",
+        !!refused && /cannot replace/.test(refused.message), refused && refused.message);
 }
 {
   const host = new Host();

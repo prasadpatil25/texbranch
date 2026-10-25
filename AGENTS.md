@@ -109,7 +109,7 @@ Get-ChildItem src/test*.mjs | ForEach-Object { node $_.FullName }   # all of the
 Each prints `N passed, 0 failed` and exits non-zero on failure. There is no
 shared test library: each file defines its own `check(name, ok, detail)` /
 `eq` / `same` helpers and a header comment saying why the suite exists. Follow
-that shape when adding one. Current state: 39 suites, 3061 assertions, no
+that shape when adding one. Current state: 39 suites, 3118 assertions, no
 network, no tokens (`test-fake-github.mjs` self-skips with a reason when there
 is no POSIX shell; `test-tex-wasm.mjs` reads the vendored archives from disk).
 
@@ -148,20 +148,24 @@ Mechanics (`src/host/adapter.js` capabilities, `src/host/github.js:20`):
 
 - `replaceTree: true` on GitHub: the tree is exactly the file list, so a writer
   that shares the branch lists the foreign lane's paths as `skipUpload` entries
-  (path + existing blob id, no bytes). `src/tex/project.js` `foreignEntries()`
+  (path + existing blob id, no bytes). `src/tex/project.js` `branchTree()`
   and `src/core/machine.js` `_branchCarry()` implement the two directions.
 - `replaceTree: false` on GitLab/Forgejo: the batch commit inherits the previous
-  tree, so there is nothing to carry, and the code must not read a tree for it.
+  tree, so there is nothing to carry, and a machine or project commit must not
+  read a tree for it. (The publish lane reads one for its own reason; see below.)
 - Costs on GitHub (exact, from the E2E): a project save is N+6 requests
   (2 resolveRef + 1 tree read + N blobs + tree + commit + ref); a steady machine
   sync is also N+6 where N is dirty chunks + manifest; establishing costs N+4
   (the ref check is a single 404). On a batch host each is one request.
 - The publish lane (`src/core/publish.js`, ref `<branch>-site`) never shares a
-  ref with a machine. On a `replaceTree` host it reads the existing tree and
-  marks unchanged paths `skipUpload` (bytes not sent, id carried); a republish
-  that changes nothing reads the ref and the tree and makes no commit. On batch
-  hosts it does not read a tree at all. `src/analysis/publish-cost.mjs` models
-  the adapter (a fake that stores `skipUpload` bytes would hide re-uploads).
+  ref with a machine. It reads the branch's tree once on every host: a
+  `replaceTree` host to carry unchanged paths as `skipUpload` (bytes not sent,
+  id carried), a merging host to tell `update` from `create` (GitLab and Forgejo
+  refuse a create over an existing path) and to delete a path the site dropped.
+  A republish that changes nothing makes no commit, and one on a host without
+  parentless commits appends instead of replacing the site's history.
+  `src/analysis/publish-cost.mjs` models the adapter (a fake that stores
+  `skipUpload` bytes would hide re-uploads).
 - Do not "fix" this by passing `base_tree` to the GitHub API: the machine lane
   deliberately deletes objects by omission (GC), and `base_tree` would undo it.
 
@@ -274,6 +278,22 @@ fresh branch must let the machine establish first, or the first commit would be
 project-only and the tree would be wrong from birth -- and on a pull that
 succeeded: a failed pull also leaves the index empty, and adopting then
 replaced the branch's `project/` with the disk.
+
+**The record must describe the disk, not the branch.** A project commit is
+built on the branch's project files as they stand (a web edit or a
+web-added file is kept), but the index it returns is this session's view --
+the caller's index plus its own writes and removals -- because that index is
+what the page records on the disk. Recording the branch's tree claimed files
+the disk never received, and the next boot's pull kept the disk's older copy
+of a web edit and took a web-added file for one deleted on the disk; the
+next project commit reverted the one and deleted the other
+(`src/test-tex-project.mjs` replays that boot). For the same reason a save
+that failed to reach the disk (`PendingSaves` in `src/tex/editing.js`) stays
+pending after the project lane pushes it: every sync first writes pending
+saves (`writePendingSaves()`), and while one still fails the record names
+the disk's own id for that path (`diskIndex()` in `src/tex/project.js`), so
+the next boot pulls the pushed edit instead of pushing the disk's older text
+back. Dropping it at the push left the editor reopening the old text.
 
 Saving: compile writes into `/project` in the guest. The two lanes sync at
 different speeds (`src/tex/syncplan.js`): an edit commits the project lane

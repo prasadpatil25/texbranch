@@ -177,12 +177,21 @@ function replacesTree(host) {
 }
 
 /**
- * The branch's entries outside the project prefix: the machine lane's manifest
- * and objects, as references a tree-replacing commit must name to keep them.
+ * The branch's tree, split into the entries outside the project prefix -- the
+ * machine lane's manifest and objects, which a tree-replacing commit must name
+ * to keep -- and the project paths as an index. Both come from one read: a
+ * commit on a replacing host must start from the branch's project files, not
+ * the caller's memory of them, or a file another writer changed after the
+ * caller last read the branch is named with the caller's older blob id and
+ * the edit is reverted (and a file another writer added is left out and
+ * deleted). The caller's index says only which paths this push changed.
  */
-async function foreignEntries(host, ref, prefix) {
+async function branchTree(host, ref, prefix) {
   const entries = await host.readTree(ref.tree);
-  return entries.filter((entry) => !entry.path.startsWith(prefix));
+  return {
+    foreign: entries.filter((entry) => !entry.path.startsWith(prefix)),
+    project: indexFromEntries(entries, prefix)
+  };
 }
 
 /**
@@ -398,6 +407,30 @@ export function newOnDisk(pulled, paths) {
 }
 
 /**
+ * The index a disk's record may claim when some paths' newest bytes never
+ * reached the disk -- a save queued behind a compile whose write failed
+ * (editing.js PendingSaves). The project lane still commits those bytes, so
+ * the index names their ids; the disk holds older ones. Recorded as is, the
+ * next boot's pull read the disk's older copy as an edit made on the disk
+ * (the tree's id is the record's) and the next project commit pushed it over
+ * the newer one. Each such path is recorded with the id of what the disk
+ * actually holds, so the pull sees the branch as the side that changed and
+ * writes the newer bytes; a path the disk lacks is left out of the record.
+ *
+ * @param {Map<string, string>} index this session's index
+ * @param {Map<string, Uint8Array|null>} onDisk each such path's bytes on the disk, null if absent
+ * @returns {Promise<Map<string, string>>}
+ */
+export async function diskIndex(index, onDisk) {
+  const recorded = new Map(index);
+  for (const [path, bytes] of onDisk) {
+    if (bytes) recorded.set(path, await blobId(bytes));
+    else recorded.delete(path);
+  }
+  return recorded;
+}
+
+/**
  * Write the disk's record (BASE_PATH): `index` is the branch's project/ as
  * this session last knew it -- from the boot's pull or the last project
  * commit -- and the page writes it just before a machine sync captures the
@@ -489,9 +522,19 @@ async function settledRef(host, branch, used, attempts = 10, waitMs = 300) {
  * `writes` is what changed on the workspace side ({path, bytes} relative to
  * the project), `removes` is paths to delete, `index` is the same record
  * pull returns. Writes that hash to the id the index already has are not
- * changes; a call that changes nothing does no requests at all. On success
- * `index` is mutated to describe what is now on the branch, so the next call
- * -- one per debounced save -- carries every other path as a reference.
+ * changes; a call that changes nothing does no requests at all.
+ *
+ * The commit is built on the branch's project files as they stand (a
+ * replacing host's tree is read for it), so another writer's edit or added
+ * file is kept. The index returned is not that tree: it is this session's
+ * view -- the caller's index with this push's writes and removals -- which is
+ * what the disk the writes were read from now matches. The page records it on
+ * the disk before the next machine sync (recordBase()), and the next boot's
+ * pull reads that record to tell an edit made on the disk from one made on
+ * the branch. Returning the branch's tree recorded another writer's files as
+ * matched by a disk that never received them: the pull then kept the disk's
+ * older copy of a web edit and took a web-added file for one deleted on the
+ * disk, and the next project commit reverted the one and deleted the other.
  *
  * @param {import("../host/adapter.js").Host} host
  * @param {Object} options
@@ -503,6 +546,7 @@ async function settledRef(host, branch, used, attempts = 10, waitMs = 300) {
  * @param {string} [options.message]
  * @param {boolean} [options.retryOnConflict]
  * @returns {Promise<{commit: string|null, index: Map, files: number, requests: number}>}
+ *   `index`: this session's view (above), not the branch's tree
  */
 export async function commit(host, {
   branch, prefix = PROJECT_PREFIX, writes = [], removes = [], index,
@@ -532,22 +576,30 @@ export async function commit(host, {
   }
   const changed = upload.length + removed.size;
   if (!changed) return { commit: null, index, files: 0, requests: 0 };
+  // What the disk matches once this lands; `entries` may become the
+  // winner's tree on a merging host's replay below, this does not.
+  const session = new Map(entries);
 
   let ref = await host.resolveRef(branch);
   for (let attempt = 0; ; attempt++) {
-    // Read the tree even though the list below is mostly the caller's index:
-    // the machine's entries on this branch are named only here, and a commit
-    // that does not name them deletes them on a replacing host.
-    const foreign = ref && replacesTree(host) ? await foreignEntries(host, ref, prefix) : [];
+    // A replacing host's tree is exactly the files the commit names, so the
+    // base must be the branch's project files as they stand -- not the
+    // caller's index, which another writer may have moved since. The read is
+    // the one the carry needed anyway; the machine lane's entries come from
+    // the same answer.
+    const carried = ref && replacesTree(host) ? await branchTree(host, ref, prefix) : null;
+    const base = carried ? carried.project : new Map(entries);
+    for (const write of upload) base.set(write.path, write.id);
+    for (const path of removed.keys()) base.delete(path);
     try {
       const committed = await host.commit({
         branch, parent: ref ? ref.commit : null, branchExists: !!ref,
         message: message || `project: ${changed} file${changed === 1 ? "" : "s"} changed`,
-        files: fileList(upload, entries, prefix, foreign),
+        files: fileList(upload, base, prefix, carried ? carried.foreign : []),
         removed: [...removed].map(([path, id]) => ({ path: prefix + path, id }))
       });
       return {
-        commit: committed.commit, index: entries, files: changed,
+        commit: committed.commit, index: session, files: changed,
         requests: committed.requests || 0
       };
     } catch (err) {
@@ -564,22 +616,27 @@ export async function commit(host, {
       // Their tree is the new base; this push's writes and removals replay
       // onto it, and paths neither side touched follow the base. Re-sending
       // the same changes makes the diff of what actually differs from the
-      // new base, not from the stale one.
-      const theirs = await treeIndex(host, ref, prefix);
-      // A removal replays only where their tree still has the path, with
-      // their blob id: the winner may have deleted it already.
-      const replayed = new Map();
-      for (const path of removed.keys()) {
-        if (theirs.has(path)) replayed.set(path, theirs.get(path));
-        theirs.delete(path);
+      // new base, not from the stale one. A replacing host recomputes that
+      // base at the top of the next attempt from the tree it reads there; a
+      // merging host needs the actions' replaces flags and its removals
+      // filtered to paths the winner still has.
+      if (!replacesTree(host)) {
+        const theirs = await treeIndex(host, ref, prefix);
+        // A removal replays only where their tree still has the path, with
+        // their blob id: the winner may have deleted it already.
+        const replayed = new Map();
+        for (const path of removed.keys()) {
+          if (theirs.has(path)) replayed.set(path, theirs.get(path));
+          theirs.delete(path);
+        }
+        removed = replayed;
+        for (const write of upload) {
+          write.replaces = theirs.get(write.path);
+          theirs.set(write.path, write.id);
+        }
+        entries.clear();
+        for (const [path, id] of theirs) entries.set(path, id);
       }
-      removed = replayed;
-      for (const write of upload) {
-        write.replaces = theirs.get(write.path);
-        theirs.set(write.path, write.id);
-      }
-      entries.clear();
-      for (const [path, id] of theirs) entries.set(path, id);
     }
   }
 }

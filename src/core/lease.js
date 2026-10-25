@@ -81,7 +81,7 @@ export class Lease {
     const entry = entries.find((e) => e.path === FILE);
     if (!entry) return null;
     const bytes = await this.host.readObject(entry.id);
-    return { ...JSON.parse(decoder.decode(bytes)), commit: head.commit };
+    return { ...JSON.parse(decoder.decode(bytes)), commit: head.commit, blob: entry.id };
   }
 
   /**
@@ -196,7 +196,16 @@ export class Lease {
       const result = await this.host.commit({
         branch: this.branch,
         message: `${state} by ${this.holder}`,
-        files: [{ path: FILE, bytes, id: await blobId(bytes) }],
+        files: [{
+          path: FILE, bytes, id: await blobId(bytes),
+          // What the file holds now, for a host whose per-file API needs it:
+          // GitLab maps a present `replaces` to `update`, Forgejo to an
+          // `update` carrying the blob sha. Without it every later write is a
+          // `create` over an existing path, which both refuse -- so a renewal
+          // or a release would fail, and a tab would lose the machine when
+          // the lease expired.
+          ...(current && current.blob ? { replaces: current.blob } : {})
+        }],
         parent: current ? current.commit : null,
         branchExists: !!current
       });
@@ -280,18 +289,24 @@ export class LeaseKeeper {
     this.lost = false;
     this.troubled = false;
     this.timer = null;
+    // A keeper that has not been started, or has been stopped, must not
+    // schedule another renewal. A renewal already in flight when stop() is
+    // called would otherwise land, reschedule, and keep renewing a lease the
+    // page has given up on (a failed boot, a closed machine).
+    this.stopped = true;
   }
 
   /** Begin keeping a lease just acquired (or renewed) at `confirmedAt`. */
   start(confirmedAt = this.now()) {
     this.confirmedAt = confirmedAt;
     this.lost = false;
+    this.stopped = false;
     this._schedule(this.intervalMs);
   }
 
   stop() {
-    if (this.timer !== null) this.clearTimer(this.timer);
-    this.timer = null;
+    this.stopped = true;
+    this._clear();
   }
 
   /** Whether the lease is confirmed with at least `marginMs` of its TTL left. */
@@ -302,20 +317,25 @@ export class LeaseKeeper {
 
   /** One renewal; the timer calls it, and a caller may too. */
   async tick() {
-    this.timer = null;
-    if (this.lost) return;
+    // Clear whatever was scheduled, including a timer this manual call is
+    // replacing; a stop during the renewal below must leave nothing behind.
+    this._clear();
+    if (this.lost || this.stopped) return;
     try {
       await this.lease.renew();
+      if (this.stopped) return;
       this.confirmedAt = this.now();
       if (this.troubled) { this.troubled = false; this.onRecovered(); }
       this._schedule(this.intervalMs);
     } catch (err) {
       if (err instanceof LeaseError) {
+        if (this.stopped) return;
         this.lost = true;
         this.stop();
         this.onLost(err);
         return;
       }
+      if (this.stopped) return;
       this.troubled = true;
       const since = this.confirmedAt === null ? Infinity : this.now() - this.confirmedAt;
       this.onTrouble(err, { sinceMs: since, expired: since >= this.ttlMs });
@@ -323,8 +343,14 @@ export class LeaseKeeper {
     }
   }
 
+  _clear() {
+    if (this.timer !== null) this.clearTimer(this.timer);
+    this.timer = null;
+  }
+
   _schedule(ms) {
-    this.stop();
+    this._clear();
+    if (this.stopped) return;
     this.timer = this.setTimer(() => { this.tick(); }, ms);
   }
 }

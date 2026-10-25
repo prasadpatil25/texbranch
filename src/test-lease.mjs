@@ -70,6 +70,30 @@ class LooseHost extends Host {
   }
 }
 
+/**
+ * A batch-commit host that, like GitLab and Forgejo, tells a create from an
+ * update by the file the caller says it replaces: a create over an existing
+ * path is refused. This is the host on which a lease that never sends
+ * `replaces` can be taken but never renewed, released or retaken.
+ */
+class BatchHost extends Host {
+  static capabilities = { casRef: false, batchCommit: true, orphanCommit: false };
+  async commit(options) {
+    const current = this.branches.get(options.branch) || null;
+    const tree = current ? this.trees.get(this.commits.get(current).tree) : [];
+    for (const file of options.files || []) {
+      const exists = tree.some((entry) => entry.path === file.path);
+      if (exists && !file.replaces) {
+        throw Object.assign(new Error("A file with this name already exists"), { status: 400 });
+      }
+      if (!exists && file.replaces) {
+        throw Object.assign(new Error("A file with this name doesn't exist"), { status: 400 });
+      }
+    }
+    return super.commit({ ...options, parent: current });
+  }
+}
+
 let clock = 1_000_000;
 const now = () => clock;
 const lease = (host, holder, options = {}) =>
@@ -107,6 +131,30 @@ console.log("\ntaking a machine");
   check("the message says what would happen if it went ahead",
         /never saw their writes/.test(refused.message), refused.message);
   check("the second tab does not hold it", !(await two.held()));
+}
+
+// ------------------------------------- a host that tells create from update
+
+console.log("\na lease on a host whose file API distinguishes create from update");
+{
+  const host = new BatchHost();
+  const one = lease(host, "tab-a");
+  await one.acquire();
+  const record = await one.read();
+  check("the record exposes the blob an update must replace",
+        typeof record.blob === "string" && record.blob.length > 0, record.blob);
+
+  clock += 4 * 60 * 1000;
+  const renewed = await one.renew();
+  check("a renewal is an update over the existing file, not a create", renewed.held);
+
+  const released = await one.release();
+  check("a release is an update too", released.released);
+  eq("and says so on the branch", (await one.read()).state, "released");
+
+  const again = lease(host, "tab-a");
+  const retaken = await again.acquire();
+  check("a released lease can be taken again by an update", retaken.held);
 }
 
 // ------------------------------------------------------------------- expiry
@@ -417,6 +465,30 @@ console.log("\nthe keeper's default timers, called the way a browser allows");
   } catch (err) { error = err; }
   finally { globalThis.setTimeout = realSet; globalThis.clearTimeout = realClear; }
   check("start and stop with the default timers do not throw", error === null, error && error.message);
+}
+
+console.log("\nstopping the keeper while a renewal is in flight");
+{
+  // A stop is what a failed boot does to its keeper. A renewal already in
+  // flight must not land, reschedule itself, and keep renewing a lease the
+  // page has given up on.
+  let finish = null;
+  const lease = { async renew() { return new Promise((resolve) => { finish = resolve; }); } };
+  const timers = [];
+  const keeper = new LeaseKeeper({
+    lease, intervalMs: 1000,
+    setTimer: (fn, ms) => { const timer = { fn, ms }; timers.push(timer); return timer; },
+    clearTimer: (timer) => { const at = timers.indexOf(timer); if (at >= 0) timers.splice(at, 1); }
+  });
+  keeper.start();
+  eq("a started keeper has one renewal scheduled", timers.length, 1);
+  const inFlight = keeper.tick();
+  eq("the renewal takes the scheduled timer's place", timers.length, 0);
+  keeper.stop();
+  finish({});
+  await inFlight;
+  eq("a stop during the renewal leaves no timer behind", timers.length, 0);
+  check("and the keeper stays stopped", keeper.stopped);
 }
 
 // ------------------------------------------------------- duplicated tabs

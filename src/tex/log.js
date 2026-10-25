@@ -157,11 +157,31 @@ export function parse(text) {
     //   (babel)                was not found.
     // The file is as missing as one LaTeX names directly, so it lands in the
     // same list.
-    if (/^! Package babel Error: Unknown option '/.test(line)) {
-      const joined = [line,
-        ...lines.slice(i + 1, i + 4).map((l) => l.replace(/^\(\w+\)\s*/, ""))].join(" ");
+    //
+    // babel 26 (TeX Live 2026, errbabel.def) no longer names the file:
+    //   ! Package babel Error: Unknown option 'spanish'.
+    //   (babel)                Suggested actions:
+    //   (babel)                * Make sure you haven't misspelled it
+    //   (babel)                * Check in the babel manual that it's supported
+    //   (babel)                * If supported and it's a language, you may
+    //   (babel)                  need in some distributions a separate
+    //   (babel)                  installation
+    // An option babel does not know is a language whose .ldf it did not find,
+    // or a misspelling; the option's .ldf is what that separate installation
+    // provides (spanish.ldf is babel-spanish), and a misspelling's name
+    // resolves to no package, which the planner reports and installs nothing
+    // for. Read for the old wording only, the Spanish thesis template stopped
+    // on its first pass in both lanes with nothing named to fetch.
+    const babel = line.match(/^! Package babel Error: Unknown option '([^']+)'/);
+    if (babel) {
+      const following = lines.slice(i + 1, i + 8).map((l) => l.replace(/^\(\w+\)\s*/, ""));
+      const joined = [line, ...following.slice(0, 3)].join(" ");
       const language = joined.match(/language definition file (\S+\.ldf) was not found/);
       if (language) result.missingFiles.push(language[1]);
+      else if (following.join(" ").includes("If supported and it's a language") &&
+               /^[A-Za-z][A-Za-z0-9-]*$/.test(babel[1])) {
+        result.missingFiles.push(`${babel[1]}.ldf`);
+      }
     }
 
     // biblatex names a missing style, not its files: `Style 'apa' not found`

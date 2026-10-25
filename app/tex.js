@@ -4047,12 +4047,24 @@ async function drawPage(index) {
 pdfWrap.addEventListener("scroll", scheduleDraw, { passive: true });
 
 // Fit-width follows the pane: a dragged split or a resized window refits.
+// In the next frame, once per frame, not inside the callback: refitting
+// resizes the pages inside the pane it observes, and doing that in the
+// callback is a resize the browser must deliver in the same frame -- a
+// panel drag reported "ResizeObserver loop completed with undelivered
+// notifications" in the status bar as a script error. The pane reserves its
+// scrollbar's gutter (tex.html), so a refit that makes the scrollbar come or
+// go no longer changes the width it was fitted to.
+let refitFrame = 0;
 new ResizeObserver(() => {
-  if (viewer.doc && viewer.fit) {
-    const scale = fitWidth(viewer.sizes.map((s) => s.width), pdfWrap.clientWidth);
-    if (Math.abs(scale - viewer.scale) > 0.005) setScale(scale, { fit: true });
-  }
-  scheduleDraw();
+  if (refitFrame) return;
+  refitFrame = requestAnimationFrame(() => {
+    refitFrame = 0;
+    if (viewer.doc && viewer.fit) {
+      const scale = fitWidth(viewer.sizes.map((s) => s.width), pdfWrap.clientWidth);
+      if (Math.abs(scale - viewer.scale) > 0.005) setScale(scale, { fit: true });
+    }
+    scheduleDraw();
+  });
 }).observe(pdfWrap);
 
 $("zoomIn").addEventListener("click", () => setScale(stepZoom(viewer.scale, 1)));

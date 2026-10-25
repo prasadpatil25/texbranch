@@ -109,7 +109,7 @@ Get-ChildItem src/test*.mjs | ForEach-Object { node $_.FullName }   # all of the
 Each prints `N passed, 0 failed` and exits non-zero on failure. There is no
 shared test library: each file defines its own `check(name, ok, detail)` /
 `eq` / `same` helpers and a header comment saying why the suite exists. Follow
-that shape when adding one. Current state: 39 suites, 3051 assertions, no
+that shape when adding one. Current state: 39 suites, 3061 assertions, no
 network, no tokens (`test-fake-github.mjs` self-skips with a reason when there
 is no POSIX shell; `test-tex-wasm.mjs` reads the vendored archives from disk).
 
@@ -391,6 +391,18 @@ the image has), and biblatex's own `Style 'x' not found` is those files
 missing in the log. The upstream Inria poster's `style=apa` stopped there
 with `biblatex-apa` in the mirror. (It then needs biber, which the image
 lacks: see Known gaps.) The WASM lanes' `texNeeds()` asks the same.
+A babel language is its `.ldf` the same way (`texBabelLanguages()`): each
+option of `\usepackage[...]{babel}` that can be a language name, a `main=`,
+and the class's options in a source that loads babel; babel's keys, a
+class's paper/size/layout options and hyphenated modifiers (`es-tabla`) are
+left out. In the log, babel 26 (TeX Live 2026's `errbabel.def`) no longer
+names the file -- `Unknown option 'spanish'.` and then `Suggested actions:`
+-- so an option followed by "If supported and it's a language" is recorded
+as `spanish.ldf` missing; the older "language definition file x.ldf was not
+found" is still read. Reading only the old wording, the ETSII thesis
+template (`texs/Plantilla_LaTeX_TFT_ETSII`) stopped on its first BusyTeX
+pass with nothing named to fetch; now `babel-spanish` is unpacked from the
+mirror before it (38 pages, no errors).
 XeTeX's last log line has no byte count (`Output written on x.pdf (1 page).`
 -- xdvipdfmx writes the PDF), and the parser used to require one, so no
 machine XeLaTeX compile had a page count.
@@ -639,6 +651,7 @@ node tools/smoke-tex.mjs --rrd      # --busytex, plus texs/rrd's IEEE paper unde
 node tools/smoke-tex.mjs --install  # plus tlmgr installing fontawesome5 from the mirror
 node tools/smoke-tex.mjs --inria    # --busytex, plus texs/inria's poster: BusyTeX XeLaTeX, then the machine
 node tools/smoke-tex.mjs --shell    # plus a document running a program the machine lacks
+node tools/smoke-tex.mjs --etsii    # --busytex, plus the Spanish ETSII template: babel-spanish from the mirror
 ```
 
 It serves the repo with Range support, boots the page in headless Chrome from
@@ -651,6 +664,10 @@ record of the project files, and the edits survived; a file made behind the
 editor before the reload is owed to the branch and sent, and nothing else is
 -- not the `.git/config` made beside it, which the in-memory host refuses as
 GitHub does.
+After the first compile it sweeps the editor/PDF split a frame at a time
+and counts `ResizeObserver loop` error events, which must be none: the PDF
+pane's refit ran inside its own observer's callback and resized what it
+observed (now in the next frame, with the pane's scrollbar gutter reserved).
 Before the requested sync, the in-memory host holds the branch's ref update
 open for 30 s (`holdRef()` in `tools/fake-git-host.mjs`) while a compile is
 clicked, and the compile must finish while the commit is still out.

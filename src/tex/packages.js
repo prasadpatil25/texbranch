@@ -225,6 +225,51 @@ export function texBiblatexStyles(text) {
 }
 
 /**
+ * The language definition files babel will load for a source: each option of
+ * \usepackage[...]{babel} that can be a language name, the language of a
+ * `main=`, and -- in a source that loads babel -- the class's options, which
+ * are global and which babel takes its languages from too
+ * (\documentclass[spanish]{article}). A language is its .ldf the way a
+ * package is its .sty, and most of them come in a babel-<language> package of
+ * their own: the ETSII thesis template's spanish.ldf is babel-spanish, in
+ * neither BusyTeX's packs nor the image, and the first pass of each lane
+ * failed on it before the log named it. babel's own keys and a class's
+ * paper, size and layout options are left out; a language modifier
+ * (es-tabla) has a hyphen and is too. What is left and is not a language
+ * costs a lookup that finds nothing, quiet as an unknown import is.
+ *
+ * @returns {string[]} file names, e.g. ["spanish.ldf"]
+ */
+export function texBabelLanguages(text) {
+  const code = (text || "").replace(/(^|[^\\])%.*$/gm, "$1");
+  const babel = [...code.matchAll(/\\(?:usepackage|RequirePackage)\s*(?:\[([^\]]*)\])?\s*\{([^}]*)\}/g)]
+    .filter((m) => m[2].split(",").some((name) => name.trim() === "babel"));
+  if (!babel.length) return [];
+  const options = babel.flatMap((m) => (m[1] || "").split(","));
+  for (const m of code.matchAll(/\\documentclass\s*\[([^\]]*)\]/g)) options.push(...m[1].split(","));
+  const files = [];
+  for (const raw of options) {
+    let option = raw.trim();
+    const main = option.match(/^main\s*=\s*([A-Za-z]+)$/);
+    if (main) option = main[1];
+    else if (option.includes("=")) continue;
+    if (!/^[A-Za-z]+$/.test(option) || BABEL_KEYS.has(option) || CLASS_OPTION.test(option)) continue;
+    const file = `${option}.ldf`;
+    if (!files.includes(file)) files.push(file);
+  }
+  return files;
+}
+
+/** babel's own option names, which are not languages. */
+const BABEL_KEYS = new Set([
+  "KeepShorthandsActive", "activeacute", "activegrave", "noconfigs", "base", "silent",
+  "showlanguages", "nocase", "debug", "import", "provide", "safe", "math", "headfoot"
+]);
+
+/** A class's own options: paper, size, sides, columns, drafts, numbering. */
+const CLASS_OPTION = /^(?:\w*paper|\d+pt|oneside|twoside|onecolumn|twocolumn|draft|final|landscape|portrait|titlepage|notitlepage|openright|openany|openbib|leqno|fleqn|journal|conference|compsoc|technote|peerreview|letterpaper|executivepaper|legalpaper|handout|notes)$/;
+
+/**
  * Which packages a set of needs resolves to, and which the map cannot explain.
  *
  * An import is looked up as foo.sty then foo.cls; a missing file is looked up

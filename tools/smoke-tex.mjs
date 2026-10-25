@@ -758,6 +758,46 @@ async function run() {
     s.value = "machine"; s.dispatchEvent(new Event("change"));
   })()`);
 
+  // A sync held the guest until its commit landed, so a compile clicked
+  // during one sat at "waiting for the machine…" for as long as the host
+  // took. It lets go once the disk is read; the commit and the ref update
+  // are network. The fake host holds the branch's ref update open for a
+  // while, and a compile is clicked inside that window.
+  if (fake) {
+    console.log("\na compile while a sync's commit is out");
+    // A compile first, so the disk has chunks to sync (the idle sync may
+    // have settled the last one's).
+    await page(`__smoke.state.lastResult = null; document.getElementById("compile").click()`);
+    await waitFor("a compile to dirty the disk", shown, 15 * MIN);
+    const HOLD_MS = 30 * 1000;
+    fake.holdRef(branch, HOLD_MS);
+    try {
+      await page(`document.getElementById("sync").click()`);
+      // waitFor evaluates in the page; the host's count is read here.
+      const deadline = Date.now() + 2 * MIN;
+      while (!fake.held() && Date.now() < deadline) await sleep(100);
+      await echoLog();
+      record("the sync's ref update is held open", fake.held() > 0);
+      const clicked = Date.now();
+      await page(`__smoke.state.lastResult = null; document.getElementById("compile").click()`);
+      await waitFor("the compile during the sync", shown, 15 * MIN, 100);
+      const tookMs = Date.now() - clicked;
+      const stillOut = fake.held() > 0;
+      console.log(`      compile during the held sync: ${(tookMs / 1000).toFixed(1)} s, sync still out: ${stillOut}`);
+      record("a compile clicked while the sync's commit is out does not wait for it", stillOut,
+        `${(tookMs / 1000).toFixed(1)} s, the ref update held ${HOLD_MS / 1000} s`);
+      const during = await page(`(() => { const r = __smoke.state.lastResult; return { pdf: !!r.pdf, errors: r.log.errors.length }; })()`);
+      record("and it writes its PDF", during.pdf && during.errors === 0, JSON.stringify(during));
+      // The Sync button is disabled for the whole of a sync it started.
+      await waitFor("the held sync to land", `!document.getElementById("sync").disabled`, 3 * MIN);
+      // The compile changed the disk after the sync read it: that is the
+      // next sync's, and planner.synced() used to forget it.
+      record("what the compile wrote after the capture is still owed", await page(`__smoke.planner.machineOwed`));
+    } finally {
+      fake.holdRef(branch, 0);
+    }
+  }
+
   console.log("\nsync: the machine lane, on request");
   const machineBefore = machineCommits(await branchState(branch));
   await page(`document.getElementById("sync").click()`);

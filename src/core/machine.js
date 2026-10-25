@@ -433,8 +433,17 @@ export class Machine {
    *   race may be rebased before the sync gives up: `true` is one, the
    *   policy the paper evaluates as Algorithm 3; a number bounds it; `false`
    *   surfaces the first refusal.
+   * @param {() => void} [options.onCaptured]  called once the device has
+   *   been read for the last time this sync: after the dirty chunks (or a
+   *   finding that there are none), before encryption, uploads and the
+   *   commit. Nothing later reads the device -- the commit and the conflict
+   *   path work from what was read -- so a caller holding the guest still
+   *   for the sync can let it go here, and what the guest writes from then
+   *   on is the next epoch's. The page held its guest through every upload
+   *   and ref retry, and a compile clicked meanwhile sat at "waiting for the
+   *   machine" for as long as the network took.
    */
-  async sync({ message, retryOnConflict = true } = {}) {
+  async sync({ message, retryOnConflict = true, onCaptured = () => {} } = {}) {
     const started = Date.now();
     const requestsBefore = this.host.requestCount;
 
@@ -505,6 +514,7 @@ export class Machine {
     const establishing = this.head === null;
 
     if (indices.length === 0 && !establishing) {
+      onCaptured();
       this.onEvent({ type: "sync-skipped", reason: "nothing dirty" });
       return {
         commit: this.head, chunks: 0, uploaded: 0, reused: 0,
@@ -531,6 +541,7 @@ export class Machine {
         if (late.has(index)) plaintexts.set(index, await this.device.readChunk(index, this.chunkSize));
       }
     }
+    onCaptured();
 
     const prepared = [];
     const zeroed = [];

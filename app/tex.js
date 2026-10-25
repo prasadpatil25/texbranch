@@ -1274,6 +1274,8 @@ async function keepPreamble({ job, compiler }) {
     if (!formatStore || !bytes || held.ms < KEEP_FORMAT_MS) return;
     const signature = await preambleModule.filesSignature(guestRun, state.emulator, held.files);
     if (!signature) return;
+    // The browser's store needs no guest: a compile asked for meanwhile does not wait on it.
+    release();
     await formatStore.put({
       key: formatKey(job, compiler), text: held.text, inputs: held.inputs, files: held.files,
       signature, bytes, ms: held.ms, savedAt: Date.now()
@@ -4194,18 +4196,31 @@ $("showInPdf").addEventListener("click", () => {
  * the caller hands to the planner (planner.projectFailed()). True otherwise,
  * including the cases where the lane is off -- retrying those changes nothing.
  *
+ * It is two halves, so a sync can let the guest go between them
+ * (syncHeld()): readProjectChanges() reads the files from the guest, and
+ * pushProject() commits them, which is all network.
+ *
  * @returns {Promise<boolean>}
  */
 async function commitProject({ message } = {}) {
-  if (!state.project || !state.host || !state.machine) return true;
+  return pushProject(await readProjectChanges(), { message });
+}
+
+/**
+ * What the project lane owes, read off the disk: the frozen dirty set and
+ * the bytes of every path in it. Null when the lane is off or owes nothing.
+ * Called with the guest held.
+ */
+async function readProjectChanges() {
+  if (!state.project || !state.host || !state.machine) return null;
   // No lease means another tab owns the branch; this one runs the machine
   // but does not write it, and that includes the project lane.
-  if (!state.syncable) return true;
+  if (!state.syncable) return null;
   // A boot whose pull failed does not know the branch's project files, and
   // an empty index would make this commit the workspace as the whole
   // project. The machine lane still carries the edits; the next boot's pull
   // finds them newer on the disk and owes them here.
-  if (!state.project.known) return true;
+  if (!state.project.known) return null;
 
   const index = state.project.index;
   const dirty = state.project.dirty;
@@ -4217,7 +4232,7 @@ async function commitProject({ message } = {}) {
   if (adopting) {
     for (const path of state.files) paths.add(path);
   }
-  if (!paths.size) return true;
+  if (!paths.size) return null;
 
   const writes = [];
   const removes = [];
@@ -4236,6 +4251,17 @@ async function commitProject({ message } = {}) {
     if (bytes === null) removes.push(path);
     else writes.push({ path, bytes });
   }
+  return { index, carried, writes, removes };
+}
+
+/**
+ * Commit what readProjectChanges() read; needs no guest. A path saved again
+ * while the push is out stays owed (the dirty set was frozen at the read).
+ */
+async function pushProject(prepared, { message } = {}) {
+  if (!prepared) return true;
+  const { index, carried, writes, removes } = prepared;
+  const dirty = state.project.dirty;
   try {
     const note = state.project.note;
     const result = await projectModule.commit(state.host, {
@@ -4296,17 +4322,23 @@ async function doSync({ autosave = false, lane = "full" } = {}) {
 
 async function doSyncOnce({ autosave = false, lane = "full" } = {}) {
   if (!state.machine) return;
-  // The whole sync holds the guest: the unmount, the flush and the snapshot
-  // must not have a compile pass or a terminal command between them.
+  // The sync holds the guest while it reads it: the unmount, the flush and
+  // the snapshot must not have a compile pass or a terminal command between
+  // them. It lets go once the disk and the project files are read
+  // (syncHeld()), not when the commits land: the uploads, ref updates and
+  // conflict replays are network, and holding the guest through them kept a
+  // compile clicked after one at "waiting for the machine…" for as long as
+  // the host took. The release is idempotent; this one covers every
+  // early return and throw.
   const release = await guestLock.acquire();
   try {
-    return await syncHeld({ autosave, lane });
+    return await syncHeld({ autosave, lane, release });
   } finally {
     release();
   }
 }
 
-async function syncHeld({ autosave, lane }) {
+async function syncHeld({ autosave, lane, release = () => {} }) {
   if (state.dirty) await saveNow();
   clearTimeout(state.syncTimer);
   // The fast lane: the document's files only. The planner chose it, but the
@@ -4314,16 +4346,26 @@ async function syncHeld({ autosave, lane }) {
   // first commit has no manifest) and the lease must be vouched for (this
   // lane does not read it). Either missing, it is a full sync after all.
   if (lane === "project" && state.machine.head && state.keeper && state.keeper.holds()) {
-    if (!await commitProject()) planner.projectFailed();
+    const prepared = await readProjectChanges();
+    release();
+    if (!await pushProject(prepared)) planner.projectFailed();
     return { project: true };
   }
   let result;
   try {
     await recordProjectBase();
+    // The project's files are read with the guest still held, beside the
+    // disk the machine commit captures -- the same bytes as reading them
+    // after it, which is when they used to be read, still holding the guest.
+    const project = await readProjectChanges();
     await releaseChrootMounts();
     state.chrootReady = false;
+    // What the planner had heard of when the disk was read: a compile or a
+    // save that lands while the commits are out is still owed afterwards.
+    let mark;
     result = await state.machine.sync({
-      message: autosave ? "autosave" : undefined
+      message: autosave ? "autosave" : undefined,
+      onCaptured: () => { mark = planner.captured(); release(); }
     });
     if (result.skipped) {
       if (!autosave) status("Nothing to sync.", "idle");
@@ -4337,8 +4379,8 @@ async function syncHeld({ autosave, lane }) {
     // A project commit that did not land is still owed: synced() would
     // otherwise clear every timer, and the branch's project/ waited for the
     // next edit to be tried again.
-    const landed = await commitProject();
-    planner.synced();
+    const landed = await pushProject(project);
+    planner.synced(mark);
     if (!landed) planner.projectFailed();
   } catch (err) {
     if (err instanceof ConflictError) {

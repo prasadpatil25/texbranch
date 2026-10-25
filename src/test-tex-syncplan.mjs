@@ -64,6 +64,36 @@ console.log("\nan edit goes down the project lane, the machine follows when idle
   eq("and no timer is left", t.pending(), 0);
 }
 
+console.log("\na change made while a full sync's commits are out stays owed");
+{
+  // The page lets the guest go once the sync has read the disk (captured()),
+  // so a compile can run and change the disk before the commits land. Its
+  // change is the next sync's: synced() used to clear everything, which
+  // forgot it until the next edit.
+  const t = planned();
+  t.planner.changed();
+  t.planner.hidden();
+  eq("the full sync ran", t.runs.map(([k]) => k), ["full"]);
+  const mark = t.planner.captured();
+  t.advance(1000);
+  t.planner.changed();
+  t.planner.synced(mark);
+  t.advance(PROJECT_DELAY_MS);
+  eq("the change after the capture still commits the project lane", t.runs.at(-1)[0], "project");
+  t.advance(MACHINE_IDLE_MS);
+  eq("and the machine lane follows once idle", t.runs.at(-1)[0], "full");
+  eq("three syncs in all", t.runs.length, 3);
+
+  const quiet = planned();
+  quiet.planner.changed();
+  quiet.planner.hidden();
+  const clean = quiet.planner.captured();
+  quiet.planner.synced(clean);
+  quiet.advance(MACHINE_IDLE_MS * 3);
+  eq("with no change after the capture, nothing is owed", quiet.runs.length, 1);
+  eq("and no timer is left", quiet.pending(), 0);
+}
+
 console.log("\nwork postpones the machine lane, not the project lane");
 {
   const t = planned();

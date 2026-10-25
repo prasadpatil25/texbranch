@@ -208,3 +208,135 @@ within noise and only matter to a blank-disk boot now.
    containers are fetched from the app's origin on first use and kept.
 8. Laying out a compile's files together on disk -- **open**, lowest value
    now that the first reads are prefetched.
+
+## Our own TeX distribution around BusyTeX
+
+Not a new engine -- pdfTeX, XeTeX and LuaTeX are decades of work and nothing
+here needs another -- but our own distribution and driver around TeX Live
+2026's engines: the BusyTeX binary, one TL2026 tree served file by file, the
+machine as the fallback for what needs an OS. Phases in order; each depends
+on the one before unless it says otherwise. Effort figures are estimates, not
+measurements.
+
+**What the vendored binary already has, unused** (TeXlyre assets-v1.4.1):
+
+- an on-demand kpathsea fetch: on a miss, a synchronous XHR to
+  `TEXLIVE_REMOTE_ENDPOINT/<format>/<name>`
+  (`spikes/tex/image/busytex/busytex.js:6985`), and `kpse_remote_register` /
+  `kpse_remote_register_misses` to seed it. `src/tex/busytex.js` never sets
+  the endpoint;
+- JS shell-escape handlers, `register_shell_handler(cmd, fn)`
+  (`busytex.js:6928`; the worker's `load_shell_handler_script`);
+- biber.wasm (9.6 MB + 21 MB data), loaded and then sent `biber: false`
+  (`src/tex/busytex.js:582`);
+- LuaHBTeX and LuaTeX drivers (`busytex_pipeline.js:268`), which `DRIVERS`
+  does not route.
+
+The inputs for the tree are already downloaded: the Alpine texmf-dist APKs
+(`spikes/tex/packages/`, 734 MB) and the mirror's 1548 containers
+(`spikes/tex/tlnet/archive/`, 1.1 GB).
+
+### 13. Spike: compile with no pack, files fetched on demand
+
+**Problem.** Everything below rests on two unknowns: how many requests a
+compile makes through the remote hook, and whether a service worker sees the
+synchronous XHR of BusyTeX's worker.
+
+- [ ] Serve a tiny static `<format>/<name>` endpoint from a few extracted
+      files; set `remote_endpoint`; preload no pack.
+- [ ] Compile `texs/journal`: count requests, hits vs misses, bytes, time.
+- [ ] Check that the hook fires for every format a compile needs, the `.fmt`
+      included.
+- [ ] Check service-worker interception of the worker's sync XHR in Chrome,
+      Firefox and Safari. Believed to work in Chrome; not verified.
+
+**Cost.** 1-2 days. Decides whether 14-16 go ahead.
+
+### 14. One TL2026 tree as static files, an index, and a service-worker endpoint
+
+**Problem.** The tab downloads the 341 MB `texlive-extra` pack in its first
+session and still lacks collection-publishers, collection-science and Lato,
+which come from the machine's tree or a container unpacked in the guest
+(`machineTree()`, `treeFiles()`, `containerFiles()`, `fontPackageFiles()`,
+the log-retry rounds).
+
+- [ ] `spikes/tex/texmf-files.mjs`: unpack the APKs and the containers, drop
+      docs and sources, write one file per name (content-addressed), and an
+      index name -> (path, size, hash) per kpathsea format, in TEXMF
+      precedence order. Gitignored beside the image.
+- [ ] Endpoint in the service worker: misses answered from the index without
+      a request (kpathsea probes hundreds of names, `main.aux.cls` and the
+      like); hits from the Cache API, else the app's origin.
+- [ ] Route the BusyTeX lane through it; keep the pack as an opt-in offline
+      mode.
+- [ ] Measure the tree's size (a few GB expected) and a first session's
+      download against the pack's 341 MB.
+- [ ] Suite: index precedence, miss handling, cache hits re-hashed like
+      `objectcache.js`.
+
+**Constraints.** Compile-side only: nothing reaches the branch, so the two
+lanes are untouched and machine syncs stay small (the 117.5 MB install
+upload never arises). XeTeX's fontconfig still cannot see fetched fonts, so
+the `.fontspec` path (`src/tex/opentype.js`) stays. Overlaps item 2: the
+WASM lanes would no longer need the machine's tree.
+
+**Cost.** 1-2 weeks.
+
+### 15. Prefetch what the last compile read
+
+- [ ] Compile with `-recorder`; keep each document's `.fls` file list.
+- [ ] Next session, fetch those files in parallel and `kpse_remote_register`
+      them before the run, so the sync XHR chain runs only for new files --
+      the idea of `warm-image.mjs`.
+- [ ] Once measured as good, make the pack-less mode the default.
+
+**Cost.** A few days.
+
+### 16. biber in both lanes, LuaLaTeX in the tab
+
+Independent of 14-15.
+
+- [ ] Check biber.wasm's version against the machine's biblatex (the pair
+      is strict) before anything else.
+- [ ] Wire biber into the BusyTeX lane (`biber: true` for `backend=biber`).
+- [ ] Run it for the machine lane too: the machine writes the `.bcf`, the
+      page runs biber.wasm and writes the `.bbl` back over 9p. Closes
+      "No biber" in Known gaps on both lanes.
+- [ ] Route `lualatex` to the `luahbtex_bibtex8` driver.
+
+**Cost.** A few days each.
+
+### 17. One driver for every engine
+
+**Problem.** `src/tex/compile.js`'s chain -- passes, tool output digests
+(`runTools()`), the stop on unresolved references, xref, preamble formats --
+runs only on the machine; BusyTeX's pipeline has its own rerun logic, so the
+tab has no xref (Known gaps).
+
+- [ ] A WASM backend that gives the chain the same run/read/apply over the
+      worker's filesystem, one applet call a pass.
+- [ ] xref and `runTools()` digests in the tab.
+- [ ] Preamble formats dumped by the WASM engine itself (a native `.fmt`
+      from the machine is not to be assumed loadable).
+
+**Constraints.** Touches counted suites; run them all.
+
+**Cost.** 2-3 weeks, the largest refactor here.
+
+### 18. Shell escape forwarded to the machine (late)
+
+- [ ] A `register_shell_handler` that hands the command to the v86 guest.
+      The handler is synchronous in the worker, so it needs the same
+      sync-request bridge as 14 (worker -> service worker -> page -> guest).
+
+### 19. Our own emscripten build of TL2026 (only if needed)
+
+- [ ] Fork texlyre-busytex-build only for changes the binary lacks: async
+      file reads (JSPI) in place of sync XHR, more applets, memory limits.
+- [ ] CI for the build, redone each TeX Live release; a source offer for
+      the GPL binaries (TL source tag + recipe) in NOTICE.
+
+**Cost.** 1-3 weeks to reproduce reliably, then upkeep per release.
+
+**Not pursued:** a new TeX engine (years, no gain), and putting XeLaTeX back
+on Tectonic (`\XeTeXglyphname` traps; its bundle is a release of its own).

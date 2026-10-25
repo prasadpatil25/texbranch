@@ -45,10 +45,14 @@ export class SyncPlanner {
     this.projectTimer = null;
     this.machineTimer = null;
     this.machineOwed = false;
+    // How many changes the planner has heard of: what a full sync had read
+    // when it captured the disk (captured()), told back when it lands.
+    this.changes = 0;
   }
 
   /** Something changed on the disk: a save, a compile, an upload, a restore. */
   changed() {
+    this.changes++;
     this.machineOwed = true;
     this._clear("projectTimer");
     this.projectTimer = this.setTimer(() => {
@@ -71,8 +75,26 @@ export class SyncPlanner {
     this.run("full");
   }
 
-  /** A full sync landed (whoever started it): nothing is owed. */
-  synced() {
+  /**
+   * A full sync has read the disk. The guest is let go there, before the
+   * commits (the page's syncHeld()), so a compile or a save can change the
+   * disk while they are out; the mark this returns tells synced() whether
+   * one did.
+   */
+  captured() {
+    return this.changes;
+  }
+
+  /**
+   * A full sync landed (whoever started it): nothing is owed -- unless the
+   * disk changed after the sync read it (`mark`, from captured()). That
+   * change is the next sync's, and its timers stay as it armed them. Before
+   * the guest was let go early nothing could change in between, and
+   * clearing here unconditionally would now forget a compile that ran
+   * during the upload.
+   */
+  synced(mark = this.changes) {
+    if (mark !== this.changes) return;
     this.machineOwed = false;
     this._clear("projectTimer");
     this._clear("machineTimer");

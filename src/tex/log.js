@@ -143,6 +143,13 @@ export function parse(text) {
     const missing = line.match(/^! (?:LaTeX Error: )?File `([^']+)' not found\./);
     if (missing) result.missingFiles.push(missing[1]);
 
+    // fontenc's own wording names the encoding file, not `File ... not
+    // found`: raleway's type1 branch asks for [OT1,LY1,T1]{fontenc}, and the
+    // image carried raleway but not ly1, so the pass failed on a file the
+    // owner map could install.
+    const encoding = line.match(/^! Package fontenc Error: Encoding file `([^']+)' not found\./);
+    if (encoding) result.missingFiles.push(encoding[1]);
+
     // babel reports a missing language definition inside its own error, with
     // the file name wrapped onto continuation lines:
     //   ! Package babel Error: Unknown option 'ngerman'. Either you misspelled it
@@ -177,12 +184,19 @@ export function parse(text) {
     // three land in missingFiles. The same name can arrive twice -- the
     // fallback repeats what the Font line already said -- and two entries
     // resolve to one install, so repetition costs nothing.
-    const font = line.match(/^! Font [^=\s]+=(\S+) at [\d.]+pt not loadable:/);
-    if (font) result.missingFiles.push(font[1]);
+    //
+    // A real log wraps these at 79 columns, often inside the font spec rather
+    // than after it. The wrapped file name then sat in `[...]/OT` and the
+    // owner map could not resolve it, and a wrapped Font line matched nothing
+    // at all: the book sample's KpRoman, KpSans, Gillius and EB Garamond were
+    // all on the disk uninstalled while a pass failed on them. Both shapes
+    // are joined first, and missingName() keeps only the file or family.
+    const font = wrappedFont(lines, i);
+    if (font) result.missingFiles.push(missingName(font));
     const fontFallback = line.match(/^! I can't find file `([^']+)'\.$/);
     if (fontFallback) result.missingFiles.push(fontFallback[1]);
-    const fontspec = line.match(/^! Package fontspec Error: The font "([^"]+)" cannot be found/);
-    if (fontspec) result.missingFiles.push(fontspec[1]);
+    const fontspec = fontspecFont(lines, i);
+    if (fontspec) result.missingFiles.push(missingName(fontspec));
 
     // A long command wraps at 79 columns like any other line, its status
     // lines below; the lines it took still count towards the file stack's
@@ -383,15 +397,64 @@ function parseError(lines, i, stack) {
 }
 
 /**
+ * A wrapped `! Font ... not loadable:` line, joined, with the font spec it
+ * names. TeX wraps at 79 columns, and the spec can be longer than that: the
+ * first line may hold only `! Font `, the next the spec, and a third the
+ * file's OpenType features before `at 9.0pt not loadable:`.
+ *
+ * @returns {string|null} the raw spec, for missingName()
+ */
+function wrappedFont(lines, i) {
+  if (!lines[i].startsWith("! Font")) return null;
+  let text = lines[i];
+  for (let j = i; j < lines.length && j <= i + 4; j++) {
+    if (j > i) {
+      const next = lines[j];
+      if (!next || /^(?:! |l\.\d|<|\(|LaTeX |Package |Class |Output written|Transcript written)/.test(next)) break;
+      text += next;
+    }
+    const match = text.match(/^! Font \S+?=(.+?) at [\d.]+pt not loadable:/);
+    if (match) return match[1];
+  }
+  return null;
+}
+
+/**
+ * The font a wrapped fontspec miss names. fontspec writes the first line with
+ * nothing after the colon and the message in `(fontspec)` lines below:
+ *   ! Package fontspec Error:
+ *   (fontspec)                The font "KpSans-Regular"
+ *   (fontspec)                cannot be found; ...
+ * A one-line `! Package fontspec Error: The font "Inter" cannot be found.`
+ * arrives the same way, just without the continuation lines.
+ *
+ * @returns {string|null} the font name, as fontspec spells it
+ */
+function fontspecFont(lines, i) {
+  if (!/^! Package fontspec Error:/.test(lines[i])) return null;
+  let text = lines[i];
+  for (let j = i + 1; j < lines.length && j <= i + 12; j++) {
+    const go = lines[j].match(/^\(fontspec\)\s*(.*)$/);
+    if (!go) break;
+    text += " " + go[1];
+  }
+  const joined = text.replace(/\s+/g, " ");
+  const match = joined.match(/The font "([^"]+)" (?:cannot be found|was not found|not found)/);
+  return match ? match[1] : null;
+}
+
+/**
  * The name a log's missing-file entry leaves: a XeTeX font spec is quoted
  * (`"[Foo-Regular.otf]/OT"` is the file, `"Lato/B:mapping=tex-text"` the
- * family), and anything else is a file or a family as it stands. Both WASM
- * lanes read their retries' names through it.
+ * family) or bracketed (`[Foo-Regular.otf]/OT:script=latn;...`), and anything
+ * else is a file or a family as it stands. Both WASM lanes read their retries'
+ * names through it.
  */
 export function missingName(raw) {
   const text = String(raw);
-  if (!/^".*"$/.test(text)) return text;
-  const bare = text.slice(1, -1);
+  const quoted = /^".*"$/.test(text);
+  if (!quoted && !text.startsWith("[")) return text;
+  const bare = quoted ? text.slice(1, -1) : text;
   const file = bare.match(/^\[([^\]]+)\]/);
   return file ? file[1] : bare.replace(/[/:].*$/, "");
 }

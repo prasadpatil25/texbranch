@@ -19,7 +19,9 @@
 //
 // Not modelled: eventual consistency (the suites' `staleReads` do that), rate
 // limits, the contents API's empty-repository seed. State lives for the life
-// of the process; `snapshot()` lets a driver look at it.
+// of the process; `snapshot()` lets a driver look at it. Latency is modelled
+// in one place, on demand: `holdRef()` keeps a branch's ref updates open for
+// a while, so a driver can act while a commit is still out.
 
 import { createHash } from "node:crypto";
 
@@ -41,6 +43,7 @@ export function createFakeGitHost({ owner = "smoke", repo = "rrd", login = "smok
   const commits = new Map();   // id -> {tree, parents, message, date}
   const refs = new Map();      // "heads/x" -> commit id
   const log = [];              // every request, for a driver's assertions
+  const hold = { name: null, ms: 0, open: 0 };
   let clock = Date.UTC(2026, 9, 19, 9, 0, 0);
 
   const prefix = `/repos/${owner}/${repo}`;
@@ -168,6 +171,10 @@ export function createFakeGitHost({ owner = "smoke", repo = "rrd", login = "smok
     if (method === "PATCH" && (m = rest.match(/^\/git\/refs\/(heads\/.+)$/))) {
       const name = decodeURIComponent(m[1]);
       const { sha, force } = await body(req);
+      if (hold.ms && name === hold.name) {
+        hold.open++;
+        try { await new Promise((resolve) => setTimeout(resolve, hold.ms)); } finally { hold.open--; }
+      }
       if (!refs.has(name)) return fail(res, 422, "Reference does not exist");
       if (!commits.has(sha)) return fail(res, 422, "Object does not exist");
       if (!force && !isAncestor(refs.get(name), sha)) return fail(res, 422, "Update is not a fast forward");
@@ -212,5 +219,15 @@ export function createFakeGitHost({ owner = "smoke", repo = "rrd", login = "smok
     };
   }
 
-  return { handle, snapshot, log, owner, repo };
+  /**
+   * Keep every update of `branch`'s ref open for `ms` before answering it
+   * (0 stops); `held()` is how many are open now. Only that ref: the lease's
+   * renewals still answer at once.
+   */
+  function holdRef(branch, ms) {
+    hold.name = `heads/${branch}`;
+    hold.ms = ms;
+  }
+
+  return { handle, snapshot, log, owner, repo, holdRef, held: () => hold.open };
 }

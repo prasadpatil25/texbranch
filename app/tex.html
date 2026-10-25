@@ -56,6 +56,11 @@
     // thrown exception has no target at all.
     const target = e.target;
     if (target && target !== window && target.tagName !== "SCRIPT") return;
+    // The browser's note that a ResizeObserver callback resized what it
+    // observes: the notifications go out next frame and nothing is lost, so
+    // it is not a script failing. The editor's own observers can cause it
+    // while a panel is dragged, as the PDF pane's did.
+    if (/^ResizeObserver loop/.test(e.message || "")) return;
     el.className = "status bad";
     const src = target && target.src;
     if (e.message) {
@@ -401,7 +406,7 @@ button.small { padding: 2px 8px; font-size: 12px; }
 #zoomLabel { min-width: 40px; text-align: center; }
 #pdfSearch { width: 140px; padding: 3px 6px; font-size: 12px; }
 #searchCount { min-width: 48px; color: var(--ink-3); white-space: nowrap; }
-#pdfwrap { flex: 1; min-height: 0; overflow: auto; background: var(--surface-2); outline: none; }
+#pdfwrap { flex: 1; min-height: 0; overflow: auto; scrollbar-gutter: stable; background: var(--surface-2); outline: none; }
 #pdfpages { position: relative; margin: 0 auto; }
 .pdfpage {
   position: absolute; background: #fff; box-shadow: 0 1px 6px rgba(0,0,0,.25);

@@ -74,7 +74,8 @@ const INSTALL = process.argv.includes("--install");
 const RRD = process.argv.includes("--rrd");
 const INRIA = process.argv.includes("--inria");
 const SHELL = process.argv.includes("--shell");
-const BUSYTEX = RESUME || RRD || INRIA || process.argv.includes("--busytex");
+const ETSII = process.argv.includes("--etsii");
+const BUSYTEX = RESUME || RRD || INRIA || ETSII || process.argv.includes("--busytex");
 const PORT = Number(process.env.SMOKE_PORT || 8017);
 const CDP_PORT = Number(process.env.SMOKE_CDP_PORT || 9337);
 const CHROME = process.env.CHROME ||
@@ -374,6 +375,42 @@ async function run() {
   record("the compile writes a PDF", compiled.pdf, JSON.stringify(compiled));
   record("with no errors", compiled.errors === 0, JSON.stringify(compiled));
   record("and the viewer shows its pages", compiled.shown >= 1 && compiled.shown === compiled.pages, JSON.stringify(compiled));
+
+  // Dragging the split between the editor and the PDF refits the PDF to its
+  // pane. The refit ran inside the pane's ResizeObserver callback and
+  // resized what it observed, which the browser reports as "ResizeObserver
+  // loop completed with undelivered notifications" -- shown in the status bar
+  // as a script error. The split is swept a frame at a time, as a drag does.
+  console.log("\nresizing the panels");
+  const resized = await page(`(async () => {
+    const seen = [];
+    const note = (e) => { if (/ResizeObserver/.test(e.message || "")) seen.push(e.message); };
+    addEventListener("error", note);
+    document.getElementById("zoomFit").click();
+    const main = document.querySelector("main");
+    const frame = () => new Promise((r) => requestAnimationFrame(() => r()));
+    const before = __smoke.viewer.scale;
+    let changed = false;
+    for (let round = 0; round < 2; round++) {
+      for (let i = 0; i <= 120; i++) {
+        const t = round === 0 ? i / 120 : 1 - i / 120;
+        const share = 0.2 + 0.6 * t;
+        main.style.setProperty("--editor-fr", share + "fr");
+        main.style.setProperty("--pdf-fr", (1 - share) + "fr");
+        await frame();
+        if (__smoke.viewer.scale !== before) changed = true;
+      }
+    }
+    main.style.setProperty("--editor-fr", "0.5fr");
+    main.style.setProperty("--pdf-fr", "0.5fr");
+    await frame(); await frame();
+    removeEventListener("error", note);
+    return { seen: seen.length, first: seen[0] || null, changed, fit: __smoke.viewer.fit,
+             status: document.getElementById("status").textContent };
+  })()`);
+  record("sweeping the split refits the PDF", resized.changed && resized.fit, JSON.stringify(resized));
+  record("with no ResizeObserver loop", resized.seen === 0, JSON.stringify(resized));
+  record("and no script error in the status bar", !/Script error/.test(resized.status), resized.status);
 
   // Left alone after a clean compile, the page dumps the preamble as a format
   // in the background (src/tex/preamble.js); the compile after that loads it.
@@ -690,6 +727,49 @@ async function run() {
     record("and the viewer shows its pages", rrd.shown >= 1 && rrd.shown === rrd.pages, JSON.stringify(rrd));
   }
 
+  if (ETSII) {
+    // A Spanish thesis template: \usepackage[spanish,es-tabla]{babel}, whose
+    // spanish.ldf is babel-spanish, in neither the packs nor the image.
+    // Uploaded as etsii.tex beside the smoke's own main.tex.
+    console.log("\nthe ETSII template with BusyTeX pdfLaTeX: babel's spanish.ldf from the mirror");
+    const dir = join(ROOT, "texs/Plantilla_LaTeX_TFT_ETSII");
+    const names = readdirSync(dir).filter((name) => !/^(README\.md|LICENSE|Plantilla_LaTeX_TFT_ETSII\.pdf)$/.test(name));
+    const seeded = await page(`(async () => {
+      const writes = [];
+      for (const name of ${JSON.stringify(names)}) {
+        const response = await fetch("/texs/Plantilla_LaTeX_TFT_ETSII/" + encodeURIComponent(name));
+        if (!response.ok) throw new Error(name + " answered HTTP " + response.status);
+        const path = name === "main.tex" ? "etsii.tex" : name;
+        writes.push({ path, bytes: new Uint8Array(await response.arrayBuffer()) });
+        if (__smoke.state.project) __smoke.state.project.dirty.mark(path);
+      }
+      await __smoke.texFiles.apply(__smoke.guestRun, __smoke.state.emulator, { writes });
+      await __smoke.refreshFiles();
+      __smoke.setMain("etsii.tex", { remember: false });
+      return writes.length;
+    })()`);
+    record("the template is on the project", seeded === names.length, `${seeded} of ${names.length}`);
+    await page(`(() => {
+      const k = document.getElementById("engineKind");
+      k.value = "wasm"; k.dispatchEvent(new Event("change"));
+      const c = document.getElementById("compiler");
+      c.value = "pdflatex"; c.dispatchEvent(new Event("change"));
+    })()`);
+    await page(`__smoke.state.lastResult = null; document.getElementById("compile").click()`);
+    await waitFor("the template compile to start", `__smoke.state.compiling`, MIN).catch(() => {});
+    const etsiiDone = await waitFor("the template compile to finish",
+      `!__smoke.state.compiling && __smoke.state.lastResult && __smoke.state.lastResult.job === "etsii"`, 20 * MIN);
+    record("BusyTeX compiles the template", etsiiDone === true, String(etsiiDone));
+    const etsii = await page(`(() => { const r = __smoke.state.lastResult;
+      return { backend: r.backend, pdf: !!r.pdf, pages: r.log.pages,
+        errors: r.log.errors.map((e) => (e.file ? e.file + ": " : "") + e.message).slice(0, 8),
+        missing: r.log.missingFiles, fromTree: (r.fromTree || []).filter((n) => /\\.(ldf|sty|cls|def)$/.test(n)) };
+    })()`);
+    console.log(`      ${JSON.stringify(etsii)}`);
+    record("spanish.ldf came from the machine's mirror", etsii.fromTree.includes("spanish.ldf"), JSON.stringify(etsii.fromTree));
+    record("and babel knows the option", !etsii.errors.some((e) => /Unknown option 'spanish'/.test(e)), JSON.stringify(etsii.errors));
+  }
+
   if (INRIA) {
     // XeLaTeX on the machine, with fonts and packages the image lacks
     // (fontawesome7, MnSymbol, Inria Sans, Fira Mono), which the installer
@@ -808,6 +888,10 @@ async function run() {
   // while, and a compile is clicked inside that window.
   if (fake) {
     console.log("\na compile while a sync's commit is out");
+    // The starter, whatever an earlier mode made the main document: a
+    // compile that outlasts the held ref update proves nothing (--etsii's
+    // thesis took 407 s on the machine, and the idle sync ran inside it).
+    await page(`__smoke.setMain("main.tex", { remember: false })`);
     // A compile first, so the disk has chunks to sync (the idle sync may
     // have settled the last one's).
     await page(`__smoke.state.lastResult = null; document.getElementById("compile").click()`);
@@ -872,10 +956,13 @@ async function run() {
   record("the history lists the document's versions", versions >= 2, `${versions} versions`);
   // "reading this version…" is also a .empty in #histFiles, so only a listed
   // file with drawn rows (or the explicit no-change message) means it loaded.
+  // A binary first file (--etsii uploads a .jpg, first by name) shows its
+  // sizes, not rows.
   const opened = await waitFor("a version's changes",
     `(document.querySelectorAll("#histFiles .hist-file").length && document.querySelectorAll("#histDiff .row").length && "diff") ||
+     (document.querySelectorAll("#histFiles .hist-file").length && /^Binary file: /.test(document.querySelector("#histDiff .empty")?.textContent || "") && "binary") ||
      (/changed no project files/.test(document.getElementById("histFiles").textContent) && "none")`, MIN);
-  record("and the newest version opens to its diff", opened === "diff", String(opened));
+  record("and the newest version opens to its diff", opened === "diff" || opened === "binary", String(opened));
   await page(`document.getElementById("historyDialog").close()`);
 
   const lease = await branchState(`${branch}-lease`);

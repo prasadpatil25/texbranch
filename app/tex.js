@@ -51,7 +51,7 @@ import {
   searchPages, COLUMN_PADDING
 } from "../src/tex/viewer.js";
 import {
-  SaveGate, DirtyPaths, Buffers, FileCopies, isBinary, projectFile, placeDiagnostics,
+  SaveGate, DirtyPaths, Buffers, FileCopies, PendingSaves, isBinary, projectFile, placeDiagnostics,
   previewKind, guestChanges, renames, filesUnder, checkNewPath
 } from "../src/tex/editing.js";
 import { candidates as mainCandidates, chooseMain, needsSources, isDocument, jobOf } from "../src/tex/maindoc.js";
@@ -580,10 +580,11 @@ $("boot").addEventListener("click", async () => {
 
     // A duplicated tab inherits its original's stored holder name; asking the
     // other tabs first is what keeps the two from both "holding" the lease.
-    state.lease = new Lease({ host: state.host, branch, holder: await holderName });
+    const lease = new Lease({ host: state.host, branch, holder: await holderName });
+    state.lease = lease;
     state.machine = new Machine({
       host: state.host, device: state.device, branch,
-      cipher: null, governor: state.governor, lease: state.lease,
+      cipher: null, governor: state.governor, lease,
       cache: objectCache
     });
     steps.mark("holder");
@@ -635,11 +636,11 @@ $("boot").addEventListener("click", async () => {
         // machine that did not come up is not kept and not renewed; the next
         // attempt, here or elsewhere, is not met with a lock on nothing.
         if (state.bootFailed) {
-          await state.lease.release().catch(() => {});
+          await lease.release().catch(() => {});
           return;
         }
         state.keeper = new LeaseKeeper({
-          lease: state.lease,
+          lease,
           onTrouble: (err, { expired }) => {
             log(`lease renewal failed (${err.message}); retrying every 30 s` +
                 (expired ? " — the lease may have lapsed, so syncs are refused until it renews" : ""), "warn");
@@ -662,7 +663,10 @@ $("boot").addEventListener("click", async () => {
         state.keeper.start();
         state.syncable = true;
         addEventListener("pagehide", () => {
-          if (state.lease) state.lease.release().catch(() => {});
+          // Only the lease this boot took: a failed boot releases its own and
+          // sets state.lease aside, and a later boot's lease must not be
+          // released by this old listener.
+          if (state.lease === lease) lease.release().catch(() => {});
         }, { once: true });
       } catch (err) {
         log(err.message + " — this tab can run the machine but cannot sync it", "warn");
@@ -858,16 +862,39 @@ $("boot").addEventListener("click", async () => {
     if (panel.tab === "boot") captureDmesgOnce();
   } catch (err) {
     bootHold?.();
+    state.bootFailed = true;
     log("ERROR: " + err.message, "bad");
     status(err.message, "bad");
-    enable(["boot", "connect", "branch"], true);
     // A boot that failed is not a machine, so it must not keep renewing the
     // lease as if it were. Left alone, a failed tab holds the branch for as
     // long as it stays open, and the next attempt -- here, after a reload, or
     // in another tab -- is refused by a lock on a machine nobody is running.
-    state.bootFailed = true;
     if (state.keeper) { state.keeper.stop(); state.keeper = null; }
-    if (state.lease) state.lease.release().catch(() => {});
+    // Release this boot's lease before Boot is enabled again, so the release
+    // cannot land on a lease a retry has just taken.
+    const staleLease = state.lease;
+    state.lease = null;
+    // The emulator autostarts in its constructor (app/guest-image.js), and its
+    // serial output is wired into the one Terminal before any of the steps
+    // that can throw. Left running, a retry starts a second machine whose
+    // output lands in the same tail the runner reads command completion from,
+    // and whose disk is never synced.
+    stopBootLog();
+    try { state.emulator?.destroy?.(); } catch { /* already gone */ }
+    planner.stop();
+    clearTimeout(state.saveTimer);
+    clearTimeout(state.syncTimer);
+    state.emulator = null;
+    state.device = null;
+    state.machine = null;
+    state.terminal = null;
+    state.booted = false;
+    state.syncable = false;
+    state.chrootReady = false;
+    state.chrootChecked = false;
+    state.provisioned = false;
+    await staleLease?.release().catch(() => {});
+    enable(["boot", "connect", "branch"], true);
   }
 });
 
@@ -1003,7 +1030,9 @@ function wireSerial() {
   // resolves the escapes and hands over each completed line.
   state.terminal.onLine = (text) => { if (panel.bootCapturing) appendBootLog(text); };
   state.emulator.add_listener("serial0-output-byte", (byte) => {
-    state.terminal.writeByte(byte);
+    // A failed boot destroys its emulator and clears the terminal; a byte
+    // that still arrives from it must not throw in this listener.
+    if (state.terminal) state.terminal.writeByte(byte);
     for (const wake of consoleWatchers) wake();
   });
 }
@@ -1397,60 +1426,72 @@ async function probeMachine() {
  */
 $("provision").addEventListener("click", async () => {
   enable(["provision"], false);
-  try {
-    status("Fetching the rootfs…", "idle");
-    const rootfs = await fetchArrayBuffer(ROOTFS_URL);
-    await state.emulator.create_file(ROOTFS_NAME, new Uint8Array(rootfs));
-    log("rootfs staged into the share");
+  // The install is many guest commands, and a sync between them would take
+  // the chroot's mounts down (releaseChrootMounts) or capture a half-installed
+  // disk. It holds the guest like every other multi-command operation; a
+  // compile or sync asked for meanwhile waits its turn.
+  stopWarmup();
+  await guestLock.run(async () => {
+    try {
+      status("Fetching the rootfs…", "idle");
+      const rootfs = await fetchArrayBuffer(ROOTFS_URL);
+      await state.emulator.create_file(ROOTFS_NAME, new Uint8Array(rootfs));
+      log("rootfs staged into the share");
 
-    await alpineModule.bootstrap(guestRun, {
-      name: ROOTFS_NAME,
-      onStep: (s) => {
-        if (s.type === "unpacking") log("unpacking Alpine onto the disk");
-        if (s.type === "retrying") log("the first extraction failed; unpacking again from the start", "warn");
-        if (s.type === "ready") log(`apk is up (${s.apk})`, "ok");
+      await alpineModule.bootstrap(guestRun, {
+        name: ROOTFS_NAME,
+        onStep: (s) => {
+          if (s.type === "unpacking") log("unpacking Alpine onto the disk");
+          if (s.type === "retrying") log("the first extraction failed; unpacking again from the start", "warn");
+          if (s.type === "ready") log(`apk is up (${s.apk})`, "ok");
+        }
+      });
+
+      status("Fetching the TeX packages…", "idle");
+      const manifest = await (await fetch(PROFILE.manifestUrl)).json();
+      const files = manifest.packages.map((p) => p.file);
+      let fetched = 0;
+      for (const pkg of manifest.packages) {
+        const bytes = await fetchArrayBuffer(PROFILE.packagesUrl + pkg.file);
+        await state.emulator.create_file(pkg.file, new Uint8Array(bytes));
+        if (++fetched % 10 === 0) status(`Fetched ${fetched} of ${files.length} packages.`, "idle");
       }
-    });
+      log(`${files.length} packages staged (${(manifest.compressedBytes / 1048576).toFixed(0)} MB)`);
 
-    status("Fetching the TeX packages…", "idle");
-    const manifest = await (await fetch(PROFILE.manifestUrl)).json();
-    const files = manifest.packages.map((p) => p.file);
-    let fetched = 0;
-    for (const pkg of manifest.packages) {
-      const bytes = await fetchArrayBuffer(PROFILE.packagesUrl + pkg.file);
-      await state.emulator.create_file(pkg.file, new Uint8Array(bytes));
-      if (++fetched % 10 === 0) status(`Fetched ${fetched} of ${files.length} packages.`, "idle");
+      status("Installing TeX — the first install takes about 45 minutes.", "warn");
+      await alpineModule.installPackages(guestRun, {
+        names: files,
+        onStep: (s) => {
+          if (s.type === "installing") log(`apk is installing ${s.count} packages; this is the long part`, "warn");
+          if (s.type === "installed") log(`${s.added.length} packages installed`, "ok");
+        },
+        // The trigger scripts that generate the formats take the better part of
+        // an hour on their own and end by exiting 41; the spike established that
+        // the formats are there anyway and apk itself succeeds. The engine set
+        // lengthens the install, so the budget is generous.
+        timeoutMs: 120 * 60 * 1000
+      });
+
+      state.provisioned = await hasTexlive();
+      if (!state.provisioned) throw new Error("apk finished but pdflatex will not run");
+      log("TeX is ready", "ok");
+      await probeCompilers();
+      status("TeX installed. Compile when you like.", "ok");
+    } catch (err) {
+      log("provisioning failed: " + err.message, "bad");
+      // The message is a summary; what the guest actually printed is where the
+      // reason is, and it is the difference between a guess and a fix.
+      const detail = String(err.output || "").trim().split(/\r?\n/).filter(Boolean).slice(-8);
+      for (const line of detail) log(`  ${line}`, "bad");
+      status(err.message, "bad");
+      enable(["provision"], true);
     }
-    log(`${files.length} packages staged (${(manifest.compressedBytes / 1048576).toFixed(0)} MB)`);
-
-    status("Installing TeX — the first install takes about 45 minutes.", "warn");
-    await alpineModule.installPackages(guestRun, {
-      names: files,
-      onStep: (s) => {
-        if (s.type === "installing") log(`apk is installing ${s.count} packages; this is the long part`, "warn");
-        if (s.type === "installed") log(`${s.added.length} packages installed`, "ok");
-      },
-      // The trigger scripts that generate the formats take the better part of
-      // an hour on their own and end by exiting 41; the spike established that
-      // the formats are there anyway and apk itself succeeds. The engine set
-      // lengthens the install, so the budget is generous.
-      timeoutMs: 120 * 60 * 1000
-    });
-
-    state.provisioned = await hasTexlive();
-    if (!state.provisioned) throw new Error("apk finished but pdflatex will not run");
-    log("TeX is ready", "ok");
-    await probeCompilers();
-    status("TeX installed. Compile when you like.", "ok");
-  } catch (err) {
-    log("provisioning failed: " + err.message, "bad");
-    // The message is a summary; what the guest actually printed is where the
-    // reason is, and it is the difference between a guess and a fix.
-    const detail = String(err.output || "").trim().split(/\r?\n/).filter(Boolean).slice(-8);
-    for (const line of detail) log(`  ${line}`, "bad");
-    status(err.message, "bad");
+  }).catch((err) => {
+    // The lock itself failed (it does not reject for the work above, which
+    // catches its own errors). Say so rather than leaving Install disabled.
+    report(err);
     enable(["provision"], true);
-  }
+  });
 });
 
 async function fetchArrayBuffer(url) {
@@ -1560,6 +1601,9 @@ const buffers = new Buffers({ textOf: (s) => s.doc.toString() });
 // What the page last read or wrote of each file, for opening one while the
 // guest is busy (editing.js FileCopies).
 const copies = new FileCopies();
+// Edits a queued save could not put on the disk, kept until a later save or
+// the project lane carries them (editing.js PendingSaves).
+const pendingSaves = new PendingSaves();
 
 /**
  * Spellchecking is the browser's: there is no dictionary on the disk or in
@@ -1692,6 +1736,9 @@ async function saveNow() {
   const bytes = toBytes(view.state.doc.toString());
   await texFiles.write(guestRun, state.emulator, { path: file, bytes });
   copies.put(file, bytes);
+  // This write is the newest text for the file, so an earlier queued save
+  // that never landed is superseded.
+  pendingSaves.drop(file);
   if (state.project) state.project.dirty.mark(file);
   if (state.currentFile === file && saveGate.clean(token)) {
     state.dirty = false;
@@ -1914,6 +1961,7 @@ async function renamePath(path, { folder = false } = {}) {
     for (const [from, next] of moves) {
       buffers.move(from, next);
       copies.move(from, next);
+      pendingSaves.move(from, next);
       if (state.project) { state.project.dirty.mark(from); state.project.dirty.mark(next); }
       if (state.currentFile === from) state.currentFile = next;
       if (state.mainDoc === from) setMain(next, { remember: remembered === from });
@@ -1939,6 +1987,7 @@ async function deletePath(path, { folder = false } = {}) {
     for (const file of affected) {
       buffers.drop(file);
       copies.drop(file);
+      pendingSaves.drop(file);
       if (state.project) state.project.dirty.mark(file);
     }
     const closing = affected.includes(state.currentFile);
@@ -2175,8 +2224,13 @@ async function openFile(name, { refresh = true } = {}) {
   // behind the holder instead of waited on.
   const busy = guestLock.busy;
   await leaveFile(busy);
-  const copy = busy ? copies.get(name) : undefined;
+  // An edit a queued save could not put on the disk is newer than both the
+  // page's read copy and the disk. It opens as dirty, and the next save tries
+  // again.
+  const pending = pendingSaves.get(name);
+  const copy = pending ?? (busy ? copies.get(name) : undefined);
   let bytes = copy;
+  const hadPending = !!pending;
   if (!bytes) {
     if (busy) $("savestate").textContent = `opening ${name} — waiting for the machine…`;
     bytes = await readProjectFile(name);
@@ -2202,14 +2256,17 @@ async function openFile(name, { refresh = true } = {}) {
     // A kept state remembers the theme and spellcheck it was made under.
     reconfigureEditor();
     state.currentFile = name;
-    state.dirty = false;
-    $("savestate").textContent = name;
+    state.dirty = hadPending;
+    $("savestate").textContent = hadPending ? `${name} — unsaved` : name;
     applyDiagnostics();
     if (lintOn() && !state.lint.has(name)) guestLock.run(() => lintFile(name)).catch(() => {});
   }
   renderOutline();
   termPlaceholder();
-  if (copy) checkOpened(name, copy);
+  if (copy && !hadPending) checkOpened(name, copy);
+  // The queued save's failure is what put these bytes here; try the write
+  // again after the usual quiet period.
+  if (hadPending) scheduleSave();
   // A caller that has just scanned says so: boot's own scan ran a moment
   // before, and the second cost two round trips of every boot. Neither is
   // owed while the guest is held: its holder rescans when it is done (a
@@ -2238,13 +2295,45 @@ async function leaveFile(busy) {
   guestLock.run(async () => {
     await texFiles.write(guestRun, state.emulator, { path: file, bytes });
     copies.put(file, bytes);
+    // A retry that landed supersedes bytes an earlier queued save kept.
+    pendingSaves.drop(file);
     if (state.project) state.project.dirty.mark(file);
     scheduleSync();
   }).catch((err) => {
-    copies.drop(file);
+    // The write did not land. The bytes stay here, not only in the editor:
+    // the editor may be showing another file by now, and reopening this one
+    // would read the disk's older text and discard the modified buffer
+    // (editing.js Buffers.take). The next open shows these bytes and marks
+    // the buffer dirty, and readProjectChanges() hands them to the project
+    // lane even if it is never opened again.
+    pendingSaves.put(file, bytes);
+    if (state.project) state.project.dirty.mark(file);
+    if (state.currentFile === file) state.dirty = true;
     log(`${file} could not be saved after the machine was free: ${err.message}; ` +
-        "its edits are in the editor -- open it and save again", "bad");
+        "its edits are kept and the next save or sync will write them", "bad");
   });
+}
+
+/**
+ * Put the edits queued saves could not land onto the disk, with the guest
+ * held: a sync does this first, so what it captures and records has them.
+ * One that lands is dropped and its copy is the disk's; one that fails again
+ * stays, still carried by the project lane (readProjectChanges()), and the
+ * disk's record names what the disk really holds (recordProjectBase()).
+ */
+async function writePendingSaves() {
+  for (const [path, bytes] of pendingSaves.snapshot()) {
+    try {
+      await texFiles.write(guestRun, state.emulator, { path, bytes });
+      // A newer failed save of the same file, queued meanwhile, stays.
+      if (pendingSaves.get(path) === bytes) pendingSaves.drop(path);
+      copies.put(path, bytes);
+      if (state.project) state.project.dirty.mark(path);
+    } catch (err) {
+      log(`${path}: the edits a save could not write are still held (${err.message}); ` +
+          "the next sync writes them again", "warn");
+    }
+  }
 }
 
 /**
@@ -2883,8 +2972,8 @@ async function restoreProject(version) {
   }
   await fileOp(async () => {
     histStatus(`restoring ${writes.length + removes.length} files…`);
-    for (const [path] of writes) state.project.dirty.mark(path);
-    for (const path of removes) state.project.dirty.mark(path);
+    for (const [path] of writes) { state.project.dirty.mark(path); pendingSaves.drop(path); }
+    for (const path of removes) { state.project.dirty.mark(path); pendingSaves.drop(path); }
     await texFiles.apply(guestRun, state.emulator, {
       writes: writes.map(([path, id]) => ({ path, bytes: bytes.get(id) })),
       removes
@@ -2940,6 +3029,7 @@ $("addFilesInput").addEventListener("change", async (event) => {
         path,
         bytes: new Uint8Array(await file.arrayBuffer())
       });
+      pendingSaves.drop(path);
       if (state.project) state.project.dirty.mark(path);
       uploaded.add(path);
       if (++done % 5 === 0 || done === files.length) {
@@ -4325,8 +4415,13 @@ async function readProjectChanges() {
   // Frozen before the reads: a path saved again while this push is out stays
   // owed afterwards, which clearing the whole set on success used to forget.
   const carried = dirty.snapshot();
+  // Edits a queued save could not land (PendingSaves) are owed like any other
+  // dirty path, even if the user never opens the file again. They are newer
+  // than both the disk and the page's read copy, so they win when read below.
+  const pending = pendingSaves.snapshot();
   const adopting = index.size === 0;
   const paths = new Set(carried.keys());
+  for (const path of pending.keys()) paths.add(path);
   if (adopting) {
     for (const path of state.files) paths.add(path);
   }
@@ -4351,7 +4446,10 @@ async function readProjectChanges() {
   const found = await texFiles.readMany(guestRun, state.emulator, sent);
   for (const [path, bytes] of found) copies.put(path, bytes);
   for (const path of sent) {
-    const bytes = found.get(path) ?? await texFiles.maybeRead(guestRun, state.emulator, { path });
+    // A queued save that failed is the newest copy of the path; the archive
+    // may hold the older disk bytes or nothing at all.
+    const held = pending.get(path);
+    const bytes = held ?? found.get(path) ?? await texFiles.maybeRead(guestRun, state.emulator, { path });
     if (bytes === null) removes.push(path);
     else writes.push({ path, bytes });
   }
@@ -4398,6 +4496,10 @@ async function pushProject(prepared, { message } = {}) {
     state.project.index = result.index;
     state.project.known = true;
     dirty.settle(carried);
+    // Pending bytes the push carried stay pending: they are on the branch now,
+    // not on the disk, and only a write that lands drops them (saveNow(),
+    // writePendingSaves()). Dropped here, the editor reopened the disk's
+    // older text and the next boot pushed it back over the branch's.
     if (result.commit) {
       log(`project: ${result.files} file${result.files === 1 ? "" : "s"} ` +
           `-> ${result.commit.slice(0, 8)}`, "ok");
@@ -4421,7 +4523,21 @@ async function pushProject(prepared, { message } = {}) {
 async function recordProjectBase() {
   if (!state.project || !state.project.known) return;
   try {
-    state.project.recorded = await projectModule.recordBase(guestRun, state.emulator, state.project.index, {
+    // A path whose newest bytes are still only in the page (a save that did
+    // not land) is recorded as the disk holds it, not as the index names it
+    // (project.js diskIndex()). maybeRead() for one the archive lacks: its
+    // absence alone does not prove the file is gone.
+    let index = state.project.index;
+    if (pendingSaves.size) {
+      const paths = [...pendingSaves.snapshot().keys()];
+      const found = await texFiles.readMany(guestRun, state.emulator, paths);
+      const onDisk = new Map();
+      for (const path of paths) {
+        onDisk.set(path, found.get(path) ?? await texFiles.maybeRead(guestRun, state.emulator, { path }));
+      }
+      index = await projectModule.diskIndex(index, onDisk);
+    }
+    state.project.recorded = await projectModule.recordBase(guestRun, state.emulator, index, {
       previous: state.project.recorded
     });
   } catch (err) {
@@ -4466,6 +4582,7 @@ async function doSyncOnce({ autosave = false, lane = "full" } = {}) {
 
 async function syncHeld({ autosave, lane, release = () => {} }) {
   if (state.dirty) await saveNow();
+  await writePendingSaves();
   clearTimeout(state.syncTimer);
   // The fast lane: the document's files only. The planner chose it, but the
   // guards are read again here -- the branch must exist (a project-only
@@ -4552,10 +4669,12 @@ $("publish").addEventListener("click", async () => {
       `<p>Published from <code>${escapeHtml(owner)}/${escapeHtml(repo)}</code>, ` +
       `branch <code>${escapeHtml(siteBranch)}</code>.</p>` +
       "</body>";
+    const orphan = !!(state.host.constructor.capabilities &&
+                      state.host.constructor.capabilities.orphanCommit);
     const result = await publish({
       host: state.host,
       branch: siteBranch,
-      orphan: true,
+      orphan,
       message: `publish ${job}`,
       files: [
         { path: "index.html", bytes: toBytes(index) },
@@ -4563,6 +4682,12 @@ $("publish").addEventListener("click", async () => {
       ]
     });
     log(`published ${result.files} files to ${siteBranch} at ${result.commit.slice(0, 8)}`, "ok");
+    if (!orphan) {
+      // GitLab and Forgejo have no parentless commit; the site branch keeps a
+      // history instead of being replaced each time.
+      log(`${state.host.constructor.name} cannot replace a branch's history, so this ` +
+          "publish is a new commit on the site branch", "warn");
+    }
     status(`Published to ${siteBranch}.`, "ok");
   } catch (err) {
     report(err);

@@ -11,7 +11,7 @@
 // Run with: node src/test-tex-editing.mjs
 
 import {
-  SaveGate, DirtyPaths, Buffers, FileCopies, isBinary, projectFile, placeDiagnostics,
+  SaveGate, DirtyPaths, Buffers, FileCopies, PendingSaves, isBinary, projectFile, placeDiagnostics,
   previewKind, guestChanges, renames, filesUnder, checkNewPath
 } from "./tex/editing.js";
 import { candidates as mainCandidates, chooseMain, needsSources, isDocument, jobOf } from "./tex/maindoc.js";
@@ -92,6 +92,34 @@ console.log("\npaths owed to the branch across a push");
   // A failed push never settles; the snapshot is simply dropped.
   check("an unsettled snapshot leaves the path owed", dirty.has("a.tex") && carried.size === 1);
   eq("iteration yields paths, as a Set did", [...new Set(dirty)], ["a.tex"]);
+}
+
+// ------------------------------------------------------------ PendingSaves
+
+console.log("\nbytes a queued save could not put on the disk");
+{
+  const pending = new PendingSaves();
+  const a = bytes("an edit that never landed");
+  pending.put("main.tex", a);
+  eq("the bytes are kept",
+     new TextDecoder().decode(pending.get("main.tex")), "an edit that never landed");
+  check("and the file is known to owe them", pending.has("main.tex"));
+  eq("size counts the files", pending.size, 1);
+
+  const frozen = pending.snapshot();
+  pending.put("intro.tex", bytes("saved again while the push was out"));
+  eq("a push's snapshot does not see a later save", [...frozen.keys()], ["main.tex"]);
+  eq("while the live set does", pending.size, 2);
+
+  pending.move("main.tex", "chapter.tex");
+  check("a rename carries the unsaved bytes", pending.has("chapter.tex") && !pending.has("main.tex"));
+  pending.drop("chapter.tex");
+  check("a landed write drops them", !pending.has("chapter.tex"));
+  pending.clear();
+  eq("clear forgets everything", pending.size, 0);
+  let refused = null;
+  try { pending.put("x.tex", "text"); } catch (err) { refused = err; }
+  check("only bytes can be pending", !!refused);
 }
 
 // --------------------------------------------------------------- Buffers

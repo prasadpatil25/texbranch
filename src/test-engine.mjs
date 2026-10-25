@@ -196,6 +196,41 @@ console.log("\nthe flush is a correctness requirement");
   eq("the unflushed write survived the sync", text, "the user's most recent work");
 }
 
+// --------------------------------------- a failure after the epoch is sealed
+
+console.log("\na sync that fails after sealing keeps its epoch");
+{
+  // Sealing takes the ranges away from the device. Everything between that
+  // and the commit -- reading a chunk, hashing it, encrypting it -- can
+  // throw, and a failure must not make the next sync see "nothing dirty":
+  // the writes would never reach the branch.
+  const host = new FakeHost();
+  const device = new MemoryDevice({ diskSize: DISK });
+  const machine = newMachine(host, device);
+  await machine.load({ diskSize: DISK, chunkSize: CHUNK, base: "base.img", baseIsBlank: true });
+  device.write(0, enc.encode("first"));
+  await machine.sync({});
+
+  const text = "survives a device read failure";
+  device.write(5 * CHUNK, enc.encode(text));
+  const realRead = device.readChunk.bind(device);
+  let failedOnce = false;
+  device.readChunk = async (...args) => {
+    if (!failedOnce) { failedOnce = true; throw new Error("device read failed"); }
+    return realRead(...args);
+  };
+  let failed = null;
+  try { await machine.sync({}); } catch (err) { failed = err; }
+  check("the sync failed as arranged", !!failed && /device read failed/.test(failed.message),
+        failed && failed.message);
+
+  const second = await machine.sync({});
+  eq("the next sync carries the epoch the failed one sealed", second.chunks, 1);
+  const restored = await restore({ host, branch: "machine" });
+  eq("and its bytes are on the branch",
+     new TextDecoder().decode(restored.disk.subarray(5 * CHUNK, 5 * CHUNK + text.length)), text);
+}
+
 // ------------------------------------------------------- the guest let go early
 
 console.log("\nthe device is free once the sync has read it (onCaptured)");
@@ -1170,9 +1205,18 @@ class LockingHost extends FakeHost {
         throw err;
       }
     }
-    // No parent check: this host accepts a stale parent, as measured.
+    // No parent check: this host accepts a stale parent, as measured. Its
+    // commit merges into the branch's tree, as GitLab's and Forgejo's do, so
+    // the paths this commit does not name stay.
     const current = this.branches.get(branch) || null;
-    const result = await super.commit({ branch, message, files, parent: current });
+    const inherited = current
+      ? this.trees.get(this.commits.get(current).tree)
+        .filter((entry) => !files.some((file) => file.path === entry.path))
+        .map((entry) => ({
+          path: entry.path, bytes: new Uint8Array(0), id: entry.id, skipUpload: true
+        }))
+      : [];
+    const result = await super.commit({ branch, message, files: [...inherited, ...files], parent: current });
     for (const file of files) if (!file.skipUpload) this.lastTouched.set(file.path, result.commit);
     return result;
   }
@@ -1244,6 +1288,50 @@ console.log("\nconcurrent writers on a host with a per-file lock, not a referenc
   eq("nothing was lost: all three chunks are in the merged manifest",
      manifestModule.indices(merged.manifest).length, 3);
 }
+
+console.log("\na boot at a project commit keeps the manifest's own last commit");
+{
+  // GitLab's lock is the commit that last touched the file, not the branch
+  // head. A project commit carries the manifest without writing it, so a boot
+  // that attaches at that head must not send it as the manifest's last commit:
+  // GitLab refuses ("The file has changed") and the replay sends it again.
+  const host = new LockingHost();
+  const device = new MemoryDevice({ diskSize: DISK });
+  const machine = newMachine(host, device);
+  await machine.load({ diskSize: DISK, chunkSize: CHUNK, base: "base.img", baseIsBlank: true });
+  device.write(0, enc.encode("from the machine"));
+  await machine.sync({});
+
+  const head = await host.resolveRef("machine");
+  const entries = await host.readTree(head.tree);
+  const files = entries.map((entry) => ({
+    path: entry.path, bytes: new Uint8Array(0), id: entry.id, skipUpload: true
+  }));
+  const tex = enc.encode("\\documentclass{book}\n");
+  files.push({ path: "project/paper.tex", bytes: tex, id: await blobId(tex) });
+  await host.commit({
+    branch: "machine", message: "project: 1 file changed", parent: head.commit,
+    branchExists: true, files
+  });
+
+  // A later boot attaches at the project commit and writes one chunk.
+  const later = new MemoryDevice({ diskSize: DISK });
+  const booted = newMachine(host, later);
+  await booted.load();
+  booted.markHydrated();
+  later.write(1 * CHUNK, enc.encode("an edit after a reboot"));
+  let failed = null;
+  try { await booted.sync({}); } catch (err) { failed = err; }
+  check("the machine syncs after a boot at a project commit", !failed,
+        failed && failed.message);
+  const merged = await restore({ host, branch: "machine" });
+  eq("with both the machine's chunks and the project file",
+     manifestModule.indices(merged.manifest).length, 2);
+  check("and the project file still on the branch",
+        (await host.readTree((await host.resolveRef("machine")).tree))
+          .some((entry) => entry.path === "project/paper.tex"));
+}
+
 {
   // Overlapping chunks: refused, not silently clobbered.
   const host = new LockingHost();

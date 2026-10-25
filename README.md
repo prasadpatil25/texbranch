@@ -532,8 +532,10 @@ commit and the reference. Every path whose blob id did not change is named in th
 tree by that id, so a site's size is paid once, not once per publish. A repository
 with no commits costs one more the first time, because it has to be seeded before
 the git data API will accept anything. Base64 inflates the wire by 1.42x. On a
-batch-commit host the same publish is **one** request and meets a body limit
-instead -- the trade the disk lane already reports.
+batch-commit host the same publish reads the ref and its tree once -- to tell an
+update from a create and to delete a path the site dropped -- and then sends one
+commit, so the constraint moves from request count to body size, the trade the
+disk lane already reports.
 
 **A request, forty times.** Through the stack, to the guest's own web server:
 

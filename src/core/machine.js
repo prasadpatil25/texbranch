@@ -94,6 +94,14 @@ export class Machine {
 
     this.manifest = null;
     this.head = null;
+    /**
+     * The commit this machine last wrote the manifest at, for a host whose
+     * update lock is a per-file "last commit that touched this file" (GitLab's
+     * last_commit_id). null after load(): the branch head may be another
+     * lane's commit, which carried the manifest without writing it, and
+     * naming that head would be refused as a stale file.
+     */
+    this._manifestCommit = null;
     /** Whether load() found an existing machine, and whether it was put back. */
     this._attachedExisting = false;
     this._hydrated = false;
@@ -185,6 +193,10 @@ export class Machine {
     await checkManifestMac(manifest, this.cipher, this.acceptUnauthenticatedManifest);
     if (moved) this._hydrated = false;
     this.head = ref.commit;
+    // The head is not necessarily a commit this machine wrote: the project
+    // lane moves the same branch and carries the manifest unchanged. Until
+    // this machine commits, the manifest's own last commit is unknown here.
+    this._manifestCommit = null;
     this._manifestObjectId = manifestEntry.id;
     this.manifest = manifest;
     // Every chunk the branch now holds differently from the state this device
@@ -486,7 +498,11 @@ export class Machine {
     // here until a commit lands, so a failed sync loses nothing and the next
     // one commits what the guest actually wrote.
     const sealed = [...this._carried, ...this.device.seal()];
-    this._carried = [];
+    // Kept until a commit (or the nothing-dirty exit) lands. Everything below
+    // -- reading a chunk, hashing it, encrypting it, the caller's onCaptured --
+    // can throw, and the device has already given these ranges up; clearing
+    // here would make that failure lose the epoch silently.
+    this._carried = sealed;
 
     // P2 Snapshot, P3 chunk and hash.
     const indices = dirtyChunks(sealed, this.chunkSize, this.manifest.diskSize);
@@ -515,6 +531,7 @@ export class Machine {
 
     if (indices.length === 0 && !establishing) {
       onCaptured();
+      this._carried = [];
       this.onEvent({ type: "sync-skipped", reason: "nothing dirty" });
       return {
         commit: this.head, chunks: 0, uploaded: 0, reused: 0,
@@ -593,11 +610,12 @@ export class Machine {
         retryOnConflict
       });
     } catch (err) {
-      this._carried = sealed;
       if (this.cipher !== plaintextCipher) this._attempt = new Map(prepared.map((c) => [c.index, c]));
       throw err;
     }
     this._attempt = null;
+    // The commit landed: the ranges it captured are on the branch now.
+    this._carried = [];
 
     const bytesUploaded = fresh.reduce((sum, c) => sum + c.bytes.length, 0);
     return {
@@ -738,12 +756,12 @@ export class Machine {
       bytes: manifestBytes,
       id: await blobId(manifestBytes),
       replaces: this._manifestObjectId,
-      // The commit this machine attached at, which is the last one that touched
-      // the manifest, since every sync does. A host with a per-file lock refuses
-      // the update if the manifest has moved since, which makes the lock on this
-      // one file a compare-and-swap on the whole machine. Measured on GitLab:
-      // the ordinary commit accepts a stale writer, this field refuses one.
-      lastCommit: this.head
+      // The commit this machine last wrote the manifest at, which is what a
+      // host with a per-file lock must be given: the branch head is not that
+      // commit when the project lane moved it, and GitLab refuses a stale
+      // value. null until this machine has committed on this attachment, so
+      // the first sync after a boot omits the lock rather than lying.
+      lastCommit: this._manifestCommit
     });
 
     try {
@@ -758,6 +776,7 @@ export class Machine {
       this._inDoubt = null;
       this.manifest = next;
       this.head = committed.commit;
+      this._manifestCommit = committed.commit;
       this._treeIds = nextIds;
       this._manifestObjectId = files[files.length - 1].id;
       // Only after the commit succeeded. A digest for a manifest the host
@@ -845,6 +864,9 @@ export class Machine {
       for (const id of doubt.fresh) this.known.add(id);
       this.known.add(doubt.manifestObjectId);
       this._manifestDigest = doubt.manifestDigest;
+      // The head is this device's own commit, so it is the commit that wrote
+      // the manifest -- the value GitLab's per-file lock needs from here on.
+      this._manifestCommit = theirHead;
       // The reload marked as stale the chunks that differ from our parent,
       // and those are this device's own.
       this._stale = previousStale;
@@ -1026,6 +1048,7 @@ export class Machine {
 
     this.manifest = next;
     this.head = committed.commit;
+    this._manifestCommit = committed.commit;
     this._manifestObjectId = files[files.length - 1].id;
     this._manifestDigest = manifestDigest;
     this.known = new Set(byId.keys());

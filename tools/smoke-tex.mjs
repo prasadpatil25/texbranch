@@ -136,7 +136,7 @@ function smokeScript() {
   const keep = "const KEEP_FORMAT_MS = 8000;";
   if (!js.includes(keep)) throw new Error("tex.js no longer sets KEEP_FORMAT_MS where the smoke test expects");
   js = js.replace(keep, "const KEEP_FORMAT_MS = 0;");
-  return js + "\nwindow.__smoke = { view, state, viewer, historyView, planner, texFiles, guestRun, refreshFiles, setMain, busytexCompiler, objectCache, copies, guestLock };\n";
+  return js + "\nwindow.__smoke = { view, state, viewer, historyView, planner, texFiles, guestRun, refreshFiles, setMain, busytexCompiler, objectCache, copies, guestLock, pendingSaves };\n";
 }
 
 // Static files with Range and HEAD, the way serve.py serves them: v86 streams
@@ -486,6 +486,51 @@ async function run() {
   await clickFile("main.tex");
   await waitFor("main.tex to open after the hold", `__smoke.state.currentFile === "main.tex"`, MIN, 100);
   record("and reopened, it shows them", await page(`__smoke.view.state.doc.toString().includes("Smoke edit while the guest is held.")`));
+
+  // The same queued save, failing: main.tex is made immutable behind the
+  // holder, so the write after it is refused. The edit must survive in the
+  // page (PendingSaves), and the next sync must put it on the disk -- not
+  // drop it once the project lane has pushed it, which left the disk with
+  // the older text for the next boot to push back over the branch's.
+  console.log("\na save behind the holder that fails");
+  const FAILED_EDIT = "Smoke edit whose first save fails.";
+  try {
+    await page(`(() => {
+      window.__held = __smoke.guestLock.run(() => __smoke.guestRun("sleep 8; echo rc=$?",
+        { until: (t) => /rc=\\d+\\n/.test(t) && /~% $/.test(t) }));
+      // Queued on the console behind the sleep, so it lands before the save
+      // that waits for the lock.
+      window.__locked = __smoke.guestRun("busybox chattr +i /disk/project/main.tex; echo rc=$?",
+        { until: (t) => /rc=\\d+\\n/.test(t) && /~% $/.test(t) });
+      return true;
+    })()`);
+    await sleep(800);
+    await typeLine(FAILED_EDIT);
+    await clickFile(NOTES);
+    await page(`window.__held.then(() => window.__locked).then(() => true)`);
+    const kept = await waitFor("the failed save to be kept",
+      `__smoke.pendingSaves.has("main.tex") &&
+       new TextDecoder().decode(__smoke.pendingSaves.get("main.tex")).includes(${JSON.stringify(FAILED_EDIT)})`, MIN).catch(() => false);
+    record("a queued save that fails keeps the edit in the page", kept === true);
+  } finally {
+    await page(`__smoke.guestRun("busybox chattr -i /disk/project/main.tex; echo rc=$?",
+      { until: (t) => /rc=\\d+\\n/.test(t) && /~% $/.test(t) }).then(() => true)`);
+  }
+  await page(`document.getElementById("sync").click()`);
+  await waitFor("the sync to start", `document.getElementById("sync").disabled`, MIN, 100).catch(() => {});
+  await waitFor("the sync to land", `!document.getElementById("sync").disabled`, 8 * MIN);
+  const written = await page(`(async () => ({
+    pending: __smoke.pendingSaves.has("main.tex"),
+    disk: new TextDecoder().decode(await __smoke.texFiles.read(__smoke.guestRun, __smoke.state.emulator, { path: "main.tex" }))
+      .includes(${JSON.stringify(FAILED_EDIT)})
+  }))()`);
+  record("the next sync writes it to the disk and lets it go", written.disk && !written.pending, JSON.stringify(written));
+  const failedOnBranch = await waitForBranch("the edit on the branch",
+    async (s) => String(await s.read("project/main.tex") || "").includes(FAILED_EDIT), 3 * MIN).then(() => true).catch(() => false);
+  record("and the branch has it", failedOnBranch);
+  await clickFile("main.tex");
+  await waitFor("main.tex to open", `__smoke.state.currentFile === "main.tex"`, MIN, 100);
+  record("reopened, the editor shows it", await page(`__smoke.view.state.doc.toString().includes(${JSON.stringify(FAILED_EDIT)})`));
 
   if (INSTALL) {
     console.log("\nTeX Live auto-install (fontawesome5, absent from the image)");

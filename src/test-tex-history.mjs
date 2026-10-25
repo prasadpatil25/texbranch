@@ -148,6 +148,15 @@ console.log("\na line diff is exact and minimal");
   const small = lineDiff(long.join("\n"), edited.join("\n"));
   check("a one-line edit to a 20,000-line file is quick", Date.now() - started < 500 && diffStat(small).added === 1,
         `${Date.now() - started} ms`);
+
+  // MAX_DIFF_EDITS alone did not bound memory: trace keeps one copy of a
+  // V array proportional to the line count per edit depth. A small byte
+  // budget must refuse a full rewrite instead of allocating it.
+  eq("an edit depth the memory budget cannot afford is refused",
+     lineDiff(big, "", { maxBytes: 1024 * 1024 }), null);
+  const within = lineDiff(long.join("\n"), edited.join("\n"), { maxBytes: 1024 * 1024 });
+  check("a small edit to the same long file still fits the budget",
+        !!within && diffStat(within).added === 1);
 }
 
 console.log("\nhunks and stats");

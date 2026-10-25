@@ -21,7 +21,7 @@
 //
 // Run with: node src/test-tex-project.mjs
 
-import { commit, pull, isBuildOutput, isTreePath, recordBase, baseText, newOnDisk, BASE_PATH } from "./tex/project.js";
+import { commit, pull, isBuildOutput, isTreePath, recordBase, baseText, newOnDisk, diskIndex, BASE_PATH } from "./tex/project.js";
 import { guestChanges } from "./tex/editing.js";
 import { Machine } from "./core/machine.js";
 import { MemoryDevice } from "./device/memory.js";
@@ -511,8 +511,161 @@ console.log("\na losing writer replays onto the winner's tree");
      host.paths("19"), [MANIFEST, objectPath(objectId), "project/main.tex", "project/refs.bib"].sort());
   same("the winner's bytes are intact", host.bytesAt("19", "project/refs.bib"), bib);
   same("and ours landed on top", host.bytesAt("19", "project/main.tex"), v2);
-  eq("the index took their file as its own base", result.index.get("refs.bib"), bibId);
-  eq("with our change recorded too", result.index.get("main.tex"), await blobId(v2));
+  // The index is what this session's disk matches, which is the disk's
+  // record at the next sync: their file is on the branch, not on this disk,
+  // and claiming it made the next boot take it for one deleted here.
+  check("the index does not claim their file, which this disk never got", !result.index.has("refs.bib"));
+  eq("and records our change", result.index.get("main.tex"), await blobId(v2));
+}
+
+// ------------------------------- a save after the branch moved underneath
+
+console.log("\na save that starts after the branch moved keeps the winner's files");
+{
+  // The replay above catches a writer that lands *during* the ref update, so
+  // the 422 forces a re-read. This is the other shape: the branch moved
+  // before this save even resolved it -- a GitHub web edit, a merge, another
+  // device -- so the ref update fast-forwards and no conflict path runs. The
+  // commit must still carry the branch's project files, not this tab's
+  // memory of them, or the web edit is reverted and a web-added file is
+  // deleted by a commit that reports success.
+  const host = new ReplacingHost();
+  const { objectId } = await seedMachine(host, "19");
+  const v1 = enc.encode("first version\n");
+  const first = await commit(host, {
+    branch: "19", writes: [{ path: "main.tex", bytes: v1 }], index: new Map()
+  });
+
+  const head = host.branches.get("19");
+  const theirs = host.trees.get(host.commits.get(head).tree).map((entry) => ({
+    path: entry.path, bytes: new Uint8Array(0), id: entry.id, skipUpload: true
+  }));
+  const web = enc.encode("edited in the browser\n");
+  const webId = await blobId(web);
+  const appendix = enc.encode("\\section{Appendix}\n");
+  const appendixId = await blobId(appendix);
+  const main = theirs.find((entry) => entry.path === "project/main.tex");
+  main.bytes = web;
+  main.id = webId;
+  main.skipUpload = false;
+  theirs.push({ path: "project/appendix.tex", bytes: appendix, id: appendixId });
+  const webCommit = await host.commit({
+    branch: "19", message: "web edit", parent: head, branchExists: true, files: theirs
+  });
+
+  // This tab's index is from before the web edit; it edits a different file.
+  const notes = enc.encode("our notes\n");
+  const before = host.requestCount;
+  const result = await commit(host, {
+    branch: "19", writes: [{ path: "notes.tex", bytes: notes }], index: first.index
+  });
+  eq("the commit still costs its resolve, carry read, blob and three writes",
+     host.requestCount - before, 7);
+
+  same("the browser's edit is still what the branch holds",
+       host.bytesAt("19", "project/main.tex"), web);
+  check("the browser's added file is still there",
+        host.paths("19").includes("project/appendix.tex"));
+  same("our file landed", host.bytesAt("19", "project/notes.tex"), notes);
+  eq("the returned index is this session's: its own main.tex, no appendix, and our file",
+     [result.index.get("main.tex"), result.index.get("appendix.tex"), result.index.get("notes.tex")],
+     [first.index.get("main.tex"), undefined, await blobId(notes)]);
+  eq("and the machine's files are still carried",
+     host.paths("19").filter((path) => !path.startsWith("project/")).sort(),
+     [MANIFEST, objectPath(objectId)].sort());
+  eq("the commit parents on the web edit",
+     host.commits.get(result.commit).parents, [webCommit.commit]);
+}
+
+console.log("\nthe next boot after such a save pulls the winner's files instead of reverting them");
+{
+  // The index a save returns is recorded on the disk before the next machine
+  // sync (recordBase()), and the next boot's pull reads that record to tell
+  // a disk edit from a branch edit. Returned as the branch's tree, it claimed
+  // the web edit and the web-added file for a disk that never received them:
+  // the pull kept the disk's older main.tex and took appendix.tex for one
+  // deleted on the disk, so the next project commit reverted the web edit
+  // and deleted the appendix.
+  const host = new ReplacingHost();
+  await seedMachine(host, "19");
+  const emulator = fakeEmulator();
+  const guest = guestOnDisk(emulator);
+  const v1 = enc.encode("first version\n");
+  const first = await commit(host, { branch: "19", writes: [{ path: "main.tex", bytes: v1 }], index: new Map() });
+  guest.disk.set("/disk/project/main.tex", v1);
+
+  const head = host.branches.get("19");
+  const files = host.trees.get(host.commits.get(head).tree)
+    .map((entry) => ({ path: entry.path, bytes: new Uint8Array(0), id: entry.id, skipUpload: true }));
+  const web = enc.encode("edited in the browser\n");
+  const edited = files.find((entry) => entry.path === "project/main.tex");
+  Object.assign(edited, { bytes: web, id: await blobId(web), skipUpload: false });
+  const appendix = enc.encode("\\section{Appendix}\n");
+  files.push({ path: "project/appendix.tex", bytes: appendix, id: await blobId(appendix) });
+  await host.commit({ branch: "19", message: "web edit", parent: head, branchExists: true, files });
+
+  const notes = enc.encode("our notes\n");
+  guest.disk.set("/disk/project/notes.tex", notes);
+  const saved = await commit(host, { branch: "19", writes: [{ path: "notes.tex", bytes: notes }], index: first.index });
+  // The page's next machine sync: the record first, then the machine commit.
+  await recordBase(guest, emulator, saved.index);
+  const h2 = host.branches.get("19");
+  await host.commit({
+    branch: "19", message: "sync 2: 3 chunks", parent: h2, branchExists: true,
+    files: host.trees.get(host.commits.get(h2).tree)
+      .map((entry) => ({ path: entry.path, bytes: new Uint8Array(0), id: entry.id, skipUpload: true }))
+  });
+
+  const ref = await host.resolveRef("19");
+  const pulled = await pull(guest, emulator, host, { branch: "19", attached: { ref, entries: await host.readTree(ref.tree) } });
+  eq("the boot pulls the web edit and the web-added file", [...pulled.applied].sort(), ["appendix.tex", "main.tex"]);
+  eq("and owes nothing back to the branch", pulled.kept, []);
+  same("the disk has the web edit", guest.disk.get("/disk/project/main.tex"), web);
+  same("and the appendix", guest.disk.get("/disk/project/appendix.tex"), appendix);
+  same("and keeps our notes", guest.disk.get("/disk/project/notes.tex"), notes);
+}
+
+console.log("\nan edit pushed but never written to the disk is pulled at the next boot, not reverted");
+{
+  // A save queued behind a compile fails to write; the page keeps the bytes
+  // (editing.js PendingSaves) and the project lane pushes them. The disk
+  // still holds the older text. Recorded with the index's id, the next boot
+  // took the disk's older copy for an edit made there and owed it back over
+  // the pushed one. diskIndex() records what the disk really holds.
+  const host = new ReplacingHost();
+  await seedMachine(host, "19");
+  const v1 = enc.encode("before the failed save\n");
+  const first = await commit(host, { branch: "19", writes: [{ path: "main.tex", bytes: v1 }], index: new Map() });
+  const v2 = enc.encode("the edit only the page held\n");
+  const pushed = await commit(host, { branch: "19", writes: [{ path: "main.tex", bytes: v2 }], index: first.index });
+
+  const recordWith = async (index) => {
+    const emulator = fakeEmulator();
+    const guest = guestOnDisk(emulator);
+    guest.disk.set("/disk/project/main.tex", v1);           // the write that failed
+    await recordBase(guest, emulator, index);
+    const ref = await host.resolveRef("19");
+    const machineHead = await host.commit({
+      branch: "19", message: "sync 2: 3 chunks", parent: ref.commit, branchExists: true,
+      files: (await host.readTree(ref.tree)).map((e) => ({ path: e.path, bytes: new Uint8Array(0), id: e.id, skipUpload: true }))
+    });
+    const head = await host.resolveRef("19");
+    const pulled = await pull(guest, emulator, host, { branch: "19", attached: { ref: head, entries: await host.readTree(head.tree) } });
+    return { pulled, disk: guest.disk.get("/disk/project/main.tex"), machineHead };
+  };
+
+  const plain = await recordWith(pushed.index);
+  eq("recorded with the index's id, the boot owes the disk's older text back", plain.pulled.kept, ["main.tex"]);
+
+  const recorded = await diskIndex(pushed.index, new Map([["main.tex", v1]]));
+  eq("diskIndex records what the disk holds", recorded.get("main.tex"), await blobId(v1));
+  const fixed = await recordWith(recorded);
+  eq("so the boot pulls the pushed edit", fixed.pulled.applied, ["main.tex"]);
+  eq("and owes nothing back", fixed.pulled.kept, []);
+  same("the disk ends with the edit", fixed.disk, v2);
+
+  const absent = await diskIndex(new Map([["a.tex", "1"], ["b.tex", "2"]]), new Map([["b.tex", null]]));
+  eq("a path the disk lacks is left out of the record", [...absent.keys()], ["a.tex"]);
 }
 
 // --------------------------------------------- a read that lags a write

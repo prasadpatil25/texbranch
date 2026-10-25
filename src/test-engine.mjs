@@ -196,6 +196,80 @@ console.log("\nthe flush is a correctness requirement");
   eq("the unflushed write survived the sync", text, "the user's most recent work");
 }
 
+// ------------------------------------------------------- the guest let go early
+
+console.log("\nthe device is free once the sync has read it (onCaptured)");
+{
+  // The page held its guest through the whole sync, uploads and ref update
+  // included, and a compile clicked meanwhile waited at "waiting for the
+  // machine" for as long as the network took. onCaptured is where it lets
+  // go; what the guest writes from then on must be the next sync's, and the
+  // sync in flight must commit what it read, not what is there by the time
+  // its uploads go out.
+  const host = new FakeHost();
+  const device = new MemoryDevice({ diskSize: DISK });
+  const machine = newMachine(host, device);
+  await machine.load({ diskSize: DISK, chunkSize: CHUNK, base: "base.img", baseIsBlank: true });
+
+  device.write(0, enc.encode("before the capture"));
+  let calls = 0, uploadsAtCapture = null, requestsAtCapture = null;
+  const requestsBefore = host.requestCount;
+  const first = await machine.sync({
+    onCaptured: () => {
+      calls++;
+      uploadsAtCapture = host.uploads.length;
+      requestsAtCapture = host.requestCount - requestsBefore;
+      // A compile running while the commit is out: one chunk the sync read,
+      // one it did not, both flushed to the device at once.
+      device.write(0, enc.encode("after the capture!"));
+      device.write(5 * CHUNK, enc.encode("a compile's output"));
+      device.flush();
+    }
+  });
+  eq("onCaptured is called once", calls, 1);
+  eq("before anything is uploaded", uploadsAtCapture, 0);
+  eq("and before any request at all", requestsAtCapture, 0);
+  eq("the sync commits the one chunk it read", first.chunks, 1);
+  const between = await restore({ host, branch: "machine" });
+  eq("with the bytes it read, not the ones written under its uploads",
+     new TextDecoder().decode(between.disk.subarray(0, 18)), "before the capture");
+
+  const second = await machine.sync({});
+  eq("the writes made after the capture are the next sync's", second.chunks, 2);
+  const after = await restore({ host, branch: "machine" });
+  check("and nothing written under the first sync is lost", bytesEqual(after.disk, device.snapshot()));
+
+  let skippedCalls = 0;
+  const skipped = await machine.sync({ onCaptured: () => { skippedCalls++; } });
+  check("a sync with nothing dirty is skipped", skipped.skipped);
+  eq("and still says the device is free", skippedCalls, 1);
+}
+{
+  // A lost race replays from what was read: the rebase must not ask for
+  // the device again, so the guest is never needed past the capture.
+  const host = new FakeHost();
+  const deviceA = new MemoryDevice({ diskSize: DISK });
+  const machineA = newMachine(host, deviceA);
+  await machineA.load({ diskSize: DISK, chunkSize: CHUNK, base: "base.img", baseIsBlank: true });
+  deviceA.write(0, enc.encode("seed"));
+  await machineA.sync({});
+  const deviceB = new MemoryDevice({ diskSize: DISK });
+  const machineB = newMachine(host, deviceB);
+  await machineB.load();
+  await machineB.hydrate();
+  deviceB.write(5 * CHUNK, enc.encode("B owns chunk five"));
+  await machineB.sync({});
+
+  deviceA.write(9 * CHUNK, enc.encode("A owns chunk nine"));
+  let calls = 0, readsAfter = 0;
+  const realRead = deviceA.readChunk.bind(deviceA);
+  deviceA.readChunk = (index, size) => { if (calls) readsAfter++; return realRead(index, size); };
+  const rebased = await machineA.sync({ onCaptured: () => { calls++; } });
+  eq("a sync that lost its race rebased", rebased.rebased, 1);
+  eq("onCaptured is still called once", calls, 1);
+  eq("and the replay never read the device after it", readsAfter, 0);
+}
+
 // ------------------------------------------------------------- incremental
 
 console.log("\nincremental syncs");

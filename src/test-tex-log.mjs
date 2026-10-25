@@ -223,6 +223,51 @@ console.log("\nfont misses, which name a font and not a file");
     "! Package fontspec Error: The font \"Inter\" cannot be found.\n"
   );
   eq("a fontspec miss is recorded by name", fontspec.missingFiles, ["Inter"]);
+
+  // fontenc names the encoding file itself, not through the generic
+  // `File ... not found` shape: raleway's type1 branch asks for [OT1,LY1,T1]
+  // and the image carried raleway but not ly1.
+  const fontenc = parse(
+    "! Package fontenc Error: Encoding file `ly1enc.def' not found.\n"
+  );
+  eq("fontenc's missing encoding is recorded", fontenc.missingFiles, ["ly1enc.def"]);
+  eq("and it is still an error", fontenc.errors.length, 1);
+  eq("with the package's words", fontenc.errors[0].message,
+     "Package fontenc Error: Encoding file `ly1enc.def' not found.");
+
+  // A real XeTeX miss of a font set by file name wraps at 79 columns. The
+  // spec's OpenType features put `at ... not loadable:` past the wrap, and
+  // the file sits in `[...]`: capturing the whole spec left `[Name.otf]/OT`
+  // in missingFiles, which no owner map resolves.
+  const wrapped = parse(
+    "! Font \n" +
+    "TU/GilliusADFNo2(0)/m/n/10=[GilliusADFNo2-Regular.otf]/OT at 10.0pt not \n" +
+    "loadable: Metric (TFM) file or installed font not found.\n" +
+    "! Font TU/KpRoman(0)/m/sc/10=[KpRoman-Regular.otf]/OT at 10.0pt not loadable: M\n" +
+    "etric (TFM) file or installed font not found.\n"
+  );
+  eq("a wrapped font spec is read as its file, without its features",
+     wrapped.missingFiles, ["GilliusADFNo2-Regular.otf", "KpRoman-Regular.otf"]);
+
+  // fontspec's own miss wraps its message over `(fontspec)` lines, the name
+  // on the second one. The first line alone says only that fontspec failed.
+  const wrappedFontspec = parse(
+    "! Package fontspec Error: \n" +
+    "(fontspec)                The font \"KpSans-Regular\" \n" +
+    "(fontspec)                cannot be found; this\n" +
+    "(fontspec)                may be but usually is not a\n" +
+    "(fontspec)                fontspec bug. Either\n" +
+    "(fontspec)                there is a typo in the font \n" +
+    "(fontspec)                name/file, the font is\n" +
+    "(fontspec)                not installed (correctly), \n" +
+    "(fontspec)                or there is a bug in\n" +
+    "(fontspec)                the underlying font loading\n" +
+    "(fontspec)                engine\n" +
+    "(fontspec)                (XeTeX/luaotfload).\n\n" +
+    "l.66 \\end{RpgStat*}\n"
+  );
+  eq("a wrapped fontspec miss is still recorded by name",
+     wrappedFontspec.missingFiles, ["KpSans-Regular"]);
 }
 
 // ------------------------------------------------------- names with spaces

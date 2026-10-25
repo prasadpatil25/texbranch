@@ -170,6 +170,7 @@ if (process.argv.includes("--latex")) {
                 `${(row.largestBodyBytes / 1024).toFixed(1).padStart(15)}   ` +
                 `${row.exceedsBodyLimit ? "yes" : "no"}`);
   }
-  console.log("\n  A batch-commit host puts a whole site in one request and meets a body limit");
+  console.log("\n  A batch-commit host puts a whole site in one commit request (after reading");
+  console.log("  the ref and tree to tell an update from a create) and meets a body limit");
   console.log("  instead of a request limit, which is the trade the disk lane already reports.");
 }

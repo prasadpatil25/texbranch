@@ -167,6 +167,40 @@ export class FileCopies {
   get size() { return this._copies.size; }
 }
 
+/**
+ * Edits a queued save could not put on the disk, kept in memory until a later
+ * write or a project commit carries them.
+ *
+ * The page saves a file behind a holder (a compile, a sync) by queueing the
+ * write; the editor is already showing the next file and the buffer's own
+ * state belongs to the old one. If that write fails, dropping the bytes left
+ * the edits nowhere: reopening the file read the disk's older text, and
+ * Buffers.take then discarded the modified buffer because its text no longer
+ * matched the disk. Keeping the bytes here lets the next open show them (and
+ * mark the buffer dirty) and lets readProjectChanges() hand them to the
+ * project lane without waiting for the file to be opened again.
+ */
+export class PendingSaves {
+  constructor() { this._saves = new Map(); }
+  put(path, bytes) {
+    if (!(bytes instanceof Uint8Array)) throw new Error("a pending save holds bytes");
+    this._saves.set(path, bytes);
+  }
+  get(path) { return this._saves.get(path); }
+  has(path) { return this._saves.has(path); }
+  drop(path) { this._saves.delete(path); }
+  /** A renamed file keeps its unsaved bytes under the new name. */
+  move(from, to) {
+    if (!this._saves.has(from)) return;
+    this._saves.set(to, this._saves.get(from));
+    this._saves.delete(from);
+  }
+  /** What a push is about to carry, frozen, like DirtyPaths.snapshot(). */
+  snapshot() { return new Map(this._saves); }
+  clear() { this._saves.clear(); }
+  get size() { return this._saves.size; }
+}
+
 /** Extensions that are never text, whatever the bytes look like. */
 const BINARY_EXTENSIONS = new Set([
   "png", "jpg", "jpeg", "gif", "bmp", "tif", "tiff", "webp", "ico", "pdf",

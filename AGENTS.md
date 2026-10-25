@@ -109,7 +109,7 @@ Get-ChildItem src/test*.mjs | ForEach-Object { node $_.FullName }   # all of the
 Each prints `N passed, 0 failed` and exits non-zero on failure. There is no
 shared test library: each file defines its own `check(name, ok, detail)` /
 `eq` / `same` helpers and a header comment saying why the suite exists. Follow
-that shape when adding one. Current state: 39 suites, 3016 assertions, no
+that shape when adding one. Current state: 39 suites, 3051 assertions, no
 network, no tokens (`test-fake-github.mjs` self-skips with a reason when there
 is no POSIX shell; `test-tex-wasm.mjs` reads the vendored archives from disk).
 
@@ -284,7 +284,16 @@ would be born without a manifest) and the lease vouched for by the keeper
 (it does not read the lease itself); failing either, it is a full sync. `isBuildOutput()` in `src/tex/project.js` filters LaTeX build
 artifacts by suffix (compound extensions like `.synctex.gz`, `.run.xml`
 included). `pdfa.xmpi` is deliberately **not** filtered: it is generated once
-but is user-editable metadata and belongs in the history. `doSync` runs one at
+but is user-editable metadata and belongs in the history. A path no git tree
+can hold -- an empty, `.`, `..` or `.git` component, any case -- never goes
+down the project lane (`isTreePath()` in `src/tex/project.js`; the scan's
+`guestChanges()` skips it, `readProjectChanges()` leaves it out and the page
+names the folder once a session, and `commit()` refuses one by name before
+any request). A resume repository cloned into `/project` with its `.git/`
+did this: the branch's first project commit sends the whole workspace,
+GitHub answered `422 tree.path contains a malformed path component` on every
+retry, and branches 49-51 of a real repository never got a `project/`. Such
+files stay on the disk, which the machine lane carries. `doSync` runs one at
 a time (`state.syncQueue`): the debounced autosave and the Sync button would
 otherwise overlap two syncs on one branch. Note the order in `doSync` is
 machine-then-project despite the sentence above -- both are in the same call.
@@ -595,6 +604,21 @@ matches the machine page for page (13/13 identical extracted text, identical
 line counts and column bounds, sampled glyph positions 0.00 pt apart; the PDF
 is 730,242 B against the machine's 734,518 B).
 
+**A file opens while the guest is busy.** Every read goes through the
+console one command at a time, and a compile pass is one command: a file
+clicked in the tree during a compile opened only when the pass ended
+(11.8 s in the smoke test with the guest held 12 s; 11 ms now). The page
+keeps the bytes it last read or wrote of each file (`FileCopies` in
+`src/tex/editing.js`; seeded by boot's pull, which reads them anyway, and
+by the project lane's reads), tied to the scan that vouched for them: a
+scan that shows the file changed or gone drops the copy, and one written
+since the last scan takes the next scan's signature. While `guestLock` is
+held, `openFile()` shows the copy at once and reads the disk again behind
+the holder (`checkOpened()`), following it when the editor has no edits of
+its own; the file being left is saved behind the holder too
+(`leaveFile()`), its copy taking the text at once. Without a copy the
+editor says it is waiting for the machine, and the latest click wins.
+
 Dev loop: there is no HMR. After changing anything under `app/`, the user
 reloads the page. A machine that is mid-session keeps its state on the branch,
 not in the tab, but the tab holds the only device -- closing it before syncing
@@ -624,7 +648,9 @@ step; then it reloads the page and boots the same branch again, the only boot
 that hydrates an existing machine, and checks that every chunk came from the
 browser's copy, the project pull rewrote and kept nothing and read the disk's
 record of the project files, and the edits survived; a file made behind the
-editor before the reload is owed to the branch and sent, and nothing else is.
+editor before the reload is owed to the branch and sent, and nothing else is
+-- not the `.git/config` made beside it, which the in-memory host refuses as
+GitHub does.
 Before the requested sync, the in-memory host holds the branch's ref update
 open for 30 s (`holdRef()` in `tools/fake-git-host.mjs`) while a compile is
 clicked, and the compile must finish while the commit is still out.

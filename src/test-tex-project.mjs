@@ -21,7 +21,8 @@
 //
 // Run with: node src/test-tex-project.mjs
 
-import { commit, pull, isBuildOutput, recordBase, baseText, newOnDisk, BASE_PATH } from "./tex/project.js";
+import { commit, pull, isBuildOutput, isTreePath, recordBase, baseText, newOnDisk, BASE_PATH } from "./tex/project.js";
+import { guestChanges } from "./tex/editing.js";
 import { Machine } from "./core/machine.js";
 import { MemoryDevice } from "./device/memory.js";
 import { blobId, objectPath } from "./core/objectid.js";
@@ -118,6 +119,14 @@ class ReplacingHost {
       this.objects.set(file.id, file.bytes);
     }
     this.requestCount++; // tree
+    // As GitHub answers a tree with an empty, ".", ".." or ".git" component:
+    // the whole tree is refused, and the message names no path.
+    if (files.some((f) => f.path.split("/").some((part) => part === "" || part === "." || part === ".." ||
+        /^\.git[. ]*$/i.test(part)))) {
+      const err = new Error("POST /git/trees -> 422 tree.path contains a malformed path component");
+      err.status = 422;
+      throw err;
+    }
     const treeId = this._id("tree");
     this.trees.set(treeId, files.map((f) => ({ path: f.path, id: f.id })));
 
@@ -369,6 +378,68 @@ console.log("\na project commit on GitHub keeps the machine's files");
      host.requestCount - before, 7);
 }
 
+// ------------------------------ a cloned repository's .git/ in the workspace
+
+console.log("\na cloned repository's .git/ stays off the branch");
+{
+  // Branches 49-51 of a real repository never got a project/: the workspace
+  // held a cloned resume repository, .git/ and all, the branch's first
+  // project commit sent the whole workspace, and GitHub refused every retry
+  // with "tree.path contains a malformed path component".
+  eq("a source is a tree path", isTreePath("main.tex"), true);
+  eq("so is one in a folder", isTreePath("source/beamerthememetropolis.dtx"), true);
+  eq("and a dotfile beside .git", isTreePath(".gitignore"), true);
+  eq("and .github/", isTreePath(".github/workflows/docker-image.yml"), true);
+  eq("a file in .git/ is not", isTreePath(".git/config"), false);
+  eq("nor in a nested repository's", isTreePath("vendor/lib/.git/HEAD"), false);
+  eq("in any case", isTreePath(".GIT/config"), false);
+  eq("nor what Windows and macOS read as .git", isTreePath(".git. /config"), false);
+  eq("a . component is not", isTreePath("a/./b.tex"), false);
+  eq("nor a .. one", isTreePath("a/../b.tex"), false);
+  eq("nor an empty one", isTreePath("a//b.tex"), false);
+
+  // The fake refuses as GitHub does, so the lane's filter is what the
+  // commit below depends on.
+  const host = new ReplacingHost();
+  await seedMachine(host, "51");
+  let refusedByHost = null;
+  try {
+    await host.commit({ branch: "51", message: "x", parent: host.branches.get("51"),
+      files: [{ path: "project/.git/config", bytes: enc.encode("[core]"), id: "x" }] });
+  } catch (err) { refusedByHost = err; }
+  check("GitHub refuses a .git path in a tree", refusedByHost && refusedByHost.status === 422,
+        refusedByHost && refusedByHost.message);
+
+  // A path that slips past the filter is named before any request.
+  const before = host.requestCount;
+  let named = null;
+  try {
+    await commit(host, { branch: "51", index: new Map(), writes: [
+      { path: "main.tex", bytes: enc.encode("\\documentclass{article}\n") },
+      { path: ".git/config", bytes: enc.encode("[core]\n") }
+    ] });
+  } catch (err) { named = err; }
+  check("commit() refuses a path no tree can hold", !!named);
+  check("naming it", named && named.message.includes('".git/config"'), named && named.message);
+  eq("before it spends a request", host.requestCount - before, 0);
+
+  // The workspace scan does not owe the lane a look at .git/, so neither a
+  // compile's rescan nor boot's newOnDisk() marks it dirty.
+  const scan = new Map([
+    ["main.tex", "1 a"], [".gitignore", "1 a"], [".git/config", "1 a"], [".git/objects/pack/p.pack", "9 a"]
+  ]);
+  eq("guestChanges leaves .git/ out of what changed",
+     guestChanges(new Map(), scan, { index: new Map() }).changed, [".gitignore", "main.tex"]);
+
+  // And what the lane does send lands, beside the machine's files.
+  const sent = [...scan.keys()].filter(isTreePath);
+  const result = await commit(host, { branch: "51", index: new Map(),
+    writes: sent.map((path) => ({ path, bytes: enc.encode(path) })) });
+  check("the rest of the workspace commits", !!result.commit);
+  eq("and the branch's project/ is exactly it",
+     host.paths("51").filter((p) => p.startsWith("project/")), ["project/.gitignore", "project/main.tex"]);
+}
+
 // ------------------------------------- carrying unchanged files by reference
 
 console.log("\na second save carries every other path by reference");
@@ -553,6 +624,9 @@ console.log("\npull: the branch is the source of truth");
   eq("everything the tree names is applied", [...pulled.applied].sort(), ["a.tex", "b.tex"]);
   same("the bytes landed on the disk", guest.disk.get("/disk/project/a.tex"), a);
   eq("the index is the tree's", pulled.index.get("b.tex"), await blobId(b));
+  // What the page opens while the guest is busy (editing.js FileCopies).
+  same("the pull hands back what each file now holds, written", pulled.copies.get("a.tex"), a);
+  eq("for every file it read", [...pulled.copies.keys()].sort(), ["a.tex", "b.tex"]);
 
   const b2 = enc.encode("chapter two, revised\n");
   const updated = await commit(host, {
@@ -619,6 +693,8 @@ console.log("\npull at boot: when the machine lane wrote last, the disk is the n
   check("and the deletion", !guest.disk.has("/disk/project/ch.tex"));
   eq("both are handed back as kept, for the project lane to commit", [...pulled.kept].sort(), ["ch.tex", "main.tex"]);
   eq("nothing is applied over them", pulled.applied, []);
+  same("the copy handed back is the disk's kept edit, not the tree's", pulled.copies.get("main.tex"), v2);
+  check("and a file the disk lacks has none", !pulled.copies.has("ch.tex"));
   eq("and nothing is fetched to do it", host.requestCount - before, 0);
   eq("a step names each", steps.filter((e) => e.type === "pull-kept").map((e) => e.path).sort(), ["ch.tex", "main.tex"]);
   eq("the index is still the tree's, so the next commit sees what changed", pulled.index.get("main.tex"), await blobId(v1));

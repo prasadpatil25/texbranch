@@ -135,7 +135,7 @@ function smokeScript() {
   const keep = "const KEEP_FORMAT_MS = 8000;";
   if (!js.includes(keep)) throw new Error("tex.js no longer sets KEEP_FORMAT_MS where the smoke test expects");
   js = js.replace(keep, "const KEEP_FORMAT_MS = 0;");
-  return js + "\nwindow.__smoke = { view, state, viewer, historyView, planner, texFiles, guestRun, refreshFiles, setMain, busytexCompiler, objectCache };\n";
+  return js + "\nwindow.__smoke = { view, state, viewer, historyView, planner, texFiles, guestRun, refreshFiles, setMain, busytexCompiler, objectCache, copies, guestLock };\n";
 }
 
 // Static files with Range and HEAD, the way serve.py serves them: v86 streams
@@ -406,6 +406,49 @@ async function run() {
     `[...document.querySelectorAll("#log > div")].some((d) => /preamble format of main\\.tex is kept in this browser/.test(d.textContent))`,
     2 * MIN).catch((err) => err.message);
   record("and, loaded cleanly, it is kept in this browser", keptFormat === true, String(keptFormat));
+
+  // Every read goes through the console one command at a time, and a compile
+  // pass is one command holding the guest: a file clicked in the tree during
+  // a compile did not open until the pass ended. Held here the same way --
+  // the lock taken, one long command on the console -- so the step does not
+  // hang on how fast the starter compiles.
+  console.log("\nopening a file while the guest is held");
+  const NOTES = "smoke-notes.bib";
+  const clickFile = (path) => page(`document.querySelector('.tree-file[data-path="${path}"]').click()`);
+  await page(`(async () => {
+    await __smoke.texFiles.write(__smoke.guestRun, __smoke.state.emulator,
+      { path: ${JSON.stringify(NOTES)}, bytes: new TextEncoder().encode("% notes beside the paper\\n") });
+    await __smoke.refreshFiles();
+  })()`);
+  await clickFile(NOTES);
+  await waitFor("the notes to open", `__smoke.state.currentFile === ${JSON.stringify(NOTES)}`, MIN, 100);
+  await clickFile("main.tex");
+  await waitFor("main.tex to open again", `__smoke.state.currentFile === "main.tex"`, MIN, 100);
+  await page(`(() => {
+    window.__held = __smoke.guestLock.run(() => __smoke.guestRun("sleep 12; echo rc=$?",
+      { until: (t) => /rc=\\d+\\n/.test(t) && /~% $/.test(t) }));
+    return true;
+  })()`);
+  await sleep(800);
+  await typeLine("Smoke edit while the guest is held.");
+  const clickedAt = Date.now();
+  await clickFile(NOTES);
+  const openedHeld = await waitFor("the notes to open while the guest is held",
+    `__smoke.state.currentFile === ${JSON.stringify(NOTES)} && __smoke.view.state.doc.toString().includes("notes beside the paper")`,
+    20 * 1000, 50).catch(() => false);
+  const openMs = Date.now() - clickedAt;
+  const stillHeld = await page(`__smoke.guestLock.busy`);
+  console.log(`      opened in ${openMs} ms with the guest ${stillHeld ? "still held" : "free again"}`);
+  record("a file clicked while the guest is held opens at once, from the page's copy",
+    openedHeld === true && stillHeld, `${openMs} ms, held: ${stillHeld}`);
+  await page(`window.__held.then(() => true)`);
+  const savedAfter = await waitFor("the edit left behind to reach the disk",
+    `(async () => new TextDecoder().decode(await __smoke.texFiles.read(__smoke.guestRun, __smoke.state.emulator, { path: "main.tex" }))
+      .includes("Smoke edit while the guest is held."))()`, MIN).catch(() => false);
+  record("the file left with unsaved edits is saved once the guest is free", savedAfter === true);
+  await clickFile("main.tex");
+  await waitFor("main.tex to open after the hold", `__smoke.state.currentFile === "main.tex"`, MIN, 100);
+  record("and reopened, it shows them", await page(`__smoke.view.state.doc.toString().includes("Smoke edit while the guest is held.")`));
 
   if (INSTALL) {
     console.log("\nTeX Live auto-install (fontawesome5, absent from the image)");
@@ -841,9 +884,13 @@ async function run() {
   // A file the machine lane captures and the project lane never sends: made
   // through the console, behind the editor, then a Sync. A project commit
   // that failed after its machine commit leaves the branch the same way.
+  // A repository's .git/ beside it, as a clone into the project leaves one:
+  // no git tree can hold it (src/tex/project.js isTreePath()), and the one
+  // project commit that listed it was refused by GitHub on every retry.
   console.log("\na file made behind the editor");
   const made = await page(`(async () => {
-    const out = await __smoke.guestRun("printf 'made behind the editor\\\\n' > /disk/project/behind.tex; echo rc=$?",
+    const out = await __smoke.guestRun("printf 'made behind the editor\\\\n' > /disk/project/behind.tex && " +
+      "mkdir -p /disk/project/.git && printf '[core]\\\\n' > /disk/project/.git/config; echo rc=$?",
       { until: (t) => /rc=\\d+\\n/.test(t) && /~% $/.test(t) });
     return /rc=0/.test(out);
   })()`);
@@ -927,6 +974,11 @@ async function run() {
   await waitForBranch("behind.tex on the branch", (s) => s.paths.includes("project/behind.tex"), 3 * MIN)
     .then(() => record("and the project lane sends it", true))
     .catch((err) => record("and the project lane sends it", false, err.message));
+  const withGit = await branchState(branch);
+  record("leaving the .git/ beside it on the disk and off the branch",
+    !withGit.paths.some((p) => /(^|\/)\.git\//i.test(p)),
+    withGit.paths.filter((p) => /\.git\//i.test(p)).join(", "));
+  record("and the page says why", (await logLines()).some((l) => /\.git\/ \(1 file\) stays on the machine's disk/.test(l)));
 
   // A boot whose pull fails must not commit the disk over the branch's
   // project/: with the index empty, the boot's adoption did exactly that,

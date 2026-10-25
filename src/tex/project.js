@@ -124,6 +124,24 @@ export function isBuildOutput(path) {
 }
 
 /**
+ * Whether a workspace path can be a path in a git tree.
+ *
+ * GitHub refuses a tree with an empty, "." or ".." component, or a ".git"
+ * one in any case -- 422 "tree.path contains a malformed path component" --
+ * and git refuses the same, since a ".git" in a tree would overwrite a
+ * checkout's own repository (with the variants Windows and macOS read as
+ * ".git": trailing dots or spaces). A repository cloned or uploaded into
+ * the project brings its .git/ along, and the first project commit of the
+ * branch, which sends the whole workspace, was refused on every retry, so
+ * the branch never got its project/ at all. Such a file stays on the disk,
+ * which the machine lane carries, and off project/.
+ */
+export function isTreePath(path) {
+  return String(path).split("/").every((part) =>
+    part !== "" && part !== "." && part !== ".." && !/^\.git[. ]*$/i.test(part));
+}
+
+/**
  * Tree entries as an index: project-relative path -> blob id, for the paths
  * under the prefix.
  */
@@ -345,7 +363,16 @@ export async function pull(run, emulator, host, {
   for (const path of removed) onStep({ type: "pull-removed", path });
   for (const path of kept) onStep({ type: "pull-kept", path, conflict: conflicts.includes(path) });
 
-  return { head: ref ? ref.commit : null, index, applied, removed, kept, conflicts, base, projectHead };
+  // What each read file now holds on the disk -- the tree's blob where one was
+  // written, the disk's own bytes otherwise -- for a page that opens a file
+  // while the guest is busy (editing.js FileCopies). Read anyway; kept free.
+  const copies = new Map();
+  for (const [path] of wanted) {
+    const bytes = blobs.has(index.get(path)) && applied.includes(path) ? blobs.get(index.get(path)) : found.get(onDisk(path));
+    if (bytes) copies.set(path, bytes);
+  }
+
+  return { head: ref ? ref.commit : null, index, applied, removed, kept, conflicts, base, projectHead, copies };
 }
 
 /**
@@ -481,6 +508,14 @@ export async function commit(host, {
   branch, prefix = PROJECT_PREFIX, writes = [], removes = [], index,
   message, retryOnConflict = true
 } = {}) {
+  // The caller leaves these out (isTreePath()); one that slips through is
+  // named here rather than sent, which the host answers with a 422 that
+  // names no path.
+  const refused = [...writes.map((write) => write.path), ...removes].filter((path) => !isTreePath(path));
+  if (refused.length) {
+    throw new Error(`${refused.slice(0, 3).map((p) => JSON.stringify(p)).join(", ")}` +
+      `${refused.length > 3 ? ` and ${refused.length - 3} more` : ""} cannot be a path in a git tree`);
+  }
   const upload = [];
   const entries = new Map(index);
   for (const write of writes) {

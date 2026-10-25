@@ -51,7 +51,7 @@ import {
   searchPages, COLUMN_PADDING
 } from "../src/tex/viewer.js";
 import {
-  SaveGate, DirtyPaths, Buffers, isBinary, projectFile, placeDiagnostics,
+  SaveGate, DirtyPaths, Buffers, FileCopies, isBinary, projectFile, placeDiagnostics,
   previewKind, guestChanges, renames, filesUnder, checkNewPath
 } from "../src/tex/editing.js";
 import { candidates as mainCandidates, chooseMain, needsSources, isDocument, jobOf } from "../src/tex/maindoc.js";
@@ -759,6 +759,8 @@ $("boot").addEventListener("click", async () => {
         state.project.index = pulled.index;
         state.project.known = true;
         state.project.recorded = pulled.base ? projectModule.baseText(pulled.base) : null;
+        // The bytes the pull read anyway, so a file opens while the guest is busy.
+        for (const [path, bytes] of pulled.copies) copies.put(path, bytes);
         if (pulled.applied.length || pulled.removed.length) {
           log(`project: ${pulled.applied.length} file${pulled.applied.length === 1 ? "" : "s"} ` +
               `pulled from the branch` +
@@ -1555,6 +1557,9 @@ const saveGate = new SaveGate();
  * than swapping text keeps Ctrl+Z inside the file it was typed in.
  */
 const buffers = new Buffers({ textOf: (s) => s.doc.toString() });
+// What the page last read or wrote of each file, for opening one while the
+// guest is busy (editing.js FileCopies).
+const copies = new FileCopies();
 
 /**
  * Spellchecking is the browser's: there is no dictionary on the disk or in
@@ -1686,6 +1691,7 @@ async function saveNow() {
   const token = saveGate.begin();
   const bytes = toBytes(view.state.doc.toString());
   await texFiles.write(guestRun, state.emulator, { path: file, bytes });
+  copies.put(file, bytes);
   if (state.project) state.project.dirty.mark(file);
   if (state.currentFile === file && saveGate.clean(token)) {
     state.dirty = false;
@@ -1752,7 +1758,9 @@ async function refreshFiles() {
     for (const path of [...changes.changed, ...changes.removed]) state.project.dirty.mark(path);
   }
   state.scan = now;
+  copies.scanned(now);
   state.files = [...now.keys()].sort();
+  noteOffBranch(state.files.filter((path) => !projectModule.isTreePath(path)));
   await resolveMain();
   renderTree();
   // Completion's index catches up in the background; nothing waits for it.
@@ -1905,6 +1913,7 @@ async function renamePath(path, { folder = false } = {}) {
     try { remembered = localStorage.getItem(mainKey()); } catch { /* ignore */ }
     for (const [from, next] of moves) {
       buffers.move(from, next);
+      copies.move(from, next);
       if (state.project) { state.project.dirty.mark(from); state.project.dirty.mark(next); }
       if (state.currentFile === from) state.currentFile = next;
       if (state.mainDoc === from) setMain(next, { remember: remembered === from });
@@ -1929,6 +1938,7 @@ async function deletePath(path, { folder = false } = {}) {
     else await texFiles.remove(guestRun, { path });
     for (const file of affected) {
       buffers.drop(file);
+      copies.drop(file);
       if (state.project) state.project.dirty.mark(file);
     }
     const closing = affected.includes(state.currentFile);
@@ -2154,12 +2164,28 @@ async function starterDocument() {
  * characters, and the next keystroke would save them over it.
  */
 async function openFile(name, { refresh = true } = {}) {
-  if (state.currentFile && state.dirty) await saveNow();
-  const bytes = await readProjectFile(name);
+  // The latest click wins: a read that waited out a busy guest must not
+  // replace a file opened after it was asked for.
+  const seq = ++openSeq;
+  // Every read goes through the console, one command at a time, and a
+  // compile's pass is one command: a file clicked during a compile did not
+  // open until the pass ended. While anything holds the guest, the page's
+  // copy of the file opens at once (editing.js FileCopies) and the disk is
+  // read again after (checkOpened()), and the file being left is saved
+  // behind the holder instead of waited on.
+  const busy = guestLock.busy;
+  await leaveFile(busy);
+  const copy = busy ? copies.get(name) : undefined;
+  let bytes = copy;
+  if (!bytes) {
+    if (busy) $("savestate").textContent = `opening ${name} — waiting for the machine…`;
+    bytes = await readProjectFile(name);
+    if (seq !== openSeq) return false;
+  }
   // Typing can continue while the read is in flight; what was typed belongs
   // to the file being left, so it is written before that file's state is put
   // away.
-  if (state.currentFile && state.dirty) await saveNow();
+  await leaveFile(guestLock.busy);
   if (state.currentFile && !state.previewing) buffers.put(state.currentFile, view.state);
 
   if (isBinary(name, bytes)) {
@@ -2183,9 +2209,67 @@ async function openFile(name, { refresh = true } = {}) {
   }
   renderOutline();
   termPlaceholder();
+  if (copy) checkOpened(name, copy);
   // A caller that has just scanned says so: boot's own scan ran a moment
-  // before, and the second cost two round trips of every boot.
-  if (refresh) await refreshFiles();
+  // before, and the second cost two round trips of every boot. Neither is
+  // owed while the guest is held: its holder rescans when it is done (a
+  // compile, a file operation), and this one would wait it out.
+  if (refresh && !busy) await refreshFiles();
+  return true;
+}
+
+let openSeq = 0;
+
+/**
+ * The open file's unsaved text, written before the editor shows another.
+ * With the guest free the write is awaited (saveNow()); while it is held the
+ * write queues behind the holder, the way the debounced save does, and the
+ * copy takes the text now, so reopening the file before the write lands
+ * shows the edits rather than the disk's older bytes.
+ */
+async function leaveFile(busy) {
+  if (!state.currentFile || !state.dirty || state.previewing) return;
+  if (!busy) { await saveNow(); return; }
+  const file = state.currentFile;
+  const bytes = toBytes(view.state.doc.toString());
+  copies.put(file, bytes);
+  state.dirty = false;
+  clearTimeout(state.saveTimer);
+  guestLock.run(async () => {
+    await texFiles.write(guestRun, state.emulator, { path: file, bytes });
+    copies.put(file, bytes);
+    if (state.project) state.project.dirty.mark(file);
+    scheduleSync();
+  }).catch((err) => {
+    copies.drop(file);
+    log(`${file} could not be saved after the machine was free: ${err.message}; ` +
+        "its edits are in the editor -- open it and save again", "bad");
+  });
+}
+
+/**
+ * A file opened from the page's copy, compared with the disk once the guest
+ * is free -- after the holder, and after any save queued before -- since a
+ * compile or a terminal command may have rewritten it since the copy was
+ * taken. The editor follows the disk when the file is still open and has no
+ * edits of its own; with edits it says so, as reconcileOpenFile() does.
+ */
+function checkOpened(name, shown) {
+  guestLock.run(() => readProjectFile(name)).then(async (bytes) => {
+    if (state.currentFile !== name || sameBytes(bytes, shown)) return;
+    if (!state.previewing && new TextDecoder().decode(bytes) === view.state.doc.toString()) return;
+    if (state.dirty) {
+      log(`${name} changed on the machine while it was open from the page's copy; ` +
+          "saving will replace the machine's version", "warn");
+      return;
+    }
+    await openFile(name, { refresh: false });
+  }).catch(() => { /* the next open or scan reads it again */ });
+}
+
+function sameBytes(a, b) {
+  if (a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i++) if (a[i] !== b[i]) return false;
   return true;
 }
 
@@ -2196,6 +2280,7 @@ async function openFile(name, { refresh = true } = {}) {
 async function readProjectFile(path) {
   const bytes = (await texFiles.readMany(guestRun, state.emulator, [path])).get(path);
   if (!bytes) throw new fsModule.MountError(fsModule.MISSING, `${path} is not in the project.`);
+  copies.put(path, bytes);
   return bytes;
 }
 
@@ -2596,7 +2681,7 @@ function renderVersions() {
   const all = $("histAll").checked;
   const list = historyView.entries.filter((e) => all || isProjectVersion(e));
   const owed = state.project
-    ? [...state.project.dirty].filter((p) => !projectModule.isBuildOutput(p)).length
+    ? [...state.project.dirty].filter((p) => !projectModule.isBuildOutput(p) && projectModule.isTreePath(p)).length
     : 0;
   histStatus(`${list.length} version${list.length === 1 ? "" : "s"}` +
              (historyView.entries.length >= HISTORY_LIMIT ? ` (the latest ${HISTORY_LIMIT} commits)` : "") +
@@ -2804,7 +2889,8 @@ async function restoreProject(version) {
       writes: writes.map(([path, id]) => ({ path, bytes: bytes.get(id) })),
       removes
     });
-    for (const path of removes) buffers.drop(path);
+    for (const path of removes) { buffers.drop(path); copies.drop(path); }
+    for (const [path, id] of writes) copies.put(path, bytes.get(id));
     state.project.note = `restore project to ${sha}`;
     const open = state.currentFile;
     if (open && (writes.some(([p]) => p === open) || removes.includes(open))) state.dirty = false;
@@ -4236,8 +4322,13 @@ async function readProjectChanges() {
 
   const writes = [];
   const removes = [];
+  // A path no git tree can hold (a cloned repository's .git/) stays on the
+  // disk and off project/: GitHub refused the whole commit for it, on every
+  // retry (project.js isTreePath()).
+  noteOffBranch([...paths].filter((path) => !projectModule.isTreePath(path)));
   // An artifact, not a source: publishing is the lane that carries PDFs.
-  const sent = [...paths].filter((path) => !projectModule.isBuildOutput(path) &&
+  const sent = [...paths].filter((path) => projectModule.isTreePath(path) &&
+    !projectModule.isBuildOutput(path) &&
     !(adopting && path.toLowerCase().endsWith(".pdf")));
   // Every path in one command (files.js readMany()): two round trips a file,
   // read one by one, made the adoption of a whole workspace seconds of boot.
@@ -4246,12 +4337,35 @@ async function readProjectChanges() {
   // for any reason, and a removal deletes the file from the branch -- only
   // maybeRead() tells a missing file from a failed read (it throws on one).
   const found = await texFiles.readMany(guestRun, state.emulator, sent);
+  for (const [path, bytes] of found) copies.put(path, bytes);
   for (const path of sent) {
     const bytes = found.get(path) ?? await texFiles.maybeRead(guestRun, state.emulator, { path });
     if (bytes === null) removes.push(path);
     else writes.push({ path, bytes });
   }
   return { index, carried, writes, removes };
+}
+
+/**
+ * Say once a session which folders the project lane leaves off the branch
+ * because no git tree can hold their paths: each one's leading part up to
+ * the component that cannot be in a tree ("sub/.git/"), with a file count.
+ */
+const offBranchNoted = new Set();
+function noteOffBranch(paths) {
+  const groups = new Map();
+  for (const path of paths) {
+    const parts = path.split("/");
+    const bad = parts.findIndex((part) => !projectModule.isTreePath(part || "."));
+    const head = parts.slice(0, bad + 1).join("/") + (bad < parts.length - 1 ? "/" : "");
+    groups.set(head, (groups.get(head) || 0) + 1);
+  }
+  const fresh = [...groups].filter(([head]) => !offBranchNoted.has(head));
+  if (!fresh.length) return;
+  for (const [head] of fresh) offBranchNoted.add(head);
+  log(`project: ${fresh.map(([head, n]) => `${head} (${n} file${n === 1 ? "" : "s"})`).join(", ")} ` +
+      "stays on the machine's disk and off project/ on the branch: a git tree cannot hold a .git, " +
+      "\".\" or \"..\" path component, and GitHub refuses the whole commit for one", "warn");
 }
 
 /**

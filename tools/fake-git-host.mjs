@@ -15,7 +15,9 @@
 //   is refused (422), as GitHub refuses it;
 // - a ref update without force must be a fast-forward (422 "Update is not a
 //   fast forward"): the compare-and-swap the machine lane and the lease use;
-// - a missing ref is a 404, creating an existing one a 422.
+// - a missing ref is a 404, creating an existing one a 422;
+// - a tree path with an empty, ".", ".." or ".git" component is a 422
+//   "tree.path contains a malformed path component" for the whole tree.
 //
 // Not modelled: eventual consistency (the suites' `staleReads` do that), rate
 // limits, the contents API's empty-repository seed. State lives for the life
@@ -141,6 +143,11 @@ export function createFakeGitHost({ owner = "smoke", repo = "rrd", login = "smok
         for (const e of trees.get(base)) entries.set(e.path, e);
       }
       for (const e of tree || []) {
+        // GitHub refuses the whole tree for one such component, naming no path.
+        if (String(e.path).split("/").some((part) => part === "" || part === "." || part === ".." ||
+            /^\.git[. ]*$/i.test(part))) {
+          return fail(res, 422, "tree.path contains a malformed path component");
+        }
         if (e.sha === null) { entries.delete(e.path); continue; }
         if (!blobs.has(e.sha)) return fail(res, 422, `tree.sha ${e.sha} is not a valid blob`);
         entries.set(e.path, { path: e.path, sha: e.sha, size: blobs.get(e.sha).length });

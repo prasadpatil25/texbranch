@@ -14,7 +14,7 @@ import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { compile } from "./tex/compile.js";
+import { compile, BIB_AUXES } from "./tex/compile.js";
 import { labelsFromAux, xrefFile } from "./tex/xref.js";
 import { tar } from "./tex/archive.js";
 import { parseOwnerMap } from "./tex/packages.js";
@@ -176,7 +176,12 @@ console.log("\na document with citations settles in two passes and a bibtex");
   const emulator = fakeEmulator({ "main.log": warnLog, "main.pdf": new TextEncoder().encode("%PDF-1.5\n") });
   const guest = scriptedGuest([
     [/pdflatex/, ["", 0]],
-    [/^grep -q .*citation/, ""],          // aux records citations
+    // The bibliography scan: the .aux records citations and its own .bibdata.
+    [/^sh '\/mnt\/script-[^']*' '\/disk\/project' '[^']*' > /, (bare) => {
+      const m = String(bare).match(/> '([^']+)'/);
+      emulator.files.set(m[1].slice("/mnt/".length), new TextEncoder().encode("cite:main\nbib:main\n"));
+      return ["", 0];
+    }],
     // Bibtex is what turns the next pass's log into a clean one, so the
     // fixture swaps at exactly that moment -- which is also when a real run's
     // citations clear.
@@ -965,8 +970,15 @@ function stateReply(emulator, files, glossaries = []) {
   };
 }
 
-/** Commands that ran the tool-state script, in order (its first argument is the project). */
-const stateCalls = (guest) => guest.seen.filter((c) => /^sh '\/mnt\/script-[^']*' '\/disk\/project'/.test(c));
+/**
+ * Commands that ran the tool-state script, in order (its first argument is
+ * the project). bibliographyAuxes() also rides the share but asks for no
+ * extension, so it is not one of these.
+ */
+const stateCalls = (guest) => guest.seen.filter((c) => {
+  const argv = words(c);
+  return /^sh '\/mnt\/script-[^']*' '\/disk\/project'/.test(c) && argv.indexOf(">") > 4;
+});
 
 /**
  * A guest for the between-passes tools: `files` as stateReply() takes them,
@@ -975,10 +987,13 @@ const stateCalls = (guest) => guest.seen.filter((c) => /^sh '\/mnt\/script-[^']*
  * first is one the tools asked for -- unless `log` says otherwise.
  * `citations`: the .aux records some, so bibtex runs; `auxBefore`: the
  * digest of the .aux the previous compile left, as prepare() reads it.
+ * `bibAuxes`: what bibliographyAuxes()'s script answers -- the .aux files
+ * with their own \bibdata and any .bbl already beside them -- when it is not
+ * this fake's default (no line, which falls back to the job's .aux alone).
  */
 function toolGuest(files = {}, {
   log = cleanLog, sig = null, biber = false, glossaries = [], citations = false, auxBefore = null,
-  absent = [], programs = ""
+  absent = [], programs = "", bibAuxes = null
 } = {}) {
   const emulator = fakeEmulator({ "main.log": log, "main.pdf": new TextEncoder().encode("%PDF-1.5\n") });
   const prepared = [sig ? `sig:${sig.before}` : "", auxBefore ? `aux:${auxBefore}  -` : ""].filter(Boolean).join("\n");
@@ -987,6 +1002,14 @@ function toolGuest(files = {}, {
   const guest = scriptedGuest([
     [/pdflatex/, ["", 0]],
     [/^grep -q .*citation/, ["", citations ? 0 : 1]],
+    [/^sh '\/mnt\/script-[^']*' '\/disk\/project' '[^']*' > /, (bare) => {
+      const argv = words(bare);
+      const text = typeof bibAuxes === "function" ? bibAuxes(bare)
+                 : bibAuxes !== null ? bibAuxes
+                 : citations ? "cite:main\nbib:main\n" : "";
+      emulator.files.set(argv[argv.indexOf(">") + 1].slice("/mnt/".length), new TextEncoder().encode(text));
+      return ["", 0];
+    }],
     // shellPrograms(): what the machine has of a tool that exited 127.
     [/^sh '\/mnt\/script-[^']*' '\/disk' /, (bare) => {
       const argv = words(bare);
@@ -1067,7 +1090,10 @@ console.log("\na tool that rewrites the output pass 1 already read owes no pass"
     check("and a step says why no pass followed",
           steps.some((e) => e.type === "tool-unchanged" && e.tools.join() === "makeindex" && e.outputs.join() === "ind"));
     const makeindex = guest.seen.findIndex((c) => c.includes("makeindex"));
-    const calls = guest.seen.map((c, i) => [c, i]).filter(([c]) => /^sh '\/mnt\/script-/.test(c)).map(([, i]) => i);
+    const calls = guest.seen.map((c, i) => [c, i]).filter(([c]) => {
+      const argv = words(c);
+      return /^sh '\/mnt\/script-/.test(c) && argv.indexOf(">") > 4;
+    }).map(([, i]) => i);
     check("the digests travel through the share, before makeindex and after it",
           calls.length === 2 && calls[0] < makeindex && calls[1] > makeindex && !guest.seen[makeindex].includes("md5sum"),
           JSON.stringify({ calls, makeindex }));
@@ -1306,7 +1332,8 @@ console.log("\nbibtex's .bbl is judged like any tool's output");
   eq("bibtex ran once", guest.seen.filter((c) => /&& bibtex/.test(c)).length, 1);
   eq("and is reported as it always was", result.bibtex && result.bibtex.ran, true);
   eq("not as one of the other tools", result.tools, []);
-  const calls = guest.seen.map((c, i) => [c, i]).filter(([c]) => /^sh '\/mnt\/script-/.test(c)).map(([, i]) => i);
+  const state = new Set(stateCalls(guest));
+  const calls = guest.seen.map((c, i) => [c, i]).filter(([c]) => state.has(c)).map(([, i]) => i);
   const bib = guest.seen.findIndex((c) => /&& bibtex/.test(c));
   check("the .bbl is digested before bibtex and after it",
         calls.length === 2 && calls[0] < bib && calls[1] > bib, JSON.stringify({ calls, bib }));
@@ -1326,10 +1353,63 @@ console.log("\nbibtex's .bbl is judged like any tool's output");
   eq("a first .bbl owes the pass", result.passes.length, 2);
 }
 
+console.log("\nmultibib's secondary .aux files each get their own bibtex");
+{
+  // The main .aux names neither Math nor Phys; multibib writes them beside
+  // it, each with its own \bibdata. Running only the job's .aux left their
+  // citations undefined forever, however many passes ran.
+  const before = { main: d("a"), Math: d("b"), Phys: d("c") };
+  const after = { main: d("1"), Math: d("2"), Phys: d("3") };
+  const files = (call, exts, argv) => ({ bbl: (call === 0 ? before : after)[argv[3]] });
+  const { emulator, guest } = toolGuest(files, {
+    citations: true,
+    bibAuxes: `cite:main\nbib:main\nbib:Math\nbbl:Math:${before.Math}\nbib:Phys\nbbl:Phys:${before.Phys}`
+  });
+  const steps = [];
+  const result = await compile(guest, emulator, { onStep: (e) => steps.push(e) });
+  eq("bibtex ran for each .aux", guest.seen.filter((c) => /&& bibtex/.test(c)).length, 3);
+  eq("in the order they were found", result.bibtex.runs.map((run) => run.name), ["main", "Math", "Phys"]);
+  eq("a step names each run", steps.filter((e) => e.type === "bibtex").map((e) => e.name),
+     ["main", "Math", "Phys"]);
+  eq("each secondary .bbl that moved owes the pass", result.passes.length, 2);
+  check("a secondary .bbl is digested under its own name",
+        stateCalls(guest).some((c) => words(c)[3] === "Math" && words(c).includes("bbl")));
+  eq("and the result keeps the aggregate shape the page reads",
+     [result.bibtex.ran, result.bibtex.code, result.bibtex.runs.length], [true, 0, 3]);
+}
+{
+  // \citeMath only: the main .aux records nothing, so the old gate -- the
+  // job's .aux and the ones it \@inputs -- said there was no bibliography.
+  const { emulator, guest } = toolGuest({}, {
+    citations: true,
+    bibAuxes: "cite:Math\nbib:Math\n"
+  });
+  const result = await compile(guest, emulator, {});
+  eq("a citation only in a secondary .aux still runs bibtex",
+     result.bibtex && result.bibtex.runs.map((run) => run.name), ["Math"]);
+}
+{
+  // All three .bbl files byte for byte what pass 1 read: bibtex ran, and
+  // nothing about the page changed.
+  const still = { main: d("a"), Math: d("b"), Phys: d("c") };
+  const files = (call, exts, argv) => ({ bbl: still[argv[3]] });
+  const { emulator, guest } = toolGuest(files, {
+    citations: true,
+    bibAuxes: `cite:main\nbib:main\nbib:Math\nbbl:Math:${still.Math}\nbib:Phys\nbbl:Phys:${still.Phys}`
+  });
+  const steps = [];
+  const result = await compile(guest, emulator, { onStep: (e) => steps.push(e) });
+  eq("bibtex still ran for each", result.bibtex.runs.length, 3);
+  eq("but no pass is owed", result.passes.length, 1);
+  check("and the unchanged step names every output",
+        steps.some((e) => e.type === "tool-unchanged" && e.tools.join() === "bibtex" &&
+                          e.outputs.join() === "bbl,bbl:Math,bbl:Phys"));
+}
+
 /** A POSIX shell with grep, sed and md5sum, to run the chain's own command lines; null for none. */
 function findShell() {
   for (const shell of [process.env.RRD_SH, "sh", "bash", "dash"].filter(Boolean)) {
-    const probe = spawnSync(shell, ["-c", "command -v grep && command -v sed && command -v md5sum && echo ok"], { encoding: "utf8" });
+    const probe = spawnSync(shell, ["-c", "command -v grep && command -v sed && command -v md5sum && command -v awk && echo ok"], { encoding: "utf8" });
     if (!probe.error && /ok\s*$/.test(String(probe.stdout))) return shell;
   }
   return null;
@@ -1357,31 +1437,48 @@ function inProject(files, command) {
   }
 }
 
-console.log("\ncitations in an \\include'd chapter's .aux still get bibtex");
+console.log("\nthe bibliography scan finds every .aux bibtex must read");
 {
   // \include writes a chapter's \citation lines into its own .aux and leaves
-  // \@input{chap1.aux} in the main one. Asked of the main .aux alone, a
+  // \@input{chap1.aux} in the main one; multibib writes its secondary auxes
+  // beside the job and names them nowhere. Asked of the main .aux alone, a
   // thesis cited nothing, never got bibtex, and ran every pass to the ceiling.
-  const { emulator, guest } = toolGuest({});
-  await compile(guest, emulator, {});
-  const asked = guest.seen.find((c) => /^grep -q -s /.test(c));
-  check("the question reads the .aux files the job's .aux inputs", asked && asked.includes("\\\\@input{"), asked);
   if (!shell) {
-    console.log("  SKIP  no POSIX shell with grep and sed here to run it on");
-  } else if (asked) {
-    const ask = (files) => inProject(files, asked).status;
-    eq("a citation in the main .aux", ask({ "main.aux": "\\relax\n\\citation{knuth84}\n" }), 0);
+    console.log("  SKIP  no POSIX shell with grep, sed, md5sum and awk here to run it on");
+  } else {
+    const scan = (files) => {
+      const result = inProject({ ...files, "scan.sh": BIB_AUXES }, "sh scan.sh . main");
+      return String(result.stdout).split(/\r?\n/).filter(Boolean).sort();
+    };
+    eq("a citation and its .bibdata in the main .aux",
+       scan({ "main.aux": "\\relax\n\\citation{knuth84}\n\\bibdata{refs}\n" }), ["bib:main", "cite:main"]);
     eq("a citation only in a chapter's .aux, as \\include leaves it",
-       ask({ "main.aux": "\\relax\n\\@input{chap1.aux}\n\\bibdata{refs}\n", "chap1.aux": "\\relax\n\\citation{knuth84}\n" }), 0);
+       scan({ "main.aux": "\\relax\n\\@input{chap1.aux}\n\\bibdata{refs}\n",
+              "chap1.aux": "\\relax\n\\citation{knuth84}\n" }), ["bib:main", "cite:chap1"]);
     eq("chapters that cite nothing are no citation",
-       ask({ "main.aux": "\\relax\n\\@input{chap1.aux}\n", "chap1.aux": "\\relax\n" }), 1);
-    // grep says 2 for a file it cannot open, -s or not; the chain asks only
-    // whether the answer is 0.
-    check("an input .aux that is not there is no citation",
-          ask({ "main.aux": "\\relax\n\\@input{chap1.aux}\n" }) !== 0);
-    eq("and does not hide one elsewhere",
-       ask({ "main.aux": "\\relax\n\\citation{knuth84}\n\\@input{chap2.aux}\n" }), 0);
-    check("no .aux at all is no citation", ask({}) !== 0);
+       scan({ "main.aux": "\\relax\n\\@input{chap1.aux}\n", "chap1.aux": "\\relax\n" }), []);
+    eq("an input .aux that is not there is left out",
+       scan({ "main.aux": "\\relax\n\\@input{chap1.aux}\n" }), []);
+    eq("and does not hide a citation elsewhere",
+       scan({ "main.aux": "\\relax\n\\citation{knuth84}\n\\@input{chap2.aux}\n" }), ["cite:main"]);
+    eq("multibib's own aux, which the main one never names",
+       scan({ "main.aux": "\\relax\n", "Math.aux": "\\relax\n\\citation{paper3}\n\\bibdata{refs-etc}\n" }),
+       ["bib:Math", "cite:Math"]);
+    eq("a name with a space stays whole",
+       scan({ "main.aux": "\\relax\n", "My Math.aux": "\\relax\n\\bibdata{refs}\n\\citation{a}\n" }),
+       ["bib:My Math", "cite:My Math"]);
+    eq("another document's .aux, with its .tex or .ltx beside it, is not this compile's",
+       scan({ "main.aux": "\\relax\n\\citation{a}\n\\bibdata{refs}\n",
+              "supplement.aux": "\\relax\n\\citation{b}\n\\bibdata{other}\n",
+              "supplement.tex": "\\documentclass{article}\n",
+              "extra.aux": "\\relax\n\\citation{c}\n\\bibdata{more}\n",
+              "extra.ltx": "\\documentclass{article}\n" }), ["bib:main", "cite:main"]);
+    const hash = createHash("md5").update("previous bbl\n").digest("hex");
+    const withBbl = scan({ "main.aux": "\\relax\n",
+                           "Math.aux": "\\relax\n\\citation{paper3}\n\\bibdata{refs-etc}\n",
+                           "Math.bbl": "previous bbl\n" });
+    check("a .bbl already there is digested before bibtex runs",
+          withBbl.includes(`bbl:Math:${hash}`), JSON.stringify(withBbl));
   }
 }
 

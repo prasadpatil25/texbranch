@@ -109,7 +109,7 @@ Get-ChildItem src/test*.mjs | ForEach-Object { node $_.FullName }   # all of the
 Each prints `N passed, 0 failed` and exits non-zero on failure. There is no
 shared test library: each file defines its own `check(name, ok, detail)` /
 `eq` / `same` helpers and a header comment saying why the suite exists. Follow
-that shape when adding one. Current state: 39 suites, 3118 assertions, no
+that shape when adding one. Current state: 39 suites, 3130 assertions, no
 network, no tokens (`test-fake-github.mjs` self-skips with a reason when there
 is no POSIX shell; `test-tex-wasm.mjs` reads the vendored archives from disk).
 
@@ -885,11 +885,16 @@ Measured, so do not undo these without measuring again:
   **bibtex is one of these tools**: its `.bbl` is digested before and after
   like the rest. It used to run apart and owe nothing, so a `.bib` edit after
   a clean pass 1 (the previous compile's `.aux` and `.bbl` still there)
-  stopped the compile with the old bibliography in the PDF. Whether it runs
-  is asked of the job's `.aux` **and every `.aux` it `\@input`s**
-  (`hasCitations()`): `\include` writes a chapter's `\citation` lines into
-  the chapter's own `.aux`, and a thesis citing only in chapters never got
-  bibtex and ran every compile to the pass ceiling.
+  stopped the compile with the old bibliography in the PDF. Whether it runs,
+  and on which auxes, is one share script (`BIB_AUXES`,
+  `bibliographyAuxes()`): any aux with a `\citation` is a reason to run, and
+  every aux with its own `\bibdata` is run -- the job's, the ones it
+  `\@input`s (chapterbib; an `\include` chapter records citations but belongs
+  to the main bibliography), and root `*.aux` beside it (multibib's
+  `\newcites` auxes, which the main aux never names). A root aux with its own
+  `.tex`/`.ltx` is another document and is skipped. Each secondary `.bbl` is
+  digested under `bbl:<aux>` (the job's stays `bbl`), so an unchanged one
+  owes no pass, and `bibtex.runs` names each aux.
 - **Undefined references alone do not hold the chain to the ceiling.**
   `There were undefined references` is LaTeX's end-of-run summary, printed
   while any reference is undefined, and the log parser classified it as a

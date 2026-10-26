@@ -3263,7 +3263,7 @@ async function runCompile() {
                 (e.errors ? `, ${e.errors} error${e.errors > 1 ? "s" : ""}` : "") +
                 (e.attempts > 1 ? ` (${e.attempts} attempts)` : ""));
           }
-          if (e.type === "bibtex") log(`${dep}bibtex: ${e.ms} ms, exit ${e.code}`);
+          if (e.type === "bibtex") log(`${dep}bibtex${e.name ? ` ${e.name}` : ""}: ${e.ms} ms, exit ${e.code}`);
           if (e.type === "xref-build") {
             log(`compiling ${e.job}.tex first — ${e.file} is missing or out of date`);
           }

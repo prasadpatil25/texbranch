@@ -662,13 +662,18 @@ function signatureIn(output) {
  *
  * bibtex is one of these tools (`bibtex`, pass 1 only), run once the first
  * pass has recorded which citations the document uses, and judged like the
- * rest: its .bbl is compared with the one pass 1 typeset. It used to run
- * apart, before the digests, and owe nothing of its own -- so an edit to the
- * .bib (an author's name, a title) after a clean pass 1 stopped the compile
- * there, with the previous bibliography in the PDF. Its exit code 1 is only
- * warnings; code 2 means the .bib or a key is genuinely wrong, which the
- * next pass reports as undefined citations. It reports apart too (`bibtex`
- * in the result, a "bibtex" step), as it always has.
+ * rest: each .bbl is compared with the one pass 1 typeset. It runs once for
+ * the job's .aux and once for every other .aux that names its own \bibdata --
+ * the ones the job's .aux nests (chapterbib) and those beside it (multibib).
+ * bibtex reads one .aux per invocation, so running only the main one left
+ * their citations undefined (the multibib template in texs/overleaf did).
+ * It used to run apart, before the digests, and owe nothing of its own -- so
+ * an edit to the .bib (an author's name, a title) after a clean pass 1
+ * stopped the compile there, with the previous bibliography in the PDF. Its
+ * exit code 1 is only warnings; code 2 means the .bib or a key is genuinely
+ * wrong, which the next pass reports as undefined citations. It reports
+ * apart too (`bibtex` in the result, a "bibtex" step), as it always has; the
+ * result's `runs` names each .aux when there is more than the job's.
  *
  * biber is not in the TeX image (its Alpine package drags a Perl XS stack
  * the image does not carry, and rebuilding the image would change its
@@ -722,14 +727,34 @@ async function runTools(run, emulator, job, { timeoutMs, onStep, only = null, gl
   };
 
   let bib = null;
-  if (bibtex && !only && await hasCitations(run, job)) {
-    const started = Date.now();
-    const result = await inside(run, `cd ${PROJECT_IN_CHROOT} && ${BIBTEX} ${quote(job)}`, { timeoutMs });
-    bib = { ran: true, code: result.code, ms: Date.now() - started };
-    onStep({ type: "bibtex", code: result.code, ms: bib.ms });
-    // What it wrote decides the pass; what it read is the .aux, which every
-    // pass rewrites, so it is not one of the inputs a later pass reruns on.
-    writes.push("bbl");
+  // What bibtex wrote beyond the job's .bbl: each secondary .bbl has its own
+  // name, so it cannot ride `writes` (whose keys are extensions) to the
+  // digest question; `key` is what the answer is compared under.
+  const bibOutputs = [];
+  const bibScan = bibtex && !only ? await bibliographyAuxes(run, emulator, job) : null;
+  if (bibScan && bibScan.cited) {
+    const auxes = bibScan.auxes;
+    let total = 0;
+    let code = 0;
+    const runs = [];
+    for (const aux of auxes) {
+      const key = aux.name === job ? "bbl" : `bbl:${aux.name}`;
+      // The .bbl pass 1 typeset. The job's is in `state`; a secondary one was
+      // digested by bibliographyAuxes() before any bibtex ran.
+      if (key !== "bbl" && aux.before) previous.set(key, aux.before);
+      const started = Date.now();
+      const result = await inside(run, `cd ${PROJECT_IN_CHROOT} && ${BIBTEX} ${quote(aux.name)}`, { timeoutMs });
+      const ms = Date.now() - started;
+      total += ms;
+      code = Math.max(code, result.code);
+      runs.push({ name: aux.name, code: result.code, ms });
+      onStep({ type: "bibtex", name: aux.name, code: result.code, ms });
+      // What it wrote decides the pass; what it read is the .aux, which every
+      // pass rewrites, so it is not one of the inputs a later pass reruns on.
+      if (key === "bbl") writes.push("bbl");
+      else bibOutputs.push({ key, name: aux.name });
+    }
+    bib = { ran: true, code, ms: total, runs };
   }
 
   // Without biber the citations stay as they are: no later pass changes them.
@@ -753,14 +778,25 @@ async function runTools(run, emulator, job, { timeoutMs, onStep, only = null, gl
 
   let digests = new Map();
   let changed = false;
-  if (writes.length) {
-    const outputs = [...new Set(writes)];
-    digests = (await toolState(run, emulator, job, [...new Set([...reads, ...outputs])])).digests;
-    const moved = outputs.filter((ext) => !digests.get(ext) || digests.get(ext) !== previous.get(ext));
+  const outputs = [...new Set(writes)];
+  if (outputs.length || bibOutputs.length) {
+    if (outputs.length) {
+      digests = (await toolState(run, emulator, job, [...new Set([...reads, ...outputs])])).digests;
+    }
+    for (const entry of bibOutputs) {
+      const { digests: extra } = await toolState(run, emulator, entry.name, ["bbl"]);
+      digests.set(entry.key, extra.get("bbl") ?? null);
+    }
+    const moved = [
+      ...outputs.filter((ext) => !digests.get(ext) || digests.get(ext) !== previous.get(ext)),
+      ...bibOutputs
+        .filter(({ key }) => !digests.get(key) || digests.get(key) !== previous.get(key))
+        .map(({ key }) => key)
+    ];
     changed = moved.length > 0;
     if (!changed) {
       const ran = [...(bib ? ["bibtex"] : []), ...tools.filter((t) => t.ran).map((t) => t.tool)];
-      onStep({ type: "tool-unchanged", tools: ran, outputs });
+      onStep({ type: "tool-unchanged", tools: ran, outputs: [...new Set([...outputs, ...bibOutputs.map(({ key }) => key)])] });
     }
   }
   return {
@@ -812,6 +848,31 @@ const TOOL_STATE = [
 ].join("\n");
 
 /**
+ * bibliographyAuxes()'s script: run with the project directory and the job.
+ * It prints `cite:<name>` for every .aux that records a citation, one
+ * `bib:<name>` line per .aux bibtex must read, and the digest of any .bbl
+ * already beside it, before this compile's bibtex runs. A line at a time, so
+ * a name with spaces or a subdirectory stays whole.
+ */
+export const BIB_AUXES = [
+  'cd "$1" || exit 0',
+  "j=$2",
+  `{ printf 'aux:%s\\n' "$j.aux"; for f in *.aux; do [ -f "$f" ] && [ "$f" != "$j.aux" ] && printf 'root:%s\\n' "$f"; done; ` +
+  `sed -n 's|^\\\\@input{\\(.*\\)}$|\\1|p' "$j.aux" 2>/dev/null | while IFS= read -r f; do printf 'aux:%s\\n' "$f"; done; } | ` +
+  'while IFS= read -r line; do',
+  '  src=${line%%:*}; f=${line#*:}',
+  '  [ -f "$f" ] || continue',
+  '  if [ "$src" = root ] && { [ -f "${f%.aux}.tex" ] || [ -f "${f%.aux}.ltx" ]; }; then continue; fi',
+  '  b=${f%.aux}',
+  `  grep -q '^\\\\citation' "$f" && echo "cite:$b"`,
+  `  grep -q '^\\\\bibdata' "$f" || continue`,
+  '  echo "bib:$b"',
+  '  [ -f "$b.bbl" ] && echo "bbl:$b:$(md5sum < "$b.bbl" | cut -c1-32)"',
+  "done | awk '!seen[$0]++'",
+  ""
+].join("\n");
+
+/**
  * Whether an xref file is current: written after the document source whose
  * labels it carries. Compiled bytes can lag their source -- TeX's own habit --
  * so the test is by time of writing, and a document never compiled has no file
@@ -833,25 +894,53 @@ async function xrefFresh(run, dep) {
 }
 
 /**
- * Whether the first pass recorded any citations, which is what bibtex reads:
- * in the job's .aux, or in an .aux it names. \include writes a chapter's
- * \citation lines into that chapter's own .aux and leaves only
- * `\@input{chap1.aux}` in the main one, so a thesis whose citations all sit
- * in chapters never got bibtex, and every compile ran to the pass ceiling
- * waiting for citations that could not come. bibtex itself follows the same
- * \@input lines. The names are relative to the project, where the engine
- * ran, so sed puts the project's disk path in front of each.
+ * The .aux files bibtex has to run on, the .bbl each already has, and whether
+ * any of them recorded a citation.
+ *
+ * Three sources, each filtered to the auxes that carry their own `\bibdata`:
+ * the job's .aux; the auxes it nests through `\@input` (chapterbib's per-
+ * chapter auxes); and the root `*.aux` files, which is how multibib names the
+ * auxes its `\newcites` prefixes write -- its main .aux does not name them at
+ * all, so the `\@input` scan alone found nothing and the sample's two
+ * secondary bibliographies stayed undefined. A root aux whose `<name>.tex`
+ * or `<name>.ltx` exists is another document of the project, not this
+ * compile's, and is left alone; a nested aux with only `\citation` lines (an
+ * `\include` chapter under one global bibliography) is reported as a
+ * citation but is not one to run bibtex on: its entries belong to the main
+ * .bib and the main run reads
+ * them. Names travel whole, spaces and subdirectories included, because the
+ * loop reads lines rather than splitting words. The digest of a .bbl that
+ * exists is read before any bibtex runs, so a secondary .bbl that comes back
+ * byte for byte owes no pass (the job's rides toolState()).
+ *
+ * `cited` is whether any aux recorded a `\citation`; a document with none
+ * keeps the old behaviour, in which bibtex does not run at all. A citation
+ * whose \bibdata the scan cannot read falls back to the job's .aux, as the
+ * old chain always ran it.
+ *
+ * @returns {Promise<{cited: boolean, auxes: Array<{name: string, before: string|null}>}>}
  */
-async function hasCitations(run, job) {
-  // Outside the chroot, so the disk path: the aux files are the project's
-  // own, which both views see. -s keeps a named .aux that is not there off
-  // the console; grep still answers 2 for it, which is not 0, so not a
-  // citation -- unless another file has one (-q stops at the first match).
-  const project = `${MOUNTPOINT}/${PROJECT_DIR}`;
-  const aux = quote(`${project}/${job}.aux`);
-  const { ok } = await rc(
-    run,
-    `grep -q -s '^\\\\citation' ${aux} $(sed -n 's|^\\\\@input{\\(.*\\)}$|${project}/\\1|p' ${aux} 2>/dev/null)`
-  );
-  return ok;
+async function bibliographyAuxes(run, emulator, job) {
+  const text = await scriptOutput(run, emulator, BIB_AUXES, [`${MOUNTPOINT}/${PROJECT_DIR}`, job]);
+  const found = new Map();
+  const digests = new Map();
+  let cited = false;
+  for (const line of String(text).split(/\r?\n/)) {
+    const cite = line.match(/^cite:(.+)$/);
+    if (cite) { cited = true; continue; }
+    const aux = line.match(/^bib:(.+)$/);
+    if (aux) {
+      if (!found.has(aux[1])) found.set(aux[1], { name: aux[1], before: null });
+      continue;
+    }
+    const bbl = line.match(/^bbl:(.+):([0-9a-f]{32})$/);
+    if (bbl) digests.set(bbl[1], bbl[2]);
+  }
+  for (const [name, digest] of digests) {
+    if (found.has(name)) found.get(name).before = digest;
+  }
+  // A citation with no readable \bibdata keeps the old answer -- the job's
+  // .aux -- rather than treating the bibliography as absent.
+  const auxes = found.size ? [...found.values()] : cited ? [{ name: job, before: null }] : [];
+  return { cited, auxes };
 }

@@ -310,13 +310,24 @@ main {
 #outlinePane .outline-head { font-size: 12px; color: var(--ink-2); padding: 6px 12px 2px; }
 #outline { overflow: auto; padding: 2px 0 8px; min-height: 0; }
 #outline .empty { padding: 4px 12px; color: var(--ink-3); font-size: 12px; }
-#outline button {
-  display: block; width: 100%; text-align: left; background: none; border: none; border-radius: 0;
-  padding: 2px 8px; padding-left: calc(10px + var(--depth, 0) * 12px); font-size: 12px; color: var(--ink-2);
-  white-space: nowrap; overflow: hidden; text-overflow: ellipsis; cursor: pointer;
+#outline .outline-row {
+  display: flex; align-items: center; padding-left: calc(6px + var(--depth, 0) * 12px);
 }
-#outline button:hover { background: var(--surface-2); color: var(--ink); }
-#outline button.on { color: var(--accent); background: var(--accent-soft); }
+#outline button {
+  background: none; border: none; border-radius: 0; padding: 2px 4px;
+  font-size: 12px; color: var(--ink-2); cursor: pointer;
+}
+#outline button:hover { color: var(--ink); }
+#outline .outline-toggle {
+  width: 16px; flex: none; padding: 2px 0; color: var(--ink-3); font-size: 10px; text-align: center;
+}
+#outline .outline-toggle.leaf { visibility: hidden; }
+#outline .outline-entry {
+  display: block; flex: 1; min-width: 0; text-align: left; padding: 2px 8px 2px 2px;
+  white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+}
+#outline .outline-entry:hover { background: var(--surface-2); }
+#outline .outline-entry.on { color: var(--accent); background: var(--accent-soft); }
 #sidebar.collapsed #outlinePane { display: none; }
 .toggle { color: var(--ink-3); font-size: 11px; display: flex; align-items: center; gap: 3px; }
 .toggle input { margin: 0; }

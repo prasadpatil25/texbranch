@@ -200,6 +200,29 @@ export function outline(text) {
   return entries;
 }
 
+/**
+ * The outline's shape: `parent[i]` is the nearest earlier entry that encloses
+ * entry i (-1 for a top-level one), and `children[i]` its direct children in
+ * document order. A jump in levels -- a \subsubsection straight under a
+ * \section -- needs no entry for the level it skipped, and a later heading at
+ * the same or a shallower level closes every section still open above it, the
+ * way TeX's sectioning does.
+ */
+export function outlineTree(entries) {
+  const parent = entries.map(() => -1);
+  const children = entries.map(() => []);
+  const open = [];
+  entries.forEach((entry, index) => {
+    while (open.length && entries[open[open.length - 1]].level >= entry.level) open.pop();
+    if (open.length) {
+      parent[index] = open[open.length - 1];
+      children[parent[index]].push(index);
+    }
+    open.push(index);
+  });
+  return { parent, children };
+}
+
 /** The text up to the brace that closes the group opened just before `from`. */
 function balanced(text, from) {
   let depth = 1;

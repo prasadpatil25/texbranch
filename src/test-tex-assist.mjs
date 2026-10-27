@@ -12,7 +12,7 @@
 
 import { readFileSync, existsSync } from "node:fs";
 import {
-  completionContext, stripComments, labelsIn, bibEntries, definitionsIn, outline, sectionAt,
+  completionContext, stripComments, labelsIn, bibEntries, definitionsIn, outline, outlineTree, sectionAt,
   includesOf, countWords, nonProse, COMMANDS, ENVIRONMENTS
 } from "./tex/assist.js";
 
@@ -104,6 +104,18 @@ console.log("\nthe outline of a file");
   eq("starred is recorded", entries[1].starred, true);
   eq("the current section is the last one above the cursor", sectionAt(entries, 6), 1);
   eq("above every section there is none", sectionAt(entries, 1), -1);
+
+  const tree = outlineTree(entries);
+  eq("the outline's parents: a skipped level still nests, a section closes all",
+     tree.parent, [-1, 0, -1, 2]);
+  eq("its children are the direct ones, in document order",
+     tree.children, [[1], [], [3], []]);
+  const nested = outlineTree(outline([
+    "\\section{A}", "\\subsection{A.1}", "\\subsubsection{A.1.a}",
+    "\\subsection{A.2}", "\\section{B}"
+  ].join("\n")));
+  eq("a shallower heading closes the entries below it", nested.parent, [-1, 0, 1, 0, -1]);
+  eq("siblings stay children of the same parent", nested.children, [[1, 3], [2], [], [], []]);
 
   const sample = "texs/qdoa/paper_qdoa.tex";
   if (existsSync(sample)) {

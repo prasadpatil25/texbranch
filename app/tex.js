@@ -36,7 +36,7 @@ import { parseOwnerMap, mergeInstallIndex, planInstall, fontPackageFiles, family
 import * as manifestModule from "../src/core/manifest.js";
 import { toPdfPoint, fromPdfPoint, toPoints, SP_PER_POINT, tagForFile } from "../src/tex/synctex.js";
 import {
-  completionContext, labelsIn, bibEntries, definitionsIn, outline, sectionAt, includesOf,
+  completionContext, labelsIn, bibEntries, definitionsIn, outline, outlineTree, sectionAt, includesOf,
   countWords, nonProse, COMMANDS, ENVIRONMENTS
 } from "../src/tex/assist.js";
 import { labelsFromAux } from "../src/tex/xref.js";
@@ -2570,10 +2570,19 @@ function applyBegin(name) {
 /** The outline of the open file, in the sidebar; refreshed after typing stops. */
 let outlineTimer = null;
 let outlineEntries = [];
+/** Collapsed sections, keyed by file and the titles of the path down to one. */
+const collapsedOutline = new Set();
 
 function scheduleOutline() {
   clearTimeout(outlineTimer);
   outlineTimer = setTimeout(renderOutline, 400);
+}
+
+/** A key that survives a re-render while the text around a section changes. */
+function outlineSectionKey(entries, parent, index) {
+  const path = [];
+  for (let at = index; at >= 0; at = parent[at]) path.unshift(`${entries[at].kind}\u0001${entries[at].title}`);
+  return `${state.currentFile || ""}\u0000${path.join("\u0000")}`;
 }
 
 function renderOutline() {
@@ -2588,13 +2597,54 @@ function renderOutline() {
     return;
   }
   const top = Math.min(...outlineEntries.map((e) => e.level));
-  outlineEntries.forEach((entry) => {
-    const button = document.createElement("button");
-    button.style.setProperty("--depth", entry.level - top);
-    button.textContent = entry.title || `(${entry.kind})`;
-    button.title = `${entry.kind}${entry.starred ? "*" : ""}, line ${entry.line}`;
-    button.addEventListener("click", () => gotoLine(entry.line));
-    box.appendChild(button);
+  const { parent, children } = outlineTree(outlineEntries);
+  const hidden = new Set();
+  outlineEntries.forEach((entry, index) => {
+    if (hidden.has(index)) return;
+    const own = children[index];
+    const key = outlineSectionKey(outlineEntries, parent, index);
+    const collapsed = own.length > 0 && collapsedOutline.has(key);
+    if (collapsed) {
+      const collapse = (at) => {
+        for (const child of children[at]) { hidden.add(child); collapse(child); }
+      };
+      collapse(index);
+    }
+
+    const row = document.createElement("div");
+    row.className = "outline-row";
+    row.style.setProperty("--depth", entry.level - top);
+
+    const toggle = document.createElement("button");
+    toggle.type = "button";
+    toggle.className = "outline-toggle";
+    toggle.dataset.entry = String(index);
+    if (own.length) {
+      toggle.textContent = collapsed ? "\u25b8" : "\u25be";
+      toggle.title = collapsed ? "Expand section" : "Collapse section";
+      toggle.setAttribute("aria-expanded", String(!collapsed));
+      toggle.setAttribute("aria-label", `${collapsed ? "Expand" : "Collapse"} ${entry.title || entry.kind}`);
+      toggle.addEventListener("click", () => {
+        if (collapsed) collapsedOutline.delete(key); else collapsedOutline.add(key);
+        renderOutline();
+        $("outline").querySelector(`.outline-toggle[data-entry="${index}"]`)?.focus();
+      });
+    } else {
+      toggle.classList.add("leaf");
+      toggle.tabIndex = -1;
+      toggle.setAttribute("aria-hidden", "true");
+    }
+
+    const link = document.createElement("button");
+    link.type = "button";
+    link.className = "outline-entry";
+    link.dataset.entry = String(index);
+    link.textContent = entry.title || `(${entry.kind})`;
+    link.title = `${entry.kind}${entry.starred ? "*" : ""}, line ${entry.line}`;
+    link.addEventListener("click", () => gotoLine(entry.line));
+
+    row.append(toggle, link);
+    box.appendChild(row);
   });
   markCurrentSection();
 }
@@ -2603,7 +2653,9 @@ function markCurrentSection() {
   if (!outlineEntries.length) return;
   const line = view.state.doc.lineAt(view.state.selection.main.head).number;
   const current = sectionAt(outlineEntries, line);
-  [...$("outline").children].forEach((el, i) => el.classList.toggle("on", i === current));
+  [...$("outline").querySelectorAll(".outline-entry")].forEach((el) => {
+    el.classList.toggle("on", Number(el.dataset.entry) === current);
+  });
 }
 
 /**

@@ -8,7 +8,7 @@
 //
 //   node spikes/tex/compile-sample.mjs texs/overleaf/formal-letter-official-addressee
 //   node spikes/tex/compile-sample.mjs --compiler=xelatex --keep texs/overleaf/inria
-//   node spikes/tex/compile-sample.mjs --all texs/overleaf
+//   node spikes/tex/compile-sample.mjs --compiler=auto --all texs/overleaf
 //
 // Needs spikes/tex/image/tex-disk.img, owner.map, repo.json, and
 // spikes/tex/tlnet/archive/ for packages the image does not carry.
@@ -132,6 +132,38 @@ function chooseProjectMain(files, requested = null) {
   return any.length ? any[0].path.replace(/\.tex$/i, "") : "main";
 }
 
+// Which engine a project asks for. The gallery's sources name XeTeX-only
+// features in the main file or in a class/theme they ship; a pdflatex pass
+// stops on the first of them, so --all needs one answer per project rather
+// than one compiler for the folder. The tests are the features that cannot
+// run under pdfTeX, not the packages that merely prefer XeTeX.
+const XETEX_ONLY = /\\(?:usepackage|RequirePackage)(?:\[[^\]]*\])?\{[^}]*(?:fontspec|unicode-math|polyglossia|xeCJK)[^}]*\}|\\set(?:main|sans|mono|math)font\b|\\newfontfamily\b|\\newfontface\b/;
+const LUATEX_ONLY = /\\(?:directlua|latelua)\b|\\(?:usepackage|RequirePackage)(?:\[[^\]]*\])?\{luacode\}/;
+
+function withoutComments(source) {
+  return source.replace(/(^|[^\\])%.*$/gm, "$1");
+}
+
+function detectCompiler(files) {
+  for (const file of files) {
+    if (!/\.(?:tex|sty|cls)$/i.test(file.path)) continue;
+    const source = withoutComments(new TextDecoder().decode(file.bytes));
+    if (LUATEX_ONLY.test(source)) return "lualatex";
+    if (XETEX_ONLY.test(source)) return "xelatex";
+  }
+  return "pdflatex";
+}
+
+// A folder compiled with --all shares one /project across projects. Removing
+// only the source files left the previous job's .aux, .toc and .log behind,
+// and the next project read them: an exam's aux followed by a report made the
+// report fail with an undefined control sequence, while the same report alone
+// compiled cleanly.
+async function clearProject(run, emulator) {
+  const stale = await texFiles.list(run, emulator).catch(() => []);
+  if (stale.length) await texFiles.apply(run, emulator, { removes: stale });
+}
+
 function readIndex() {
   if (!existsSync(join(HERE, "image", "owner.map"))) return null;
   const map = parseOwnerMap(readFileSync(join(HERE, "image", "owner.map"), "utf8"));
@@ -185,7 +217,7 @@ async function main() {
         continue;
       }
       const job = chooseProjectMain(files, flag("job"));
-      const compiler = COMPILER || "pdflatex";
+      const compiler = COMPILER === "auto" ? detectCompiler(files) : COMPILER || "pdflatex";
       const onDisk = new Set();
       let installed = [];
       const autoInstall = index ? {
@@ -218,6 +250,7 @@ async function main() {
 
       const writes = files.map((f) => ({ path: f.path, bytes: f.bytes }));
       try {
+        await clearProject(run, emulator);
         await texFiles.apply(run, emulator, { writes, removes: [] });
         const result = await compile(run, emulator, {
           job, compiler, autoInstall, timeoutMs: PASS_TIMEOUT_MS,

@@ -32,6 +32,7 @@ import * as projectModule from "../src/tex/project.js";
 import { compile } from "../src/tex/compile.js";
 import * as preambleModule from "../src/tex/preamble.js";
 import { busytexCompiler, driverFor } from "../src/tex/busytex.js";
+import { BiberRunner } from "../src/tex/biber.js";
 import { parseOwnerMap, mergeInstallIndex, planInstall, fontPackageFiles, familyFiles } from "../src/tex/packages.js";
 import * as manifestModule from "../src/core/manifest.js";
 import { toPdfPoint, fromPdfPoint, toPoints, SP_PER_POINT, tagForFile } from "../src/tex/synctex.js";
@@ -132,6 +133,15 @@ const state = {
   // The kernel's ring buffer, not yet in the Boot log (captureDmesgOnce()).
   dmesgOwed: false
 };
+
+// The machine's TeX image has no biber. A compile that reaches a .bcf runs
+// BusyTeX's biber WASM in a worker instead (src/tex/biber.js); it is created
+// on that first need, so its 31 MB of assets are not fetched for documents
+// that never ask for a bibliography.
+let machineBiber = null;
+function biberRunner() {
+  return machineBiber ??= new BiberRunner();
+}
 
 // --- small comforts -----------------------------------------------------------
 
@@ -3139,6 +3149,9 @@ function stopCompile() {
   // from the HTTP cache). The backend is the one this compile started with;
   // changing the menus mid-compile must not point Stop at another engine.
   if (state.compileBackend === "busytex") busytexCompiler.stop();
+  // A machine compile's biber is another worker the token cannot reach; stop
+  // rejects the wait and the compile ends without writing a .bbl.
+  machineBiber?.stop();
   $("compile").disabled = true;
   $("compile").textContent = "Stopping…";
   $("compilestate").textContent = "stopping…";
@@ -3303,6 +3316,8 @@ async function runCompile() {
         job,
         compiler,
         autoInstall: await autoInstaller(),
+        // The machine has no biber; the page runs BusyTeX's for a .bcf.
+        biber: { run: (request) => biberRunner().run(request) },
         format,
         baseFormat,
         onStep: (e) => {
@@ -3344,8 +3359,20 @@ async function runCompile() {
           if (e.type === "install-failed") {
             log(`installing ${e.packages.join(", ")} failed: ${e.message}`, "bad");
           }
+          if (e.type === "biber-browser") {
+            log(`${dep}biber: the machine has no biber, so it runs in this browser ` +
+                "(BusyTeX's WASM biber; its module is fetched once and kept by the browser)");
+          }
+          if (e.type === "biber-browser-failed") {
+            const hint = /404|failed to load|NetworkError|importScripts|biber\.js/i.test(e.message)
+              ? " (node spikes/tex/busytex.mjs installs BusyTeX's biber; then reload)"
+              : "";
+            log(`${dep}biber could not run in this browser: ${e.message}${hint}` +
+                (e.output ? `\n${e.output}` : ""), "warn");
+          }
           if (e.type === "tool") {
-            log(`${dep}${e.tool}: ${e.ms} ms, exit ${e.code}`, e.code === 0 ? "" : "warn");
+            log(`${dep}${e.tool}${e.browser ? " (in this browser)" : ""}: ` +
+                `${e.ms} ms, exit ${e.code}`, e.code === 0 ? "" : "warn");
           }
           // Any between-passes tool the shell could not find, with what the
           // machine has of it; a command that is there and still exited 127
@@ -3844,7 +3871,8 @@ function showPasses(result) {
     const row = document.createElement("div");
     row.className = "p";
     const name = document.createElement("span");
-    name.textContent = tool.tool;
+    name.textContent = tool.browser ? `${tool.tool} (browser)` : tool.tool;
+    if (tool.browser) row.title = "Run in this tab with BusyTeX's biber";
     const took = document.createElement("b");
     took.textContent = tool.ran ? `${(tool.ms / 1000).toFixed(1)} s` : "not run";
     const exit = document.createElement("span");

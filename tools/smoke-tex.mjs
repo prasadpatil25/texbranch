@@ -49,6 +49,10 @@
 //                                            package is absent from the image,
 //                                            so tlmgr installs it from the
 //                                            baked TeX Live mirror
+//   node tools/smoke-tex.mjs --biber        also compile a biblatex document;
+//                                            the image has no biber, so
+//                                            BusyTeX's runs in the tab and the
+//                                            next pass typesets its .bbl
 //
 // Needs spikes/tex/image/tex-disk.img (the page boots from it) and Chrome
 // (CHROME, or the default install path). The token is typed into the page
@@ -75,6 +79,7 @@ const RRD = process.argv.includes("--rrd");
 const INRIA = process.argv.includes("--inria");
 const SHELL = process.argv.includes("--shell");
 const ETSII = process.argv.includes("--etsii");
+const BIBER = process.argv.includes("--biber");
 const BUSYTEX = RESUME || RRD || INRIA || ETSII || process.argv.includes("--busytex");
 const PORT = Number(process.env.SMOKE_PORT || 8017);
 const CDP_PORT = Number(process.env.SMOKE_CDP_PORT || 9337);
@@ -96,6 +101,10 @@ if (!existsSync(join(ROOT, "spikes/tex/image/tex-disk.img"))) {
 if (!CHROME) { console.error("no Chrome found; set CHROME"); process.exit(2); }
 if (BUSYTEX && !existsSync(join(ROOT, "spikes/tex/image/busytex/busytex.wasm"))) {
   console.error("--busytex needs spikes/tex/image/busytex/; run node spikes/tex/busytex.mjs");
+  process.exit(2);
+}
+if (BIBER && !existsSync(join(ROOT, "spikes/tex/image/busytex/biber.wasm"))) {
+  console.error("--biber needs spikes/tex/image/busytex/biber.wasm; run node spikes/tex/busytex.mjs");
   process.exit(2);
 }
 
@@ -598,6 +607,69 @@ async function run() {
       shellResult.programs.every((p) => shellResult.shell.some((s) => s.program === p.program)), JSON.stringify(shellResult.programs));
     record("and the page names the program and why it did not run", shellResult.notes.length > 0, JSON.stringify(shellResult));
     for (const note of shellResult.notes) console.log(`      | ${note.trim()}`);
+    await page(`__smoke.setMain("main.tex", { remember: false }); __smoke.refreshFiles()`);
+  }
+
+  if (BIBER) {
+    // The image has no biber, so the guest's `biber` exits 127. The page's
+    // runner hands the .bcf and the .bib to BusyTeX's standalone biber in a
+    // worker and writes the .bbl back; the next machine pass typesets it.
+    console.log("\na biblatex bibliography: the image has no biber, so the page runs BusyTeX's");
+    const source = "\\documentclass{article}\n" +
+      "\\usepackage[backend=biber,style=numeric]{biblatex}\n" +
+      "\\addbibresource{refs.bib}\n" +
+      "\\begin{document}\n" +
+      "As shown by \\cite{knuth1984}, this works.\n" +
+      "\\printbibliography\n" +
+      "\\end{document}\n";
+    const bib = "@book{knuth1984,\n" +
+      "  author = {Donald E. Knuth},\n" +
+      "  title = {The {\\TeX}book},\n" +
+      "  year = {1984},\n" +
+      "  publisher = {Addison-Wesley}\n" +
+      "}\n";
+    const seeded = await page(`(async () => {
+      const files = [
+        { path: "biber.tex", bytes: new TextEncoder().encode(${JSON.stringify(source)}) },
+        { path: "refs.bib", bytes: new TextEncoder().encode(${JSON.stringify(bib)}) }
+      ];
+      for (const file of files) {
+        await __smoke.texFiles.write(__smoke.guestRun, __smoke.state.emulator, file);
+        if (__smoke.state.project) __smoke.state.project.dirty.mark(file.path);
+      }
+      await __smoke.refreshFiles();
+      __smoke.setMain("biber.tex", { remember: false });
+      return true;
+    })()`);
+    record("the biblatex document and its .bib are on the project", seeded === true);
+    await page(`(() => {
+      const kind = document.getElementById("engineKind");
+      kind.value = "machine"; kind.dispatchEvent(new Event("change"));
+      const compiler = document.getElementById("compiler");
+      compiler.value = "pdflatex"; compiler.dispatchEvent(new Event("change"));
+      return true;
+    })()`);
+    await page(`__smoke.state.lastResult = null; document.getElementById("compile").click()`);
+    await waitFor("the biber compile to start", `__smoke.state.compiling`, MIN).catch(() => {});
+    const biberDone = await waitFor("the biber compile to finish",
+      `!__smoke.state.compiling && !!__smoke.state.lastResult && __smoke.state.lastResult.job === "biber"`, 20 * MIN);
+    record("the machine compile finishes", biberDone === true, String(biberDone));
+    const biber = await page(`(() => { const r = __smoke.state.lastResult; return {
+      backend: r.backend, compiler: r.compiler, pdf: !!r.pdf,
+      citations: (r.log.citations || []).map((c) => c.name),
+      errors: r.log.errors.map((e) => e.message).slice(0, 3),
+      tools: (r.tools || []).map((t) => ({ tool: t.tool, ran: t.ran, browser: !!t.browser, code: t.code, missing: !!t.missing })),
+      notes: [...document.querySelectorAll("#log > div")].map((d) => d.textContent).filter((t) => /biber/i.test(t))
+    }; })()`);
+    const biberTools = biber.tools.filter((t) => t.tool === "biber");
+    record("biber ran in the browser, not in the guest",
+      biberTools.length === 1 && biberTools[0].ran && biberTools[0].browser && !biberTools[0].missing,
+      JSON.stringify(biber.tools));
+    record("the bibliography resolved and the PDF is clean",
+      biber.citations.length === 0 && biber.pdf && biber.errors.length === 0,
+      JSON.stringify(biber));
+    record("and the page says where biber ran",
+      biber.notes.some((t) => /in this browser/.test(t)), JSON.stringify(biber.notes));
     await page(`__smoke.setMain("main.tex", { remember: false }); __smoke.refreshFiles()`);
   }
 

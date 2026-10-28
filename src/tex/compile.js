@@ -99,6 +99,10 @@ import { planInstall, texImports, texFonts, texBiblatexStyles, texBabelLanguages
  *   without it, and the format is reported rejected when that one succeeds
  * @param {string|null} [options.baseFormat] the stock format's uncompressed
  *   copy, the same way, loaded by the passes that have no preamble format
+ * @param {{run: (request: {job: string, bcf: Uint8Array, files: Array<{path: string, contents: Uint8Array}>}) => Promise<{bbl: Uint8Array, output: string}>}|null} [options.biber]
+ *   a runner for a machine that has no biber (src/tex/biber.js): it takes the
+ *   job's .bcf and the project's .bib files and returns the .bbl the next pass
+ *   reads. null (the default) leaves a missing biber final, as before
  * @param {(event: Object) => void} [options.onStep]
  * @returns {Promise<{
  *   job: string,
@@ -122,7 +126,7 @@ import { planInstall, texImports, texFonts, texBiblatexStyles, texBabelLanguages
 export async function compile(run, emulator, {
   job = "main", compiler = DEFAULT_COMPILER, maxPasses = 4, wantBibtex = true,
   onStep = () => {}, timeoutMs = 900000, autoInstall = null, buildDependencies = true,
-  format = null, baseFormat = null
+  format = null, baseFormat = null, biber = null
 } = {}) {
   // The name is the user's; the command it selects is looked up, not built
   // from the name, so an unknown one is refused before the shell sees it.
@@ -264,7 +268,7 @@ export async function compile(run, emulator, {
         // The stock format's uncompressed copy is the compiler's, not the
         // document's, so the other document's passes load it too.
         await compile(run, emulator, {
-          job: dep.job, compiler, maxPasses, wantBibtex, timeoutMs, autoInstall, baseFormat,
+          job: dep.job, compiler, maxPasses, wantBibtex, timeoutMs, autoInstall, baseFormat, biber,
           buildDependencies: false,
           onStep: (event) => onStep({ ...event, dependency: dep.job })
         });
@@ -376,7 +380,7 @@ export async function compile(run, emulator, {
     // changes no warning, and neither does a .bib edit -- unless the tool
     // wrote exactly the output pass 1 already read.
     if (pass === 1) {
-      const outcome = await runTools(run, emulator, job, { timeoutMs, onStep, bibtex: wantBibtex });
+      const outcome = await runTools(run, emulator, job, { timeoutMs, onStep, bibtex: wantBibtex, biber });
       tools.push(...outcome.tools);
       if (outcome.bibtex) bibtex = outcome.bibtex;
       rerun = outcome.changed;
@@ -397,7 +401,7 @@ export async function compile(run, emulator, {
       if (moved.length) {
         onStep({ type: "tool-rerun", pass, inputs: moved });
         const outcome = await runTools(run, emulator, job, {
-          timeoutMs, onStep, only: new Set(moved), glossaries, before: digests
+          timeoutMs, onStep, only: new Set(moved), glossaries, before: digests, biber
         });
         tools.push(...outcome.tools);
         rerun = outcome.changed;
@@ -677,13 +681,18 @@ function signatureIn(output) {
  *
  * biber is not in the TeX image (its Alpine package drags a Perl XS stack
  * the image does not carry, and rebuilding the image would change its
- * identity and refuse every branch built on the old one), and the image has
- * no makeglossaries command either. A tool that is not there is found so by
- * running it (exit 127) and named with what the machine has of it, like any
- * other (`tool-missing`, with shellPrograms()'s answer), rather than left as
- * undefined citations or a bare exit code.
+ * identity and refuse every branch built on the old one). When the caller
+ * passes a biber runner (src/tex/biber.js), the .bcf and the project's .bib
+ * files go to BusyTeX's biber WASM in the page, and its .bbl comes back for
+ * the next pass: the machine keeps the passes and the bibliography resolves
+ * without installing anything or moving the image. A machine without a
+ * runner, or a fallback that fails, still finds the missing tool by running
+ * it (exit 127) and names it with what the machine has of it, like any other
+ * (`tool-missing`, with shellPrograms()'s answer), rather than leaving
+ * undefined citations or a bare exit code. The image has no makeglossaries
+ * command either.
  */
-async function runTools(run, emulator, job, { timeoutMs, onStep, only = null, glossaries = null, before = null, bibtex = false }) {
+async function runTools(run, emulator, job, { timeoutMs, onStep, only = null, glossaries = null, before = null, bibtex = false, biber = null }) {
   // What is there before any tool runs: pass 1's inputs, and the outputs
   // pass 1 typeset -- the previous compile's -- to compare afterwards. And
   // the .aux pass 1 wrote, which no tool reads but the pass loop compares
@@ -726,6 +735,38 @@ async function runTools(run, emulator, job, { timeoutMs, onStep, only = null, gl
     return true;
   };
 
+  // The machine has no biber. The page can run BusyTeX's in a worker: the
+  // .bcf and every .bib file go across as bytes, its .bbl comes back through
+  // write(), and the next pass reads it as it would any tool's output.
+  const browserBiber = async () => {
+    const started = Date.now();
+    onStep({ type: "biber-browser", job });
+    try {
+      const names = (await list(run, emulator)).filter((name) => /\.bib$/i.test(name));
+      const found = await readMany(run, emulator, [`${job}.bcf`, ...names]);
+      const bcf = found.get(`${job}.bcf`);
+      if (!bcf) throw new Error(`${job}.bcf is not on the disk`);
+      const files = names
+        .map((path) => ({ path, contents: found.get(path) }))
+        .filter((file) => file.contents);
+      const result = await biber.run({ job, bcf, files });
+      const bbl = result.bbl instanceof Uint8Array ? result.bbl
+        : typeof result.bbl === "string" ? new TextEncoder().encode(result.bbl)
+        : new Uint8Array(result.bbl);
+      await write(run, emulator, { path: `${job}.bbl`, bytes: bbl });
+      reads.push("bcf");
+      writes.push("bbl");
+      const record = { tool: "biber", ran: true, code: 0, ms: Date.now() - started, browser: true };
+      tools.push(record);
+      onStep({ type: "tool", ...record });
+      return record;
+    } catch (err) {
+      if (err.cancelled) throw err;
+      onStep({ type: "biber-browser-failed", job, message: err.message, output: err.output || "" });
+      return null;
+    }
+  };
+
   let bib = null;
   // What bibtex wrote beyond the job's .bbl: each secondary .bbl has its own
   // name, so it cannot ride `writes` (whose keys are extensions) to the
@@ -757,8 +798,24 @@ async function runTools(run, emulator, job, { timeoutMs, onStep, only = null, gl
     bib = { ran: true, code, ms: total, runs };
   }
 
-  // Without biber the citations stay as they are: no later pass changes them.
-  if (input("bcf") && !await tool("biber", `biber ${quote(job)}`, ["bcf"], ["bbl"])) citationsFinal = true;
+  // Without biber -- on the machine or in the page -- the citations stay as
+  // they are: no later pass changes them. The 127 record is replaced by the
+  // browser's when the fallback works, so the report and the missing-tool
+  // question name the run that happened, not the absence it papered over.
+  if (input("bcf")) {
+    if (!await tool("biber", `biber ${quote(job)}`, ["bcf"], ["bbl"])) {
+      const absent = tools[tools.length - 1];
+      const done = biber ? await browserBiber() : null;
+      if (done) {
+        if (absent && absent.missing) {
+          const at = tools.indexOf(absent);
+          if (at >= 0) tools.splice(at, 1);
+          const why = missing.indexOf(absent);
+          if (why >= 0) missing.splice(why, 1);
+        }
+      } else citationsFinal = true;
+    }
+  }
   if (input("idx")) await tool("makeindex", `makeindex ${quote(`${job}.idx`)}`, ["idx"], ["ind"]);
   const ownGlossaries = glossaryFiles.filter((g) => input(g.reads));
   if (ownGlossaries.length) {

@@ -64,6 +64,11 @@ eq("a biblatex style is its .bbx and .cbx, beside biblatex itself",
 eq("a babel language is its .ldf, beside babel itself",
    texNeeds("\\usepackage[spanish,es-tabla]{babel}"),
    [["babel.sty", "babel.cls"], ["spanish.ldf"]]);
+eq("a TikZ library is its code file", texNeeds("\\usetikzlibrary{quantikz2}"),
+   [["tikzlibraryquantikz2.code.tex", "pgflibraryquantikz2.code.tex", "tikzlibraryquantikz2.tex"]]);
+eq("a list of TikZ libraries is each of them",
+   texNeeds("\\usetikzlibrary{backgrounds, fit}").map((choices) => choices[0]),
+   ["tikzlibrarybackgrounds.code.tex", "tikzlibraryfit.code.tex"]);
 eq("a comment asks for nothing", texNeeds("% \\usepackage{old}\n"), []);
 eq("nor a load the source makes only when a file exists",
    texNeeds("\\IfFileExists{simpleiconsglyphs-pdftex.tex}{\\RequirePackage{simpleicons}}{}"), []);
@@ -531,6 +536,29 @@ console.log("\na font package comes whole, and every compile of the session gets
   await compiler.compile(memoryGuest(disk, emulator), emulator, { job: "cv", tree });
   eq("the next compile asks for nothing", asks.length, 1);
   eq("and still hands the engine the whole package", [...filesOf(FakeWorker.last.posted.at(-1)).keys()].sort(), [...lato, "cv.tex"].sort());
+  compiler.stop();
+}
+
+console.log("\na package's own TikZ library comes from the tree with it");
+{
+  // quantikz.sty's text asks for quantikz2, a library no source names. The
+  // package reached the engine but its code file did not, so TikZ stopped
+  // with no PDF. The fetched .sty is scanned like a source, and the library
+  // it loads is fetched before the first pass.
+  const disk = new Map([["/disk/project/main.tex", new TextEncoder().encode(
+    "\\documentclass{article}\\usepackage{quantikz}\\begin{document}x\\end{document}\n")]]);
+  const emulator = fakeEmulator();
+  const tree = fakeTree({
+    "quantikz.sty": "\\RequirePackage{tikz}\n\\usetikzlibrary{quantikz2}\n",
+    "tikzlibraryquantikz2.code.tex": "\\relax\n"
+  });
+  const compiler = new BusytexCompiler({ WorkerImpl: FakeWorker, assets: base, fetchImpl: packFetch(listed("article.cls", "tikz.sty")) });
+  const result = await compiler.compile(memoryGuest(disk, emulator), emulator, { job: "main", tree });
+  eq("the package is asked for first", tree.asks[0], ["quantikz.cls", "quantikz.sty"]);
+  eq("and the library it loads next", tree.asks[1],
+     ["pgflibraryquantikz2.code.tex", "tikzlibraryquantikz2.code.tex", "tikzlibraryquantikz2.tex"]);
+  eq("one pass, because the library arrives before the engine starts", result.passes[0].attempts, 1);
+  check("and reaches the engine", filesOf(FakeWorker.last.posted.at(-1)).has("tikzlibraryquantikz2.code.tex"));
   compiler.stop();
 }
 

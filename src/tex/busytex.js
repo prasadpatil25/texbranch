@@ -111,8 +111,9 @@ const MISSING_ROUNDS = 3;
  * What a source asks TeX to load, as the files that would satisfy each ask:
  * a package or class (texImports(): `name.sty` or `name.cls`, whichever
  * exists), a \LoadClass, the style a \bibliographystyle names, the
- * databases a \bibliography names, and the .bbx/.cbx of a biblatex style its
- * options name (texBiblatexStyles()). A line with \IfFileExists is left out --
+ * databases a \bibliography names, the .bbx/.cbx of a biblatex style its
+ * options name (texBiblatexStyles()), and a TikZ library as its code file.
+ * A line with \IfFileExists is left out --
  * its load is the source's own fallback, altacv.cls's simpleicons -- and so
  * is one that defines a macro, whose loads run only when the macro does
  * (IEEEtran's newtxmath, for its comsoc option alone). Asking for too much
@@ -135,6 +136,17 @@ export function texNeeds(text) {
   for (const file of texBiblatexStyles(code)) needs.push([file]);
   // A babel language's definition file (texBabelLanguages()): spanish.ldf.
   for (const file of texBabelLanguages(code)) needs.push([file]);
+  // A TikZ library is its code file, and a package may load one itself:
+  // quantikz.sty asks for quantikz2, whose file no source names. The page
+  // fetched the package but not the library, and the compile stopped with
+  // "I did not find the tikz library 'quantikz2'" and no PDF.
+  for (const m of code.matchAll(/\\usetikzlibrary\s*\{([^}]+)\}/g)) {
+    for (const name of m[1].split(",")) {
+      const library = name.trim();
+      if (library) needs.push([`tikzlibrary${library}.code.tex`, `pgflibrary${library}.code.tex`,
+        `tikzlibrary${library}.tex`]);
+    }
+  }
   return needs;
 }
 

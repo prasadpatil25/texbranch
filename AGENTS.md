@@ -109,9 +109,10 @@ Get-ChildItem src/test*.mjs | ForEach-Object { node $_.FullName }   # all of the
 Each prints `N passed, 0 failed` and exits non-zero on failure. There is no
 shared test library: each file defines its own `check(name, ok, detail)` /
 `eq` / `same` helpers and a header comment saying why the suite exists. Follow
-that shape when adding one. Current state: 39 suites, 3130 assertions, no
+that shape when adding one. Current state: 40 suites, 3180 assertions, no
 network, no tokens (`test-fake-github.mjs` self-skips with a reason when there
-is no POSIX shell; `test-tex-wasm.mjs` reads the vendored archives from disk).
+is no POSIX shell; `test-tex-wasm.mjs` reads the vendored archives from disk;
+`test-tex-biber.mjs` drives a fake worker, not BusyTeX's assets).
 
 Rules that keep the suites meaningful:
 
@@ -409,8 +410,10 @@ A biblatex style is its files, planned like an import: `style=x` is
 (`texBiblatexStyles()`; the `files` of `planInstall()`, quiet for a style
 the image has), and biblatex's own `Style 'x' not found` is those files
 missing in the log. The upstream Inria poster's `style=apa` stopped there
-with `biblatex-apa` in the mirror. (It then needs biber, which the image
-lacks: see Known gaps.) The WASM lanes' `texNeeds()` asks the same.
+with `biblatex-apa` in the mirror. (It then needs biber: the image has none,
+but the machine lane runs BusyTeX's WASM copy in the page for a .bcf --
+`src/tex/biber.js`; the BusyTeX lane still sends `biber: false`.) The WASM
+lanes' `texNeeds()` asks the same.
 A babel language is its `.ldf` the same way (`texBabelLanguages()`): each
 option of `\usepackage[...]{babel}` that can be a language name, a `main=`,
 and the class's options in a source that loads babel; babel's keys, a
@@ -490,9 +493,20 @@ first and measured: Lato through the machine's installer wrote 470 chunks,
 and the next sync uploaded **117.5 MB** to the branch, for a compile that
 needed the files and not the install. Both paths are `machineTree()` in the
 page. Everything a session took is kept and handed to every later compile,
-so a recompile asks the machine for nothing; a new session unpacks again. A load inside `\IfFileExists`, or in a macro's body, is not
-followed (altacv's simpleicons, IEEEtran's comsoc-only newtxmath); the log
-catches what that misses. This replaced two lists kept in the repository:
+so a recompile asks the machine for nothing; a new session unpacks again. A
+package may load a TikZ library no source names: `quantikz.sty` asks for
+`quantikz2`, whose code file is neither in the packs nor named by the
+document. `texNeeds()` reads `\usetikzlibrary` from the sources and from
+every fetched `.sty`, and asks for `tikzlibrary<lib>.code.tex`,
+`pgflibrary<lib>.code.tex` and `tikzlibrary<lib>.tex`; `arrows.meta` is the
+second form. TikZ's `I did not find the tikz library 'x'` is the log's
+fallback. The package itself still arrives by its `\usepackage` name; only
+the library it names comes with it. `quantikz` is absent from the mirror's
+`repo.json`/`owner.map`, so a machine without it cannot have it installed;
+it must already be on the disk. A load inside `\IfFileExists`, or in a
+macro's body, is not followed (altacv's simpleicons, IEEEtran's
+comsoc-only newtxmath); the log catches what that misses. This replaced two
+lists kept in the repository:
 copies of single files in `spikes/tex/busytex-extra/` (IEEEtran.cls,
 algorithm2e.sty), where every paper beyond the list stopped at its first
 `\usepackage` the list lacked -- `texs/rrd` at `algorithm`, then
@@ -583,8 +597,15 @@ stale one is a hard error -- so `src/test-tex-wasm.mjs` compares them.
 
 No shell-escape under WASM. BusyTeX ships the biber assets but this lane
 sends `biber: false`, so a `backend=biber` project falls back to bibtex8 and
-prints undefined citations. The WASM lane builds no xref, so \Sref/\Mref
-projects print ?? there. `tools/smoke-tex.mjs --busytex` compiles through
+prints undefined citations. The machine lane is served by those same assets
+through its own worker (`src/tex/biber.js`, `src/tex/biber-worker.js`): when
+a machine pass writes a .bcf and the guest biber exits 127, the page takes
+the .bcf and the project's .bibs, runs BusyTeX's biber, writes the .bbl back,
+and the next machine pass typesets a real bibliography. Measured in
+`tools/smoke-tex.mjs --biber` (a first compile that also installed logreq and
+etoolbox): pass 1 147-190 s, the browser's biber 3.8-4.2 s, pass 2 26-29 s,
+no undefined citation, 67 checks passed. The WASM lane builds no xref, so
+\Sref/\Mref projects print ?? there. `tools/smoke-tex.mjs --busytex` compiles through
 BusyTeX's XeTeX and pdfTeX and the machine; `--resume` adds the `texs/resume`
 document and compiles it through the machine and BusyTeX's pdfTeX and XeTeX,
 which need Lato and Font Awesome 5.
@@ -671,6 +692,7 @@ node tools/smoke-tex.mjs --rrd      # --busytex, plus texs/rrd's IEEE paper unde
 node tools/smoke-tex.mjs --install  # plus tlmgr installing fontawesome5 from the mirror
 node tools/smoke-tex.mjs --inria    # --busytex, plus texs/inria's poster: BusyTeX XeLaTeX, then the machine
 node tools/smoke-tex.mjs --shell    # plus a document running a program the machine lacks
+node tools/smoke-tex.mjs --biber    # plus a biblatex document: BusyTeX's biber runs in the tab
 node tools/smoke-tex.mjs --etsii    # --busytex, plus the Spanish ETSII template: babel-spanish from the mirror
 ```
 
@@ -881,7 +903,9 @@ Measured, so do not undo these without measuring again:
   which the page says with `machineReason()` in `src/tex/log.js`, the words
   the shell-escape notes use. Only biber used to be asked about, by a
   `command -v` before every run, and its note recommended `backend=bibtex`;
-  a missing biber still ends the wait for citations (`citationsFinal`).
+  a missing biber still ends the wait for citations (`citationsFinal`) unless
+  the page's browser biber runner succeeds (`src/tex/biber.js`), in which case
+  its 127 record is replaced by the run that produced the .bbl.
   **bibtex is one of these tools**: its `.bbl` is digested before and after
   like the rest. It used to run apart and owe nothing, so a `.bib` edit after
   a clean pass 1 (the previous compile's `.aux` and `.bbl` still there)
@@ -1115,11 +1139,16 @@ to shrink them. Use a repo you do not mind filling with junk.
   adapters send `action: "delete"` for the `removed` list, riding with the
   manifest in the last commit so the tree never lacks a live object.
 - The boot "-site" publish lane and the machine lane must never share a ref.
-- No biber. The prepared Alpine 3.24 image and its rootfs ship no biber
-  package for x86, so it cannot be installed from the baked mirror either.
-  A document that needs it runs it, gets exit 127, and the page names it
-  missing with the machine's reason (see the tools above).
-  Getting it means adding biber (and its Perl dependencies) to the image.
+- No biber in the image. The prepared Alpine 3.24 image and its rootfs ship
+  no biber package for x86, so it cannot be installed from the baked mirror
+  either. The page runs BusyTeX's standalone biber WASM for a machine compile
+  that reaches a .bcf (`src/tex/biber.js`, `src/tex/biber-worker.js`): the
+  .bcf and the project's .bib files go to a worker, its .bbl comes back, and
+  the next machine pass typesets it. Nothing is installed and the image's
+  identity -- which every branch's manifest names -- does not move. A checkout
+  without BusyTeX's assets (`spikes/tex/image/busytex/`, built by
+  `node spikes/tex/busytex.mjs`) still gets the old answer: biber exits 127
+  and the page names it missing with the machine's reason.
 - **Tectonic's `\XeTeXglyphname` traps** ("memory access out of bounds"),
   and fontawesome7 calls it on every glyph as it loads. Measured one call per
   fresh engine: Latin Modern trapped on glyphs 1 and 5, academicons' TrueType

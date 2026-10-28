@@ -192,6 +192,13 @@ export function parse(text) {
       for (const ext of exts) result.missingFiles.push(`${style[2]}${ext}`);
     }
 
+    // TikZ names the library, not its file: quantikz.sty's own
+    // \usetikzlibrary{quantikz2} failed because the page had fetched the
+    // package's .sty but not tikzlibraryquantikz2.code.tex. The file is what
+    // the tree can supply, and naming it lets the compile retry with it.
+    const tikz = line.match(/^! Package tikz Error: I did not find the tikz library '([^']+)'/);
+    if (tikz) result.missingFiles.push(`tikzlibrary${tikz[1]}.code.tex`);
+
     // XeTeX and LuaLaTeX name a font, not a file, when the machine does not
     // have it. The run beneath a document that named one:
     //   ! Font TU/Lato(0)/m/n/14.4=Lato at 14.4pt not loadable: Metric (TFM)

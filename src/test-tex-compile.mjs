@@ -1244,6 +1244,77 @@ console.log("\nbiblatex with biber");
   check("and nothing asks the old way", !guest.seen.some((c) => /command -v \$b/.test(c)));
 }
 {
+  // The image still has no biber, but the page can run BusyTeX's in a worker
+  // and write the .bbl back, so the machine's next pass has a bibliography.
+  // The .bib keeps its directory: \addbibresource names the path biber
+  // resolves from the project root.
+  const bcf = new TextEncoder().encode("<?xml version=\"1.0\"?><bcf:controlfile/>");
+  const bib = new TextEncoder().encode("@book{knuth, title={The TeXbook}}");
+  const { emulator, guest } = toolGuest(
+    (call) => (call === 0 ? { bcf: d("a") } : { bcf: d("a"), bbl: d("b") }),
+    { log: cleanLog }
+  );
+  emulator.assets["main.bcf"] = bcf;
+  emulator.assets["bib-database/references.bib"] = bib;
+  const calls = [];
+  const biber = {
+    run: async (request) => {
+      calls.push({
+        job: request.job,
+        bcf: new TextDecoder().decode(request.bcf),
+        files: request.files.map((file) => [file.path, new TextDecoder().decode(file.contents)])
+      });
+      return { bbl: new TextEncoder().encode("\\entry{knuth}\n"), output: "$ biber\n" };
+    }
+  };
+  const steps = [];
+  const result = await compile(guest, emulator, { biber, onStep: (e) => steps.push(e) });
+  eq("the machine's biber is tried first", guest.seen.filter((c) => /biber '/.test(c)).length, 1);
+  eq("then the browser's runs once", calls.length, 1);
+  eq("on this job", calls[0] && calls[0].job, "main");
+  eq("with the .bcf pass 1 wrote", calls[0] && calls[0].bcf, new TextDecoder().decode(bcf));
+  eq("and the .bib under its own path",
+     calls[0] && calls[0].files, [["bib-database/references.bib", new TextDecoder().decode(bib)]]);
+  eq("the .bbl is on the disk for the next pass",
+     new TextDecoder().decode(emulator.assets["main.bbl"]), "\\entry{knuth}\n");
+  eq("the next pass typeset it", result.passes.length, 2);
+  eq("the report shows biber ran in the browser",
+     result.tools.map((t) => [t.tool, t.ran, !!t.browser]), [["biber", true, true]]);
+  eq("no missing-tool question was asked", steps.filter((e) => e.type === "tool-missing"), []);
+  check("the browser run was announced", steps.some((e) => e.type === "biber-browser" && e.job === "main"));
+}
+{
+  // A browser biber that cannot load leaves the old answer: the tool is
+  // missing, the citations are final, and the machine is asked why.
+  const { emulator, guest } = toolGuest({ bcf: d("a") }, {
+    log: cleanLog, programs: "biber\t\t\t\t\n"
+  });
+  emulator.assets["main.bcf"] = new TextEncoder().encode("bcf");
+  const steps = [];
+  const result = await compile(guest, emulator, {
+    biber: { run: async () => { throw new Error("biber.wasm answered HTTP 404"); } },
+    onStep: (e) => steps.push(e)
+  });
+  eq("the guest's missing biber stays in the report",
+     result.tools.map((t) => [t.tool, t.ran, t.missing]), [["biber", false, true]]);
+  check("the browser failure is announced",
+        steps.some((e) => e.type === "biber-browser-failed" && /404/.test(e.message)));
+  eq("and the missing-tool question still names it",
+     steps.find((e) => e.type === "tool-missing")?.tool, "biber");
+  eq("no pass is spent on citations that cannot come", result.passes.length, 1);
+}
+{
+  // A machine that has biber (the test guest) never asks the browser.
+  const { emulator, guest } = toolGuest({ bcf: d("a"), bbl: d("b") }, { biber: true, log: cleanLog });
+  let called = false;
+  const result = await compile(guest, emulator, {
+    biber: { run: async () => { called = true; throw new Error("the browser should not run"); } }
+  });
+  eq("the machine's own biber is used",
+     result.tools.map((t) => [t.tool, t.ran, !!t.browser]), [["biber", true, false]]);
+  check("and the browser was not asked", !called);
+}
+{
   // Any tool, the same way: the image has no makeglossaries command, though
   // TeX Live's script may be on the disk. What it would have written owes no
   // pass, and the machine is asked why it is missing only once a tool is.

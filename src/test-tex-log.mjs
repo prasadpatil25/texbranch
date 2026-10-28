@@ -426,6 +426,17 @@ console.log("\nbiblatex's missing style, as the files it is");
   eq("each style is the files biblatex looked for", log.missingFiles, ["apa.bbx", "apa.cbx", "ieee.bbx", "chicago.cbx"]);
 }
 
+console.log("\nTikZ's missing library, as the file it is");
+{
+  // The upstream Inria poster and branch 56's IEEE paper both load quantikz;
+  // its .sty asks for quantikz2. The page fetched the package but not this
+  // code file, and the run stopped with no PDF.
+  const log = parse("! Package tikz Error: I did not find the tikz library 'quantikz2'.\n\n" +
+    "! ==> Fatal error occurred, no output PDF file produced!\n");
+  eq("the library's code file is recorded", log.missingFiles, ["tikzlibraryquantikz2.code.tex"]);
+  eq("and the run is fatal", log.fatal, true);
+}
+
 console.log("\na cascade is one row");
 {
   // One family that never loaded, under a \url: an error a character.

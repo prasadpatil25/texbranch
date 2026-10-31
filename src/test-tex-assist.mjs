@@ -13,7 +13,7 @@
 import { readFileSync, existsSync } from "node:fs";
 import {
   completionContext, stripComments, labelsIn, bibEntries, definitionsIn, outline, outlineTree, sectionAt,
-  includesOf, countWords, nonProse, COMMANDS, ENVIRONMENTS
+  includesOf, countWords, nonProse, foldEnd, COMMANDS, ENVIRONMENTS
 } from "./tex/assist.js";
 
 let passed = 0, failed = 0;
@@ -188,6 +188,44 @@ console.log("\nwhat the spellchecker must not mark");
   const dollar = "costs \\$5 and words";
   check("text after an escaped dollar stays prose",
         !nonProse(dollar).some(([f, t]) => f <= dollar.indexOf("words") && dollar.indexOf("words") < t));
+}
+
+console.log("\nwhat the gutter folds");
+{
+  const doc = [
+    "\\documentclass{article}",          // 1
+    "\\begin{document}",                  // 2
+    "\\section{Intro}",                   // 3
+    "Text.",                              // 4
+    "\\begin{figure}",                    // 5
+    "  \\begin{figure}",                  // 6  (nested, same name)
+    "  \\end{figure}",                    // 7
+    "\\end{figure}",                      // 8
+    "\\subsection{Detail}",               // 9
+    "More.",                              // 10
+    "",                                   // 11
+    "\\section*{Next}",                   // 12
+    "% \\begin{table}",                   // 13
+    "\\begin{itemize} \\item a \\end{itemize}", // 14
+    "\\begin{quote}",                     // 15
+    "\\end{quote}",                       // 16
+    "Last.",                              // 17
+    "\\end{document}"                     // 18
+  ];
+  const at = (n) => foldEnd((i) => doc[i - 1], doc.length, n);
+  eq("an environment folds to the line before its \\end", at(5), 7);
+  eq("the inner one of the same name folds on its own", at(6), null);
+  eq("a section folds to the line before the next of its level, past its subsections", at(3), 10);
+  eq("a subsection to the next heading above it, blank lines left out", at(9), 10);
+  eq("a starred section to \\end{document}", at(12), 17);
+  eq("the document environment folds too", at(2), 17);
+  eq("a commented \\begin opens nothing", at(13), null);
+  eq("nor one closed on its own line", at(14), null);
+  eq("nor one closed on the next", at(15), null);
+  eq("an ordinary line opens nothing", at(4), null);
+  eq("an \\end with no \\begin before it in reach is no fold",
+     foldEnd((i) => ["\\begin{x}", "a", "b"][i - 1], 3, 1), null);
+  eq("the scan stops at its limit", foldEnd((i) => (i === 1 ? "\\begin{x}" : "a"), 100000, 1, { limit: 50 }), null);
 }
 
 console.log(`\n${passed} passed, ${failed} failed`);

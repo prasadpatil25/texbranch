@@ -19,7 +19,7 @@
 // the page and injected through the emulator's 9p share, and packages are
 // installed from local files the same way.
 
-import { MOUNTPOINT, TRANSFER, MountError, MISSING, UNKNOWN, rc } from "./fs.js";
+import { DEVICE, MOUNTPOINT, TRANSFER, MountError, MISSING, UNKNOWN, rc } from "./fs.js";
 import { MAX_LINE_BYTES } from "./runner.js";
 
 /** Marker file that says a distribution is unpacked on the disk. */
@@ -42,6 +42,40 @@ export async function isInstalled(run, { mountpoint = MOUNTPOINT } = {}) {
 export async function release(run, { mountpoint = MOUNTPOINT } = {}) {
   const { ok, output } = await rc(run, `cat ${mountpoint}/${RELEASE} 2>/dev/null`);
   return ok ? output.split(/\r?\n/).pop().trim() : null;
+}
+
+/**
+ * Mount the disk and say which release it carries, in one console command,
+ * with `before` -- a caller's own preamble, such as setting a restored
+ * machine's clock -- in front of it.
+ *
+ * Right after a saved machine is restored, v86 has compiled none of the
+ * guest's code yet, and a command cost 0.2-0.4 s rather than the ~40 ms of a
+ * warm one (the smoke test's boot lines: one command for the clock, two for
+ * the mount, two for the release and the chroot's mounts, 1.9-2.4 s in all).
+ * This is the clock, the mount and the release as one, its release read by
+ * the shell's own `read` rather than a `cat`. It answers `mnt:<mountpoint>`
+ * once mounted and `rel:<release>` for a distribution, the words in shell
+ * variables so the echo cannot answer. Mounted `noatime`, as mount() in
+ * fs.js explains.
+ *
+ * Only the common case is here. A disk that will not mount -- blank and owed
+ * a format, already mounted, missing -- answers `mounted: false`, and the
+ * caller takes the path that tells those apart (open() in fs.js).
+ *
+ * @returns {Promise<{mounted: boolean, release: string|null, output: string}>}
+ */
+export async function openDisk(run, { mountpoint = MOUNTPOINT, device = DEVICE, before = "" } = {}) {
+  const file = `${mountpoint}/${RELEASE}`;
+  const { output } = await rc(
+    run,
+    `m=mnt; r=rel; ${before ? `${before}; ` : ""}` +
+    `if { [ -d ${mountpoint} ] || mkdir -p ${mountpoint}; } && mount -o noatime ${device} ${mountpoint} 2>&1; ` +
+    `then echo "$m:${mountpoint}"; v=; [ -f ${file} ] && read -r v < ${file}; [ -n "$v" ] && echo "$r:$v"; fi`
+  );
+  const mounted = answerFor(output, mountpoint, ["mnt"]) === "mnt";
+  const named = mounted ? String(output).match(/(?:^|\n)rel:(\S+)\s*(?=\n|$)/) : null;
+  return { mounted, release: named ? named[1] : null, output: String(output) };
 }
 
 /**
@@ -142,15 +176,23 @@ export async function unpack(run, {
  * `was:<target>` or `new:<target>`, the words held in variables so the
  * echoed command cannot read as an answer -- and the chain stops at the
  * first mount that fails, which is then the first target without one.
+ *
+ * And few processes in it: the mount table is read once, into a variable
+ * the shell's own `case` looks in, and a directory is made only when it is
+ * not there -- the distribution ships all three. Each target cost a `mount |
+ * grep` pair and a `mkdir`, nine programs started for the three mounts
+ * themselves, and on a machine just restored from its saved state each
+ * program's first start is slow (openDisk()).
  */
 export async function prepare(run, { mountpoint = MOUNTPOINT } = {}) {
   const targets = CHROOT_MOUNTS.map((spec) => `${mountpoint}/${spec.target}`);
   const steps = CHROOT_MOUNTS.map((spec, i) => {
     const target = targets[i];
     const mount = spec.bind ? `mount --bind ${spec.bind} ${target}` : `mount -t ${spec.type} ${spec.source} ${target}`;
-    return `{ mount | grep -q ' ${target} ' && echo "$w:${target}" || { mkdir -p ${target} && ${mount} 2>&1 && echo "$n:${target}"; }; }`;
+    return `{ case "$pm" in *" ${target} "*) echo "$w:${target}";; ` +
+      `*) { [ -d ${target} ] || mkdir -p ${target}; } && ${mount} 2>&1 && echo "$n:${target}";; esac; }`;
   });
-  const { output } = await rc(run, `w=was; n=new; ${steps.join(" && ")}`);
+  const { output } = await rc(run, `w=was; n=new; pm=$(mount); ${steps.join(" && ")}`);
   const mounted = [];
   for (const target of targets) {
     const answer = answerFor(output, target, ["was", "new"]);
@@ -168,8 +210,8 @@ export async function prepare(run, { mountpoint = MOUNTPOINT } = {}) {
 export async function release_(run, { mountpoint = MOUNTPOINT } = {}) {
   const targets = [...CHROOT_MOUNTS].reverse().map((spec) => `${mountpoint}/${spec.target}`);
   const steps = targets.map((target) =>
-    `{ mount | grep -q ' ${target} ' && { umount ${target} 2>&1; echo "$d:${target}"; }; }`);
-  const { output } = await rc(run, `d=down; ${steps.join("; ")}`);
+    `{ case "$pm" in *" ${target} "*) umount ${target} 2>&1; echo "$d:${target}";; esac; }`);
+  const { output } = await rc(run, `d=down; pm=$(mount); ${steps.join("; ")}`);
   return { released: targets.filter((target) => answerFor(output, target, ["down"])) };
 }
 

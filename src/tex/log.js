@@ -249,7 +249,17 @@ export function parse(text) {
 
     const warning = matchWarning(line);
     if (warning) {
-      const { message, consumed } = joinContinuations(lines, i, warning.raw);
+      const { message, consumed, prefixed } = joinContinuations(lines, i, warning.raw, warning.source);
+      // A package's own continuation lines were read as lines of their own
+      // before they joined the warning, and their parentheses moved the
+      // file stack's depth; they still do.
+      for (const taken of prefixed) {
+        for (const ch of taken) {
+          if (ch === "(") depth++;
+          else if (ch === ")") depth--;
+        }
+      }
+      while (stack.length && stack[stack.length - 1].depth > depth) stack.pop();
       i += consumed;
       result.warnings.push(classifyWarning(message, currentFile(stack)));
       continue;
@@ -541,16 +551,17 @@ export function engineMismatch(log) {
 
 /**
  * A line that begins a warning. Returns its raw text (which may already be
- * wrapped) or null.
+ * wrapped) and, for a package's or a class's, the name its own continuation
+ * lines are prefixed with; or null.
  */
 function matchWarning(line) {
+  const own = line.match(/^((?:Package|Class) (\S+) Warning: .*)$/);
+  if (own) return { raw: own[1], source: own[2] };
   const m =
     line.match(/^(LaTeX (?:Font )?Warning: .*)$/) ||
-    line.match(/^(Package (\S+) Warning: .*)$/) ||
-    line.match(/^(Class (\S+) Warning: .*)$/) ||
     line.match(/^(Overfull \\hbox .*)$/) ||
     line.match(/^(Underfull \\hbox .*)$/);
-  return m ? { raw: m[1] } : null;
+  return m ? { raw: m[1], source: null } : null;
 }
 
 /**
@@ -562,18 +573,58 @@ function matchWarning(line) {
  * blank line, at the next block, or after four lines -- enough for the longest
  * warning seen in the fixtures, short enough that an unwrapped warning never
  * eats the paragraph after it.
+ *
+ * A package or class goes on in lines of its own, prefixed with its name:
+ *   Package rerunfilecheck Warning: File `main.out' has changed.
+ *   (rerunfilecheck)                Rerun to get outlines right
+ *   (rerunfilecheck)                or use package `bookmark'.
+ * A line starting `(` is a block start (a file opening), so those stopped the
+ * join, and the warning read as its first line alone: rerunfilecheck's,
+ * natbib's and biblatex's requests for another pass were never seen.
+ * They are joined the way parseError() joins an error's, and do not count
+ * towards the four wrapped lines.
  */
-function joinContinuations(lines, start, raw) {
+function joinContinuations(lines, start, raw, source = null) {
   let message = raw;
   let consumed = 0;
-  for (let j = start + 1; j < lines.length && consumed < 4; j++) {
+  let wrapped = 0;
+  const prefixed = [];
+  const prefix = source ? `(${source})` : null;
+  for (let j = start + 1; j < lines.length && consumed < 16; j++) {
     const next = lines[j];
-    if (!next.trim() || BLOCK_START.test(next)) break;
+    if (prefix && next.startsWith(prefix) && /^\s/.test(next.slice(prefix.length))) {
+      message += " " + next.slice(prefix.length).trim();
+      prefixed.push(next);
+      consumed++;
+      continue;
+    }
+    if (wrapped >= 4 || !next.trim() || BLOCK_START.test(next)) break;
     message += " " + next.trim();
     consumed++;
+    wrapped++;
   }
-  return { message, consumed };
+  return { message, consumed, prefixed };
 }
+
+/**
+ * A warning that asks for another LaTeX pass, in the words packages use:
+ * LaTeX's "Label(s) may have changed. Rerun to get cross-references right",
+ * rerunfilecheck's "Rerun to get outlines right", natbib's "Rerun to get
+ * citations correct", hyperref's "Rerun to get /PageLabels entry",
+ * longtable's "Table widths have changed. Rerun LaTeX", biblatex's "Please
+ * rerun LaTeX". LaTeX's own wording was the only one read, so a longtable,
+ * a bookmark outline or a biblatex label stayed a pass behind.
+ */
+const RERUN = /\bRerun\b|\brun LaTeX again\b|Label\(s\) may have changed/i;
+
+/**
+ * Not a request for a LaTeX pass but for a tool before one -- biblatex's
+ * "Please (re)run Biber on the file: main and rerun LaTeX afterwards". The
+ * chain runs the tool when the pass wrote its input (a .bcf), and owes the
+ * pass when the tool's output moved; read as a rerun request, a machine
+ * without biber printed it on every pass and ran to the ceiling.
+ */
+const TOOL_REQUEST = /\(re\)run (?:Biber|BibTeX)\b|\brun (?:Biber|BibTeX)\b/i;
 
 /** What kind of warning this is, and where it points. */
 function classifyWarning(message, file) {
@@ -619,7 +670,7 @@ function classifyWarning(message, file) {
     };
   }
 
-  if (/Rerun to get cross-references right/.test(message)) {
+  if (RERUN.test(message) && !TOOL_REQUEST.test(message)) {
     return { kind: "rerun", message, file, line: null };
   }
   // The end-of-run summary of the per-reference warnings above it. It is not

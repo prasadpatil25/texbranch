@@ -7,7 +7,7 @@
 // Run with: node src/test-alpine.mjs
 
 import {
-  isInstalled, release, unpack, prepare, release_, inside,
+  isInstalled, release, openDisk, unpack, prepare, release_, inside,
   useLocalRepository, addLocal, installFromRepo, installFromTl, installed, bootstrap, stage,
   installPackages, warmEngine, ensureTexmfFontconfig, installedTl, archivesPresent, registerMapFiles,
   RELEASE, TL_CACHE, TL_ARCHIVE, TL_LOCAL_DB
@@ -54,17 +54,18 @@ function scriptedGuest(replies) {
 }
 
 /**
- * prepare()'s one command, played against a set of mounts: each step is
- * `{ mount | grep -q ' T ' && echo "$w:T" || { mkdir -p T && MOUNT 2>&1 &&
- * echo "$n:T"; }; }`, chained with &&, so the chain stops at the first
- * mount that fails (`failOn`, a target). And release_()'s, whose steps
- * answer `down:T` for each target that was mounted.
+ * prepare()'s one command, played against a set of mounts: the mount table
+ * read once (`pm=$(mount)`), then each step `{ case "$pm" in *" T "*) echo
+ * "$w:T";; *) { [ -d T ] || mkdir -p T; } && MOUNT 2>&1 && echo "$n:T";;
+ * esac; }`, chained with &&, so the chain stops at the first mount that
+ * fails (`failOn`, a target). And release_()'s, whose steps answer `down:T`
+ * for each target that was mounted.
  */
 function mountReplies(mounts, { failOn = null } = {}) {
   return [
-    [/^w=was; n=new; /, (cmd) => {
+    [/^w=was; n=new; pm=\$\(mount\); /, (cmd) => {
       const lines = [];
-      for (const [, target, mount] of cmd.matchAll(/mount \| grep -q ' (\S+) ' && echo "\$w:\S+" \|\| \{ mkdir -p \S+ && (mount [^;]+?) 2>&1 && echo "\$n:\S+"; \}/g)) {
+      for (const [, target, mount] of cmd.matchAll(/case "\$pm" in \*" (\S+) "\*\) echo "\$w:\S+";; \*\) \{ \[ -d \S+ \] \|\| mkdir -p \S+; \} && (mount [^;]+?) 2>&1 && echo "\$n:\S+";; esac; \}/g)) {
         if (mounts.has(target)) { lines.push(`was:${target}`); continue; }
         if (target === failOn) return [[...lines, `${mount.split(" ")[0]}: mounting ${target} failed: Permission denied`].join("\n"), 1];
         mounts.add(target);
@@ -72,9 +73,9 @@ function mountReplies(mounts, { failOn = null } = {}) {
       }
       return [lines.join("\n"), 0];
     }],
-    [/^d=down; /, (cmd) => {
+    [/^d=down; pm=\$\(mount\); /, (cmd) => {
       const lines = [];
-      for (const [, target] of cmd.matchAll(/mount \| grep -q ' (\S+) ' && \{ umount \S+ 2>&1; echo "\$d:\S+"; \}/g)) {
+      for (const [, target] of cmd.matchAll(/case "\$pm" in \*" (\S+) "\*\) umount \S+ 2>&1; echo "\$d:\S+";; esac; \}/g)) {
         if (!mounts.has(target)) continue;
         mounts.delete(target);
         lines.push(`down:${target}`);
@@ -124,6 +125,32 @@ console.log("\nseeing what is already on the disk");
   const full = livingGuest({ hasRelease: true });
   check("a disk that has one is recognised", await isInstalled(full));
   eq("and names the release", await release(full), "3.20.10");
+}
+
+console.log("\nmounting the disk and naming its release in one command");
+{
+  // openDisk()'s command, played: the mount succeeds or not, and the release
+  // file is there or not. The answers are lines of their own; the echo
+  // carries `$m:/disk` and `$r:$v`, never the words.
+  const guest = (mounts, release) => scriptedGuest([[/^m=mnt; r=rel; /, (cmd) => {
+    if (!mounts) return ["mount: mounting /dev/sda on /disk failed: Invalid argument", 0];
+    return [["mnt:/disk", release ? `rel:${release}` : ""].filter(Boolean).join("\n"), 0];
+  }]]);
+  const both = guest(true, "3.24.0");
+  eq("a disk with a distribution is mounted and named", await openDisk(both, { before: "date -s @1 >/dev/null 2>&1" }),
+     { mounted: true, release: "3.24.0", output: (await openDisk(guest(true, "3.24.0"))).output });
+  eq("in one command", both.seen.length, 1);
+  check("which carries the caller's preamble first, then the mount, noatime",
+        /^m=mnt; r=rel; date -s @1 >\/dev\/null 2>&1; if .*mount -o noatime \/dev\/sda \/disk 2>&1; then/.test(both.seen[0]),
+        both.seen[0]);
+  check("and reads the release with the shell's own read", /read -r v < \/disk\/etc\/alpine-release/.test(both.seen[0]) &&
+        !/\bcat\b/.test(both.seen[0]), both.seen[0]);
+  const blank = await openDisk(guest(true, null));
+  eq("a disk with none is mounted and names nothing", [blank.mounted, blank.release], [true, null]);
+  const refused = await openDisk(guest(false, null));
+  eq("a disk that will not mount says so, for the caller's careful path", [refused.mounted, refused.release], [false, null]);
+  const silent = await openDisk(scriptedGuest([[/^m=mnt; /, ["", 0]]]));
+  eq("an echo alone is no answer", [silent.mounted, silent.release], [false, null]);
 }
 
 // ---------------------------------------------------------------- unpack
@@ -331,6 +358,15 @@ console.log("\npreparing a chroot");
       try { await prepare(real("/disk/sys")); } catch (e) { err = e; }
       check("a mount the shell refuses is named", err && /preparing \/disk\/sys failed/.test(err.message), err && err.message);
       eq("the chain stopped there", (await release_(real())).released, ["/disk/proc"]);
+      // openDisk() through the same shell, against a mountpoint in the scratch
+      // directory that holds a release file -- and one that does not.
+      spawnSync(shell, [], { cwd: dir, encoding: "utf8", input: "mkdir -p d/etc e && printf '3.24.0\\n' > d/etc/alpine-release\n" });
+      const opened = await openDisk(real(), { mountpoint: "./d", before: "x=1" });
+      eq("a real shell mounts the disk and reads its release", [opened.mounted, opened.release], [true, "3.24.0"]);
+      const none = await openDisk(real(), { mountpoint: "./e" });
+      eq("and names none on a disk without one", [none.mounted, none.release], [true, null]);
+      const refusedDisk = await openDisk(real("./f"), { mountpoint: "./f" });
+      eq("and one the shell will not mount is not mounted", [refusedDisk.mounted, refusedDisk.release], [false, null]);
     } finally {
       try { rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }); } catch { /* left in tmp */ }
     }

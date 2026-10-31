@@ -23,16 +23,21 @@ src/device/       the five-operation device contract + memory.js and nbd.js;
                   prefetch.js (fetching the image's first reads ahead)
 src/guest/        driving a guest shell: runner, control (client), fs, alpine, net
 src/net/          the tab's TCP/IP stack and the allowlisted outbound gateway
-src/tex/          project.js (the project lane), files.js (workspace), compile,
+src/tex/           project.js (the project lane), files.js (workspace), compile,
                   log, packages, profile (image geometry), synctex, editing
                   (editor bookkeeping, scan diffs), maindoc (main document),
                   viewer (PDF viewer layout, zoom, search), assist (completion,
-                  outline, word count, spellcheck exclusions), history (versions,
+                  outline, folding, word count, spellcheck exclusions), history (versions,
                   line diffs), lint (chktex), syncplan (which lane syncs when),
                   busytex (BusyTeX: the WASM pdfLaTeX and XeLaTeX),
+                  busytex-worker (its single-file .bcf read), busytex-runs
+                  (the engine runs a BusyTeX compile leaves out), bibtex8 (pdfTeX's
+                  .aux escapes for BusyTeX's BibTeX), biber (BusyTeX's
+                  standalone biber runner, used by both compile lanes),
                   wasm (Tectonic XeLaTeX, no longer routed),
                   preamble (a document's preamble dumped as a format),
-                  opentype (what a font file says its family and face are)
+                  opentype (what a font file says its family and face are),
+                  zip (the project as a .zip)
 src/ui/           terminal renderer and keyboard mapping
 src/analysis/     measurement harnesses behind the paper's tables (some need tokens)
 app/tex.html+tex.js    the LaTeX app (the main thing being built)
@@ -109,10 +114,13 @@ Get-ChildItem src/test*.mjs | ForEach-Object { node $_.FullName }   # all of the
 Each prints `N passed, 0 failed` and exits non-zero on failure. There is no
 shared test library: each file defines its own `check(name, ok, detail)` /
 `eq` / `same` helpers and a header comment saying why the suite exists. Follow
-that shape when adding one. Current state: 40 suites, 3180 assertions, no
+that shape when adding one. Current state: 41 suites, 3347 assertions, no
 network, no tokens (`test-fake-github.mjs` self-skips with a reason when there
 is no POSIX shell; `test-tex-wasm.mjs` reads the vendored archives from disk;
-`test-tex-biber.mjs` drives a fake worker, not BusyTeX's assets).
+`test-tex-biber.mjs` drives a fake worker, not BusyTeX's assets;
+`test-tex-busytex.mjs` plays BusyTeX's pass loop over a fake filesystem;
+`test-tex-zip.mjs` reads its archives back with a reader of its own, and with
+the host's tar where that reads zips -- Windows' does).
 
 Rules that keep the suites meaningful:
 
@@ -411,9 +419,8 @@ A biblatex style is its files, planned like an import: `style=x` is
 the image has), and biblatex's own `Style 'x' not found` is those files
 missing in the log. The upstream Inria poster's `style=apa` stopped there
 with `biblatex-apa` in the mirror. (It then needs biber: the image has none,
-but the machine lane runs BusyTeX's WASM copy in the page for a .bcf --
-`src/tex/biber.js`; the BusyTeX lane still sends `biber: false`.) The WASM
-lanes' `texNeeds()` asks the same.
+but both compile lanes run BusyTeX's WASM copy in the page for a .bcf --
+`src/tex/biber.js`.) The WASM lanes' `texNeeds()` asks the same.
 A babel language is its `.ldf` the same way (`texBabelLanguages()`): each
 option of `\usepackage[...]{babel}` that can be a language name, a `main=`,
 and the class's options in a source that loads babel; babel's keys, a
@@ -595,18 +602,41 @@ and it loads xmpincl at top level because current kernels refuse a package in a
 group. `psdextra.def` must be the version matching the bundle's hyperref -- a
 stale one is a hard error -- so `src/test-tex-wasm.mjs` compares them.
 
-No shell-escape under WASM. BusyTeX ships the biber assets but this lane
-sends `biber: false`, so a `backend=biber` project falls back to bibtex8 and
-prints undefined citations. The machine lane is served by those same assets
-through its own worker (`src/tex/biber.js`, `src/tex/biber-worker.js`): when
-a machine pass writes a .bcf and the guest biber exits 127, the page takes
-the .bcf and the project's .bibs, runs BusyTeX's biber, writes the .bbl back,
-and the next machine pass typesets a real bibliography. Measured in
-`tools/smoke-tex.mjs --biber` (a first compile that also installed logreq and
-etoolbox): pass 1 147-190 s, the browser's biber 3.8-4.2 s, pass 2 26-29 s,
-no undefined citation, 67 checks passed. The WASM lane builds no xref, so
-\Sref/\Mref projects print ?? there. `tools/smoke-tex.mjs --busytex` compiles through
-BusyTeX's XeTeX and pdfTeX and the machine; `--resume` adds the `texs/resume`
+No shell-escape under WASM. BusyTeX ships the biber assets, and both compile
+lanes use them through the page's own worker (`src/tex/biber.js`,
+`src/tex/biber-worker.js`); BusyTeX's built-in biber is never sent a job. When
+a machine pass writes a .bcf and the guest biber exits 127, the page takes the
+.bcf and the project's .bibs, runs the runner, writes the .bbl back, and the
+next machine pass typesets a real bibliography. BusyTeX's pdfLaTeX lane does
+the same from the .bcf its first pass writes: the upstream worker exposes only
+a whole-project read, so `src/tex/busytex-worker.js` wraps it and adds one
+file read; the page's runner returns the .bbl, and a second compile with both
+bibtex and biber off typesets it. The `.bcf` is the fact, not a source string:
+the default backend and one a class or style sets are invisible to a scan.
+The `.bcf` is also excluded from the files handed to BusyTeX, so a previous
+compile cannot select biber for a run that failed before writing a new one.
+Measured in `tools/smoke-tex.mjs --biber` (a first compile that also installed
+logreq and etoolbox): pass 1 147-190 s, the browser's biber 3.8-4.2 s, pass 2
+26-29 s, no undefined citation, 67 checks passed. With `--busytex --biber`,
+the same document compiles through BusyTeX pdfLaTeX after its machine copy is
+removed: the browser's biber runs from the new .bcf, the bibliography
+resolves, and the run passes 83 checks. A classic `\bibliography` with a
+non-ASCII key needs one more step under BusyTeX pdfLaTeX: pdfTeX writes the
+key's bytes into the .aux as `^^c3^^bc`, and `bibtex8 --8bit` takes that form
+literally, so the key is undefined. The wrapper decodes those high bytes in
+the .aux just before BibTeX runs (`decodeCaretEscapes()` in
+`src/tex/bibtex8.js`); XeTeX writes raw UTF-8 and needs nothing. The
+machine chain does the same for an .aux its bibliography scan finds an
+escape in (`caret:` from `BIB_AUXES`), and reads no .aux to find out: read
+before every bibtex run, a compile with citations paid a round trip an
+.aux, nearly always to find nothing. The same
+documents carry Unicode prose and .bib fields through the machine and
+BusyTeX's pdfLaTeX and XeLaTeX; the checks are that they compile with no
+errors and the citation resolves, not that text extraction preserves every
+glyph -- OT1's ToUnicode map still drops `ł` from copied text although the
+page shows it. The WASM lane builds no xref, so \Sref/\Mref projects print ??
+there. `tools/smoke-tex.mjs --busytex` compiles through BusyTeX's XeTeX and
+pdfTeX and the machine; `--resume` adds the `texs/resume`
 document and compiles it through the machine and BusyTeX's pdfTeX and XeTeX,
 which need Lato and Font Awesome 5.
 
@@ -672,6 +702,36 @@ its own; the file being left is saved behind the holder too
 (`leaveFile()`), its copy taking the text at once. Without a copy the
 editor says it is waiting for the machine, and the latest click wins.
 
+**What the page offers around the editor, and the rules they keep.** Clean
+(compile from scratch) removes the main document's build outputs
+(`cleanable()` in `src/tex/project.js`) and keeps its PDF, another root
+document's outputs, and a `.bbl` in a project with no `.bib`: a
+submission's hand-made bibliography (arXiv asks for one) is a build output
+by name, so on no branch, and removing it would lose it. It keeps the
+preamble format too: one that breaks a pass is dropped by the pass, and
+the first version of Clean that dropped it cost every pass from scratch
+its preamble (the ETSII template's first pass, on a user's machine: 335 s
+with it, 377 s without). From scratch is about three passes where a
+recompile is one, so after a last pass over 30 s Clean asks first. Download .zip
+(`src/tex/zip.js`) carries what `project/` on the branch would: no build
+outputs, no main PDF, no path a git tree cannot hold. Every upload -- the
+file picker, the folder picker, files or folders dropped on the tree (on a
+folder's row, inside it) -- goes through `uploadEntries()`, which writes
+them as archives (`apply()`) and schedules the sync. The Log tab is the
+last compile's transcript (`logText` from the machine chain, BusyTeX's
+whole record from the WASM lane). The sync indicator and the "Leave site?"
+guard count what a writer would lose: unsaved text, failed saves, and paths
+the project lane owes -- the machine lane's own changes sync when the tab
+is hidden. The editor wraps long lines (on by default), matches brackets,
+and folds environments and sections (`foldEnd()` in `src/tex/assist.js`);
+the PDF has a page box. A machine compile over a minute is offered the
+tab's engine ("Compile in the tab", `offerTab()`), once a session, when
+nothing in it needs the machine -- an engine BusyTeX has, no program run
+through shell escape, no cross-document xref, BusyTeX's assets served: the
+machine's pdfTeX runs on an emulated x86, and the ETSII thesis template
+took 4-6 minutes a pass there against 45 s for the whole compile in the
+tab, and 15 s for the next one (measured in `--etsii-machine`).
+
 Dev loop: there is no HMR. After changing anything under `app/`, the user
 reloads the page. A machine that is mid-session keeps its state on the branch,
 not in the tab, but the tab holds the only device -- closing it before syncing
@@ -692,8 +752,9 @@ node tools/smoke-tex.mjs --rrd      # --busytex, plus texs/rrd's IEEE paper unde
 node tools/smoke-tex.mjs --install  # plus tlmgr installing fontawesome5 from the mirror
 node tools/smoke-tex.mjs --inria    # --busytex, plus texs/inria's poster: BusyTeX XeLaTeX, then the machine
 node tools/smoke-tex.mjs --shell    # plus a document running a program the machine lacks
-node tools/smoke-tex.mjs --biber    # plus a biblatex document: BusyTeX's biber runs in the tab
+node tools/smoke-tex.mjs --biber    # plus a biblatex document: the page's biber (with --busytex, its pdfLaTeX lane too)
 node tools/smoke-tex.mjs --etsii    # --busytex, plus the Spanish ETSII template: babel-spanish from the mirror
+node tools/smoke-tex.mjs --etsii-machine  # --etsii, plus the template from scratch on the machine (~20 min) and the tab's offer
 ```
 
 It serves the repo with Range support, boots the page in headless Chrome from
@@ -710,15 +771,38 @@ After the first compile it sweeps the editor/PDF split a frame at a time
 and counts `ResizeObserver loop` error events, which must be none: the PDF
 pane's refit ran inside its own observer's callback and resized what it
 observed (now in the next frame, with the pane's scrollbar gutter reserved).
+Then it uses the tools around the editor: it checks that lines wrap and the
+document environment folds, that the page box shows page 1, that clicking
+the compile's status opens the whole log, and that the sync indicator says
+something it can say; it catches Download .zip at the anchor's click and
+reads the archive back (sources in, the build's outputs and main PDF out),
+and drops a file on the tree with a synthetic `DragEvent`. Clean comes last
+of all, after the fourth boot -- it removes the build's outputs, which the
+steps before it rely on -- and must say it removed `main.aux` and compile
+with the preamble format, which it keeps. The page asks before it is left
+with unsynced work; Chrome shows that question only after a real user
+gesture, which the driver never makes, but the driver answers one if it
+comes rather than hang a navigation.
+After the preamble format's checks it compiles twice with nothing changed
+between, the digest threshold lowered for the starter: the second compile
+must show the disk's PDF and run no pass, and one after an edit must run.
 Before the requested sync, the in-memory host holds the branch's ref update
 open for 30 s (`holdRef()` in `tools/fake-git-host.mjs`) while a compile is
-clicked, and the compile must finish while the commit is still out.
+clicked, and the compile must finish while the commit is still out. Every
+sync already started lands first: a compile longer than the idle stretch
+(`--etsii-machine`'s 20 minutes) leaves its idle sync uploading here, the
+hold caught that one, and the clicked sync queued behind it took the
+compile's writes, so nothing was left owed to check.
 A third boot makes its pull fail and checks that nothing is committed at boot
-and an edit reaches only the machine lane; a fourth finds that edit newer on
-the disk and commits it.
+and an edit reaches only the machine lane; it then compiles, digested, and
+syncs, and the fourth boot's first compile, nothing changed, must run no
+pass -- a session's usual first click. The fourth finds the third's edit
+newer on the disk and commits it.
 `--busytex` adds BusyTeX compiles, XeLaTeX and pdfLaTeX (about 340 MB of
 packs, loaded in the tab); it needs `node spikes/tex/busytex.mjs` to have run,
-and without it the smoke compiles nothing in the tab. `--resume` implies
+and without it the smoke compiles nothing in the tab. With `--biber` its
+pdfLaTeX lane also compiles the biblatex document through the page's biber,
+after removing the machine lane's .bbl. `--resume` implies
 `--busytex` and also uploads `texs/resume` and compiles it, BusyTeX taking
 Lato whole from its container unpacked in the machine's memory (Font
 Awesome 5 the packs carry), and checks the machine sync after stays small; `--rrd` implies it
@@ -792,10 +876,9 @@ Measured, so do not undo these without measuring again:
   - *What the machine can run.* `apk --version`, `pdflatex --version` and
     the engine probe were three chroots on the path, each a program's first
     start in the session: 2.8 s of a 5.5 s reboot. Boot now asks only the
-    release (`alpine.release()`, one question where `isInstalled()` and
-    `release()` were two, handed to `bootstrap({ installed, verify: false })`)
-    and makes the mounts; `probeMachine()` asks the rest in one chroot once
-    the page is running (1.4-2.3 s, in the background), then the install
+    release (with the mount since, below); `probeMachine()` makes the
+    chroot's mounts and asks the rest in one chroot once the page is
+    running (1.4-2.3 s, in the background), then the install
     index and the warm-up start. A compile clicked first waits for the
     probe's lock or asks its own (`hasTexlive()`, `probeCompilers()`). A
     disk whose apk will not run now boots with a warning; it used to fail
@@ -811,6 +894,22 @@ Measured, so do not undo these without measuring again:
     forever. Not restored, the fetch is aborted.
   - *A second scan.* `openFile()` rescanned the project right after boot's
     own scan; boot opens with `{ refresh: false }`.
+  - *Commands after the prompt.* Just after a restore v86 has compiled none
+    of the guest's code: a command cost 0.2-0.4 s where a warm one is
+    ~40 ms, and the chroot's three mounts, one command, still 1.1-1.5 s. So
+    the clock, the mount and the release are one command (`openDisk()` in
+    `src/guest/alpine.js`; the careful `fs.open()` only for a disk that will
+    not mount that way); the chroot's mounts left the path for
+    `probeMachine()`, which holds the guest first after boot, every chroot
+    user putting them up itself when they are down, as after a sync
+    (`ensureChroot()`, which takes the release boot read); `prepare()` and
+    `release_()` read the mount table once and start no `mkdir` for a
+    directory that is there; and the first file opens from the copy the
+    pull read or the starter wrote (`openFile({ trusted: true })`), not read
+    again on the path or checked behind it. Measured in the smoke test on a
+    quiet machine, one run before and two after: reboots 4.1-4.9 s →
+    1.9-3.2 s ("booted in"), the second boot click-to-running 5.0 →
+    2.6-2.9 s.
   The first boot of a smoke run has one stall of ~5 s that lands in
   whichever step is running at the time -- `image` (the image's HEAD and
   `image.json`) in two runs, `mount` in a third -- and in no later boot of
@@ -873,7 +972,13 @@ Measured, so do not undo these without measuring again:
   journal sample 28.3 s full with ±15% run-to-run noise, draft mode's best 10%.
   The chain cannot know a pass is the last until it has run, and guessing
   wrong costs a whole extra pass, so a saving under 10% never pays for the
-  risk. `spikes/tex/compile-cost.mjs` prices the same variants.
+  risk. `spikes/tex/compile-cost.mjs` prices the same variants. Measured
+  again on the ETSII thesis template (TikZ, pgfplots, circuitikz, 38 pages),
+  the page's own machine in Chrome, full and draft passes by turns: full
+  309 and 242 s, draft 332 and 338 s -- nothing saved. Its pass is TeX's
+  own macro work, not the PDF's writing; the passes from scratch were 403,
+  293 and 235 s here and 377, 307 and 236 s on a user's machine. What does
+  help a document like that is the tab's engine (below), not the machine.
 - **A between-passes tool owes a pass only when its output moved**
   (`runTools()` in `src/tex/compile.js`). `prepare()` clears `.idx`, `.glo`,
   `.acn`, `.nlo` and `.bcf`, so makeindex, makeglossaries, nomencl and biber
@@ -932,6 +1037,26 @@ Measured, so do not undo these without measuring again:
   `.aux` digest before pass 1 rides `prepare()`'s command, after pass 1 the
   tools' question, and after a later pass is asked only while something is
   unresolved, so a document that settles pays no round trip for it.
+- **A pass owes another for what it rewrote that LaTeX keeps quiet about.**
+  A table of contents, the lists of figures, tables, algorithms and
+  listings, and beamer's navigation are written at a pass's end and
+  typeset by the next, and LaTeX prints nothing when one moves: a
+  document's first compile showed an empty table of contents, and every
+  later one the previous compile's. Their digests (`READ_BACK` in
+  `src/tex/compile.js`) ride `prepare()` before pass 1 -- twelve hex digits
+  each, so all seven fit the console's tail -- and the tools' question after
+  it, and a later pass's question once a pass has written any; one rewritten
+  with other bytes owes a pass (a `read-back` step). A document without any
+  pays nothing. And a package's own request is read as one (`RERUN` in
+  `src/tex/log.js`): rerunfilecheck's "Rerun to get outlines right", natbib's
+  citations, hyperref's page labels, longtable's "Table widths have changed.
+  Rerun LaTeX", biblatex's "Please rerun LaTeX". Their lines go on prefixed
+  `(package)`, which the parser took for a file opening, so each warning
+  ended at its first line and only LaTeX's own words counted
+  (`joinContinuations()`). biblatex's "Please (re)run Biber ... and rerun
+  LaTeX afterwards" is a tool's request, not a pass's: counted, a machine
+  without biber would run every compile to the ceiling. A request still
+  pending at the ceiling is said in the console.
 - **Many files reach the disk as one tar archive** (`apply()` in
   `src/tex/files.js`, `tar()` in `src/tex/archive.js`); restoring a version
   uses it. Measured on the guest, thirty small files: 2.7-5.0 s as one
@@ -955,7 +1080,7 @@ Measured, so do not undo these without measuring again:
   `src/tex/files.js`). Both used to `list()` the project and `read()` every
   file on every compile -- a test -f and a cp each, two round trips a file,
   about 3 s for a forty-file project before the engine started. Now one
-  `scan()` (the same two round trips as `list()`, with each file's size and
+  `scan()` (one round trip, as `list()` is, with each file's size and
   nanosecond mtime) decides which files to re-read; the rest come from a
   cache keyed by the emulator, shared by Tectonic and BusyTeX, and a deleted
   file drops out of it. A rewrite that keeps size and mtime (`touch -r`,
@@ -966,6 +1091,70 @@ Measured, so do not undo these without measuring again:
   the first compile of a session read them a file at a time, and the PDF,
   log and synctex go back as one (`apply()`). A file the scan listed and
   the archive lacks was deleted in between and is left out.
+- **A listing is one command.** `scan()` and `list()` each sent a `mkdir -p`
+  of the project before their `find`, two round trips where one is enough:
+  the directory is on every disk but a blank one's first look, so the
+  `mkdir` runs only after a `find` that failed (`findOrMake()` in
+  `src/tex/files.js`). They run on the boot's path, after every compile and
+  file operation, and in every WASM compile.
+- **BusyTeX leaves out engine runs that would repeat the one before**
+  (`src/tex/busytex-runs.js`, applied to the pipeline by the page's worker
+  wrapper). The pipeline has one shape for every document: pdfTeX once in
+  batchmode, up to three more passes while the log asks for one, and a last
+  nonstopmode pass after the batchmode pass that settled -- three engine
+  runs for a one-page document, four for a draft with a dangling `\ref`
+  ("There were undefined references" is one of its rerun patterns). A run
+  whose files are, byte for byte, the ones the run before it read, when
+  that run wrote back what it read, would write the same files again, and
+  the pipeline is handed that run's answer instead: 3 → 2 runs and 4 → 2
+  (`src/test-tex-busytex.mjs` plays the loop over a fake filesystem). Only
+  the interaction mode and pdfTeX's default `--output-format=pdf` may differ
+  between the runs compared; the hook is `_run_cmd`, which every run passes
+  through with the filesystem it uses, so a module the pipeline reloads is
+  covered, and it decodes pdfTeX's `^^xx` `.aux` escapes before bibtex8 too.
+  BusyTeX also compiles `verbose: "silent"`: "info" ran every engine with
+  `-kpathsea-debug 32`, a line for every file a pass looked up, each one a
+  message posted to the page. And the page parses the last engine run's
+  LOG alone (`texLogOf()` in `src/tex/busytex.js`): BusyTeX's `log` is every
+  run's record, in which the transcript appeared twice -- pdfTeX's
+  nonstopmode pass prints it to STDOUT, and xdvipdfmx's record reads the TeX
+  log as its own -- so every error, warning and undefined citation counted
+  twice. `<job>.log` on the disk is that log; the whole record goes to the
+  page's Log tab. Measured in the smoke test (`--busytex`, its small
+  project, one run before and three after): pdfLaTeX 1,214 ms with three
+  engine runs → 551-821 ms with two and one left out; XeLaTeX's first
+  compile of a session, two runs either way, 11.4 s → 4.9-6.9 s.
+- **A biblatex document's first BusyTeX compile is one engine run.** The
+  page's biber makes the .bbl from the .bcf the first compile writes, and
+  the second compile starts from an empty project directory; the first ran
+  its whole pass sequence anyway, every pass typesetting citations that
+  could not resolve yet. The ETSII thesis template was six engine runs (50 s
+  in `--etsii`), three of them those. When a source loads biblatex, the
+  first compile is sent with `rerun: false`, the run that writes the .bcf
+  alone; without a .bcf after a run that worked (biblatex's bibtex
+  backend), the whole compile follows, and a run that failed is the answer.
+  So does the whole compile when the page's biber fails: that one run
+  resolved no reference either, so its PDF is no compile's answer. The
+  compile after biber is outside biber's `try`: an engine crash there is
+  the engine's (`engineCrashed`, the machine fallback), not a biber failure
+  with the first run's PDF shown.
+- **A BusyTeX compile starts where the job's last good one ended.** Every
+  compile began from an empty project directory, so an unchanged recompile
+  ran its whole pass sequence again. The worker now reports what a compile's
+  runs wrote that a pass reads back (`generated`: the .aux and those of
+  `\include`d files, the contents lists, the outline, a custom list such as
+  the ETSII template's `.locode`, bibtex8's .bbl) and whether its last run
+  wrote back what it read (`fixed_point`); the page keeps them per job and
+  engine, with the .bbl its biber made, and hands them to the next compile,
+  over any disk copy of the same name (the machine lane's .lof is older or
+  another engine's). Its first run then reads what it will write, and
+  `busytex-runs.js` leaves out the rest; for a biblatex document whose
+  biber makes the same .bbl, the first compile's run is the compile. A
+  compile that failed carries nothing, so the next starts from scratch, and
+  so does one after Clean (`forget()`). `.bcf` and `.run.xml` are not in
+  the comparison: biber's and latexmk's to read, no run's, and a compile's
+  first run writes a .bcf it was not handed, which counted as a change and
+  kept every biblatex document from its fixed point.
 - **The machine chain reads in archives too** (`readMany()` in
   `src/tex/compile.js`): the root `.tex` sources in one command before the
   passes (they were a `read()` each, for an xref scan that finds nothing in
@@ -1047,6 +1236,35 @@ Measured, so do not undo these without measuring again:
   at run time and a format does not keep them, gzip or not. So only a format
   that worked is kept, and a refusal is kept as well; otherwise each session
   would dump, restore and fail it again.
+- **A compile that would change nothing is not run.** On a user's machine
+  the ETSII thesis's first compile after a boot, nothing changed since its
+  last, was a 335 s pass that wrote the PDF already on the disk -- the
+  usual first click of a session. A machine compile that ended with
+  nothing owed (the loop's own fixed point: no error, no rerun asked for,
+  no tool or read-back file owing one), its PDF written, and whose passes
+  took at least 30 s (`DIGEST_AFTER_MS`), digests what it left
+  (`projectDigest()` in `src/tex/compile.js`, one command after the
+  passes): every project file by content, a `.git/` pruned, and the TeX
+  tree's `texlive.tlpdb` and `texmf-dist/ls-R` by size and time, which an
+  install moves. The page keeps the digest in this browser (localStorage
+  `tex.upToDate`, under the format key, the newest 32), and before the next
+  machine compile of that document with that compiler asks the disk for it
+  first (`upToDate()`): the same, and the PDF, synctex and log on the disk
+  are the compile's answer -- no pass, no format restored, nothing written,
+  nothing synced; different, and the record is dropped and the compile
+  runs. By content, not by time: a same-size edit saved in the second the
+  compile ended has the same whole-second time, and a record that took it
+  for unchanged would show a stale PDF as current. A digest reads every
+  project file after such a compile and before the next, so passes of
+  seconds are not digested. Never for cross-document xref projects (their
+  freshness is the xref files' times) or DVI engines (the converter writes
+  the PDF after the passes); Clean drops the record. Like latexmk, a
+  document whose output moves with the clock (`\today`) is not recompiled
+  for it; Clean does that. The smoke test checks it within a session and
+  across a reload, with the threshold lowered for the starter. Measured
+  there (its small project, one run, on a host short of memory): the
+  digest 67 ms; a compile with nothing changed 0.2 s click to PDF, and a
+  new session's first, nothing changed, 0.9 s (the check 0.3 s of it).
 
 - **A boot on the image restores a saved machine instead of booting the
   kernel** (`spikes/tex/boot-state.mjs`, `bootState()` in `src/tex/profile.js`,
@@ -1141,14 +1359,14 @@ to shrink them. Use a repo you do not mind filling with junk.
 - The boot "-site" publish lane and the machine lane must never share a ref.
 - No biber in the image. The prepared Alpine 3.24 image and its rootfs ship
   no biber package for x86, so it cannot be installed from the baked mirror
-  either. The page runs BusyTeX's standalone biber WASM for a machine compile
-  that reaches a .bcf (`src/tex/biber.js`, `src/tex/biber-worker.js`): the
-  .bcf and the project's .bib files go to a worker, its .bbl comes back, and
-  the next machine pass typesets it. Nothing is installed and the image's
-  identity -- which every branch's manifest names -- does not move. A checkout
-  without BusyTeX's assets (`spikes/tex/image/busytex/`, built by
-  `node spikes/tex/busytex.mjs`) still gets the old answer: biber exits 127
-  and the page names it missing with the machine's reason.
+  either. Both compile lanes run BusyTeX's standalone biber WASM in the page
+  for a .bcf (`src/tex/biber.js`, `src/tex/biber-worker.js`): the .bcf and the
+  project's .bib files go to a worker, its .bbl comes back, and the next pass
+  typesets it. Nothing is installed and the image's identity -- which every
+  branch's manifest names -- does not move. A checkout without BusyTeX's
+  assets (`spikes/tex/image/busytex/`, built by `node spikes/tex/busytex.mjs`)
+  still gets the old answer: biber exits 127 and the page names it missing
+  with the machine's reason; the BusyTeX lane cannot start at all.
 - **Tectonic's `\XeTeXglyphname` traps** ("memory access out of bounds"),
   and fontawesome7 calls it on every glyph as it loads. Measured one call per
   fresh engine: Latin Modern trapped on glyphs 1 and 5, academicons' TrueType
@@ -1162,10 +1380,8 @@ to shrink them. Use a repo you do not mind filling with junk.
   runs on Tectonic: BusyTeX's XeTeX compiles fontawesome7 and the Inria
   poster (see the engine menu above). The crash marking and the fallback to
   the machine built for it now serve the BusyTeX lane.
-- The BusyTeX lane ships biber assets but does not wire them (`biber: false`),
-  so a biblatex `backend=biber` project under WASM pdfLaTeX falls back to
-  bibtex8 and prints undefined citations. Xref is VM-only under both WASM
-  lanes.
+- Xref is VM-only under both WASM lanes: a project using \Sref/\Mref prints
+  ?? when it compiles through BusyTeX.
 - BusyTeX compiles with what the machine has or the mirror's containers
   carry, and no more. On the `texs/` samples: `uniTS`'s physics and
   interval and `inria`'s multiobjective are in the image's tree; `inria`'s

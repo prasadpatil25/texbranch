@@ -684,8 +684,7 @@ export async function list(run, emulator, {
   const root = `${mountpoint}/${PROJECT_DIR}`;
   const share = shareName("ls");
 
-  await rc(run, `mkdir -p ${quote(root)}`);
-  const { ok, output } = await rc(run, `find ${quote(root)} -type f > ${quote(`${transfer}/${share}`)} 2>&1`);
+  const { ok, output } = await findOrMake(run, root, `find ${quote(root)} -type f > ${quote(`${transfer}/${share}`)} 2>&1`);
   if (!ok) {
     await dropShare(run, emulator, share, transfer);
     throw new MountError(UNKNOWN, `listing the project failed.`, output);
@@ -780,9 +779,8 @@ export async function scan(run, emulator, {
   const root = `${mountpoint}/${PROJECT_DIR}`;
   const share = shareName("scan");
 
-  await rc(run, `mkdir -p ${quote(root)}`);
-  const { ok, output } = await rc(
-    run,
+  const { ok, output } = await findOrMake(
+    run, root,
     `find ${quote(root)} -type f -exec stat -c '%s %y %n' {} + > ${quote(`${transfer}/${share}`)} 2>&1`
   );
   if (!ok) {
@@ -794,6 +792,20 @@ export async function scan(run, emulator, {
   } finally {
     await dropShare(run, emulator, share, transfer);
   }
+}
+
+/**
+ * A listing of the project, asked once: the project directory is on every
+ * disk but a blank one at its first look, and a `mkdir -p` before each
+ * listing was a guest command of its own -- two round trips a scan and a
+ * list, where each is one on the boot's path, after every compile and file
+ * operation, and in every WASM compile. A find that fails is asked again
+ * once the directory is made; whatever it wrote into the share is replaced.
+ */
+async function findOrMake(run, root, find) {
+  const first = await rc(run, find);
+  if (first.ok) return first;
+  return rc(run, `mkdir -p ${quote(root)} && ${find}`);
 }
 
 /** What readProject() last read off each emulator's disk: path -> {signature, bytes}. */

@@ -14,7 +14,7 @@ import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { compile, BIB_AUXES } from "./tex/compile.js";
+import { compile, upToDate, BIB_AUXES } from "./tex/compile.js";
 import { labelsFromAux, xrefFile } from "./tex/xref.js";
 import { tar } from "./tex/archive.js";
 import { parseOwnerMap } from "./tex/packages.js";
@@ -213,7 +213,10 @@ console.log("\na document with citations settles in two passes and a bibtex");
   // discarded on every pass.
   check("and stdout discarded rather than piped to the console",
         pdflatexCommands.every((c) => c.includes("> /dev/null")));
-  check("every console line stayed short", guest.seen.every((c) => c.length < 200));
+  // Short against the console: a line past 900 bytes wedges the shell, and
+  // what a command answers on the console must fit the 400-character tail
+  // after its echo. prepare() is the longest, its read-back digests included.
+  check("every console line stayed short", guest.seen.every((c) => c.length < 300));
   eq("a project with no xref convention writes no xref files", result.xrefs, []);
   check("and never probes the other documents", guest.seen.every((c) => !/-newer/.test(c)));
 }
@@ -993,10 +996,12 @@ const stateCalls = (guest) => guest.seen.filter((c) => {
  */
 function toolGuest(files = {}, {
   log = cleanLog, sig = null, biber = false, glossaries = [], citations = false, auxBefore = null,
-  absent = [], programs = "", bibAuxes = null
+  absent = [], programs = "", bibAuxes = null, readBackBefore = {}
 } = {}) {
   const emulator = fakeEmulator({ "main.log": log, "main.pdf": new TextEncoder().encode("%PDF-1.5\n") });
-  const prepared = [sig ? `sig:${sig.before}` : "", auxBefore ? `aux:${auxBefore}  -` : ""].filter(Boolean).join("\n");
+  const prepared = [sig ? `sig:${sig.before}` : "", auxBefore ? `aux:${auxBefore}  -` : "",
+    ...Object.entries(readBackBefore).map(([ext, digest]) => `rb:${ext}:${digest.slice(0, 12)}`)]
+    .filter(Boolean).join("\n");
   // A tool the machine lacks exits 127, as the shell does; biber, unless `biber`.
   const missingTools = [...absent, ...(biber ? [] : ["biber"])];
   const guest = scriptedGuest([
@@ -1098,7 +1103,7 @@ console.log("\na tool that rewrites the output pass 1 already read owes no pass"
           calls.length === 2 && calls[0] < makeindex && calls[1] > makeindex && !guest.seen[makeindex].includes("md5sum"),
           JSON.stringify({ calls, makeindex }));
     eq("the one after asks for what makeindex read and wrote", words(guest.seen[calls[1]]).slice(4, -4), ["idx", "ind"]);
-    check("and every console line stayed short", guest.seen.every((c) => c.length < 200));
+    check("and every console line stayed short", guest.seen.every((c) => c.length < 300));
   }
   {
     const { emulator, guest } = toolGuest(twoStates({ idx: d("a"), ind: d(1) }, { idx: d("a"), ind: d(2) }));
@@ -1633,8 +1638,182 @@ if (shell) {
   const none = inProject({}, asked);
   check("and with none, there is no digest and nothing on stderr",
         /aux:\s*$/m.test(none.stdout) && none.stderr === "", JSON.stringify(none));
+  const toc = "\\contentsline {section}{\\numberline {1}Intro}{1}{}%\n";
+  const withToc = inProject({ "main.aux": aux, "main.toc": toc }, asked);
+  eq("a table of contents before pass 1 is digested too, to twelve digits",
+     (withToc.stdout.match(/^rb:toc:([0-9a-f]+)$/m) || [])[1], createHash("md5").update(toc).digest("hex").slice(0, 12));
+  check("and a list there is not is not mentioned", !/rb:lof/.test(withToc.stdout) && withToc.stderr === "",
+        JSON.stringify(withToc));
+  eq("the question still ends well with none of them", none.status, 0);
 } else {
   console.log("  SKIP  no POSIX shell here to run prepare()'s command on");
+}
+
+// ------------------------------------------- what LaTeX does not warn about
+
+console.log("\na table of contents is typeset by the pass after the one that writes it");
+{
+  // LaTeX prints no warning when the .toc moves: a document's first compile
+  // stopped after pass 1 with an empty table of contents, and every later
+  // compile printed the one the compile before had written.
+  const { emulator, guest } = toolGuest({ aux: d("c"), toc: d("e") });
+  const steps = [];
+  const result = await compile(guest, emulator, { onStep: (e) => steps.push(e) });
+  eq("a first compile runs the pass that typesets its new table of contents", result.passes.length, 2);
+  const step = steps.find((e) => e.type === "read-back");
+  eq("and says which file asked for it", step && [step.pass, step.files], [1, ["main.toc"]]);
+  check("the question after pass 2 asks for the read-back files with the .aux",
+        words(stateCalls(guest)[1]).includes("toc") && words(stateCalls(guest)[1]).includes("aux"), stateCalls(guest)[1]);
+  eq("and converges", result.converged, true);
+}
+{
+  const { emulator, guest } = toolGuest({ aux: d("c"), toc: d("e") }, { readBackBefore: { toc: d("e") } });
+  const result = await compile(guest, emulator, {});
+  eq("one the last compile left as it is now owes nothing", result.passes.length, 1);
+  eq("and asks nothing after pass 1 beyond the tools' question", stateCalls(guest).length, 1);
+}
+{
+  const { emulator, guest } = toolGuest((call) => ({ aux: d("c"), lof: d(call) }));
+  const result = await compile(guest, emulator, { maxPasses: 4 });
+  eq("a list of figures that keeps moving runs to the ceiling", result.passes.length, 4);
+}
+{
+  // The 12-digit prefix prepare() reads is what the full digest is compared on.
+  const { emulator, guest } = toolGuest({ aux: d("c"), nav: "0123456789abcdef0123456789abcdef" },
+    { readBackBefore: { nav: "0123456789abcdef0123456789abcdef" } });
+  eq("beamer's navigation is compared on the digest prefix", (await compile(guest, emulator, {})).passes.length, 1);
+}
+{
+  const { emulator, guest } = toolGuest({ aux: d("c") });
+  await compile(guest, emulator, { maxPasses: 3 });
+  check("a document without any asks for none of them after pass 1",
+        stateCalls(guest).length === 1 && words(stateCalls(guest)[0]).includes("toc"), JSON.stringify(stateCalls(guest)));
+}
+
+console.log("\nan .aux with pdfTeX's ^^ escapes is decoded before bibtex, and only such a one");
+{
+  const escaped = new TextEncoder().encode("\\relax\n\\citation{s^^c3^^bcnkel}\n\\bibdata{refs}\n");
+  const { emulator, guest } = toolGuest({}, { citations: true, bibAuxes: "cite:main\nbib:main\ncaret:main\n" });
+  emulator.assets["main.aux"] = escaped;
+  await compile(guest, emulator, {});
+  check("the flagged .aux was read", guest.tarred.includes("main.aux"), JSON.stringify(guest.tarred));
+  eq("and written back with the key's own bytes", new TextDecoder().decode(emulator.assets["main.aux"]),
+     "\\relax\n\\citation{sünkel}\n\\bibdata{refs}\n");
+  const bibtex = guest.seen.findIndex((c) => c.includes("&& bibtex"));
+  const written = guest.seen.findIndex((c) => /^mkdir -p .* && cp '\/mnt\/[^']*' '\/disk\/project\/main\.aux'/.test(c));
+  check("before bibtex ran", written >= 0 && written < bibtex, JSON.stringify({ written, bibtex }));
+}
+{
+  const { emulator, guest } = toolGuest({}, { citations: true });
+  emulator.assets["main.aux"] = new TextEncoder().encode("\\relax\n\\citation{knuth84}\n\\bibdata{refs}\n");
+  await compile(guest, emulator, {});
+  check("an .aux the scan found no escape in is not read at all", !guest.tarred.includes("main.aux"), JSON.stringify(guest.tarred));
+}
+if (shell) {
+  const scan = (files) => String(inProject({ ...files, "scan.sh": BIB_AUXES }, "sh scan.sh . main").stdout)
+    .split(/\r?\n/).filter(Boolean).sort();
+  eq("the scan flags an .aux holding a high byte as ^^xx",
+     scan({ "main.aux": "\\relax\n\\citation{s^^c3^^bcnkel}\n\\bibdata{refs}\n" }), ["bib:main", "caret:main", "cite:main"]);
+  eq("and not one whose only ^^ is a control character's",
+     scan({ "main.aux": "\\relax\n\\citation{a^^Mb}\n\\citation{x^^3fy}\n\\bibdata{refs}\n" }), ["bib:main", "cite:main"]);
+} else {
+  console.log("  SKIP  no POSIX shell here to run the bibliography scan on");
+}
+
+// ------------------------------------------------ a compile that changes nothing
+
+console.log("\na compile that ended with nothing owed is not run again until something changes");
+{
+  // A user's ETSII thesis, booted with nothing changed since its last
+  // compile, spent a 335 s pass writing the PDF already on the disk.
+  const pdf = new TextEncoder().encode("%PDF-1.5 the settled compile's\n");
+  const emulator = fakeEmulator({ "main.log": cleanLog, "main.pdf": pdf });
+  let fdb = "a".repeat(32);
+  const guest = scriptedGuest([
+    [/pdflatex/, ["", 0]],
+    [/^echo "fdb:/, () => [`fdb:${fdb}  -`, 0]],
+    [/^test -f /, (cmd) => { const p = tested(cmd); return ["", p && emulator.assets[p] ? 0 : 1]; }]
+  ], emulator);
+  const digests = () => guest.seen.filter((c) => c.startsWith('echo "fdb:')).length;
+
+  const quick = await compile(guest, emulator, { digestAfterMs: 60000 });
+  eq("a compile quicker than the threshold takes no digest", [quick.digest, digests()], [null, 0]);
+  const plain = await compile(guest, emulator, {});
+  eq("nor one whose caller did not ask", [plain.digest, digests()], [null, 0]);
+
+  const slow = await compile(guest, emulator, { digestAfterMs: 0 });
+  eq("one that settled takes it once", [slow.digest, digests()], [fdb, 1]);
+  const lastPass = guest.seen.map((c) => c.includes("pdflatex")).lastIndexOf(true);
+  check("after its last pass", guest.seen.findIndex((c) => c.startsWith('echo "fdb:')) > lastPass);
+  check("and its command stays short on the console", guest.seen.every((c) => c.length < 300));
+
+  const before = guest.seen.length;
+  const kept = await upToDate(guest, emulator, { job: "main", digest: slow.digest });
+  // The share's own files are removed by `rm` where the emulator cannot
+  // drop them (files.js dropShare()); a browser's makes no such command.
+  const asked = guest.seen.slice(before).filter((c) => !c.startsWith("rm -f '/mnt/"));
+  check("nothing changed: the last compile's PDF, and no pass",
+        !!kept && kept.upToDate === true && kept.passes.length === 0 &&
+        new TextDecoder().decode(kept.pdf) === new TextDecoder().decode(pdf), JSON.stringify(kept && kept.passes));
+  eq("with its log, as a compile hands one back", [kept.log.pages, kept.log.errors.length, kept.converged], [12, 0, true]);
+  eq("in two commands: the digest and one read", asked.length, 2);
+  check("running nothing and clearing nothing", !asked.some((c) => /pdflatex|bibtex|for e in/.test(c)), JSON.stringify(asked));
+
+  fdb = "b".repeat(32);
+  const beforeChanged = guest.seen.length;
+  const changed = await upToDate(guest, emulator, { job: "main", digest: slow.digest });
+  eq("anything changed: no answer, after the one question", [changed, guest.seen.length - beforeChanged], [null, 1]);
+  eq("and with no digest to compare, not even that",
+     [await upToDate(guest, emulator, { job: "main", digest: null }), guest.seen.length - beforeChanged], [null, 1]);
+}
+{
+  // Not a fixed point: a pass with an error, and the ceiling with a pass owed.
+  const emulator = fakeEmulator({ "main.log": errLog, "main.pdf": new Uint8Array([1]) });
+  const guest = scriptedGuest([[/pdflatex/, ["", 1]], [/^echo "fdb:/, [`fdb:${"c".repeat(32)}  -`, 0]],
+    [/^test -f /, (cmd) => { const p = tested(cmd); return ["", p && emulator.assets[p] ? 0 : 1]; }]], emulator);
+  eq("a compile with an error takes no digest", (await compile(guest, emulator, { digestAfterMs: 0 })).digest, null);
+  emulator.assets["main.log"] = new TextEncoder().encode(
+    "This is pdfTeX, Version 3.141592653-2.6-1.55.0 (TeX Live 2024)\n" +
+    "LaTeX Warning: Label(s) may have changed. Rerun to get cross-references right.\n\n" +
+    "Output written on main.pdf (1 page, 9123 bytes).\n"
+  );
+  const ceiling = await compile(guest, emulator, { digestAfterMs: 0, maxPasses: 2 });
+  eq("nor one the ceiling stopped with a pass owed", [ceiling.passes.length, ceiling.digest], [2, null]);
+  check("neither asked the guest for one", !guest.seen.some((c) => c.startsWith('echo "fdb:')));
+}
+{
+  // latex's PDF is the converter's, written after the passes, which a digest
+  // taken with them would not describe: a DVI engine takes none, and is
+  // never up to date.
+  const emulator = fakeEmulator({ "main.log": dviLog, "main.dvi": new Uint8Array([0xd7, 0x01]) });
+  const guest = scriptedGuest([
+    [/&& latex /, ["", 0]],
+    [/^grep -q .*citation/, ["", 1]],
+    [/dvipdfmx/, () => { emulator.assets["main.pdf"] = new TextEncoder().encode("%PDF-1.5\n"); return ["", 0]; }],
+    [/^echo "fdb:/, [`fdb:${"d".repeat(32)}  -`, 0]],
+    [/^test -f /, (cmd) => { const p = tested(cmd); return ["", p && emulator.assets[p] ? 0 : 1]; }]
+  ], emulator);
+  const dvi = await compile(guest, emulator, { compiler: "latex", digestAfterMs: 0 });
+  eq("a DVI engine's compile takes no digest, its PDF made or not", [!!dvi.pdf, dvi.digest], [true, null]);
+  eq("and is never up to date", await upToDate(guest, emulator, { compiler: "latex", digest: "d".repeat(32) }), null);
+}
+if (shell) {
+  // The digest as the guest's shell answers it: by content, so files written
+  // again with the same bytes are the same, and a same-size edit is not.
+  const emulator = fakeEmulator({ "main.log": cleanLog, "main.pdf": new Uint8Array([1]) });
+  const guest = scriptedGuest([[/pdflatex/, ["", 0]],
+    [/^test -f /, (cmd) => { const p = tested(cmd); return ["", p && emulator.assets[p] ? 0 : 1]; }]], emulator);
+  await compile(guest, emulator, { digestAfterMs: 0 });
+  const command = guest.seen.find((c) => c.startsWith('echo "fdb:'));
+  const digestOf = (files) => (String(inProject(files, command).stdout).match(/fdb:([0-9a-f]{32})/) || [])[1] || null;
+  const files = { "main.tex": "\\documentclass{article}\n", "main.pdf": "%PDF one\n" };
+  const one = digestOf(files);
+  check("the guest's shell answers a digest", /^[0-9a-f]{32}$/.test(one || ""), String(one));
+  eq("the same bytes, written again, the same digest", digestOf(files), one);
+  check("a same-size edit another", digestOf({ ...files, "main.tex": "\\documentclass{articlf}\n" }) !== one);
+  check("and a new file another", digestOf({ ...files, "chapter.tex": "x\n" }) !== one);
+} else {
+  console.log("  SKIP  no POSIX shell here to run the digest on");
 }
 
 // ------------------------------------------------ an xref file that stands

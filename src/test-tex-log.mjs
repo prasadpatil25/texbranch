@@ -459,6 +459,51 @@ console.log("\na cascade is one row");
   eq("nor with no log at all", shellEscapeNotes(null), []);
 }
 
+console.log("\npackages that ask for another pass, in their own words");
+{
+  // TeX Live's shapes: a package goes on in lines prefixed with its name,
+  // which start with "(" -- the parser's sign of a file opening -- so each
+  // warning used to end at its first line, and only LaTeX's own "Rerun to get
+  // cross-references right" counted as a request for a pass.
+  const kinds = (text) => parse(text).warnings.map((w) => w.kind);
+  const outline = parse(
+    "(./main.tex\n" +
+    "Package rerunfilecheck Warning: File `main.out' has changed.\n" +
+    "(rerunfilecheck)                Rerun to get outlines right\n" +
+    "(rerunfilecheck)                or use package `bookmark'.\n" +
+    "\n" +
+    "! Undefined control sequence.\n" +
+    "l.9 \\foo\n" +
+    "        \n");
+  eq("rerunfilecheck's outline request is a rerun", outline.warnings.map((w) => w.kind), ["rerun"]);
+  eq("its lines are one message",
+     outline.warnings[0].message,
+     "Package rerunfilecheck Warning: File `main.out' has changed. Rerun to get outlines right or use package `bookmark'.");
+  eq("and the error after it is still the file's", [outline.errors[0].file, outline.errors[0].line], ["main.tex", 9]);
+  eq("longtable's column widths", kinds("Package longtable Warning: Table widths have changed. Rerun LaTeX.\n"), ["rerun"]);
+  eq("biblatex's own pass",
+     kinds("Package biblatex Warning: Please rerun LaTeX.\n(biblatex)                Page breaks have changed.\n"), ["rerun"]);
+  eq("natbib's citations",
+     kinds("Package natbib Warning: Citation(s) may have changed.\n(natbib)                Rerun to get citations correct.\n"), ["rerun"]);
+  eq("hyperref's page labels", kinds("Package hyperref Warning: Rerun to get /PageLabels entry.\n"), ["rerun"]);
+  // A tool, not a pass: the chain runs biber when the pass wrote a .bcf, and
+  // without one it would ask on every pass, up to the ceiling.
+  const biber = parse(
+    "Package biblatex Warning: Please (re)run Biber on the file:\n" +
+    "(biblatex)                main\n" +
+    "(biblatex)                and rerun LaTeX afterwards.\n");
+  eq("biblatex asking for biber is not a rerun", biber.warnings.map((w) => w.kind), ["other"]);
+  check("though its message is whole", /main and rerun LaTeX afterwards\.$/.test(biber.warnings[0].message), biber.warnings[0].message);
+  eq("nor is bibtex's", kinds("Package biblatex Warning: Please (re)run BibTeX on the file(s):\n(biblatex)                main-blx\n"), ["other"]);
+  eq("and a name merely containing rerun is not one",
+     kinds("Package rerunfilecheck Warning: Checksum of `main.out' unavailable.\n"), ["other"]);
+  // Another package's lines are not this warning's.
+  const two = parse(
+    "Package natbib Warning: Citation `a' on page 1 undefined on input line 3.\n" +
+    "(biblatex)                not natbib's line\n");
+  eq("a line prefixed by another package is not joined", two.warnings[0].message.includes("not natbib"), false);
+}
+
 console.log(`\n${passed} passed, ${failed} failed`);
 if (failed) {
   console.log("failing: " + failures.join(", "));

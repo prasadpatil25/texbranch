@@ -124,6 +124,34 @@ export function isBuildOutput(path) {
 }
 
 /**
+ * What compiling a job from scratch removes first: the build outputs its
+ * compiles leave (isBuildOutput()) -- its own .aux, .toc, .bbl and the rest,
+ * and those of the files it \include s, under their own names -- but not
+ * another root document's, which its own compile wrote, and not a .bbl in a
+ * project with no .bib: a submission's hand-made bibliography (arXiv asks
+ * for the .bbl) is a build output by name and so on no branch, and removing
+ * it would lose it. The PDF stays: it is the artifact, and the next compile
+ * that works replaces it.
+ *
+ * @param {string[]} files the project's paths
+ * @param {string} job the main document's name, without .tex
+ * @returns {string[]}
+ */
+export function cleanable(files, job) {
+  const others = files
+    .filter((path) => !path.includes("/") && /\.(?:tex|ltx)$/i.test(path))
+    .map((path) => path.replace(/\.(?:tex|ltx)$/i, ""))
+    .filter((name) => name !== job);
+  const bib = files.some((path) => /\.bib$/i.test(path) && !isBuildOutput(path));
+  return files.filter((path) => {
+    if (!isBuildOutput(path)) return false;
+    if (!bib && /\.bbl$/i.test(path)) return false;
+    if (path.includes("/")) return true;
+    return !others.some((name) => path.startsWith(`${name}.`) || path.startsWith(`${name}-`));
+  });
+}
+
+/**
  * Whether a workspace path can be a path in a git tree.
  *
  * GitHub refuses a tree with an empty, "." or ".." component, or a ".git"

@@ -397,10 +397,16 @@ console.log("\nuploads reach the branch on their own");
   // branch. Nothing else in the upload path schedules one, so the handler
   // must; a session that only added files and closed the tab would otherwise
   // lose them at the next boot, which rewrites the disk from the branch.
+  // The folder picker, the file picker and a drop all hand their files to
+  // one function, uploadEntries(), which is where the sync must be.
   const source = readFileSync(new URL("../app/tex.js", import.meta.url), "utf8");
-  const handler = /addEventListener\("change", async \(event\) => \{([\s\S]*?)\n\}\);/.exec(source);
-  check("the upload handler schedules the sync that saves the files",
-        !!handler && handler[1].includes("scheduleSync();"));
+  const upload = /\nasync function uploadEntries\(entries\) \{([\s\S]*?)\n\}\r?\n/.exec(source);
+  check("the upload path schedules the sync that saves the files",
+        !!upload && upload[1].includes("scheduleSync();"));
+  const pickers = [...source.matchAll(/\$\("(addFilesInput|uploadFilesInput)"\)\.addEventListener\("change", \(event\) => \{([\s\S]*?)\n\}\);/g)];
+  check("and both pickers go through it", pickers.length === 2 && pickers.every((m) => m[2].includes("uploadEntries(")),
+        pickers.map((m) => m[1]).join(", "));
+  check("as does a drop on the file list", /droppedEntries\([^)]*\);\s*\r?\n\s*uploadEntries\(/.test(source));
 }
 
 console.log("\nthe machine profile");

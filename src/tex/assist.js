@@ -177,6 +177,56 @@ export const ENVIRONMENTS = [
 const SECTION_LEVELS = ["part", "chapter", "section", "subsection", "subsubsection", "paragraph", "subparagraph"];
 const SECTION_RE = new RegExp(`\\\\(${SECTION_LEVELS.join("|")})(\\*?)\\s*(?:\\[[^\\]]*\\])?\\s*\\{`, "g");
 
+/** A line that opens a section: its command, from the line's start. */
+const SECTION_LINE = new RegExp(`^\\s*\\\\(${SECTION_LEVELS.join("|")})\\*?\\s*[\\[{]`);
+
+/**
+ * Where a fold that starts on line `at` ends, for the editor's gutter: an
+ * environment from its \begin to the line before its \end (which stays in
+ * sight), and a section to the line before the next heading of its level or
+ * above, before \end{document}, or to the last line -- blank lines at its end
+ * left out. A commented-out \begin or heading opens nothing, and an
+ * environment closed on its own line or the next one has nothing to fold.
+ * The gutter asks this of every line it draws, so it scans at most `limit`
+ * lines on.
+ *
+ * @param {(line: number) => string} lineText a line's text, 1-based
+ * @param {number} lines how many lines there are
+ * @param {number} at the line asked about, 1-based
+ * @returns {number|null} the last line inside the fold, or null when the line opens none
+ */
+export function foldEnd(lineText, lines, at, { limit = 5000 } = {}) {
+  const code = (n) => stripComments(lineText(n));
+  const head = code(at);
+  const last = Math.min(lines, at + limit);
+  const begin = head.match(/\\begin\s*\{([^{}]+)\}/);
+  if (begin) {
+    const name = begin[1];
+    let depth = 0;
+    for (let n = at; n <= last; n++) {
+      const text = n === at ? head.slice(begin.index) : code(n);
+      for (const match of text.matchAll(/\\(begin|end)\s*\{([^{}]+)\}/g)) {
+        if (match[2] !== name) continue;
+        depth += match[1] === "begin" ? 1 : -1;
+        if (depth === 0) return n > at + 1 ? n - 1 : null;
+      }
+    }
+    return null;
+  }
+  const section = head.match(SECTION_LINE);
+  if (!section) return null;
+  const level = SECTION_LEVELS.indexOf(section[1]);
+  let end = at;
+  for (let n = at + 1; n <= last; n++) {
+    const text = code(n);
+    const next = text.match(SECTION_LINE);
+    if ((next && SECTION_LEVELS.indexOf(next[1]) <= level) || /\\end\s*\{document\}/.test(text)) break;
+    end = n;
+  }
+  while (end > at && !lineText(end).trim()) end--;
+  return end > at ? end : null;
+}
+
 /**
  * The open file's outline: one entry per sectioning command, with its level
  * (0 = \part), its title as written (balanced braces, commands left in),

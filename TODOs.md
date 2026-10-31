@@ -44,6 +44,11 @@ accepts this "by design". An edit reaches the guest disk after 2 s
 (`SAVE_DEBOUNCE_MS`) and the branch after 15 s (`SYNC_DEBOUNCE_MS`); a crash,
 a closed laptop lid or a killed tab inside that window loses it.
 
+**Partly:** the page now asks before it is left ("Leave site?") with
+unsaved text, failed saves or files the project lane owes. That covers a
+deliberate close or reload, not a crash or a killed tab, which still lose
+them.
+
 **Proposal.** A write-through journal in IndexedDB (or OPFS), keyed by
 `owner/repo`, branch and path, holding the bytes of every project file saved
 and not yet committed by the project lane. Clear an entry when
@@ -96,6 +101,11 @@ with browser-only edits outstanding, so flush the batch before
 
 ### 4. Zip import and export
 
+**Export done:** Download .zip (`src/tex/zip.js`, deflated where it helps,
+UTF-8 names), carrying what `project/` on the branch would. Import is open:
+a .zip dropped on the file tree could be unpacked into the project, with a
+reader like the one `src/test-tex-zip.mjs` has and `DecompressionStream`.
+
 A project as a `.zip` in and out -- for moving work to and from Overleaf or
 TeXlyre and for an offline copy. Cheap: the file list and bytes already exist
 (`texFiles.list`, `read`, `write`). Exclude build outputs with
@@ -127,7 +137,9 @@ Measured candidates left after the boot/compile pass (numbers in AGENTS.md).
 ### 7. Combine each chroot mount into one guest command
 
 **Done:** one command for all three mounts, and one for `release_()`; see
-AGENTS.md ("Boot does not rewrite").
+AGENTS.md ("Boot does not rewrite"). Since then off the boot's path
+altogether (`probeMachine()` makes them after boot), with the mount table
+read once and no `mkdir` for a directory that is there.
 
 `alpine.prepare()` spends three round trips per mount (check, `mkdir`,
 `mount`), nine in all, and runs after every full sync before the next compile.
@@ -190,6 +202,41 @@ within noise and only matter to a blank-disk boot now.
   names the build they were cut from, with `guardPartReads()` against
   libv86's part-file read ordering.
 
+### 12b. Left from the second boot/compile pass
+
+Found while measuring, not done; each is small and stands alone. (Carrying
+a BusyTeX compile's read-back files into the next was here; done, see
+AGENTS.md.)
+
+- **The carried files across sessions.** They live in the page's memory,
+  so a new session's first BusyTeX compile starts from scratch again;
+  IndexedDB (as `formatStore` keeps preamble formats) would keep them.
+- **One question after pass 1, not two.** `toolState()` and
+  `bibliographyAuxes()` are separate share scripts after every pass 1 (the
+  scan runs whenever bibtex may, which is every compile); one script
+  answering both saves a round trip a compile. The fakes in
+  `src/test-tex-compile.mjs` route on each script's arguments.
+- **`written()` inside the last question.** The artifact's signature is
+  its own command after the passes; when the compile ends after pass 1 the
+  tools' question could carry it.
+- **The pull and the scan at boot as one command** (`pull()` reads the
+  disk's copies with `tar`, then `refreshFiles()` lists with `find`): about
+  0.3-0.7 s of a reboot, every guest program being cold just after a
+  restore.
+- **`showPdf()` asks pdf.js for its pages one at a time** before the first
+  is drawn; for a long document `Promise.all` over `getPage()` would cut
+  the wait before the viewer appears.
+- **The disk's PDF at boot, without a click.** A machine compile with
+  nothing changed is now answered from the disk (`upToDate()` in
+  `src/tex/compile.js`), but only when Compile is pressed; the page could
+  ask the same question once the boot is done and show the PDF before the
+  first click: about 0.3 s on the smoke's project (the digest 67 ms). The
+  30 s threshold (`DIGEST_AFTER_MS`) is cautious for that cost and could
+  come down once the digest is measured on a large project with images.
+- **The same answer for the tab's engine.** A BusyTeX recompile with
+  nothing changed is one engine run (15 s for the ETSII thesis); the
+  carried files' digests would make it none.
+
 ## From the image and compile suggestions
 
 1. Preamble format (mylatexformat) -- **done**: ~20% per pass on fqdoa
@@ -227,8 +274,8 @@ measurements.
   the endpoint;
 - JS shell-escape handlers, `register_shell_handler(cmd, fn)`
   (`busytex.js:6928`; the worker's `load_shell_handler_script`);
-- biber.wasm (9.6 MB + 21 MB data), loaded and then sent `biber: false`
-  (`src/tex/busytex.js:582`);
+- biber.wasm (9.6 MB + 21 MB data), which both compile lanes reach through
+  the page's runner when a .bcf appears (`src/tex/busytex.js`, `src/tex/biber.js`);
 - LuaHBTeX and LuaTeX drivers (`busytex_pipeline.js:268`), which `DRIVERS`
   does not route.
 

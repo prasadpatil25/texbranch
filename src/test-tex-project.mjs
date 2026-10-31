@@ -21,7 +21,7 @@
 //
 // Run with: node src/test-tex-project.mjs
 
-import { commit, pull, isBuildOutput, isTreePath, recordBase, baseText, newOnDisk, diskIndex, BASE_PATH } from "./tex/project.js";
+import { commit, pull, isBuildOutput, isTreePath, recordBase, baseText, newOnDisk, diskIndex, cleanable, BASE_PATH } from "./tex/project.js";
 import { guestChanges } from "./tex/editing.js";
 import { Machine } from "./core/machine.js";
 import { MemoryDevice } from "./device/memory.js";
@@ -1158,6 +1158,28 @@ console.log("\na machine sync and a compaction keep the project's files");
 }
 
 // ------------------------------------------------------------------- summary
+
+console.log("\nwhat a compile from scratch removes first");
+{
+  const files = [
+    "main.tex", "main.aux", "main.toc", "main.bbl", "main.blg", "main.log", "main.synctex.gz", "main.pdf",
+    "main-blx.bib", "main.run.xml", "refs.bib", "chapters/intro.tex", "chapters/intro.aux",
+    "supplement.tex", "supplement.aux", "supplement.log", "supplement-blx.bib", "xref-supplement.tex",
+    "figures/plot.pdf"
+  ];
+  const removed = cleanable(files, "main");
+  eq("the job's build outputs and its chapters' go",
+     removed.sort(),
+     ["chapters/intro.aux", "main-blx.bib", "main.aux", "main.bbl", "main.blg", "main.log", "main.run.xml",
+      "main.synctex.gz", "main.toc"]);
+  check("its PDF, its sources and the generated xref file stay",
+        !removed.includes("main.pdf") && !removed.includes("refs.bib") && !removed.includes("xref-supplement.tex"));
+  check("and another document's outputs are its own compile's", !removed.some((p) => p.startsWith("supplement")));
+  // arXiv asks for the .bbl; with no .bib in the project it is the only copy.
+  eq("a .bbl with no .bib beside it is a source, not an output",
+     cleanable(["paper.tex", "paper.bbl", "paper.aux"], "paper"), ["paper.aux"]);
+  eq("an empty project removes nothing", cleanable([], "main"), []);
+}
 
 console.log(`\n${passed} passed, ${failed} failed`);
 if (failed) {

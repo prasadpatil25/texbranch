@@ -1,13 +1,14 @@
-// Running biber for a machine compile, in the tab.
+// Running biber for either compile lane, in the tab.
 //
 // The TeX image has no biber: its Alpine package drags a Perl XS stack the
 // image does not carry, and adding it would rebuild the image and change the
 // identity every branch's manifest names. BusyTeX ships a standalone biber
 // WASM build and its Perl tree beside the TeX image (biber.js 1.0 MB,
-// biber.wasm 9.2 MB, biber.data 20.1 MB). A machine compile that reaches a
-// .bcf can hand that .bcf and the project's .bib files to this runner, take
-// the .bbl back, and let the next guest pass typeset the citations. Nothing
-// is installed and the image does not move.
+// biber.wasm 9.2 MB, biber.data 20.1 MB). A compile that reaches a .bcf can
+// hand that .bcf and the project's .bib files to this runner, take the .bbl
+// back, and let the next pass typeset the citations -- the machine lane's next
+// guest pass, or BusyTeX pdfLaTeX's second compile. Nothing is installed and
+// the image does not move.
 //
 // The worker is ours, not BusyTeX's pipeline: the pipeline preloads the 341 MB
 // TeX packs, which a 24 KB .bcf does not need. What it does need is the same

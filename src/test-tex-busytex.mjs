@@ -16,9 +16,12 @@ import { gunzipSync } from "node:zlib";
 import { join } from "node:path";
 import {
   driverFor, packUrls, workerUrl, isTextPath, isJobOutput,
-  BusytexCompiler, ASSETS, texNeeds, packListUrl
+  BusytexCompiler, ASSETS, texNeeds, packListUrl, texLogOf
 } from "./tex/busytex.js";
+import { shapeRuns, filesState, sameFiles, runKey } from "./tex/busytex-runs.js";
+import { parse as parseLog } from "./tex/log.js";
 import { tar, untar } from "./tex/archive.js";
+import { decodeCaretEscapes } from "./tex/bibtex8.js";
 
 let passed = 0, failed = 0;
 const failures = [];
@@ -39,14 +42,34 @@ eq("XeLaTeX is BusyTeX's XeTeX", driverFor("xelatex"), "xetex_bibtex8_dvipdfmx")
 eq("and LuaLaTeX is not a driver of this lane yet", driverFor("lualatex"), null);
 eq("LuaLaTeX is not exposed here", driverFor("lualatex"), null);
 eq("one pack, texlive-extra, is preloaded and catalogued", packs.map((url) => url.split("/").pop()), ["texlive-extra.js"]);
+
+console.log("\nBibTeX8 reads pdfTeX's .aux escapes");
+{
+  const decode = (text) => {
+    const bytes = new TextEncoder().encode(text);
+    const out = decodeCaretEscapes(bytes);
+    return out ? new TextDecoder().decode(out) : null;
+  };
+  eq("a UTF-8 citation key comes back as its bytes", decode("s^^c3^^bcnkel"), "sünkel");
+  eq("a high byte alone is decoded", Array.from(decodeCaretEscapes(new TextEncoder().encode("^^e2")) || []), [0xe2]);
+  eq("ASCII ^^ escapes are left for TeX", decode("^^41"), null);
+  eq("a control escape is not decoded", decode("a^^Mb"), null);
+  eq("an untouched .aux needs no rewrite", decode("\\citation{plain}"), null);
+}
 check("the pack URLs are absolute .js files", packs.every((url) => url.startsWith("https://example.test/busytex/") && url.endsWith(".js")));
-check("the worker lives beside the packs", workerUrl(base) === "https://example.test/busytex/busytex_worker.js");
+{
+  const wrapped = new URL(workerUrl(base));
+  check("the worker is the local wrapper of the packs' worker",
+    wrapped.pathname.endsWith("/src/tex/busytex-worker.js") &&
+    wrapped.searchParams.get("worker") === "https://example.test/busytex/busytex_worker.js");
+}
 check("the served assets end where profile/README say", ASSETS.href.endsWith("/spikes/tex/image/busytex/"));
 
 eq("source files travel as text", isTextPath("main.tex"), true);
 eq("font encodings travel as text", isTextPath("lato.enc"), true);
 eq("a figure travels as bytes", isTextPath("images/jvt.jpg"), false);
 eq("this job's aux is not an input", isJobOutput("main.aux", "main"), true);
+eq("nor is the .bcf a previous compile left", isJobOutput("main.bcf", "main"), true);
 eq("another document's aux is an input", isJobOutput("chapter.aux", "main"), false);
 eq("the bibliography is an input", isJobOutput("main.bib", "main"), false);
 
@@ -105,6 +128,7 @@ check("a pack's file list is the release's, beside it", packListUrl("texlive-ext
 class FakeWorker {
   static last = null;
   static respond = null;
+  static project = null;
   constructor(url) {
     FakeWorker.last = this;
     this.url = url;
@@ -117,6 +141,13 @@ class FakeWorker {
     this.posted.push(message);
     if (message.busytex_wasm) {
       queueMicrotask(() => this.onmessage?.({ data: { initialized: { pdftex: "test" } } }));
+      return;
+    }
+    if (message.read_project_file) {
+      const contents = FakeWorker.project?.get(message.read_project_file) ?? null;
+      queueMicrotask(() => this.onmessage?.({
+        data: { request_id: message.request_id, contents }
+      }));
       return;
     }
     const data = FakeWorker.respond ? FakeWorker.respond(message) : {
@@ -235,7 +266,9 @@ eq("a load counts as started at once, so the page does not start a second", comp
 const worker = await loading;
 check("and a second load() is the same load", compiler.load() === loading);
 const init = FakeWorker.last.posted[0];
-check("the worker is created beside the packs", FakeWorker.last.url === "https://example.test/busytex/busytex_worker.js");
+check("the worker is created through the local wrapper",
+  new URL(FakeWorker.last.url).pathname.endsWith("/src/tex/busytex-worker.js") &&
+  new URL(FakeWorker.last.url).searchParams.get("worker") === "https://example.test/busytex/busytex_worker.js");
 eq("the init preloads the one pack", init.preload_data_packages_js, packs);
 eq("the catalogue is the same pack", init.data_packages_js, packs);
 eq("no texmf layer is mounted", init.texmf_local, []);
@@ -281,6 +314,7 @@ console.log("\ncompiling through the guest share");
   eq("the compile names the main file", request.main_tex_path, "main.tex");
   eq("a project .bib alone does not force bibtex", request.bibtex, null);
   eq("biber stays off", request.biber, false);
+  eq("a document without biblatex is compiled whole, its passes and all", request.rerun, true);
   eq("the catalog travels with the compile", request.data_packages_js, packs);
   eq("the driver is pdftex+bibtex8", request.driver, "pdftex_bibtex8");
   eq("this job's PDF is not an input", names, ["fig.png", "main.tex"]);
@@ -312,6 +346,185 @@ console.log("\ncompiling through the guest share");
   check("with the edit in it", again.files.find((file) => file.path === "main.tex").contents.includes("Hi again"));
   compiler.stop();
   check("stop terminates the compile worker", FakeWorker.last.terminated === true);
+}
+
+console.log("\nbiber is selected by the .bcf, not by the source text");
+{
+  const encoder = new TextEncoder();
+  const disk = new Map([
+    // The default backend is biber, but no source line says "backend=biber":
+    // only the .bcf the first pass writes knows this document needs it.
+    ["/disk/project/main.tex", encoder.encode(
+      "\\documentclass{article}\n\\usepackage{biblatex}\n\\addbibresource{bib-database/references.bib}\n" +
+      "\\begin{document}\\cite{x}\\printbibliography\\end{document}\n")],
+    ["/disk/project/bib-database/references.bib", encoder.encode("@misc{x, title={X}}\n")],
+    ["/disk/project/main.bbl", encoder.encode("the previous compile's bibliography\n")]
+  ]);
+  const emulator = fakeEmulator();
+  const guest = memoryGuest(disk, emulator);
+  const compiler = new BusytexCompiler({
+    WorkerImpl: FakeWorker, assets: base, fetchImpl: packFetch(null)
+  });
+  FakeWorker.project = new Map([["main.bcf", "<bcf/>"]]);
+  const calls = [];
+  const steps = [];
+  const result = await compiler.compile(guest, emulator, {
+    job: "main",
+    biber: {
+      run: async (request) => {
+        calls.push(request);
+        return {
+          bbl: encoder.encode("\\begin{thebibliography}{1}\\bibitem{x} X\\end{thebibliography}\n"),
+          output: "biber output"
+        };
+      }
+    },
+    onStep: (step) => steps.push(step)
+  });
+  const requests = FakeWorker.last.posted.filter((message) => message.main_tex_path);
+  eq("the .bcf costs one extra compile", requests.length, 2);
+  // The first compile is there for the .bcf, which its first engine run
+  // writes; the passes after it typeset citations biber has not resolved.
+  eq("the first is its first engine run alone, the second the whole compile",
+    [requests[0].rerun, requests[1].rerun], [false, true]);
+  eq("the first compile leaves both tools to the page",
+    [requests[0].biber, requests[0].bibtex], [false, null]);
+  eq("the second compile runs no tool inside the engine",
+    [requests[1].biber, requests[1].bibtex], [false, false]);
+  eq("biber ran once", calls.length, 1);
+  eq("with the .bcf and the project's .bib", [calls[0].job, calls[0].bcf], ["main", "<bcf/>"]);
+  eq("and the .bib keeps its path", calls[0].files.map((file) => file.path), ["bib-database/references.bib"]);
+  check("the new .bbl reaches the second compile, not the old one",
+    requests[1].files.find((file) => file.path === "main.bbl").contents.includes("bibitem{x}"));
+  eq("the page reports the biber tool", result.tools.map((tool) => [tool.tool, tool.browser, tool.ran]),
+    [["biber", true, true]]);
+  check("the biber step is reported", steps.some((step) => step.type === "tool" && step.tool === "biber"));
+  compiler.stop();
+  FakeWorker.project = null;
+}
+
+{
+  // A source that says backend=biber but writes no .bcf, its first pass
+  // having failed, must not send a guessed request to biber -- nor compile
+  // again, the failure being the answer.
+  const encoder = new TextEncoder();
+  const disk = new Map([
+    ["/disk/project/main.tex", encoder.encode(
+      "\\documentclass{article}\n\\usepackage[backend=biber]{biblatex}\n" +
+      "\\begin{document}x\\end{document}\n")]
+  ]);
+  const emulator = fakeEmulator();
+  const guest = memoryGuest(disk, emulator);
+  const compiler = new BusytexCompiler({
+    WorkerImpl: FakeWorker, assets: base, fetchImpl: packFetch(null)
+  });
+  FakeWorker.project = new Map();
+  FakeWorker.respond = () => ({ log: "! Undefined control sequence.\nl.3 \\x\n", exit_code: 1 });
+  let calls = 0;
+  const result = await compiler.compile(guest, emulator, {
+    job: "main",
+    biber: { run: async () => { calls++; return { bbl: new Uint8Array() }; } }
+  });
+  const requests = FakeWorker.last.posted.filter((message) => message.main_tex_path);
+  eq("no .bcf from a pass that failed means one compile and no biber", [requests.length, calls], [1, 0]);
+  eq("and no tool row", result.tools, []);
+  eq("the failure is the answer", result.log.errors.length > 0, true);
+  compiler.stop();
+  FakeWorker.respond = null;
+  FakeWorker.project = null;
+}
+{
+  // biblatex on its bibtex backend writes no .bcf: the first run, cut short
+  // for a .bcf that never came, is followed by the whole compile.
+  const encoder = new TextEncoder();
+  const disk = new Map([
+    ["/disk/project/main.tex", encoder.encode(
+      "\\documentclass{article}\n\\usepackage[backend=bibtex]{biblatex}\n" +
+      "\\begin{document}x\\end{document}\n")]
+  ]);
+  const emulator = fakeEmulator();
+  const guest = memoryGuest(disk, emulator);
+  const compiler = new BusytexCompiler({
+    WorkerImpl: FakeWorker, assets: base, fetchImpl: packFetch(null)
+  });
+  FakeWorker.project = new Map();
+  let calls = 0;
+  const result = await compiler.compile(guest, emulator, {
+    job: "main",
+    biber: { run: async () => { calls++; return { bbl: new Uint8Array() }; } }
+  });
+  const requests = FakeWorker.last.posted.filter((message) => message.main_tex_path);
+  eq("a first run that worked without a .bcf is followed by the whole compile, and no biber",
+    [requests.length, requests[0].rerun, requests[1].rerun, calls], [2, false, true, 0]);
+  eq("which leaves bibtex to BusyTeX, as an ordinary compile does", [requests[1].bibtex, requests[1].biber], [null, false]);
+  check("and its PDF is the answer", !!result.pdf);
+  compiler.stop();
+  FakeWorker.project = null;
+}
+{
+  // The page's biber failing leaves the first compile's one run, cut short
+  // for the .bcf: its references are not resolved either. The whole compile
+  // follows, as it would have without biber, and the failure is reported.
+  const encoder = new TextEncoder();
+  const disk = new Map([
+    ["/disk/project/main.tex", encoder.encode(
+      "\\documentclass{article}\n\\usepackage{biblatex}\n\\begin{document}\\cite{x}\\end{document}\n")]
+  ]);
+  const emulator = fakeEmulator();
+  const compiler = new BusytexCompiler({ WorkerImpl: FakeWorker, assets: base, fetchImpl: packFetch(null) });
+  FakeWorker.project = new Map([["main.bcf", "<bcf/>"]]);
+  const steps = [];
+  const result = await compiler.compile(memoryGuest(disk, emulator), emulator, {
+    job: "main",
+    biber: { run: async () => { throw new Error("biber's worker did not start"); } },
+    onStep: (step) => steps.push(step)
+  });
+  const requests = FakeWorker.last.posted.filter((message) => message.main_tex_path);
+  eq("a biber that fails after the run for the .bcf is followed by the whole compile",
+    [requests.length, requests[0]?.rerun, requests[1]?.rerun], [2, false, true]);
+  eq("which leaves bibtex to BusyTeX and biber off", [requests[1]?.bibtex, requests[1]?.biber], [null, false]);
+  eq("the failure is a biber row", result.tools.map((tool) => [tool.tool, tool.ran]), [["biber", false]]);
+  check("and a step that says why", steps.some((step) => step.type === "biber-browser-failed" && /did not start/.test(step.message)));
+  check("and the whole compile's PDF is the answer", !!result.pdf);
+  compiler.stop();
+  FakeWorker.project = null;
+}
+{
+  // The compile after biber is the compile's own: an engine crash there is
+  // the engine's, for the page's fallback to the machine. It was caught as
+  // biber failing, and the first run's PDF shown as the compile's.
+  class CrashAfterBiber extends FakeWorker {
+    postMessage(message) {
+      if (message.main_tex_path && message.bibtex === false) {
+        this.posted.push(message);
+        queueMicrotask(() => this.onerror?.({ message: "RuntimeError: unreachable", preventDefault() {} }));
+        return;
+      }
+      super.postMessage(message);
+    }
+  }
+  const encoder = new TextEncoder();
+  const disk = new Map([
+    ["/disk/project/main.tex", encoder.encode(
+      "\\documentclass{article}\n\\usepackage{biblatex}\n\\begin{document}\\cite{x}\\end{document}\n")]
+  ]);
+  const emulator = fakeEmulator();
+  const compiler = new BusytexCompiler({ WorkerImpl: CrashAfterBiber, assets: base, fetchImpl: packFetch(null) });
+  FakeWorker.project = new Map([["main.bcf", "<bcf/>"]]);
+  const steps = [];
+  let crash = null;
+  try {
+    await compiler.compile(memoryGuest(disk, emulator), emulator, {
+      job: "main",
+      biber: { run: async () => ({ bbl: encoder.encode("\\begin{thebibliography}{1}\\bibitem{x} X\\end{thebibliography}\n") }) },
+      onStep: (step) => steps.push(step)
+    });
+  } catch (err) { crash = err; }
+  check("an engine crash in the compile after biber is the engine's",
+    !!crash && crash.engineCrashed === true, crash ? crash.message : "the compile did not fail");
+  check("not reported as biber failing", !steps.some((step) => step.type === "biber-browser-failed"));
+  compiler.stop();
+  FakeWorker.project = null;
 }
 
 // ------------------------------------------- what the packs lack, from the tree
@@ -618,6 +831,402 @@ console.log("\nwith the release's own pack list, texs/rrd asks the machine for w
   } else {
     console.log("  SKIP  the release's pack list: the BusyTeX release is not unpacked (node spikes/tex/busytex.mjs)");
   }
+}
+
+console.log("\nthe TeX log in BusyTeX's record of every run");
+{
+  // The shape busytex_pipeline.js writes: one record a run, sections between
+  // "==" lines, "======" after each, and a TeX log blanked for every engine
+  // run but the last.
+  const record = (cmd, { log = "", stdout = "", stderr = "", code = 0 } = {}) =>
+    [`$ ${cmd}`, `EXITCODE: ${code}`, "", "TEXMFLOG:", "", "==", "MISSFONTLOG:", "", "==", "LOG:", log, "==",
+     "STDOUT:", stdout, "==", "STDERR:", stderr, "======"].join("\n");
+  const transcript = "This is pdfTeX, Version 3.141592653-2.6-1.40.29 (TeX Live 2026)\n" +
+    "LaTeX Warning: Citation `knuth84' on page 1 undefined on input line 4.\n\n" +
+    "Output written on main.pdf (1 page, 9123 bytes).";
+  const pdflatex = [
+    record("pdflatex -synctex=1 --interaction=batchmode --halt-on-error main.tex"),
+    record("bibtex8 --8bit main.aux", { log: "This is BibTeX, Version 0.99d" }),
+    record("pdflatex -synctex=1 --interaction=batchmode --halt-on-error main.tex"),
+    // nonstopmode: the terminal repeats the transcript.
+    record("pdflatex -synctex=1 --interaction=nonstopmode --halt-on-error --output-format=pdf main.tex",
+      { log: transcript, stdout: transcript })
+  ].join("\n\n");
+  eq("pdfLaTeX's last pass is the log, once", texLogOf(pdflatex), transcript);
+  eq("so an undefined citation is counted once, where the whole record counted two",
+     [parseLog(texLogOf(pdflatex)).citations.length, parseLog(pdflatex).citations.length], [1, 2]);
+  const xelatex = [
+    record("xelatex -synctex=1 --interaction=batchmode --no-pdf main.tex"),
+    record("xelatex -synctex=1 --interaction=batchmode --no-pdf main.tex", { log: transcript }),
+    // xdvipdfmx's record reads the TeX log as its own.
+    record("xdvipdfmx -o main.pdf main.xdv", { log: transcript })
+  ].join("\n\n");
+  eq("XeLaTeX's too, xdvipdfmx's copy left out", parseLog(texLogOf(xelatex)).citations.length, 1);
+  const crashed = record("pdflatex --interaction=nonstopmode main.tex", { stdout: "! Emergency stop.", code: 1 });
+  eq("an engine that wrote no log gives its terminal", texLogOf(crashed), "! Emergency stop.");
+  eq("and text that is not BusyTeX's record is taken as it is", texLogOf("Output written on main.pdf (1 page)."),
+     "Output written on main.pdf (1 page).");
+}
+
+console.log("\nthe engine runs a compile leaves out");
+{
+  // An Emscripten filesystem in a Map: files with a time each write moves on.
+  const memoryFs = (files = {}) => {
+    let clock = 1000;
+    const nodes = new Map(Object.entries(files).map(([path, text]) => [path, { bytes: new TextEncoder().encode(text), mtime: clock++ }]));
+    return {
+      nodes,
+      readdir: (dir) => {
+        const names = new Set([".", ".."]);
+        for (const path of nodes.keys()) if (path.startsWith(`${dir}/`)) names.add(path.slice(dir.length + 1).split("/")[0]);
+        return [...names];
+      },
+      stat: (path) => {
+        const node = nodes.get(path);
+        if (node) return { mode: 1, size: node.bytes.length, mtime: new Date(node.mtime) };
+        if ([...nodes.keys()].some((p) => p.startsWith(`${path}/`))) return { mode: 2, size: 0, mtime: new Date(0) };
+        throw new Error(`no ${path}`);
+      },
+      isDir: (mode) => mode === 2,
+      isFile: (mode) => mode === 1,
+      readFile: (path, options) => {
+        const node = nodes.get(path);
+        if (!node) throw new Error(`no ${path}`);
+        return options && options.encoding === "utf8" ? new TextDecoder().decode(node.bytes) : node.bytes.slice();
+      },
+      writeFile: (path, data) => nodes.set(path, {
+        bytes: typeof data === "string" ? new TextEncoder().encode(data) : data, mtime: ++clock
+      }),
+      text: (path) => nodes.has(path) ? new TextDecoder().decode(nodes.get(path).bytes) : null
+    };
+  };
+
+  // BusyTeX's pipeline for the pdftex driver, its engine played by `tex`
+  // (the files a run reads to the log it writes) and bibtex8 by `bibtex`.
+  const fakePipeline = (FS, { tex, bibtex = null }) => ({
+    project_dir: "/p", printed: [], engineRuns: 0, commands: [],
+    print(message) { this.printed.push(message); },
+    _run_cmd(Module, fs, cmd, errors, verbose, logPath, blgPath, auxPath, bblPath, memHeader, logs) {
+      this.commands.push(cmd.join(" "));
+      if (cmd[0] === "bibtex8") {
+        if (bibtex) bibtex(fs);
+        logs.push({ cmd: cmd.join(" "), log: "" });
+        return { exit_code: 0, log: "" };
+      }
+      this.engineRuns++;
+      const log = tex(fs);
+      fs.writeFile("/p/main.log", log);
+      fs.writeFile("/p/main.pdf", `%PDF ${this.engineRuns}`);
+      logs.push({ cmd: cmd.join(" "), log });
+      return { exit_code: 0, log };
+    },
+    async compile() {
+      const logs = [];
+      const initial = ["pdflatex", "-synctex=1", "--interaction=batchmode", "--halt-on-error", "main.tex"];
+      const final = ["pdflatex", "-synctex=1", "--interaction=nonstopmode", "--halt-on-error", "--output-format=pdf", "main.tex"];
+      const run = (cmd) => this._run_cmd(null, FS, cmd, [], "silent", "/p/main.log", "/p/main.blg", "/p/main.aux", "/p/main.bbl", null, logs);
+      let { exit_code, log } = run(initial);
+      if (bibtex) run(["bibtex8", "--8bit", "/p/main.aux"]);
+      for (let pass = 0; pass < 3; pass++) {
+        const cmd = pass === 2 ? final : initial;
+        ({ exit_code, log } = run(cmd));
+        if (exit_code) break;
+        if (!/Rerun to get|There were undefined references/.test(log)) {
+          if (cmd !== final) ({ exit_code, log } = run(final));
+          break;
+        }
+      }
+      return { exit_code, log: logs.map((l) => l.log).join("\n"), pdf: FS.text("/p/main.pdf") };
+    }
+  });
+  // A document whose .aux settles on its first run's: what one page writes.
+  const settles = (FS) => {
+    FS.writeFile("/p/main.aux", "\\relax\n\\gdef\\@abspage@last{1}\n");
+    return "Output written on main.pdf (1 page).";
+  };
+
+  const plain = memoryFs({ "/p/main.tex": "\\documentclass{article}" });
+  const shaped = fakePipeline(plain, { tex: settles });
+  const handle = shapeRuns(shaped, { decodeCaretEscapes });
+  const result = await shaped.compile();
+  eq("a one-page document is two engine runs where it was three", [shaped.engineRuns, handle.skipped], [2, 1]);
+  eq("the compile says so", [result.tex_runs, result.tex_runs_skipped], [2, 1]);
+  check("and the run left out is the last, nonstopmode one",
+        shaped.printed.some((m) => /pdflatex not run again/.test(m)) && shaped.commands.at(-1).includes("batchmode"),
+        JSON.stringify(shaped.commands));
+  eq("the PDF is the run before's, which the one left out would have written", result.pdf, "%PDF 2");
+  check("shaping a pipeline twice shapes it once", shapeRuns(shaped) === handle);
+  // This filesystem keeps the first compile's files, where BusyTeX mounts a
+  // fresh project directory: the second reads a settled .aux, and only its
+  // first run is needed -- which still runs, nothing being remembered.
+  await shaped.compile();
+  eq("each compile starts with nothing remembered", [handle.runs, handle.skipped], [1, 2]);
+
+  // A \ref to a label that exists nowhere: "There were undefined references"
+  // asks the pipeline for every pass it has.
+  const dangling = fakePipeline(memoryFs({ "/p/main.tex": "x" }), {
+    tex: (FS) => { FS.writeFile("/p/main.aux", "\\relax\n"); return "LaTeX Warning: There were undefined references."; }
+  });
+  shapeRuns(dangling);
+  const draft = await dangling.compile();
+  eq("a draft with a dangling reference is two runs where it was four", [dangling.engineRuns, draft.tex_runs_skipped], [2, 2]);
+
+  // A table of contents that takes a pass to settle: every run that reads
+  // something new still runs.
+  let n = 0;
+  const toc = fakePipeline(memoryFs({ "/p/main.tex": "x" }), {
+    tex: (FS) => {
+      const before = FS.text("/p/main.toc");
+      n = Math.min(n + 1, 2);
+      FS.writeFile("/p/main.toc", `entries ${n}`);
+      FS.writeFile("/p/main.aux", "\\relax\n");
+      return before === `entries ${n}` ? "Output written" : "LaTeX Warning: Rerun to get cross-references right.";
+    }
+  });
+  shapeRuns(toc);
+  await toc.compile();
+  eq("a table of contents that settles on the third run keeps all three, and only the fourth goes", toc.engineRuns, 3);
+
+  // A tool between the runs changes what the next one reads: from an .aux
+  // already settled, the first run is the last one needed -- unless bibtex
+  // writes a .bbl after it.
+  const settledAux = "\\relax\n\\gdef\\@abspage@last{1}\n";
+  const uncited = fakePipeline(memoryFs({ "/p/main.tex": "x", "/p/main.aux": settledAux }), { tex: settles });
+  shapeRuns(uncited);
+  await uncited.compile();
+  eq("a document that starts settled is one run", uncited.engineRuns, 1);
+  const cited = fakePipeline(memoryFs({ "/p/main.tex": "x", "/p/main.aux": settledAux }), {
+    tex: settles,
+    bibtex: (FS) => FS.writeFile("/p/main.bbl", "\\begin{thebibliography}{1}\\end{thebibliography}")
+  });
+  shapeRuns(cited, { decodeCaretEscapes });
+  await cited.compile();
+  eq("but the run after bibtex wrote its .bbl still runs", cited.engineRuns, 2);
+
+  // pdfTeX's ^^xx escapes, decoded at the bibtex8 run itself.
+  const escapedFs = memoryFs({ "/p/main.tex": "x" });
+  const escaped = fakePipeline(escapedFs, {
+    tex: (FS) => { FS.writeFile("/p/main.aux", "\\citation{s^^c3^^bcnkel}\n\\bibdata{refs}\n"); return "Output written"; },
+    bibtex: (FS) => FS.writeFile("/p/main.bbl", FS.text("/p/main.aux"))
+  });
+  shapeRuns(escaped, { decodeCaretEscapes });
+  await escaped.compile();
+  check("bibtex8 reads the key's own bytes", (escapedFs.text("/p/main.bbl") || "").includes("sünkel"), escapedFs.text("/p/main.bbl"));
+
+  // The pieces.
+  eq("a run's key leaves out only what reaches the terminal",
+     runKey(["pdflatex", "--interaction=batchmode", "main.tex"]) ===
+       runKey(["pdflatex", "--interaction=nonstopmode", "--output-format=pdf", "main.tex"]) &&
+     runKey(["pdflatex", "main.tex"]) !== runKey(["xelatex", "main.tex"]), true);
+  const fs = memoryFs({ "/p/a.aux": "1", "/p/main.log": "log", "/p/sub/b.toc": "2" });
+  const first = filesState(fs, "/p");
+  eq("the state holds what a run reads back, nested, and not its transcript", [...first.keys()].sort(), ["/p/a.aux", "/p/sub/b.toc"]);
+  fs.writeFile("/p/a.aux", "1");
+  const rewritten = filesState(fs, "/p", first);
+  check("a file rewritten with the same bytes is the same file", sameFiles(first, rewritten));
+  fs.writeFile("/p/a.aux", "2");
+  check("and with other bytes is not", !sameFiles(first, filesState(fs, "/p", rewritten)));
+  eq("a pipeline without _run_cmd is left alone", shapeRuns({}), null);
+}
+
+console.log("\na job's next compile starts where its last good one ended");
+{
+  const encoder = new TextEncoder();
+  const aux = encoder.encode("\\relax\n\\newlabel{a}{{1}{1}}\n");
+  const toc = encoder.encode("\\contentsline {section}{\\numberline {1}A}{1}{}%\n");
+  const plainDisk = () => new Map([
+    ["/disk/project/main.tex", encoder.encode("\\documentclass{article}\n\\begin{document}\\tableofcontents\\section{A}\\end{document}\n")]
+  ]);
+  const compileOnce = async (compiler, respond) => {
+    FakeWorker.respond = respond;
+    const emulator = fakeEmulator();
+    const result = await compiler.compile(memoryGuest(plainDisk(), emulator), emulator, { job: "main" });
+    FakeWorker.respond = null;
+    return { result, request: FakeWorker.last.posted.filter((m) => m.main_tex_path).at(-1) };
+  };
+  const good = () => ({
+    pdf: new Uint8Array([37, 80, 68, 70]), log: "Output written on main.pdf (1 page, 4 bytes).", exit_code: 0,
+    generated: { "main.aux": aux, "main.toc": toc }, fixed_point: true
+  });
+  const compiler = new BusytexCompiler({ WorkerImpl: FakeWorker, assets: base, fetchImpl: packFetch(null) });
+  const first = await compileOnce(compiler, good);
+  check("a first compile hands no .aux to the engine", !first.request.files.some((f) => f.path === "main.aux"));
+  const second = await compileOnce(compiler, good);
+  const handed = (request, path) => request.files.find((f) => f.path === path);
+  check("the next is handed the .aux and .toc the last one wrote, byte for byte",
+    handed(second.request, "main.aux") && Buffer.from(handed(second.request, "main.aux").contents).equals(Buffer.from(aux)) &&
+    handed(second.request, "main.toc") && Buffer.from(handed(second.request, "main.toc").contents).equals(Buffer.from(toc)));
+  // A failure's .aux can be what fails the next compile: that one starts over.
+  await compileOnce(compiler, () => ({ log: "! Undefined control sequence.\nl.2 \\x\n", exit_code: 1, generated: { "main.aux": aux } }));
+  const afterFailure = await compileOnce(compiler, good);
+  check("after a compile that failed, the next starts from scratch", !handed(afterFailure.request, "main.aux"));
+  const again = await compileOnce(compiler, good);
+  check("and the one after it is handed the good one's files again", !!handed(again.request, "main.aux"));
+  compiler.forget("main");
+  const forgotten = await compileOnce(compiler, good);
+  check("Clean's forget() sends the next compile from scratch", !handed(forgotten.request, "main.aux"));
+  // Per engine: XeTeX's .aux is not pdfTeX's.
+  const xe = await (async () => {
+    FakeWorker.respond = good;
+    const emulator = fakeEmulator();
+    await compiler.compile(memoryGuest(plainDisk(), emulator), emulator, { job: "main", compiler: "xelatex" });
+    FakeWorker.respond = null;
+    return FakeWorker.last.posted.filter((m) => m.main_tex_path).at(-1);
+  })();
+  check("and another engine's compile is handed nothing of pdfTeX's", !handed(xe, "main.aux"));
+  compiler.stop();
+}
+{
+  // A biblatex document recompiled unchanged: the first compile's one run
+  // typesets the carried .bbl and writes back what it read, biber makes the
+  // same .bbl, and the second compile would only repeat the first.
+  const encoder = new TextEncoder();
+  const disk = () => new Map([
+    ["/disk/project/main.tex", encoder.encode(
+      "\\documentclass{article}\n\\usepackage{biblatex}\n\\addbibresource{refs.bib}\n" +
+      "\\begin{document}\\cite{x}\\printbibliography\\end{document}\n")],
+    ["/disk/project/refs.bib", encoder.encode("@misc{x, title={X}}\n")]
+  ]);
+  const bbl = encoder.encode("\\refsection{0}\\entry{x}{misc}{}\\endentry\\endrefsection\n");
+  let next = bbl;
+  const compiler = new BusytexCompiler({ WorkerImpl: FakeWorker, assets: base, fetchImpl: packFetch(null) });
+  FakeWorker.project = new Map([["main.bcf", "<bcf/>"]]);
+  FakeWorker.respond = () => ({
+    pdf: new Uint8Array([37, 80, 68, 70]), log: "Output written on main.pdf (1 page, 4 bytes).", exit_code: 0,
+    generated: { "main.aux": encoder.encode("\\relax\n") }, fixed_point: true
+  });
+  const biber = { run: async () => ({ bbl: next, output: "" }) };
+  const requestsOf = async () => {
+    const emulator = fakeEmulator();
+    const before = FakeWorker.last ? FakeWorker.last.posted.length : 0;
+    const worker = FakeWorker.last;
+    const result = await compiler.compile(memoryGuest(disk(), emulator), emulator, { job: "main", biber });
+    const posted = FakeWorker.last === worker ? FakeWorker.last.posted.slice(before) : FakeWorker.last.posted;
+    return { result, requests: posted.filter((m) => m.main_tex_path) };
+  };
+  const first = await requestsOf();
+  eq("a first biblatex compile: the run for the .bcf, biber, then the whole compile", first.requests.length, 2);
+  const second = await requestsOf();
+  eq("recompiled unchanged, the first compile's run is the compile", second.requests.length, 1);
+  check("having typeset the carried .bbl", second.requests[0].files.some((f) => f.path === "main.bbl"));
+  check("with its PDF the answer", !!second.result.pdf);
+  next = encoder.encode("\\refsection{0}\\entry{x}{misc}{}\\field{title}{Y}\\endentry\\endrefsection\n");
+  const changed = await requestsOf();
+  eq("a .bib edit that moves the .bbl still gets the second compile", changed.requests.length, 2);
+  compiler.stop();
+  FakeWorker.respond = null;
+  FakeWorker.project = null;
+}
+{
+  // The worker's side: what a compile's runs wrote that the next would read.
+  const fs = (() => {
+    let clock = 1;
+    const nodes = new Map();
+    return {
+      nodes,
+      readdir: (dir) => [".", "..", ...new Set([...nodes.keys()].filter((p) => p.startsWith(`${dir}/`))
+        .map((p) => p.slice(dir.length + 1).split("/")[0]))],
+      stat: (path) => nodes.has(path)
+        ? { mode: 1, size: nodes.get(path).bytes.length, mtime: new Date(nodes.get(path).mtime) }
+        : { mode: 2, size: 0, mtime: new Date(0) },
+      isDir: (mode) => mode === 2, isFile: (mode) => mode === 1,
+      readFile: (path, options) => options && options.encoding === "utf8"
+        ? new TextDecoder().decode(nodes.get(path).bytes) : nodes.get(path).bytes.slice(),
+      writeFile: (path, data) => nodes.set(path, { bytes: typeof data === "string" ? new TextEncoder().encode(data) : data, mtime: ++clock })
+    };
+  })();
+  fs.writeFile("/p/main.tex", "\\documentclass{article}");
+  const pipeline = {
+    project_dir: "/p", print() {},
+    _run_cmd(Module, FS, cmd, errors, verbose, logPath, blgPath, auxPath, bblPath, memHeader, logs) {
+      FS.writeFile("/p/main.aux", "\\relax\n");
+      FS.writeFile("/p/chapters/one.aux", "\\relax\n");
+      FS.writeFile("/p/main.bcf", "<bcf/>");
+      FS.writeFile("/p/main.log", "log");
+      FS.writeFile("/p/main.pdf", "%PDF");
+      logs.push({ cmd: cmd.join(" "), log: "log" });
+      return { exit_code: 0, log: "log" };
+    },
+    async compile(files) {
+      const logs = [];
+      this._run_cmd(null, fs, ["pdflatex", "main.tex"], [], "silent", "/p/main.log", "", "/p/main.aux", "", null, logs);
+      return { exit_code: 0, log: "log" };
+    }
+  };
+  shapeRuns(pipeline);
+  const result = await pipeline.compile([{ path: "main.tex", contents: "x" }]);
+  eq("the compile reports what its runs wrote that a pass reads back, by project path",
+     Object.keys(result.generated).sort(), ["chapters/one.aux", "main.aux"]);
+  eq("not its inputs, its artifact, its transcript, nor the .bcf every run writes anew",
+     ["main.tex", "main.pdf", "main.log", "main.bcf"].filter((p) => p in result.generated), []);
+  eq("and whether its last run wrote back what it read", result.fixed_point, false);
+  eq("as bytes", result.generated["main.aux"] instanceof Uint8Array, true);
+}
+
+{
+  // A biblatex run handed the last compile's .aux writes it back as it was,
+  // and a .bcf it was not handed: biber's to read, no run's. That run wrote
+  // back what it read -- the fixed point the page's shortcut waits for.
+  let clock = 1;
+  const nodes = new Map();
+  const fs = {
+    readdir: (dir) => [".", "..", ...new Set([...nodes.keys()].filter((p) => p.startsWith(`${dir}/`))
+      .map((p) => p.slice(dir.length + 1).split("/")[0]))],
+    stat: (path) => nodes.has(path)
+      ? { mode: 1, size: nodes.get(path).bytes.length, mtime: new Date(nodes.get(path).mtime) }
+      : { mode: 2, size: 0, mtime: new Date(0) },
+    isDir: (mode) => mode === 2, isFile: (mode) => mode === 1,
+    readFile: (path, options) => options && options.encoding === "utf8"
+      ? new TextDecoder().decode(nodes.get(path).bytes) : nodes.get(path).bytes.slice(),
+    writeFile: (path, data) => nodes.set(path, { bytes: typeof data === "string" ? new TextEncoder().encode(data) : data, mtime: ++clock })
+  };
+  fs.writeFile("/p/main.tex", "\\documentclass{article}");
+  fs.writeFile("/p/main.aux", "\\relax\n\\abx@aux@cite{0}{x}\n");
+  const pipeline = {
+    project_dir: "/p", print() {},
+    _run_cmd(Module, FS, cmd, errors, verbose, logPath, blgPath, auxPath, bblPath, memHeader, logs) {
+      FS.writeFile("/p/main.aux", "\\relax\n\\abx@aux@cite{0}{x}\n");
+      FS.writeFile("/p/main.bcf", "<bcf/>");
+      FS.writeFile("/p/main.run.xml", "<requests/>");
+      FS.writeFile("/p/main.log", "log");
+      logs.push({ cmd: cmd.join(" "), log: "log" });
+      return { exit_code: 0, log: "log" };
+    },
+    async compile() {
+      this._run_cmd(null, fs, ["pdflatex", "main.tex"], [], "silent", "/p/main.log", "", "/p/main.aux", "", null, []);
+      return { exit_code: 0, log: "log" };
+    }
+  };
+  shapeRuns(pipeline);
+  const result = await pipeline.compile([{ path: "main.tex", contents: "x" }, { path: "main.aux", contents: "x" }]);
+  eq("a run that wrote back the .aux it was handed is a fixed point, its new .bcf and .run.xml aside",
+     result.fixed_point, true);
+  eq("and carries nothing it was handed", Object.keys(result.generated), []);
+}
+
+{
+  // A machine compile leaves its .lof on the disk; the engine's own carried
+  // copy is the one its next compile reads.
+  const encoder = new TextEncoder();
+  const engineLof = encoder.encode("\\contentsline {figure}{\\numberline {1}{\\ignorespaces Engine}}{3}{}%\n");
+  const compiler = new BusytexCompiler({ WorkerImpl: FakeWorker, assets: base, fetchImpl: packFetch(null) });
+  const disk = () => new Map([
+    ["/disk/project/main.tex", encoder.encode("\\documentclass{article}\n\\begin{document}\\listoffigures\\end{document}\n")],
+    ["/disk/project/main.lof", encoder.encode("% the machine lane's older list\n")]
+  ]);
+  FakeWorker.respond = () => ({
+    pdf: new Uint8Array([37, 80, 68, 70]), log: "Output written on main.pdf (1 page, 4 bytes).", exit_code: 0,
+    generated: { "main.lof": engineLof }, fixed_point: true
+  });
+  for (let i = 0; i < 2; i++) {
+    const emulator = fakeEmulator();
+    await compiler.compile(memoryGuest(disk(), emulator), emulator, { job: "main" });
+  }
+  const sent = FakeWorker.last.posted.filter((m) => m.main_tex_path).at(-1).files.filter((f) => f.path === "main.lof");
+  check("the engine's carried .lof wins over the machine lane's on the disk, once",
+    sent.length === 1 && Buffer.from(sent[0].contents).equals(Buffer.from(engineLof)), JSON.stringify(sent.map((f) => String(f.contents).slice(0, 30))));
+  compiler.stop();
+  FakeWorker.respond = null;
 }
 
 console.log(`\n${passed} passed, ${failed} failed`);

@@ -50,9 +50,11 @@
 //                                            so tlmgr installs it from the
 //                                            baked TeX Live mirror
 //   node tools/smoke-tex.mjs --biber        also compile a biblatex document;
-//                                            the image has no biber, so
-//                                            BusyTeX's runs in the tab and the
-//                                            next pass typesets its .bbl
+//                                            the image has no biber, so the
+//                                            page runs BusyTeX's in the tab and
+//                                            the next pass typesets its .bbl;
+//                                            with --busytex, its pdfLaTeX
+//                                            lane does the same from its .bcf
 //
 // Needs spikes/tex/image/tex-disk.img (the page boots from it) and Chrome
 // (CHROME, or the default install path). The token is typed into the page
@@ -78,7 +80,8 @@ const INSTALL = process.argv.includes("--install");
 const RRD = process.argv.includes("--rrd");
 const INRIA = process.argv.includes("--inria");
 const SHELL = process.argv.includes("--shell");
-const ETSII = process.argv.includes("--etsii");
+const ETSII_MACHINE = process.argv.includes("--etsii-machine");
+const ETSII = ETSII_MACHINE || process.argv.includes("--etsii");
 const BIBER = process.argv.includes("--biber");
 const BUSYTEX = RESUME || RRD || INRIA || ETSII || process.argv.includes("--busytex");
 const PORT = Number(process.env.SMOKE_PORT || 8017);
@@ -145,7 +148,7 @@ function smokeScript() {
   const keep = "const KEEP_FORMAT_MS = 8000;";
   if (!js.includes(keep)) throw new Error("tex.js no longer sets KEEP_FORMAT_MS where the smoke test expects");
   js = js.replace(keep, "const KEEP_FORMAT_MS = 0;");
-  return js + "\nwindow.__smoke = { view, state, viewer, historyView, planner, texFiles, guestRun, refreshFiles, setMain, busytexCompiler, objectCache, copies, guestLock, pendingSaves };\n";
+  return js + "\nwindow.__smoke = { view, state, viewer, historyView, planner, texFiles, guestRun, refreshFiles, setMain, busytexCompiler, objectCache, copies, guestLock, pendingSaves, ensureChroot };\n";
 }
 
 // Static files with Range and HEAD, the way serve.py serves them: v86 streams
@@ -213,6 +216,13 @@ ws.addEventListener("message", (event) => {
   if (msg.method === "Runtime.exceptionThrown") {
     const d = msg.params.exceptionDetails;
     pageErrors.push((d.exception && d.exception.description) || d.text);
+  }
+  // The page asks before it is left with work not on the branch; some
+  // reloads here leave it so on purpose. Chrome asks only after a real user
+  // gesture, which this driver never makes, but a question left open would
+  // hang the navigation, so one is answered.
+  if (msg.method === "Page.javascriptDialogOpening" && msg.params.type === "beforeunload") {
+    ws.send(JSON.stringify({ id: ++nextId, method: "Page.handleJavaScriptDialog", params: { accept: true } }));
   }
 });
 const send = (method, params = {}) => new Promise((resolve) => {
@@ -421,6 +431,74 @@ async function run() {
   record("with no ResizeObserver loop", resized.seen === 0, JSON.stringify(resized));
   record("and no script error in the status bar", !/Script error/.test(resized.status), resized.status);
 
+  // What the page offers around the editor (AGENTS.md), used the way a reader
+  // would: the wrapped, foldable editor, the page box, the compile's log
+  // behind its status, the sync indicator, a .zip of the project, a drop on
+  // the file tree, and a compile from scratch.
+  console.log("\nthe page's tools around the editor");
+  const tools = await page(`(async () => {
+    const gutter = [...document.querySelectorAll("#editor .cm-foldGutter .cm-gutterElement")].map((e) => e.textContent);
+    document.getElementById("compilestate").click();
+    await new Promise((r) => requestAnimationFrame(() => r()));
+    const rawlog = document.getElementById("rawlog").textContent;
+    const shown = { tab: document.querySelector("#panel .tab.active").dataset.pane,
+      log: /^This is pdfTeX/.test(rawlog) && /Output written on main\\.pdf/.test(rawlog) };
+    document.querySelector('#panel .tab[data-pane="console"]').click();
+    return { wrapping: __smoke.view.lineWrapping, folds: gutter.filter((t) => t === "\\u25be").length,
+      page: document.getElementById("pageInput").value, count: document.getElementById("pageLabel").textContent,
+      ...shown, sync: document.getElementById("syncstate").textContent };
+  })()`);
+  record("long lines wrap by default", tools.wrapping === true, JSON.stringify(tools));
+  record("the document environment can fold", tools.folds >= 1, JSON.stringify(tools));
+  record("the page box shows the page in view", tools.page === "1" && /^\/ \d+$/.test(tools.count), JSON.stringify(tools));
+  record("the compile's status opens its whole log", tools.tab === "log" && tools.log, JSON.stringify(tools));
+  record("the sync indicator says where the edits are",
+    /^(synced|syncing…|unsaved|not syncing|\d+ to sync)$/.test(tools.sync), JSON.stringify(tools));
+
+  // The download is caught at the anchor's click, and the archive read back.
+  const zipped = await page(`(async () => {
+    const original = HTMLAnchorElement.prototype.click;
+    const caught = new Promise((resolve) => {
+      HTMLAnchorElement.prototype.click = function () {
+        if (!this.download) return original.call(this);
+        HTMLAnchorElement.prototype.click = original;
+        resolve({ name: this.download, href: this.href });
+      };
+    });
+    document.getElementById("zipProject").click();
+    const { name, href } = await caught;
+    const bytes = new Uint8Array(await (await fetch(href)).arrayBuffer());
+    const view = new DataView(bytes.buffer);
+    const end = bytes.length - 22;
+    let at = view.getUint32(end + 16, true);
+    const names = [];
+    for (let i = view.getUint16(end + 10, true); i > 0; i--) {
+      const length = view.getUint16(at + 28, true);
+      names.push(new TextDecoder().decode(bytes.subarray(at + 46, at + 46 + length)));
+      at += 46 + length + view.getUint16(at + 30, true) + view.getUint16(at + 32, true);
+    }
+    return { name, names, ended: view.getUint32(end, true) === 0x06054b50 };
+  })()`);
+  record("Download .zip hands over the project's sources", zipped.ended && zipped.names.includes("main.tex"), JSON.stringify(zipped));
+  record("and leaves its build outputs and the compiled PDF out",
+    !zipped.names.some((n) => /^main\.(pdf|aux|log|synctex\.gz)$/.test(n)), JSON.stringify(zipped));
+
+  const dropped = await page(`(async () => {
+    const transfer = new DataTransfer();
+    transfer.items.add(new File(["dropped on the tree\\n"], "dropped.txt", { type: "text/plain" }));
+    const sidebar = document.getElementById("sidebar");
+    for (const type of ["dragenter", "dragover", "drop"]) {
+      sidebar.dispatchEvent(new DragEvent(type, { bubbles: true, cancelable: true, dataTransfer: transfer }));
+    }
+    for (let i = 0; i < 300 && !__smoke.state.files.includes("dropped.txt"); i++) await new Promise((r) => setTimeout(r, 100));
+    const read = await __smoke.texFiles.readMany(__smoke.guestRun, __smoke.state.emulator, ["dropped.txt"]);
+    return { listed: __smoke.state.files.includes("dropped.txt"),
+      text: new TextDecoder().decode(read.get("dropped.txt") || new Uint8Array()) };
+  })()`);
+  record("a file dropped on the tree is uploaded", dropped.listed && dropped.text === "dropped on the tree\n", JSON.stringify(dropped));
+  // Clean is the run's last step (cleanCompile()): it drops the preamble
+  // format, here and in the browser, which the checks below rely on.
+
   // Left alone after a clean compile, the page dumps the preamble as a format
   // in the background (src/tex/preamble.js); the compile after that loads it.
   // The compiles above follow each other too closely for the dump to finish:
@@ -452,6 +530,31 @@ async function run() {
     `[...document.querySelectorAll("#log > div")].some((d) => /preamble format of main\\.tex is kept in this browser/.test(d.textContent))`,
     2 * MIN).catch((err) => err.message);
   record("and, loaded cleanly, it is kept in this browser", keptFormat === true, String(keptFormat));
+
+  // A compile that would change nothing is not run (src/tex/compile.js
+  // upToDate()). The starter's passes are under the time from which a
+  // compile is digested (DIGEST_AFTER_MS), so it is lowered for these, and
+  // the record dropped after them: the checks below expect compiles to run.
+  console.log("\na compile with nothing changed");
+  await page(`__smoke.state.digestAfterMs = 0`);
+  await page(`__smoke.state.lastResult = null; document.getElementById("compile").click()`);
+  await waitFor("a compile that ends with nothing owed", shown, 15 * MIN);
+  const digested = await page(`(() => { const r = __smoke.state.lastResult; return { digest: r.digest || null, digestMs: r.digestMs ?? null }; })()`);
+  record("a compile that ends with nothing owed is digested", /^[0-9a-f]{32}$/.test(digested.digest || ""), JSON.stringify(digested));
+  console.log(`      the digest took ${digested.digestMs} ms`);
+  await timed("machine compile with nothing changed: click to PDF",
+    `__smoke.state.lastResult = null; document.getElementById("compile").click()`, shown, 15 * MIN);
+  await noteEngine();
+  const unchanged = await page(`(() => { const r = __smoke.state.lastResult;
+    return { upToDate: !!r.upToDate, passes: r.passes.length, pdf: !!r.pdf, pages: r.log.pages, shown: __smoke.viewer.pages.length }; })()`);
+  record("the next, with nothing changed, shows the disk's PDF and runs no pass",
+    unchanged.upToDate && unchanged.passes === 0 && unchanged.pdf && unchanged.shown === unchanged.pages, JSON.stringify(unchanged));
+  await typeLine("Smoke edit after an unchanged compile.");
+  await page(`__smoke.state.lastResult = null; document.getElementById("compile").click()`);
+  await waitFor("the compile after an edit", shown, 15 * MIN);
+  const ranAgain = await page(`(() => { const r = __smoke.state.lastResult; return { upToDate: !!r.upToDate, passes: r.passes.length }; })()`);
+  record("an edit makes the next compile run its passes", !ranAgain.upToDate && ranAgain.passes >= 1, JSON.stringify(ranAgain));
+  await page(`(() => { __smoke.state.digestAfterMs = undefined; localStorage.removeItem("tex.upToDate"); })()`);
 
   // Every read goes through the console one command at a time, and a compile
   // pass is one command holding the guest: a file clicked in the tree during
@@ -617,21 +720,37 @@ async function run() {
     console.log("\na biblatex bibliography: the image has no biber, so the page runs BusyTeX's");
     const source = "\\documentclass{article}\n" +
       "\\usepackage[backend=biber,style=numeric]{biblatex}\n" +
-      "\\addbibresource{refs.bib}\n" +
+      "\\addbibresource{bib-database/refs.bib}\n" +
+      "\\usepackage{textcomp}\n" +
       "\\begin{document}\n" +
-      "As shown by \\cite{knuth1984}, this works.\n" +
+      "Grüße, café, naïve, résumé, Łódź, Sünkel, Kölle, Bartłomiej, en–dash, it’s.\n" +
+      "As shown by \\cite{sünkel2025quantumcircuitconstructionoptimization}, this works.\n" +
       "\\printbibliography\n" +
       "\\end{document}\n";
-    const bib = "@book{knuth1984,\n" +
-      "  author = {Donald E. Knuth},\n" +
-      "  title = {The {\\TeX}book},\n" +
-      "  year = {1984},\n" +
-      "  publisher = {Addison-Wesley}\n" +
+    const bib = "@misc{sünkel2025quantumcircuitconstructionoptimization,\n" +
+      "  title = {Quantum – Circuit Construction and it’s Optimization through Hybrid Evolutionary Algorithms},\n" +
+      "  author = {Leo Sünkel and Philipp Altmann and Michael Kölle and Gerhard Stenzel and Thomas Gabor and Claudia Linnhoff-Popien},\n" +
+      "  year = {2025},\n" +
+      "  eprint = {2504.17561},\n" +
+      "  archivePrefix = {arXiv},\n" +
+      "  primaryClass = {quant-ph},\n" +
+      "  url = {https://arxiv.org/abs/2504.17561},\n" +
       "}\n";
+    const classic = "\\documentclass{article}\n" +
+      "\\usepackage[utf8]{inputenc}\n" +
+      "\\usepackage{textcomp}\n" +
+      "\\begin{document}\n" +
+      "Grüße, café, naïve, résumé, Łódź, Sünkel, Kölle, Bartłomiej, en–dash, it’s.\n" +
+      "As shown by \\cite{sünkel2025quantumcircuitconstructionoptimization}, this works.\n" +
+      "\\bibliographystyle{plain}\n" +
+      "\\bibliography{refs}\n" +
+      "\\end{document}\n";
     const seeded = await page(`(async () => {
       const files = [
         { path: "biber.tex", bytes: new TextEncoder().encode(${JSON.stringify(source)}) },
-        { path: "refs.bib", bytes: new TextEncoder().encode(${JSON.stringify(bib)}) }
+        { path: "unicode-bibtex.tex", bytes: new TextEncoder().encode(${JSON.stringify(classic)}) },
+        { path: "refs.bib", bytes: new TextEncoder().encode(${JSON.stringify(bib)}) },
+        { path: "bib-database/refs.bib", bytes: new TextEncoder().encode(${JSON.stringify(bib)}) }
       ];
       for (const file of files) {
         await __smoke.texFiles.write(__smoke.guestRun, __smoke.state.emulator, file);
@@ -670,6 +789,27 @@ async function run() {
       JSON.stringify(biber));
     record("and the page says where biber ran",
       biber.notes.some((t) => /in this browser/.test(t)), JSON.stringify(biber.notes));
+
+    console.log("\nclassic BibTeX with Unicode prose and .bib fields on the machine");
+    await page(`(async () => {
+      __smoke.setMain("unicode-bibtex.tex", { remember: false });
+      await __smoke.refreshFiles();
+      return true;
+    })()`);
+    await page(`__smoke.state.lastResult = null; document.getElementById("compile").click()`);
+    const machineClassicDone = await waitFor("the machine classic compile to finish",
+      `!__smoke.state.compiling && __smoke.state.lastResult && __smoke.state.lastResult.job === "unicode-bibtex"`,
+      20 * MIN);
+    const machineClassic = await page(`(() => { const r = __smoke.state.lastResult; return {
+      compiler: r.compiler, pdf: !!r.pdf,
+      citations: (r.log.citations || []).map((c) => c.name),
+      errors: r.log.errors.map((e) => e.message).slice(0, 3)
+    }; })()`);
+    record("the machine compiles Unicode prose and .bib fields through classic BibTeX",
+      machineClassicDone === true && machineClassic.pdf && machineClassic.errors.length === 0,
+      JSON.stringify(machineClassic));
+    record("and the Unicode citation resolves there too",
+      machineClassic.citations.length === 0, JSON.stringify(machineClassic));
     await page(`__smoke.setMain("main.tex", { remember: false }); __smoke.refreshFiles()`);
   }
 
@@ -705,6 +845,93 @@ async function run() {
       return { backend: r.backend, engine: r.engine, pdf: !!r.pdf, pages: r.log.pages, errors: r.log.errors.length, shown: __smoke.viewer.pages.length }; })()`);
     record("writes a PDF with no errors", busy.pdf && busy.errors === 0, JSON.stringify(busy));
     record("and the viewer shows its pages", busy.shown >= 1 && busy.shown === busy.pages, JSON.stringify(busy));
+
+    if (BIBER) {
+      console.log("\nclassic BibTeX with a non-ASCII citation key under BusyTeX pdfLaTeX");
+      await page(`(async () => {
+        __smoke.setMain("unicode-bibtex.tex", { remember: false });
+        await __smoke.refreshFiles();
+        return true;
+      })()`);
+      await page(`__smoke.state.lastResult = null; document.getElementById("compile").click()`);
+      const classicDone = await waitFor("the classic BibTeX compile to finish",
+        `!__smoke.state.compiling && __smoke.state.lastResult &&
+         __smoke.state.lastResult.backend === "busytex" &&
+         __smoke.state.lastResult.job === "unicode-bibtex"`, 20 * MIN);
+      record("BusyTeX compiles a classic bibliography with a Unicode key", classicDone === true, String(classicDone));
+      const classicResult = await page(`(() => { const r = __smoke.state.lastResult; return {
+        backend: r.backend, engine: r.engine, pdf: !!r.pdf,
+        citations: (r.log.citations || []).map((c) => c.name),
+        errors: r.log.errors.map((e) => e.message).slice(0, 3)
+      }; })()`);
+      record("the Unicode citation resolves under BusyTeX BibTeX",
+        classicResult.citations.length === 0 && classicResult.pdf && classicResult.errors.length === 0,
+        JSON.stringify(classicResult));
+
+      console.log("\nclassic BibTeX with Unicode prose and .bib fields under BusyTeX XeLaTeX");
+      await page(`(() => {
+        const compiler = document.getElementById("compiler");
+        compiler.value = "xelatex"; compiler.dispatchEvent(new Event("change"));
+        return true;
+      })()`);
+      await page(`__smoke.state.lastResult = null; document.getElementById("compile").click()`);
+      const classicXeDone = await waitFor("the XeLaTeX classic compile to finish",
+        `!__smoke.state.compiling && __smoke.state.lastResult &&
+         __smoke.state.lastResult.backend === "busytex" &&
+         __smoke.state.lastResult.engine === "xelatex" &&
+         __smoke.state.lastResult.job === "unicode-bibtex"`, 20 * MIN);
+      const classicXe = await page(`(() => { const r = __smoke.state.lastResult; return {
+        backend: r.backend, engine: r.engine, pdf: !!r.pdf,
+        citations: (r.log.citations || []).map((c) => c.name),
+        errors: r.log.errors.map((e) => e.message).slice(0, 3)
+      }; })()`);
+      record("BusyTeX's XeTeX compiles Unicode prose and .bib fields through classic BibTeX",
+        classicXeDone === true && classicXe.pdf && classicXe.errors.length === 0,
+        JSON.stringify(classicXe));
+      record("and the Unicode citation resolves under XeTeX too",
+        classicXe.citations.length === 0, JSON.stringify(classicXe));
+    }
+
+    if (BIBER) {
+      // The machine lane above ran the same document through its own biber
+      // fallback, so its .bbl and .bcf are on the disk. Remove the .bbl and
+      // let BusyTeX's first pass write the .bcf: the page must run biber again
+      // from that .bcf, not reuse the machine's output.
+      console.log("\nbiblatex with BusyTeX pdfLaTeX: the page's biber");
+      await page(`(async () => {
+        await __smoke.texFiles.remove(__smoke.guestRun, { path: "biber.bbl" });
+        await __smoke.refreshFiles();
+        __smoke.setMain("biber.tex", { remember: false });
+        const kind = document.getElementById("engineKind");
+        kind.value = "wasm"; kind.dispatchEvent(new Event("change"));
+        const compiler = document.getElementById("compiler");
+        compiler.value = "pdflatex"; compiler.dispatchEvent(new Event("change"));
+        return true;
+      })()`);
+      await page(`__smoke.state.lastResult = null; document.getElementById("compile").click()`);
+      const biberWasmDone = await waitFor("the BusyTeX biber compile to finish",
+        `!__smoke.state.compiling && !!__smoke.state.lastResult &&
+         __smoke.state.lastResult.backend === "busytex" &&
+         __smoke.state.lastResult.job === "biber"`, 20 * MIN);
+      record("BusyTeX compiles the biblatex document", biberWasmDone === true, String(biberWasmDone));
+      const biberWasm = await page(`(() => { const r = __smoke.state.lastResult; return {
+        backend: r.backend, engine: r.engine, pdf: !!r.pdf, pages: r.log.pages,
+        citations: (r.log.citations || []).map((c) => c.name),
+        errors: r.log.errors.map((e) => e.message).slice(0, 3),
+        tools: (r.tools || []).map((t) => ({ tool: t.tool, ran: t.ran, browser: !!t.browser, code: t.code })),
+        notes: [...document.querySelectorAll("#log > div")].map((d) => d.textContent).filter((t) => /biber/i.test(t))
+      }; })()`);
+      const biberWasmTools = biberWasm.tools.filter((t) => t.tool === "biber");
+      record("the .bcf sends BusyTeX's job to the page's biber",
+        biberWasmTools.length === 1 && biberWasmTools[0].ran && biberWasmTools[0].browser,
+        JSON.stringify(biberWasm.tools));
+      record("the bibliography resolves in the BusyTeX PDF",
+        biberWasm.citations.length === 0 && biberWasm.pdf && biberWasm.errors.length === 0,
+        JSON.stringify(biberWasm));
+      record("and the page says the WASM biber ran in the browser",
+        biberWasm.notes.some((t) => /WASM copy/.test(t)), JSON.stringify(biberWasm.notes));
+      await page(`__smoke.setMain("main.tex", { remember: false }); __smoke.refreshFiles()`);
+    }
   }
 
   if (RESUME) {
@@ -872,10 +1099,10 @@ async function run() {
       const c = document.getElementById("compiler");
       c.value = "pdflatex"; c.dispatchEvent(new Event("change"));
     })()`);
-    await page(`__smoke.state.lastResult = null; document.getElementById("compile").click()`);
-    await waitFor("the template compile to start", `__smoke.state.compiling`, MIN).catch(() => {});
-    const etsiiDone = await waitFor("the template compile to finish",
-      `!__smoke.state.compiling && __smoke.state.lastResult && __smoke.state.lastResult.job === "etsii"`, 20 * MIN);
+    const etsiiDone = await timed("BusyTeX pdfLaTeX compile of the ETSII template: click to result",
+      `__smoke.state.lastResult = null; document.getElementById("compile").click()`,
+      `!__smoke.state.compiling && !!__smoke.state.lastResult && __smoke.state.lastResult.job === "etsii"`, 20 * MIN);
+    await noteEngine();
     record("BusyTeX compiles the template", etsiiDone === true, String(etsiiDone));
     const etsii = await page(`(() => { const r = __smoke.state.lastResult;
       return { backend: r.backend, pdf: !!r.pdf, pages: r.log.pages,
@@ -885,6 +1112,58 @@ async function run() {
     console.log(`      ${JSON.stringify(etsii)}`);
     record("spanish.ldf came from the machine's mirror", etsii.fromTree.includes("spanish.ldf"), JSON.stringify(etsii.fromTree));
     record("and babel knows the option", !etsii.errors.some((e) => /Unknown option 'spanish'/.test(e)), JSON.stringify(etsii.errors));
+
+    if (ETSII_MACHINE) {
+      // The same thesis on the machine, as a user's branch compiled it, from
+      // scratch (BusyTeX writes no .aux onto the disk): three passes of four
+      // to six minutes each here and on that user's machine, which is what
+      // the offer of the tab's engine is for. (Its single passes were timed
+      // here in full and in draft mode by turns once: no faster in draft --
+      // AGENTS.md.)
+      console.log("\nthe ETSII template on the machine, from scratch");
+      await page(`(() => {
+        const k = document.getElementById("engineKind");
+        k.value = "machine"; k.dispatchEvent(new Event("change"));
+        const c = document.getElementById("compiler");
+        c.value = "pdflatex"; c.dispatchEvent(new Event("change"));
+      })()`);
+      const scratch = await timed("machine compile of the ETSII template from scratch: click to PDF",
+        `__smoke.state.lastResult = null; document.getElementById("compile").click()`,
+        `!__smoke.state.compiling && !!__smoke.state.lastResult && __smoke.state.lastResult.job === "etsii"`, 120 * MIN);
+      await noteEngine();
+      const machine = await page(`(() => { const r = __smoke.state.lastResult;
+        return { backend: r.backend, pdf: !!r.pdf, pages: r.log.pages, errors: r.log.errors.length,
+          passes: r.passes.map((p) => p.ms), format: r.format }; })()`);
+      console.log(`      ${JSON.stringify(machine)}`);
+      record("the machine compiles the template from scratch",
+        scratch === true && machine.pdf && machine.errors === 0, JSON.stringify(machine));
+      // That slow, the page offers the tab's engine (offerTab()); taken, the
+      // thesis compiles with BusyTeX, its biblatex first compile one run.
+      const offered = await waitFor("the offer of the tab's engine",
+        `!document.getElementById("tryWasm").hidden &&
+         [...document.querySelectorAll("#log > div")].some((d) => /took \\d+ s on the machine/.test(d.textContent))`,
+        MIN).catch(() => false);
+      record("a compile that slow is offered the tab's engine", offered === true, String(offered));
+      if (offered === true) {
+        const inTabDone = await timed("ETSII template compiled in the tab from the offer: click to result",
+          `__smoke.state.lastResult = null; document.getElementById("tryWasm").click()`,
+          `!__smoke.state.compiling && !!__smoke.state.lastResult && __smoke.state.lastResult.job === "etsii"`, 20 * MIN);
+        await noteEngine();
+        const inTab = await page(`(() => { const r = __smoke.state.lastResult;
+          return { backend: r.backend, pdf: !!r.pdf, pages: r.log.pages, errors: r.log.errors.length,
+            runs: r.passes[0].runs, skipped: r.passes[0].skipped,
+            engine: document.getElementById("engineKind").value }; })()`);
+        console.log(`      ${JSON.stringify(inTab)}`);
+        record("taken, it compiles the thesis with BusyTeX",
+          inTabDone === true && inTab.backend === "busytex" && inTab.pdf && inTab.errors === 0 && inTab.engine === "wasm",
+          JSON.stringify(inTab));
+        // The session's second BusyTeX compile of the thesis: handed what the
+        // first wrote (src/tex/busytex.js), its first run is the fixed point,
+        // biber makes the same .bbl, and nothing else need run.
+        record("handed the last compile's files, in one or two engine runs where the first took four",
+          Number.isInteger(inTab.runs) && inTab.runs <= 2, JSON.stringify(inTab));
+      }
+    }
   }
 
   if (INRIA) {
@@ -1013,6 +1292,14 @@ async function run() {
     // have settled the last one's).
     await page(`__smoke.state.lastResult = null; document.getElementById("compile").click()`);
     await waitFor("a compile to dirty the disk", shown, 15 * MIN);
+    // An idle sync can still be out here. A compile longer than the idle
+    // stretch (--etsii-machine's thesis, 20 minutes) outlasts the timer its
+    // start armed, and that sync takes the guest when the compile ends and
+    // uploads as this begins: the hold caught it instead (81 chunks), the
+    // click queued behind it, and the queued sync took the compile's writes,
+    // leaving nothing owed to check. Every sync already started lands first.
+    await page(`(() => { __smoke.syncsLanded = false; __smoke.state.syncQueue.then(() => { __smoke.syncsLanded = true; }); return true; })()`);
+    await waitFor("the syncs already started to land", "__smoke.syncsLanded", 8 * MIN, 200);
     const HOLD_MS = 30 * 1000;
     fake.holdRef(branch, HOLD_MS);
     try {
@@ -1237,6 +1524,17 @@ async function run() {
     afterSync.messages.filter((m) => /^project:/.test(m)).length === beforeThird.messages.filter((m) => /^project:/.test(m)).length &&
     branchMain.includes("Smoke edit two.") && !branchMain.includes("Smoke edit three."),
     afterSync.messages.slice(0, 3).join(" | "));
+  // A user's day: compile, leave, come back and compile with nothing
+  // changed. This session's compile is digested and its outputs synced (the
+  // project lane is off, so the disk's record of the project stays as it
+  // was), and the next session's first compile should run no pass.
+  await page(`(() => { __smoke.state.digestAfterMs = 0; __smoke.setMain("main.tex", { remember: false }); })()`);
+  await page(`__smoke.state.lastResult = null; document.getElementById("compile").click()`);
+  await waitFor("a digested compile before the reload", shown, 15 * MIN);
+  const thirdDigest = await page(`__smoke.state.lastResult.digest || null`);
+  await page(`document.getElementById("sync").click()`);
+  await waitFor("the sync that captures its outputs",
+    `!__smoke.planner.machineOwed && !__smoke.state.syncing && !document.getElementById("sync").disabled`, 8 * MIN);
 
   console.log("\nfourth boot: the edit comes back to project/");
   if (!await reload()) return;
@@ -1251,6 +1549,35 @@ async function run() {
   await waitForBranch("the edit in project/", async (s) => String(await s.read("project/main.tex")).includes("Smoke edit three."), 3 * MIN)
     .then(() => record("and the project lane commits it", true))
     .catch((err) => record("and the project lane commits it", false, err.message));
+  // The pull kept the disk's main.tex and wrote nothing, so the disk is the
+  // one the third session's last compile left.
+  record("the third session's last compile was digested", /^[0-9a-f]{32}$/.test(thirdDigest || ""), String(thirdDigest));
+  if (thirdDigest) {
+    await page(`__smoke.setMain("main.tex", { remember: false })`);
+    await timed("a new session's compile with nothing changed: click to PDF",
+      `__smoke.state.lastResult = null; document.getElementById("compile").click()`, shown, 15 * MIN);
+    await noteEngine();
+    const carried = await page(`(() => { const r = __smoke.state.lastResult;
+      return { upToDate: !!r.upToDate, passes: r.passes.length, pdf: !!r.pdf, shown: __smoke.viewer.pages.length }; })()`);
+    record("so this session's first compile, nothing changed, shows its PDF with no pass",
+      carried.upToDate && carried.passes === 0 && carried.pdf && carried.shown > 0, JSON.stringify(carried));
+  }
+
+  // Compiling from scratch, last: it removes the build's outputs, which the
+  // steps above rely on. The preamble format stays -- it holds no compile's
+  // output -- and the kept one comes back for this session's compile.
+  console.log("\ncompiling from scratch");
+  const finalShown = `!__smoke.state.compiling && !!__smoke.state.lastResult && __smoke.viewer.pages.length > 0`;
+  const linesBefore = (await logLines()).length;
+  await page(`__smoke.state.lastResult = null; document.getElementById("cleanCompile").click()`);
+  await waitFor("the compile from scratch", finalShown, 15 * MIN);
+  const cleaned = await page(`(() => { const r = __smoke.state.lastResult;
+    return { pdf: !!r.pdf, errors: r.log.errors.length, format: r.format }; })()`);
+  const said = (await logLines()).slice(linesBefore).find((l) => /auxiliary files? of main\.tex/.test(l)) || "";
+  record("Clean removes the main document's .aux and compiles it from scratch",
+    cleaned.pdf && cleaned.errors === 0 && /main\.aux/.test(said), `${JSON.stringify(cleaned)} ${said}`);
+  record("and with the preamble format, which it keeps", !!cleaned.format && cleaned.format.used && !cleaned.format.rejected,
+    JSON.stringify(cleaned.format));
 }
 
 const BOOTED = `(__smoke.state.booted && /^Running/.test(document.getElementById("status").textContent)) || ` +
@@ -1290,9 +1617,11 @@ for (const error of pageErrors) record("no uncaught error in the page", false, e
 if (timings.length) {
   console.log("\ntimings");
   for (const { label, ms, engine } of timings) {
-    const share = engine
-      ? `   (chain ${(engine.totalMs / 1000).toFixed(1)} s, passes ${engine.passes.map((m) => (m / 1000).toFixed(1)).join(" + ")} s)`
-      : "";
+    // A compile answered from the disk (upToDate()) ran no pass.
+    const passes = engine && engine.passes.length
+      ? `passes ${engine.passes.map((m) => (m / 1000).toFixed(1)).join(" + ")} s`
+      : "no pass";
+    const share = engine ? `   (chain ${(engine.totalMs / 1000).toFixed(1)} s, ${passes})` : "";
     console.log(`  ${(ms / 1000).toFixed(1).padStart(6)} s  ${label}${share}`);
   }
 }

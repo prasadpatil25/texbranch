@@ -38,6 +38,14 @@
 // the app gives it the project through the same 9p helpers src/tex/wasm.js
 // uses and writes the PDF, log and synctex back through them.
 //
+// A biblatex project whose first pass writes a .bcf is finished by the page's
+// biber (src/tex/biber.js), as the machine lane is, not by BusyTeX's built-in
+// biber: that one flattens a nested .bib path to its basename and leaves its
+// working directory changed. The upstream worker reads only the whole
+// project, so `busytex-worker.js` wraps it and adds a single-file read for the
+// .bcf. Its .bbl is handed to a second compile with both bibtex and biber off;
+// `biber: false` keeps the first pass from guessing at all.
+//
 // The TL2026 packs omit collection-publishers and collection-science, and they
 // do not carry Lato from collection-fontsextra. What a document needs from
 // those comes from the machine's own TeX tree (files.js treeFiles()), which is
@@ -63,6 +71,7 @@ import { parse as parseLog, missingName } from "./log.js";
 import { parseBytes as parseSynctex } from "./synctex.js";
 import { texImports, texBiblatexStyles, texBabelLanguages, texFonts, familyFiles } from "./packages.js";
 import { fontFace, familyFaces, fontspecFile, fontspecName } from "./opentype.js";
+import { TEX_PROGRAMS } from "./busytex-runs.js";
 
 /** Where spikes/tex/busytex.mjs puts the engine and packs. */
 export const ASSETS = new URL("../../spikes/tex/image/busytex/", import.meta.url);
@@ -151,7 +160,7 @@ export function texNeeds(text) {
 }
 
 /** Build artifacts from this job never travel back into the engine. */
-const JOB_OUTPUTS = /\.(?:pdf|log|xdv|synctex\.gz|fls|fdb_latexmk|aux|out|toc)$/i;
+const JOB_OUTPUTS = /\.(?:pdf|log|xdv|synctex\.gz|fls|fdb_latexmk|aux|out|toc|bcf)$/i;
 
 /**
  * Source-like files travel as strings, because BusyTeX reads the main file as
@@ -169,7 +178,12 @@ export function packUrls(assets = ASSETS) {
 }
 
 export function workerUrl(assets = ASSETS) {
-  return new URL("busytex_worker.js", assets).href;
+  // The page's worker is a thin wrapper (busytex-worker.js): it loads the
+  // upstream worker from the assets and adds a single-file read, so the .bcf
+  // can go to biber without copying the whole project out of the engine.
+  const upstream = new URL("busytex_worker.js", assets).href;
+  const wrapper = new URL("busytex-worker.js", import.meta.url).href;
+  return `${wrapper}?worker=${encodeURIComponent(upstream)}`;
 }
 
 export function isTextPath(path) {
@@ -178,6 +192,51 @@ export function isTextPath(path) {
 
 export function isJobOutput(path, job) {
   return JOB_OUTPUTS.test(path) && path.startsWith(`${job}.`);
+}
+
+/**
+ * The TeX log in what BusyTeX hands back: the LOG of the last engine run.
+ *
+ * BusyTeX's `log` is every run's record in a row -- `$ <command>`, its exit
+ * code, then TEXMFLOG, MISSFONTLOG, LOG, STDOUT and STDERR sections, `==`
+ * between them and `======` after -- and the transcript was in it twice:
+ * pdfTeX's last pass runs in nonstopmode, whose terminal output is the log
+ * again, and xdvipdfmx's record reads the TeX log as its own. Parsed whole,
+ * every error, warning and undefined citation counted twice in the panel
+ * and the status line. The engine's own LOG is the transcript the machine
+ * lane reads; a run that wrote none gives its STDOUT. Text that is not
+ * BusyTeX's record is taken as it is.
+ *
+ * @param {string} text BusyTeX's `log`
+ * @returns {string}
+ */
+export function texLogOf(text) {
+  const all = String(text ?? "");
+  let found = null;
+  for (const entry of all.split(/\n======(?:\n|$)/)) {
+    const record = entry.replace(/^\s+/, "");
+    const command = record.match(/^\$ (\S+)/);
+    if (!command || !TEX_PROGRAMS.has(command[1])) continue;
+    const log = logSection(record, "LOG");
+    found = log.trim() ? log : logSection(record, "STDOUT");
+  }
+  return found === null ? all : found;
+}
+
+/** Whether two byte arrays hold the same bytes. */
+function sameBytes(a, b) {
+  if (!a || !b || a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i++) if (a[i] !== b[i]) return false;
+  return true;
+}
+
+/** One section of a run's record in BusyTeX's `log`, or "". */
+function logSection(record, name) {
+  const at = record.indexOf(`\n${name}:\n`);
+  if (at < 0) return "";
+  const from = at + name.length + 3;
+  const end = record.indexOf("\n==\n", from);
+  return record.slice(from, end < 0 ? undefined : end);
 }
 
 /**
@@ -209,6 +268,15 @@ export class BusytexCompiler {
     this._prints = [];
     this._lastPercent = -1;
     this._generation = 0;
+    this._readId = 0;
+    // What each job's last good compile wrote that a pass reads back, per
+    // engine: handed to its next compile (compile()).
+    this._carried = new Map();
+  }
+
+  /** Forget what a job's last compiles left to carry (Clean: from scratch). */
+  forget(job) {
+    for (const key of [...this._carried.keys()]) if (key.startsWith(`${job}\n`)) this._carried.delete(key);
   }
 
   /** Whether the packs are loaded or loading: a load() now would start nothing. */
@@ -375,6 +443,68 @@ export class BusytexCompiler {
   }
 
   /**
+   * One file from the worker's project filesystem, or null when it is not
+   * there. The wrapper worker adds this single-file read; the upstream one
+   * only exposes a walk of the whole project. A request the wrapper cannot
+   * answer is an engine-level failure, so the page can fall back to the
+   * machine rather than silently dropping a .bcf.
+   */
+  _readProjectFile(worker, path) {
+    return new Promise((resolve, reject) => {
+      const id = ++this._readId;
+      let settled = false;
+      let idle = null;
+      const pending = { reject: (err) => finish(reject, err) };
+      const finish = (fn, value) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(idle);
+        if (this._pending === pending) this._pending = null;
+        worker.onmessage = null;
+        worker.onerror = null;
+        fn(value);
+      };
+      const fail = (err) => finish(reject, err);
+      const alive = () => {
+        clearTimeout(idle);
+        idle = setTimeout(() => {
+          worker.terminate();
+          if (this._worker === worker) this._worker = null;
+          this._ready = null;
+          const err = new Error("BusyTeX stopped answering while returning its .bcf");
+          err.engineCrashed = true;
+          err.reason = "no answer for thirty seconds";
+          fail(err);
+        }, 30000);
+      };
+      worker.onerror = (event) => {
+        event?.preventDefault?.();
+        worker.terminate();
+        if (this._worker === worker) this._worker = null;
+        this._ready = null;
+        const err = new Error("the BusyTeX worker crashed while returning its .bcf");
+        err.engineCrashed = true;
+        err.reason = (event && event.message) || "the worker crashed";
+        fail(err);
+      };
+      worker.onmessage = ({ data }) => {
+        if (!data || data.request_id !== id) return;
+        if (data.error) {
+          const err = new Error(data.error);
+          err.engineCrashed = true;
+          err.reason = data.error;
+          fail(err);
+          return;
+        }
+        finish(resolve, data.contents ?? null);
+      };
+      this._pending = pending;
+      alive();
+      worker.postMessage({ read_project_file: path, request_id: id });
+    });
+  }
+
+  /**
    * Every file name the packs carry, from the lists the release ships beside
    * them, once a session; null when a list cannot be read, and then nothing
    * is asked of the machine before a compile -- only what the log names
@@ -447,8 +577,15 @@ export class BusytexCompiler {
    * `tree` is the machine's TeX tree, `{ find(names) -> Map<name, bytes> }`,
    * for the files the packs lack (header); without one, a document needing
    * such a file fails on it, as it always did.
+   *
+   * `biber` is the page's biber runner (src/tex/biber.js). A .bcf the first
+   * compile writes -- not a source string that says backend=biber -- selects
+   * it: the .bcf and the project's .bib files go to the runner, its .bbl joins
+   * the next compile, and BusyTeX's own (path-flattening) biber stays off.
+   * Without a .bcf the run is unchanged, so a classic \bibliography still
+   * gets bibtex8 and a document without citations pays nothing.
    */
-  async compile(run, emulator, { job, compiler = "pdflatex", onStep = () => {}, tree = null } = {}) {
+  async compile(run, emulator, { job, compiler = "pdflatex", onStep = () => {}, tree = null, biber = null } = {}) {
     if (!job) throw new Error("a job name is required");
     const driver = driverFor(compiler);
     if (!driver) {
@@ -584,56 +721,212 @@ export class BusytexCompiler {
     if (named.length) onStep({ type: "fonts", families: named });
     cancelled();
 
+    // What this job's last good compile with this engine wrote that a pass
+    // reads back -- the .aux, the contents lists, hyperref's outline, the
+    // .bbl -- handed back, so the first run starts where that compile ended.
+    // Every compile began from an empty project directory, and an unchanged
+    // recompile of the ETSII thesis ran its whole sequence again; started
+    // from the last one's files, its first run writes back what it read and
+    // busytex-runs.js leaves out the rest. These win over the disk's copies
+    // of the same names, which the machine lane writes (a .lof, a .bbl): a
+    // carried path is one the engine wrote and was not handed, never a
+    // source, and a machine compile's older list read first would cost every
+    // compile the fixed point. Bytes, as the runs wrote them, so the
+    // comparison is exact.
+    const carryKey = `${job}\n${driver}`;
+    const handedBack = this._carried.get(carryKey) || null;
+    if (handedBack) {
+      for (const [path, bytes] of handedBack) {
+        const existing = files.find((file) => file.path === path);
+        if (existing) {
+          existing.contents = bytes;
+          continue;
+        }
+        files.push({ path, contents: bytes });
+        present.add(path);
+      }
+    }
+
     // The compile, and again for each round of files its log names missing
     // that the machine has: what the sources' text does not say -- a .def a
     // package loads, a file the scan above left to the log -- the log does.
-    const request = () => ({
+    const request = (overrides = {}) => ({
       files,
       main_tex_path: `${job}.tex`,
       // null lets BusyTeX decide from the source's \bibliography, the same
       // way the machine lane does; a lone .bib file is not a citation.
       bibtex: null,
+      // BusyTeX's biber flattens a .bib path to its basename and leaves the
+      // working directory changed (header); the page's runner keeps paths.
       biber: false,
       makeindex: null,
       rerun: true,
-      verbose: "info",
+      // Not "info": that runs every engine with -kpathsea-debug 32, a line
+      // on stderr for every file a pass looks up, and every line a message
+      // posted to the page -- thousands a pass, each resetting the idle
+      // timer below -- and folds the lookups into the log the page parses.
+      // The exit code and the engine's own log are the same either way.
+      verbose: "silent",
       driver,
+      ...overrides,
       data_packages_js: packUrls(this.assets)
     });
-    this._prints = [];
-    let result = await this._compile(worker, request(), onStep);
-    let attempts = 1;
-    for (let round = 0; tree && round < MISSING_ROUNDS; round++) {
-      const missing = [...new Set(parseLog(typeof result.log === "string" ? result.log : "").missingFiles.map(missingName))];
-      if (!missing.length) break;
-      const before = fromTree.length;
-      // A font named without an extension is a family, or a TeX font whose
-      // metric is missing (`Font U/lasy/m/n/10=lasy10 ... Metric (TFM) file`).
-      const bare = missing.filter((name) => !/\.[A-Za-z0-9]+$/.test(name));
-      await take([], [...missing.filter((name) => /\.[A-Za-z0-9]+$/.test(name)),
-        ...bare.filter((name) => /^[A-Za-z0-9_-]+$/.test(name)).map((name) => `${name}.tfm`)]);
-      // A family the log names (fontspec's "The font ... cannot be found").
-      const more = await families(missing.filter((name) => !/\.[A-Za-z0-9]+$/.test(name)));
-      if (fromTree.length === before && !more.length) break;
-      onStep({ type: "tree", files: fromTree.slice(before), missing, families: more });
-      cancelled();
-      // A worker the last run discarded is started again (load()).
-      result = await this._compile(await this.load(onStep), request(), onStep);
-      attempts++;
-    }
-
     const bytesOf = (value) => {
       if (value instanceof Uint8Array) return value;
       if (typeof value === "string") return new TextEncoder().encode(value);
       return value ? new Uint8Array(value) : null;
     };
+    const tools = [];
+    let active = worker;
+    // Engine runs made and left out over every BusyTeX compile this one
+    // takes (busytex-runs.js); null while no worker has said.
+    const counted = { runs: null, skipped: 0 };
+    const count = (result) => {
+      if (!Number.isInteger(result && result.tex_runs)) return result;
+      counted.runs = (counted.runs ?? 0) + result.tex_runs;
+      counted.skipped += Number.isInteger(result.tex_runs_skipped) ? result.tex_runs_skipped : 0;
+      return result;
+    };
+    const compileRound = async (overrides = {}) => {
+      this._prints = [];
+      let result = count(await this._compile(active, request(overrides), onStep));
+      let attempts = 1;
+      for (let round = 0; tree && round < MISSING_ROUNDS; round++) {
+        const missing = [...new Set(parseLog(texLogOf(typeof result.log === "string" ? result.log : "")).missingFiles.map(missingName))];
+        if (!missing.length) break;
+        const before = fromTree.length;
+        // A font named without an extension is a family, or a TeX font whose
+        // metric is missing (`Font U/lasy/m/n/10=lasy10 ... Metric (TFM) file`).
+        const bare = missing.filter((name) => !/\.[A-Za-z0-9]+$/.test(name));
+        await take([], [...missing.filter((name) => /\.[A-Za-z0-9]+$/.test(name)),
+          ...bare.filter((name) => /^[A-Za-z0-9_-]+$/.test(name)).map((name) => `${name}.tfm`)]);
+        // A family the log names (fontspec's "The font ... cannot be found").
+        const more = await families(missing.filter((name) => !/\.[A-Za-z0-9]+$/.test(name)));
+        if (fromTree.length === before && !more.length) break;
+        onStep({ type: "tree", files: fromTree.slice(before), missing, families: more });
+        cancelled();
+        // A worker the last run discarded is started again (load()).
+        active = await this.load(onStep);
+        result = count(await this._compile(active, request(overrides), onStep));
+        attempts++;
+      }
+      return { result, attempts };
+    };
+
+    // A document that loads biblatex writes a .bcf, and the page's biber
+    // makes its .bbl (below), after which the compile starts over from an
+    // empty project directory. So the first compile needs only the run that
+    // writes the .bcf: run to its end, its passes typeset citations that
+    // cannot resolve yet, and the ETSII template (biblatex, biber) was six
+    // engine runs, three of them those. The sources only suggest it; without
+    // a .bcf after that run, a run that worked is followed by the whole
+    // compile, as before, and one that failed is the answer.
+    const expectsBcf = !!biber && [...project].some(([path, bytes]) =>
+      /\.(?:tex|ltx|sty|cls)$/i.test(path) && texImports(latin1.decode(bytes)).includes("biblatex"));
+    let { result, attempts } = await compileRound(expectsBcf ? { rerun: false } : {});
+
+    // The .bcf is the fact: biblatex writes it with any backend, including
+    // the default and one set by a class or style, which a source scan would
+    // miss. The page's biber runs outside the engine, so only its .bbl enters
+    // the second compile; BusyTeX's own biber would flatten nested .bib paths.
+    let biberBbl = null;
+    if (biber) {
+      const bcf = await this._readProjectFile(active, `${job}.bcf`);
+      if (!bcf && expectsBcf && result.exit_code === 0) {
+        cancelled();
+        const whole = await compileRound();
+        result = whole.result;
+        attempts += whole.attempts;
+      }
+      if (bcf) {
+        const startedBiber = Date.now();
+        onStep({ type: "biber-browser", job });
+        try {
+          const sourceDir = job.includes("/") ? job.slice(0, job.lastIndexOf("/")) : "";
+          const bibFiles = [];
+          for (const [path, contents] of project) {
+            if (!/\.bib$/i.test(path)) continue;
+            bibFiles.push({ path, contents });
+            // A main file below the project root runs with that directory as
+            // cwd, so its .bcf names siblings without the prefix. Keep both
+            // spellings: the root one for a root document, the bare one for a
+            // nested main.
+            if (sourceDir && path.startsWith(`${sourceDir}/`)) {
+              bibFiles.push({ path: path.slice(sourceDir.length + 1), contents });
+            }
+          }
+          const out = await biber.run({ job, bcf, files: bibFiles });
+          const bbl = bytesOf(out && out.bbl);
+          if (!bbl) throw new Error("biber returned no .bbl");
+          biberBbl = bbl;
+        } catch (err) {
+          if (err.cancelled) throw err;
+          const record = { tool: "biber", ran: false, code: 1, ms: Date.now() - startedBiber, browser: true };
+          tools.push(record);
+          onStep({ type: "biber-browser-failed", job, message: err.message, output: err.output || "" });
+        }
+        cancelled();
+        // The compiles below are outside biber's try: an engine that crashes
+        // in one is the engine's failure (engineCrashed, the page's fallback
+        // to the machine), not biber's with the first run's PDF shown.
+        if (biberBbl) {
+          const bblPath = `${job}.bbl`;
+          const record = { tool: "biber", ran: true, code: 0, ms: Date.now() - startedBiber, browser: true };
+          tools.push(record);
+          onStep({ type: "tool", ...record });
+          // The first compile typeset this very bibliography -- the last
+          // compile's, carried -- and its run wrote back what it read: its
+          // PDF is the compile's, and a second compile would repeat it.
+          const typeset = handedBack && handedBack.get(bblPath);
+          if (typeset && sameBytes(typeset, biberBbl) && result.fixed_point === true && result.exit_code === 0) {
+            onStep({ type: "tool-unchanged", tools: ["biber"], outputs: ["bbl"] });
+          } else {
+            const text = new TextDecoder().decode(biberBbl);
+            const existing = files.find((file) => file.path === bblPath);
+            if (existing) existing.contents = text;
+            else files.push({ path: bblPath, contents: text });
+            present.add(bblPath);
+            const again = await compileRound({ bibtex: false, biber: false });
+            result = again.result;
+            attempts += again.attempts;
+          }
+        } else if (expectsBcf) {
+          // The first compile was its first run alone, for the .bcf, and
+          // resolved no reference either: with no .bbl to follow it, the
+          // whole compile is the answer, as it is without biber.
+          const whole = await compileRound();
+          result = whole.result;
+          attempts += whole.attempts;
+        }
+      }
+    }
+
     const pdf = bytesOf(result.pdf);
     const synctexBytes = bytesOf(result.synctex);
-    const logText = typeof result.log === "string" ? result.log : "";
+    const rawLog = typeof result.log === "string" ? result.log : "";
+    const logText = texLogOf(rawLog);
     const ms = Date.now() - started;
+    const { runs, skipped } = counted;
+
+    // Carried to this job's next compile: what the runs wrote that a pass
+    // reads back, and the .bbl the page's biber made (above). Not after a
+    // failure, whose .aux can be what fails the next compile: that one
+    // starts from scratch.
+    if (result.exit_code === 0 && result.generated && typeof result.generated === "object") {
+      const keep = new Map();
+      for (const [path, bytes] of Object.entries(result.generated)) {
+        const data = bytesOf(bytes);
+        if (data) keep.set(path, data);
+      }
+      if (biberBbl) keep.set(`${job}.bbl`, biberBbl);
+      this._carried.set(carryKey, keep);
+    } else {
+      this._carried.delete(carryKey);
+    }
 
     // One archive and one guest command for all three (files.js apply()),
-    // where a write() each was a command each.
+    // where a write() each was a command each. The .log is the engine's own,
+    // as the machine lane leaves it, not BusyTeX's record of every run.
     const outputs = [];
     if (pdf) outputs.push({ path: `${job}.pdf`, bytes: pdf });
     if (logText) outputs.push({ path: `${job}.log`, bytes: new TextEncoder().encode(logText) });
@@ -648,7 +941,7 @@ export class BusytexCompiler {
       });
     }
     const code = result.exit_code === 0 ? 0 : 1;
-    onStep({ type: "pass", pass: 1, ms, code, errors: log.errors.length, attempts });
+    onStep({ type: "pass", pass: 1, ms, code, errors: log.errors.length, attempts, runs, skipped });
     onStep({ type: "done", totalMs: ms, pages: log.pages, errors: log.errors.length });
 
     // Synctex is a convenience: a file the parser does not understand must not
@@ -663,7 +956,10 @@ export class BusytexCompiler {
       compiler: "wasm",
       backend: "busytex",
       engine: compiler,
-      passes: [{ pass: 1, ms, code, attempts }],
+      passes: [{ pass: 1, ms, code, attempts, runs, skipped }],
+      // Every run's record as BusyTeX gave it, bibtex's and xdvipdfmx's
+      // included, for the page's view of the log; `log` is the engine's.
+      rawLog,
       // The files this compile took from the machine's tree, by name, and
       // the families mapped to their files (XeLaTeX).
       fromTree,
@@ -672,7 +968,7 @@ export class BusytexCompiler {
       convert: null,
       installs: [],
       xrefs: [],
-      tools: [],
+      tools,
       log,
       pdf,
       dvi: null,

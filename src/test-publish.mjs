@@ -173,11 +173,15 @@ console.log("\nputting a collected site in order");
     [file("../secrets", "x")],
     [file("a/../../b", "x")],
     [file("", "x")],
-    [file("index.html", "x"), file("./index.html", "y")]
+    [file("index.html", "x"), file("./index.html", "y")],
+    [file(".git/config", "x")]
   ]) {
     try { prepare(bad); } catch { refused++; }
   }
-  eq("climbing out, empty names and duplicates are all refused", refused, 4);
+  eq("climbing out, empty names and duplicates are all refused", refused, 5);
+  let gitRefused = false;
+  try { prepare([file(".git/config", "x")]); } catch { gitRefused = true; }
+  check("and a .git path is refused", gitRefused);
 
   const same = prepare([file("a", "x")])[0].bytes;
   check("bytes come through untouched", dec.decode(same) === "x");

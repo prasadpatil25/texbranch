@@ -31,16 +31,17 @@ import * as texFiles from "../src/tex/files.js";
 import * as projectModule from "../src/tex/project.js";
 import { compile, upToDate, DIGEST_AFTER_MS } from "../src/tex/compile.js";
 import * as preambleModule from "../src/tex/preamble.js";
+import { EditJournal, idbJournalStore } from "../src/tex/journal.js";
 import { busytexCompiler, driverFor, ASSETS as BUSYTEX_ASSETS } from "../src/tex/busytex.js";
 import { BiberRunner } from "../src/tex/biber.js";
 import { parseOwnerMap, mergeInstallIndex, planInstall, fontPackageFiles, familyFiles } from "../src/tex/packages.js";
 import * as manifestModule from "../src/core/manifest.js";
-import { toPdfPoint, fromPdfPoint, toPoints, SP_PER_POINT, tagForFile } from "../src/tex/synctex.js";
+import { toPdfPoint, fromPdfPoint, toPoints, SP_PER_POINT, tagForFile, parseBytes as parseSynctex } from "../src/tex/synctex.js";
 import {
   completionContext, labelsIn, bibEntries, definitionsIn, outline, outlineTree, sectionAt, includesOf,
-  countWords, nonProse, foldEnd, COMMANDS, ENVIRONMENTS
+  countWords, nonProse, foldEnd, toggleWrap, COMMANDS, ENVIRONMENTS
 } from "../src/tex/assist.js";
-import { zip } from "../src/tex/zip.js";
+import { zip, unzip, projectEntries } from "../src/tex/zip.js";
 import { labelsFromAux } from "../src/tex/xref.js";
 import { shellEscapeNotes, machineReason, engineMismatch, collapseRepeats } from "../src/tex/log.js";
 import { chktexCommand, parseChktex, REPORT_ON_DISK } from "../src/tex/lint.js";
@@ -58,7 +59,7 @@ import {
 } from "../src/tex/editing.js";
 import { candidates as mainCandidates, chooseMain, needsSources, isDocument, jobOf } from "../src/tex/maindoc.js";
 
-import { Compartment, EditorState, RangeSetBuilder } from "@codemirror/state";
+import { Compartment, EditorState, EditorSelection, RangeSetBuilder } from "@codemirror/state";
 import {
   EditorView, keymap, lineNumbers, highlightActiveLine, drawSelection, placeholder,
   ViewPlugin, Decoration
@@ -104,6 +105,11 @@ if (objectCache && navigator.storage && navigator.storage.estimate) {
 // Preamble formats worth bringing back, kept between sessions so a session's
 // first compile skips the preamble too (src/tex/preamble.js formatStore).
 const formatStore = preambleModule.idbFormatStore();
+// Edits saved and not yet on the branch, kept by this browser so a crashed
+// or killed tab can offer them back at the next boot (src/tex/journal.js).
+// A hint like the stores above: no IndexedDB is a page without it.
+const journalStore = idbJournalStore();
+const journal = journalStore ? new EditJournal(journalStore) : null;
 // A dump quicker than this is redone rather than kept: bringing one back
 // costs a few seconds (a signature over everything it read, its gzip through
 // the share, the inflate), and the preamble it spares is most of the dump.
@@ -116,6 +122,7 @@ const state = {
   files: [], currentFile: null, dirty: false, compiling: false,
   saveTimer: null, syncTimer: null, syncQueue: Promise.resolve(),
   lastResult: null, synctexDoc: null,
+  journalScope: null, journaled: new Set(), recoverable: [],
   imagePackages: undefined, imageMeta: null, warmToken: null,
   // The preamble format the machine holds for one job (src/tex/preamble.js),
   // and the preambles a dump or a pass refused, by compiler and text; and the
@@ -858,6 +865,10 @@ $("boot").addEventListener("click", async () => {
     // sync cannot then establish on. A new branch adopts on its first sync.
     // And only after a pull that succeeded: one that failed leaves the index
     // empty too, and adopting then replaced the branch's project/ with the disk.
+    // Edits an earlier session of this browser saved here and lost with its
+    // tab, offered back (offerJournal()); read beside the copies the pull
+    // made, so usually no guest command at all.
+    await offerJournal();
     await leasing;
     steps.mark("lease");
     if (existing && state.syncable && state.project.known && !state.project.index.size && state.files.length) {
@@ -884,9 +895,13 @@ $("boot").addEventListener("click", async () => {
     // It never rejects. Then the engine's first run, which the first compile
     // would otherwise pay for.
     if (installed !== null) {
-      probeMachine().then(() => {
+      probeMachine().then(async () => {
         if (state.provisioned) {
           autoInstaller();
+          // The PDF the disk already holds, before the warm-up takes the
+          // guest: a session's first sight of its document should not wait
+          // for a click (showLastPdf()).
+          await showLastPdf().catch(() => {});
           warmEngine();
         }
       });
@@ -1683,6 +1698,10 @@ const copies = new FileCopies();
 // Edits a queued save could not put on the disk, kept until a later save or
 // the project lane carries them (editing.js PendingSaves).
 const pendingSaves = new PendingSaves();
+// Files an edit is queued behind the guest lock for (a leave taken while the
+// machine was busy), waiting to be written. Tracked so the close-tab guard
+// knows an unsaved write is owed even though the editor's dirty flag is clear.
+const queuedLeaveWrites = new Set();
 
 /**
  * Spellchecking is the browser's: there is no dictionary on the disk or in
@@ -1741,6 +1760,26 @@ const latexFolding = foldService.of((state, lineStart) => {
   return end === null ? null : { from: line.to, to: state.doc.line(end).to };
 });
 
+/**
+ * Ctrl+B and Ctrl+I, as Overleaf binds them: each selection wrapped in
+ * \textbf or \textit, or unwrapped when it already is (assist.js
+ * toggleWrap()). Bound ahead of the default keymap, where Mod-i selects the
+ * enclosing syntax node -- of little use in a language with no syntax tree.
+ */
+function wrapSelection(command) {
+  return (target) => {
+    const { state: st } = target;
+    if (st.readOnly) return false;
+    const slice = (a, b) => st.sliceDoc(a, b);
+    target.dispatch(st.update(st.changeByRange((range) => {
+      const answer = toggleWrap(slice, st.doc.length, range.from, range.to, command);
+      const changes = st.changes(answer.changes);
+      return { changes, range: EditorSelection.range(answer.anchor, answer.head) };
+    }), { scrollIntoView: true, userEvent: "input" }));
+    return true;
+  };
+}
+
 const editorExtensions = [
   lineNumbers(), foldGutter({ openText: "▾", closedText: "▸" }), latexFolding,
   drawSelection(), history(), highlightActiveLine(),
@@ -1749,6 +1788,8 @@ const editorExtensions = [
   keymap.of([
     { key: "Mod-Enter", run: () => { runCompile(); return true; } },
     { key: "Mod-s", run: () => { guestLock.run(saveNow).catch(report); return true; } },
+    { key: "Mod-b", run: wrapSelection("textbf") },
+    { key: "Mod-i", run: wrapSelection("textit") },
     ...closeBracketsKeymap, ...completionKeymap, ...defaultKeymap, ...historyKeymap, ...searchKeymap,
     // Ctrl+Shift+[ and ] fold and unfold; F8 steps through the compile's problems.
     ...foldKeymap, ...lintKeymap, indentWithTab
@@ -1839,6 +1880,7 @@ async function saveNow() {
   const file = state.currentFile;
   const token = saveGate.begin();
   const bytes = toBytes(view.state.doc.toString());
+  journalRecord(file, bytes);
   await texFiles.write(guestRun, state.emulator, { path: file, bytes });
   copies.put(file, bytes);
   // This write is the newest text for the file, so an earlier queued save
@@ -1891,6 +1933,120 @@ document.addEventListener("visibilitychange", () => {
 });
 
 function report(err) { log("ERROR: " + err.message, "bad"); status(err.message, "bad"); }
+
+// --- the browser's copy of unsynced edits ------------------------------------------
+
+/**
+ * Where this session's edits are journaled: the branch, on its host and
+ * repository. Null when there is no journal or no branch.
+ */
+function journalScope() {
+  if (!journal || !state.host || !state.machine) return null;
+  const host = state.host;
+  return `${host.endpoint}/${host.owner}/${host.repo}#${state.machine.branch}`;
+}
+
+/**
+ * A save's bytes, kept until a project commit carries them. Not for a tab
+ * without the lease: its edits never reach the branch, and offering them to
+ * the tab that holds it would hand one tab's work to another.
+ */
+function journalRecord(path, bytes) {
+  if (!journal || !state.journalScope || !state.syncable) return;
+  state.journaled.add(path);
+  journal.record(state.journalScope, path, bytes).catch(() => {});
+}
+
+function journalDrop(path) {
+  if (!journal || !state.journalScope) return;
+  state.journaled.add(path);
+  journal.drop(state.journalScope, path).catch(() => {});
+}
+
+/** A rename moves an entry: the bytes are owed under the new name now. */
+function journalMove(from, to) {
+  if (!journal || !state.journalScope) return;
+  journalDrop(from);
+  const bytes = pendingSaves.get(to) ?? copies.get(to);
+  if (bytes) journalRecord(to, bytes);
+}
+
+/**
+ * At boot, once the pull and the first scan are done: the edits an earlier
+ * session of this browser saved on this branch that the disk does not hold
+ * now -- the tab closed, crashed or was killed before either lane carried
+ * them. They are offered, not applied (src/tex/journal.js says why). Called
+ * with the guest held by the boot.
+ */
+async function offerJournal() {
+  state.journalScope = journalScope();
+  state.journaled = new Set();
+  state.recoverable = [];
+  $("recoverbar").hidden = true;
+  if (!state.journalScope) return;
+  try {
+    const entries = await journal.entries(state.journalScope);
+    if (!entries.length) return;
+    const disk = new Map();
+    const unknown = [];
+    for (const { path } of entries) {
+      const copy = copies.get(path);
+      if (copy) disk.set(path, copy);
+      else unknown.push(path);
+    }
+    if (unknown.length) {
+      for (const [path, bytes] of await texFiles.readMany(guestRun, state.emulator, unknown)) disk.set(path, bytes);
+    }
+    const offered = await journal.recover(state.journalScope, disk);
+    if (!offered.length) return;
+    state.recoverable = offered;
+    const names = offered.map((entry) => entry.path);
+    const when = new Date(Math.max(...offered.map((entry) => entry.at))).toLocaleString();
+    $("recoverText").textContent =
+      `${names.length === 1 ? "An edit" : `Edits to ${names.length} files`} this browser saved on this branch ` +
+      `(last at ${when}) never reached it: ${names.join(", ")}. The tab closed before a sync carried ` +
+      `${names.length === 1 ? "it" : "them"}.`;
+    $("recoverbar").hidden = false;
+    log(`project: ${names.join(", ")} ${names.length === 1 ? "has an edit" : "have edits"} this browser kept ` +
+        "that neither the disk nor the branch has; Restore above the editor writes them back", "warn");
+  } catch (err) {
+    log(`the browser's copy of unsynced edits could not be read (${err.message})`, "warn");
+  }
+}
+
+/** The offered entries still worth offering: a path saved since is newer. */
+function takeRecoverable() {
+  const offered = (state.recoverable || []).filter((entry) => !state.journaled.has(entry.path));
+  $("recoverbar").hidden = true;
+  state.recoverable = [];
+  return offered;
+}
+
+$("recoverRestore").addEventListener("click", () => {
+  const offered = takeRecoverable();
+  if (!offered.length || !state.booted) return;
+  fileOp(async () => {
+    // As one archive (files.js apply()), the way an upload reaches the disk.
+    await texFiles.apply(guestRun, state.emulator, {
+      writes: offered.map((entry) => ({ path: entry.path, bytes: entry.bytes }))
+    });
+    for (const entry of offered) {
+      if (state.project) state.project.dirty.mark(entry.path);
+    }
+    // The open file, if restored, reloads like one a compile rewrote; the
+    // entries stay journaled until a project commit carries them.
+    await reconcileOpenFile(await refreshFiles());
+    scheduleSync();
+    log(`restored ${offered.map((entry) => entry.path).join(", ")} from this browser's copy; ` +
+        "the next sync carries them", "ok");
+  });
+});
+
+$("recoverDiscard").addEventListener("click", () => {
+  const offered = takeRecoverable();
+  for (const entry of offered) journal?.drop(state.journalScope, entry.path).catch(() => {});
+  if (offered.length) log(`discarded this browser's copy of ${offered.map((entry) => entry.path).join(", ")}`);
+});
 
 /**
  * Re-read the project's file list, and with it what changed since the last
@@ -2067,6 +2223,7 @@ async function renamePath(path, { folder = false } = {}) {
       buffers.move(from, next);
       copies.move(from, next);
       pendingSaves.move(from, next);
+      journalMove(from, next);
       if (state.project) { state.project.dirty.mark(from); state.project.dirty.mark(next); }
       if (state.currentFile === from) state.currentFile = next;
       if (state.mainDoc === from) setMain(next, { remember: remembered === from });
@@ -2093,6 +2250,7 @@ async function deletePath(path, { folder = false } = {}) {
       buffers.drop(file);
       copies.drop(file);
       pendingSaves.drop(file);
+      journalDrop(file);
       if (state.project) state.project.dirty.mark(file);
     }
     const closing = affected.includes(state.currentFile);
@@ -2402,8 +2560,10 @@ async function leaveFile(busy) {
   const file = state.currentFile;
   const bytes = toBytes(view.state.doc.toString());
   copies.put(file, bytes);
+  journalRecord(file, bytes);
   state.dirty = false;
   clearTimeout(state.saveTimer);
+  queuedLeaveWrites.add(file);
   guestLock.run(async () => {
     await texFiles.write(guestRun, state.emulator, { path: file, bytes });
     copies.put(file, bytes);
@@ -2411,13 +2571,14 @@ async function leaveFile(busy) {
     pendingSaves.drop(file);
     if (state.project) state.project.dirty.mark(file);
     scheduleSync();
-  }).catch((err) => {
+  }).then(() => queuedLeaveWrites.delete(file)).catch((err) => {
     // The write did not land. The bytes stay here, not only in the editor:
     // the editor may be showing another file by now, and reopening this one
     // would read the disk's older text and discard the modified buffer
     // (editing.js Buffers.take). The next open shows these bytes and marks
     // the buffer dirty, and readProjectChanges() hands them to the project
     // lane even if it is never opened again.
+    queuedLeaveWrites.delete(file);
     pendingSaves.put(file, bytes);
     if (state.project) state.project.dirty.mark(file);
     if (state.currentFile === file) state.dirty = true;
@@ -2837,6 +2998,7 @@ function showWordCount(totals, counted, missing) {
 }
 
 $("wordCount").addEventListener("click", () => { countProjectWords(); });
+$("keysHelp").addEventListener("click", () => { $("keysDialog").showModal(); });
 
 // --- lint ------------------------------------------------------------------------
 
@@ -3214,6 +3376,20 @@ async function uploadEntries(entries) {
   enable(["addFiles", "uploadFiles"], false);
   let release = null;
   try {
+    // A lone .zip is most often a project on its way in -- Overleaf's
+    // Download > Source, a journal's template -- so it is offered unpacked,
+    // where it was dropped (zip.js unzip(), projectEntries()); declined, it is
+    // uploaded as the file it is.
+    if (entries.length === 1 && /\.zip$/i.test(entries[0].path) &&
+        confirm(`Unpack ${entries[0].path} into the project?\n\n` +
+                "OK unpacks its files (a file already in the project with the same name is replaced). " +
+                "Cancel adds the .zip itself.")) {
+      const at = entries[0].path.includes("/") ? entries[0].path.slice(0, entries[0].path.lastIndexOf("/") + 1) : "";
+      const unpacked = projectEntries(await unzip(new Uint8Array(await entries[0].file.arrayBuffer())));
+      if (!unpacked.length) throw new Error(`${entries[0].path} holds no files`);
+      log(`unpacking ${entries[0].path}: ${unpacked.length} file${unpacked.length === 1 ? "" : "s"}`);
+      entries = unpacked.map(({ path, bytes }) => ({ path: at + path, file: new Blob([bytes]) }));
+    }
     for (const { path } of entries) texFiles.safePath(path);
     // An upload is many writes; a sync landing among them would commit half.
     release = await guestLock.acquire();
@@ -3343,7 +3519,9 @@ async function droppedEntries(transfer) {
 // While a compile runs, the Compile button is its Stop: Overleaf keeps the two
 // in one place, and a second compile cannot start anyway.
 $("compile").addEventListener("click", () => {
-  if (state.compiling) stopCompile();
+  // The boot's quiet look (showLastPdf()) is not a compile to stop: the click
+  // is the compile, run when the look ends.
+  if (state.compiling && !state.compileQuiet) stopCompile();
   else runCompile();
 });
 
@@ -3503,13 +3681,20 @@ function autoCompileAfterSave() {
   runCompile();
 }
 
-async function runCompile() {
+async function runCompile({ onlyIfCurrent = false } = {}) {
   if (!state.booted) { status("Boot a machine first.", "bad"); return; }
-  if (state.compiling) return;
+  if (state.compiling) {
+    // The boot's own look for a PDF that is still current (showLastPdf())
+    // takes a fraction of a second; a click that lands inside it is a compile
+    // asked for, not one already running, and it runs once that look is done.
+    if (state.compileQuiet && !onlyIfCurrent) state.compileAfterCheck = true;
+    return;
+  }
   state.compiling = true;
+  state.compileQuiet = onlyIfCurrent;
   const token = { requested: false };
   state.compileToken = token;
-  compileButton(true);
+  if (!onlyIfCurrent) compileButton(true);
   let release = null;
   // The job a preamble dump is owed for, once this compile lets go; or the
   // job whose format this compile loaded cleanly, for the browser to keep.
@@ -3520,15 +3705,18 @@ async function runCompile() {
     // turn rather than running passes between their commands. The warm-up
     // is not worth a wait: it stops.
     stopWarmup();
-    if (guestLock.busy) $("compilestate").textContent = "waiting for the machine…";
+    if (guestLock.busy && !onlyIfCurrent) $("compilestate").textContent = "waiting for the machine…";
     release = await guestLock.acquire();
     if (token.requested) throw new CancelledError("compile");
-    $("compilestate").textContent = "compiling…";
-    // A compile is work: the idle machine sync waits for it to finish.
-    planner.activity();
+    if (!onlyIfCurrent) {
+      $("compilestate").textContent = "compiling…";
+      // A compile is work: the idle machine sync waits for it to finish.
+      planner.activity();
+    }
     if (state.dirty) await saveNow();
     const wasm = engineKind() === "wasm";
     const compiler = $("compiler").value;
+    if (onlyIfCurrent && wasm) return;
     // The WASM engine needs the project, not the guest's tools: no chroot, no
     // distribution probe, no fontconfig. The machine still holds the files, so
     // the boot above and the save stay. A compile the in-browser engine fails
@@ -3557,7 +3745,8 @@ async function runCompile() {
     };
     if (!wasm) await prepareMachine();
 
-    clearTimeout(state.syncTimer);
+    // The look at boot changes nothing, so it leaves a sync that is due alone.
+    if (!onlyIfCurrent) clearTimeout(state.syncTimer);
 
     let backend = wasm ? (driverFor(compiler) ? "busytex" : null) : "machine";
     if (wasm && !backend) throw new Error(
@@ -3565,8 +3754,8 @@ async function runCompile() {
     );
     state.compileBackend = backend;
     const job = jobName();
-    if (job !== "main") log(`compiling ${job}.tex, the main document`, "ok");
-    if (!wasm && compiler !== DEFAULT_COMPILER) {
+    if (job !== "main" && !onlyIfCurrent) log(`compiling ${job}.tex, the main document`, "ok");
+    if (!wasm && compiler !== DEFAULT_COMPILER && !onlyIfCurrent) {
       log(`the compiler menu selects ${compiler}; it runs instead of pdflatex`);
     }
 
@@ -3629,6 +3818,7 @@ async function runCompile() {
         result = await machineCompile();
       }
     } else result = await machineCompile();
+    if (!result) return;
 
     // The machine's chain: the menu's choice, or the fallback for a document
     // the in-browser engine failed on. First, whether its last compile is
@@ -3646,6 +3836,9 @@ async function runCompile() {
         if (kept) return kept;
         keepDigest(key, null);
       }
+      // The look at boot answers only from the disk; anything else is a
+      // compile nobody asked for.
+      if (onlyIfCurrent) return null;
       const format = await usablePreamble(job, compiler);
       const baseFormat = format ? null : await usableBase(compiler);
       return compile(cancellable(guestRun, token), state.emulator, {
@@ -3764,10 +3957,10 @@ async function runCompile() {
     // is dropped and its preamble not dumped again; a clean compile that did
     // not have one asks for it, for next time.
     if (result.format && result.format.rejected) {
-      state.preambleRefused.add(`${compiler}\n${state.preamble.text}`);
+      state.preambleRefused.add(`${compiler}\n${state.preamble?.text ?? ""}`);
       // Remembered past this session: the same preamble fails the same way.
       if (formatStore) {
-        formatStore.put({ key: formatKey(job, compiler), text: state.preamble.text, refused: true, savedAt: Date.now() })
+        formatStore.put({ key: formatKey(job, compiler), text: state.preamble?.text ?? "", refused: true, savedAt: Date.now() })
           .catch(() => {});
       }
       state.preamble = null;
@@ -3868,7 +4061,10 @@ async function runCompile() {
       scheduleSync();
     }
   } catch (err) {
-    if (err.cancelled) {
+    if (onlyIfCurrent) {
+      // Only a look: the click compiles, and says what went wrong then.
+      if (!err.cancelled) log(`could not tell whether the last PDF is current (${err.message})`, "warn");
+    } else if (err.cancelled) {
       log("compile stopped", "warn");
       status("Compile stopped.", "warn");
       $("compilestate").textContent = "stopped";
@@ -3884,9 +4080,14 @@ async function runCompile() {
     state.compiling = false;
     state.compileToken = null;
     state.compileBackend = null;
+    state.compileQuiet = false;
     compileButton(false);
-    // Edits saved while this compile ran asked for one more.
-    if (state.compileAgain) {
+    // A click that came during the boot's look compiles now.
+    if (state.compileAfterCheck) {
+      state.compileAfterCheck = false;
+      setTimeout(() => runCompile(), 0);
+    } else if (state.compileAgain) {
+      // Edits saved while this compile ran asked for one more.
       state.compileAgain = false;
       if ($("autoCompile").checked) setTimeout(() => runCompile(), 0);
     } else if (dumpAfter) {
@@ -3978,6 +4179,44 @@ function machineTree(token, { progname = "pdflatex", engine = "BusyTeX" } = {}) 
 }
 
 /** A line above the PDF saying what it is, or nothing. */
+/**
+ * The main document's PDF as the disk holds it, shown once a boot is done,
+ * the way an editor reopens a project with its last preview -- without a
+ * click, and without a pass.
+ *
+ * When this browser kept the digest of that document's last machine compile
+ * (upToDate() in src/tex/compile.js) and the disk still matches it, this is
+ * that compile's answer, as a click would give it: Download and Publish follow
+ * it, the console says so. Otherwise the disk's PDF is shown as what it is,
+ * the last compile's, which edits since may have outdated; nothing hands it
+ * on (Download and Publish wait for a compile) and the viewer says so. A
+ * compile clicked meanwhile wins: its PDF replaces this one, and a click
+ * during the look runs as soon as the look ends (runCompile()).
+ */
+async function showLastPdf() {
+  if (!state.booted || state.compiling || state.lastResult || viewer.doc) return;
+  let job;
+  try { job = jobName(); } catch { return; }
+  if (engineKind() === "machine" && keptDigest(formatKey(job, $("compiler").value))) {
+    await runCompile({ onlyIfCurrent: true });
+    if (state.lastResult || viewer.doc) return;
+  }
+  if (state.compiling) return;
+  const outputs = await guestLock.run(() =>
+    texFiles.readMany(guestRun, state.emulator, [`${job}.pdf`, `${job}.synctex.gz`]));
+  const pdf = outputs.get(`${job}.pdf`);
+  // A compile clicked while the files were read is the answer now.
+  if (!pdf || state.compiling || state.lastResult || viewer.doc) return;
+  const synctexBytes = outputs.get(`${job}.synctex.gz`);
+  const synctex = synctexBytes ? await parseSynctex(synctexBytes).catch(() => null) : null;
+  if (state.compiling || state.lastResult || viewer.doc) return;
+  state.synctexDoc = synctex;
+  pdfNotice(`The PDF of ${job}.tex as the machine's last compile left it; edits since then show once you compile.`);
+  await showPdf(pdf);
+  enable(["showInPdf"], !!state.synctexDoc);
+  log(`showing ${job}.pdf from the disk, as the last compile wrote it`);
+}
+
 function pdfNotice(text) {
   const el = $("pdfnotice");
   el.textContent = text || "";
@@ -4508,14 +4747,22 @@ async function showPdf(bytes) {
   // pdf.js takes ownership of the buffer it is given, so hand it a copy: the
   // bytes also belong to the compile result, which the publish button reuses.
   const doc = await pdfjs.getDocument({ data: bytes.slice() }).promise;
-  const pdfPages = [];
-  const sizes = [];
-  for (let i = 1; i <= doc.numPages; i++) {
-    const page = await doc.getPage(i);
-    const vp = page.getViewport({ scale: 1 });
-    pdfPages.push(page);
-    sizes.push({ width: vp.width, height: vp.height });
+  // Every page's size is needed before the first is placed, and pdf.js answers
+  // getPage() from its worker: asked one at a time, a long document waited a
+  // worker round trip a page before the viewer appeared. Asked together, the
+  // worker answers them as a batch.
+  if (gen !== viewer.gen) { destroyPdf(doc); return; }
+  let pdfPages;
+  try {
+    pdfPages = await Promise.all(Array.from({ length: doc.numPages }, (_, i) => doc.getPage(i + 1)));
+  } catch (err) {
+    destroyPdf(doc);
+    throw err;
   }
+  const sizes = pdfPages.map((page) => {
+    const vp = page.getViewport({ scale: 1 });
+    return { width: vp.width, height: vp.height };
+  });
   if (gen !== viewer.gen) { destroyPdf(doc); return; }
 
   for (const p of viewer.pages) if (p.task) p.task.cancel();
@@ -5022,6 +5269,9 @@ async function pushProject(prepared, { message } = {}) {
     state.project.index = result.index;
     state.project.known = true;
     dirty.settle(carried);
+    // What the commit carried is on the branch; the browser's copy of it is
+    // no longer the only one.
+    if (journal && state.journalScope) journal.settle(state.journalScope, result.index).catch(() => {});
     // Pending bytes the push carried stay pending: they are on the branch now,
     // not on the disk, and only a write that lands drops them (saveNow(),
     // writePendingSaves()). Dropped here, the editor reopened the disk's
@@ -5166,7 +5416,11 @@ setInterval(renderSyncState, 1000);
  */
 addEventListener("beforeunload", (event) => {
   if (state.leaving || !state.booted || !state.project) return;
-  if (!state.dirty && !pendingSaves.size && !(state.project.known && owedPaths().length)) return;
+  // A leave taken while the machine was busy writes behind the guest lock and
+  // clears the editor's dirty flag to do it; that queued write is owed too, and
+  // has to ask before the tab goes.
+  if (!state.dirty && !pendingSaves.size && !queuedLeaveWrites.size &&
+      !(state.project.known && owedPaths().length)) return;
   event.preventDefault();
   event.returnValue = "";
 });

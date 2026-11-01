@@ -148,7 +148,7 @@ function smokeScript() {
   const keep = "const KEEP_FORMAT_MS = 8000;";
   if (!js.includes(keep)) throw new Error("tex.js no longer sets KEEP_FORMAT_MS where the smoke test expects");
   js = js.replace(keep, "const KEEP_FORMAT_MS = 0;");
-  return js + "\nwindow.__smoke = { view, state, viewer, historyView, planner, texFiles, guestRun, refreshFiles, setMain, busytexCompiler, objectCache, copies, guestLock, pendingSaves, ensureChroot };\n";
+  return js + "\nwindow.__smoke = { view, state, viewer, historyView, planner, texFiles, guestRun, refreshFiles, setMain, busytexCompiler, objectCache, copies, guestLock, pendingSaves, ensureChroot, biberRunner };\n";
 }
 
 // Static files with Range and HEAD, the way serve.py serves them: v86 streams
@@ -778,7 +778,14 @@ async function run() {
       citations: (r.log.citations || []).map((c) => c.name),
       errors: r.log.errors.map((e) => e.message).slice(0, 3),
       tools: (r.tools || []).map((t) => ({ tool: t.tool, ran: t.ran, browser: !!t.browser, code: t.code, missing: !!t.missing })),
-      notes: [...document.querySelectorAll("#log > div")].map((d) => d.textContent).filter((t) => /biber/i.test(t))
+      notes: [...document.querySelectorAll("#log > div")].map((d) => d.textContent).filter((t) => /biber/i.test(t)),
+      // What the page's biber was just handed and got back, decoded (src/tex/
+      // biber.js last). The document's key is sünkel's, so bytes for the key's
+      // own letters and no ^^xx escape in the control file is the decode, read
+      // back by the run that just happened.
+      last: (() => { const r = __smoke.biberRunner().last; if (!r) return null;
+        const text = new TextDecoder().decode(r.bcf);
+        return { job: r.job, escaped: /\\^\\^[0-9a-fA-F]{2}/.test(text), key: text.includes("\\u00FC"), bbl: r.bbl.length }; })()
     }; })()`);
     const biberTools = biber.tools.filter((t) => t.tool === "biber");
     record("biber ran in the browser, not in the guest",
@@ -787,6 +794,9 @@ async function run() {
     record("the bibliography resolved and the PDF is clean",
       biber.citations.length === 0 && biber.pdf && biber.errors.length === 0,
       JSON.stringify(biber));
+    record("the .bcf the page's biber read has the key's own bytes and a .bbl came back",
+      biber.last && biber.last.job === "biber" && biber.last.key && !biber.last.escaped && biber.last.bbl > 0,
+      JSON.stringify(biber.last));
     record("and the page says where biber ran",
       biber.notes.some((t) => /in this browser/.test(t)), JSON.stringify(biber.notes));
 
@@ -919,7 +929,10 @@ async function run() {
         citations: (r.log.citations || []).map((c) => c.name),
         errors: r.log.errors.map((e) => e.message).slice(0, 3),
         tools: (r.tools || []).map((t) => ({ tool: t.tool, ran: t.ran, browser: !!t.browser, code: t.code })),
-        notes: [...document.querySelectorAll("#log > div")].map((d) => d.textContent).filter((t) => /biber/i.test(t))
+        notes: [...document.querySelectorAll("#log > div")].map((d) => d.textContent).filter((t) => /biber/i.test(t)),
+        last: (() => { const r = __smoke.biberRunner().last; if (!r) return null;
+          const text = new TextDecoder().decode(r.bcf);
+          return { job: r.job, escaped: /\\^\\^[0-9a-fA-F]{2}/.test(text), key: text.includes("\\u00FC"), bbl: r.bbl.length }; })()
       }; })()`);
       const biberWasmTools = biberWasm.tools.filter((t) => t.tool === "biber");
       record("the .bcf sends BusyTeX's job to the page's biber",
@@ -928,6 +941,9 @@ async function run() {
       record("the bibliography resolves in the BusyTeX PDF",
         biberWasm.citations.length === 0 && biberWasm.pdf && biberWasm.errors.length === 0,
         JSON.stringify(biberWasm));
+      record("the .bcf the WASM lane's biber read has the key's own bytes too",
+        biberWasm.last && biberWasm.last.job === "biber" && biberWasm.last.key && !biberWasm.last.escaped && biberWasm.last.bbl > 0,
+        JSON.stringify(biberWasm.last));
       record("and the page says the WASM biber ran in the browser",
         biberWasm.notes.some((t) => /WASM copy/.test(t)), JSON.stringify(biberWasm.notes));
       await page(`__smoke.setMain("main.tex", { remember: false }); __smoke.refreshFiles()`);
@@ -1578,6 +1594,82 @@ async function run() {
     cleaned.pdf && cleaned.errors === 0 && /main\.aux/.test(said), `${JSON.stringify(cleaned)} ${said}`);
   record("and with the preamble format, which it keeps", !!cleaned.format && cleaned.format.used && !cleaned.format.rejected,
     JSON.stringify(cleaned.format));
+
+  // A tab that dies between a save and any sync: the edit was on the disk,
+  // which is the emulator's memory, and nowhere else. The browser's journal
+  // (src/tex/journal.js) kept it, and the next boot offers it back. The
+  // crash is a reload with syncing switched off once the save has landed,
+  // so neither lane can carry the edit first, whatever the timers do.
+  console.log("\nfifth boot: an edit lost with its tab, offered back");
+  await page(`document.getElementById("sync").click()`);
+  await waitFor("a sync before the crash",
+    `!__smoke.state.syncing && !document.getElementById("sync").disabled && !__smoke.planner.machineOwed`, 8 * MIN);
+  const openBefore = await page(`__smoke.state.currentFile`);
+  record("main.tex is the open file before the crash", openBefore === "main.tex", String(openBefore));
+  await page(`(() => {
+    const doc = __smoke.view.state.doc.toString();
+    const at = doc.lastIndexOf("\\\\end{document}");
+    __smoke.view.dispatch({ changes: { from: at, insert: "Smoke edit lost with its tab.\\n" } });
+  })()`);
+  await waitFor("the save to the disk", `!__smoke.state.dirty && document.getElementById("savestate").textContent === "saved"`, MIN);
+  await page(`__smoke.state.syncable = false`);
+  // The journal's write is queued behind the save's own; give IndexedDB a moment.
+  await sleep(500);
+  if (!await reload()) return;
+  await page(`document.getElementById("boot").click()`);
+  const fifth = await waitFor("the fifth boot", BOOTED, 15 * MIN);
+  record("the branch boots after the crash", fifth === true, String(fifth));
+  if (fifth !== true) return;
+  const offered = await page(`(() => ({
+    shown: !document.getElementById("recoverbar").hidden,
+    text: document.getElementById("recoverText").textContent,
+    editor: __smoke.view.state.doc.toString().includes("Smoke edit lost with its tab.")
+  }))()`);
+  record("the edit the disk lost is offered back above the editor",
+    offered.shown && /main\.tex/.test(offered.text) && !offered.editor, JSON.stringify(offered));
+  // Before any click, the disk's PDF -- the clean compile's -- is in the
+  // viewer (showLastPdf()), said to be the last compile's.
+  const preview = await waitFor("the disk's PDF without a click",
+    `__smoke.viewer.pages.length > 0 && !__smoke.state.lastResult`, 2 * MIN);
+  record("the boot shows the disk's PDF without a click", preview === true &&
+    await page(`!document.getElementById("pdfnotice").hidden`), String(preview));
+  await page(`document.getElementById("recoverRestore").click()`);
+  const recovered = await waitFor("the restored edit in the editor",
+    `__smoke.view.state.doc.toString().includes("Smoke edit lost with its tab.")`, 2 * MIN);
+  record("Restore puts the edit back on the disk and in the editor", recovered === true, String(recovered));
+  await waitForBranch("the restored edit in project/",
+    async (s) => String(await s.read("project/main.tex")).includes("Smoke edit lost with its tab."), 3 * MIN)
+    .then(() => record("and the project lane carries it to the branch", true))
+    .catch((err) => record("and the project lane carries it to the branch", false, err.message));
+
+  // A .zip dropped on the tree -- a project downloaded from Overleaf, its
+  // files inside one folder -- is unpacked into the project when the page's
+  // question is answered yes (zip.js unzip(), projectEntries()).
+  console.log("\na .zip unpacked into the project");
+  const unpacked = await page(`(async () => {
+    const { zip } = await import("/src/tex/zip.js");
+    const enc = new TextEncoder();
+    const archive = await zip([
+      { path: "overleaf-export/imported.tex", bytes: enc.encode("\\\\documentclass{article}\\n") },
+      { path: "overleaf-export/figs/note.txt", bytes: enc.encode("unzipped\\n") }
+    ]);
+    const asked = [];
+    window.confirm = (question) => { asked.push(question); return true; };
+    const transfer = new DataTransfer();
+    transfer.items.add(new File([archive], "project.zip", { type: "application/zip" }));
+    const sidebar = document.getElementById("sidebar");
+    for (const type of ["dragenter", "dragover", "drop"]) {
+      sidebar.dispatchEvent(new DragEvent(type, { bubbles: true, cancelable: true, dataTransfer: transfer }));
+    }
+    for (let i = 0; i < 300 && !__smoke.state.files.includes("figs/note.txt"); i++) await new Promise((r) => setTimeout(r, 100));
+    const read = await __smoke.texFiles.readMany(__smoke.guestRun, __smoke.state.emulator, ["figs/note.txt", "imported.tex"]);
+    return { asked: asked.length, files: __smoke.state.files.filter((f) =>
+        ["imported.tex", "figs/note.txt", "project.zip", "overleaf-export/imported.tex"].includes(f)),
+      note: new TextDecoder().decode(read.get("figs/note.txt") || new Uint8Array()) };
+  })()`);
+  record("a dropped .zip is unpacked, its wrapping folder taken off",
+    unpacked.asked === 1 && unpacked.note === "unzipped\n" &&
+    JSON.stringify(unpacked.files.sort()) === JSON.stringify(["figs/note.txt", "imported.tex"]), JSON.stringify(unpacked));
 }
 
 const BOOTED = `(__smoke.state.booted && /^Running/.test(document.getElementById("status").textContent)) || ` +

@@ -37,7 +37,8 @@ src/tex/           project.js (the project lane), files.js (workspace), compile,
                   wasm (Tectonic XeLaTeX, no longer routed),
                   preamble (a document's preamble dumped as a format),
                   opentype (what a font file says its family and face are),
-                  zip (the project as a .zip)
+                  zip (the project as a .zip, and a .zip into the project),
+                  journal (this browser's copy of edits not yet on the branch)
 src/ui/           terminal renderer and keyboard mapping
 src/analysis/     measurement harnesses behind the paper's tables (some need tokens)
 app/tex.html+tex.js    the LaTeX app (the main thing being built)
@@ -114,10 +115,12 @@ Get-ChildItem src/test*.mjs | ForEach-Object { node $_.FullName }   # all of the
 Each prints `N passed, 0 failed` and exits non-zero on failure. There is no
 shared test library: each file defines its own `check(name, ok, detail)` /
 `eq` / `same` helpers and a header comment saying why the suite exists. Follow
-that shape when adding one. Current state: 41 suites, 3347 assertions, no
+that shape when adding one. Current state: 42 suites, 3454 assertions, no
 network, no tokens (`test-fake-github.mjs` self-skips with a reason when there
 is no POSIX shell; `test-tex-wasm.mjs` reads the vendored archives from disk;
-`test-tex-biber.mjs` drives a fake worker, not BusyTeX's assets;
+`test-tex-biber.mjs` drives a fake worker, and runs the worker script once on
+BusyTeX's real biber when its assets are beside the image -- five of the
+count, skipped with a reason without them;
 `test-tex-busytex.mjs` plays BusyTeX's pass loop over a fake filesystem;
 `test-tex-zip.mjs` reads its archives back with a reader of its own, and with
 the host's tar where that reads zips -- Windows' does).
@@ -629,7 +632,28 @@ the .aux just before BibTeX runs (`decodeCaretEscapes()` in
 machine chain does the same for an .aux its bibliography scan finds an
 escape in (`caret:` from `BIB_AUXES`), and reads no .aux to find out: read
 before every bibtex run, a compile with citations paid a round trip an
-.aux, nearly always to find nothing. The same
+.aux, nearly always to find nothing. The .bcf's escapes are decoded the same
+way before biber (`src/tex/biber.js`), and that alone was not enough: **the
+WASM build's XML::LibXML hands back every string as undecoded UTF-8 bytes**
+(utf8 flag off; the native module returns characters), and biber reads the
+.bcf through it and the .bib through btparse, which decodes, so a key
+outside ASCII never matched its own entry -- `\missing{}` in the .bbl, the
+citation undefined, in both lanes. A character reference (`&#252;`) comes
+back as bytes too. The worker writes a Perl module into biber's filesystem
+and loads it with `-M` (`UTF8_FIX` in `src/tex/biber-worker.js`): it wraps
+`XML::LibXML::Simple::XMLin` and decodes each byte string of its answer that
+is valid UTF-8; decoded strings and ASCII pass through. Found on a user's
+IEEE paper citing `sünkel2025...`; reproduced in Node on the real biber
+(`src/test-tex-biber.mjs`, which fails without the module). The smoke
+test's own sünkel key had the same bug and passed anyway, because the log
+parser did not see the warning: biblatex quotes a key `'so'` where the
+kernel writes `` `so' `` (and names one outside the body with no page), and
+`classifyWarning()` in `src/tex/log.js` matched the backtick alone, so
+**no undefined citation of a biblatex document was ever counted** -- not by
+the panel, the status line, or the chain's `settled()`. Both quotes are read
+now; a line of exactly 79 columns is TeX's cut, joined to the next with
+nothing between (the key had read `...optimizatio n`); and a name's `^^xx`
+bytes are shown decoded. The same
 documents carry Unicode prose and .bib fields through the machine and
 BusyTeX's pdfLaTeX and XeLaTeX; the checks are that they compile with no
 errors and the citation resolves, not that text extraction preserves every
@@ -717,14 +741,22 @@ recompile is one, so after a last pass over 30 s Clean asks first. Download .zip
 outputs, no main PDF, no path a git tree cannot hold. Every upload -- the
 file picker, the folder picker, files or folders dropped on the tree (on a
 folder's row, inside it) -- goes through `uploadEntries()`, which writes
-them as archives (`apply()`) and schedules the sync. The Log tab is the
+them as archives (`apply()`) and schedules the sync. A lone `.zip` is
+offered unpacked where it lands (`unzip()` and `projectEntries()` in
+`src/tex/zip.js`: the central directory, stored and deflated entries,
+macOS's `__MACOSX/` and `._` files left out, one folder wrapping every
+entry taken off -- Overleaf's export has the files at the root, a GitHub or
+journal template one folder down); declined, it is uploaded as the file. The Log tab is the
 last compile's transcript (`logText` from the machine chain, BusyTeX's
 whole record from the WASM lane). The sync indicator and the "Leave site?"
 guard count what a writer would lose: unsaved text, failed saves, and paths
 the project lane owes -- the machine lane's own changes sync when the tab
 is hidden. The editor wraps long lines (on by default), matches brackets,
 and folds environments and sections (`foldEnd()` in `src/tex/assist.js`);
-the PDF has a page box. A machine compile over a minute is offered the
+Ctrl+B and Ctrl+I wrap the selection in `\textbf`/`\textit` or take the
+wrapping off (`toggleWrap()`), bound ahead of the default keymap, whose
+Mod-i selects a syntax node the legacy stex mode does not have; the Keys
+button lists the editor's shortcuts. The PDF has a page box. A machine compile over a minute is offered the
 tab's engine ("Compile in the tab", `offerTab()`), once a session, when
 nothing in it needs the machine -- an engine BusyTeX has, no program run
 through shell escape, no cross-document xref, BusyTeX's assets served: the
@@ -736,6 +768,27 @@ Dev loop: there is no HMR. After changing anything under `app/`, the user
 reloads the page. A machine that is mid-session keeps its state on the branch,
 not in the tab, but the tab holds the only device -- closing it before syncing
 loses the dirty set by design (that is what Save is for).
+
+**Except the editor's saves, which this browser keeps until a project commit
+carries them** (`src/tex/journal.js`, IndexedDB `rrd-journal`, scoped by
+endpoint, repository and branch). An edit is on the disk two seconds after
+typing stops, and the disk is the emulator's memory: a crashed or killed tab
+in the fifteen seconds before the project lane (or the two minutes before
+the machine lane) took the edit with it, and "Leave site?" only covers a
+deliberate close. `saveNow()` and `leaveFile()` record the bytes
+(`journalRecord()`, only in a tab holding the lease), a delete or rename
+drops or moves the entry, and a project commit that lands settles every
+entry whose blob id its index names -- a save made while the commit was out
+has other bytes and stays. At boot, after the pull and the first scan,
+`offerJournal()` compares each entry with the disk (the pull's copies, else
+one `readMany()`): one the disk holds is dropped, and the rest are
+**offered** above the editor, never applied unasked -- the branch may have
+moved since, and the choice is the user's. Restore writes them as one
+archive and marks them dirty, so they sync like edits; Discard drops them;
+a path saved in this session before the answer is left out of either. The
+journal never stands for the branch's state and touches neither lane.
+Entries over 30 days old are dropped. The smoke test's fifth boot crashes a
+tab between a save and any sync and restores the edit.
 
 ## Booting the page in a browser
 
@@ -1236,6 +1289,19 @@ Measured, so do not undo these without measuring again:
   at run time and a format does not keep them, gzip or not. So only a format
   that worked is kept, and a refusal is kept as well; otherwise each session
   would dump, restore and fail it again.
+- **The PDF is on screen before the first click.** Once the boot's probe
+  says the machine has TeX, and before the warm-up takes the guest,
+  `showLastPdf()` looks for the main document's PDF: with a digest this
+  browser kept (below) and a disk that still matches it, a quiet
+  `runCompile({ onlyIfCurrent: true })` answers as a click would --
+  Download and Publish follow it -- and it is never a compile: no digest or
+  no match, it returns without a pass, and a click during the look is held
+  and run when the look ends (`compileAfterCheck`). Otherwise the disk's
+  PDF and synctex are read in one `readMany()` and shown as the last
+  compile's, said so in the viewer's notice, with Download and Publish
+  left for a compile. In the smoke test: 0.2-1.2 s after the probe. And
+  `showPdf()` asks pdf.js for every page at once (`Promise.all` over
+  `getPage()`) where it asked one at a time before the viewer appeared.
 - **A compile that would change nothing is not run.** On a user's machine
   the ETSII thesis's first compile after a boot, nothing changed since its
   last, was a 335 s pass that wrote the PDF already on the disk -- the

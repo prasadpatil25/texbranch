@@ -4,7 +4,7 @@
 // or a journal's submission system, or keeping an offline copy, wants one
 // file: Overleaf imports a .zip and exports one. The page already has the
 // files' bytes (one guest command reads them all, files.js readMany()), so
-// this only writes the archive: local headers, the data, a central
+// this writes the archive (and reads one, below, for the way in): local headers, the data, a central
 // directory, the end record. Names are UTF-8 and flagged as such (bit 11), so
 // résumé.tex stays itself. Each file is deflated when the platform can
 // (CompressionStream's "deflate-raw", in every current browser and in Node)
@@ -123,4 +123,116 @@ export async function zip(files, { date = new Date(), compress = true } = {}) {
   let at = 0;
   for (const part of [...locals, ...centrals, end]) { out.set(part, at); at += part.length; }
   return out;
+}
+
+// ---------------------------------------------------------------- reading
+//
+// The other way: a .zip uploaded or dropped on the file tree is unpacked into
+// the project, which is how a project leaves Overleaf (Menu > Download >
+// Source) or arrives from a journal's template page. The central directory
+// is read, not the local headers, since a writer that streamed its output
+// put the sizes after the data (a data descriptor) and left the local
+// header's at zero. Stored and deflated entries only -- what every tool
+// writes; deflate through DecompressionStream("deflate-raw"). An encrypted
+// entry, ZIP64 and other methods are refused by name rather than unpacked
+// wrong. A name not flagged UTF-8 is read as UTF-8 when it is valid UTF-8
+// (what most tools write regardless) and as Latin-1 otherwise.
+
+/** Raw inflate through the platform's DecompressionStream. */
+async function inflateRaw(bytes) {
+  if (typeof DecompressionStream !== "function") {
+    throw new Error("this browser cannot inflate a zip entry (no DecompressionStream)");
+  }
+  const stream = new Blob([bytes]).stream().pipeThrough(new DecompressionStream("deflate-raw"));
+  return new Uint8Array(await new Response(stream).arrayBuffer());
+}
+
+function entryName(raw, utf8) {
+  if (utf8) return new TextDecoder().decode(raw);
+  try {
+    return new TextDecoder("utf-8", { fatal: true }).decode(raw);
+  } catch {
+    return String.fromCharCode(...raw);
+  }
+}
+
+/**
+ * Read a zip archive.
+ *
+ * @param {Uint8Array} bytes
+ * @returns {Promise<Array<{path: string, bytes: Uint8Array}>>} files, in the
+ *   archive's order; directories are left out
+ */
+export async function unzip(bytes) {
+  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  // The end record is the last 22 bytes, or earlier by a comment of up to 64 KiB.
+  let end = -1;
+  for (let i = bytes.length - 22; i >= Math.max(0, bytes.length - 22 - 0xffff); i--) {
+    if (view.getUint32(i, true) === 0x06054b50) { end = i; break; }
+  }
+  if (end < 0) throw new Error("this is not a zip archive: it has no end-of-directory record");
+  const count = view.getUint16(end + 10, true);
+  const size = view.getUint32(end + 12, true);
+  let at = view.getUint32(end + 16, true);
+  if (count === 0xffff || size === 0xffffffff || at === 0xffffffff) {
+    throw new Error("this zip is ZIP64 (over 65,535 files or 4 GiB), which this reader does not read");
+  }
+  if (at + size > end) throw new Error("this zip's directory runs past its end; the file is damaged or cut short");
+  const files = [];
+  for (let n = 0; n < count; n++) {
+    if (at + 46 > bytes.length || view.getUint32(at, true) !== 0x02014b50) {
+      throw new Error(`this zip's directory is damaged at entry ${n + 1} of ${count}`);
+    }
+    const flags = view.getUint16(at + 8, true);
+    const method = view.getUint16(at + 10, true);
+    const crc = view.getUint32(at + 16, true);
+    const packed = view.getUint32(at + 20, true);
+    const unpacked = view.getUint32(at + 24, true);
+    const nameLength = view.getUint16(at + 28, true);
+    const extraLength = view.getUint16(at + 30, true);
+    const commentLength = view.getUint16(at + 32, true);
+    const local = view.getUint32(at + 42, true);
+    const path = entryName(bytes.subarray(at + 46, at + 46 + nameLength), (flags & 0x0800) !== 0);
+    at += 46 + nameLength + extraLength + commentLength;
+    if (path.endsWith("/")) continue;
+    if (flags & 0x0001) throw new Error(`${path} is encrypted in this zip; unpack it with its password first`);
+    if (packed === 0xffffffff || unpacked === 0xffffffff || local === 0xffffffff) {
+      throw new Error(`${path} needs ZIP64, which this reader does not read`);
+    }
+    if (local + 30 > bytes.length || view.getUint32(local, true) !== 0x04034b50) {
+      throw new Error(`${path}: its local header is not where the directory says`);
+    }
+    const start = local + 30 + view.getUint16(local + 26, true) + view.getUint16(local + 28, true);
+    const data = bytes.subarray(start, start + packed);
+    if (data.length !== packed) throw new Error(`${path} is cut short in this zip`);
+    let out;
+    if (method === 0) out = data.slice();
+    else if (method === 8) out = await inflateRaw(data);
+    else throw new Error(`${path} is compressed with method ${method}; only stored and deflated entries are read`);
+    if (out.length !== unpacked || crc32(out) !== crc) throw new Error(`${path} does not match its checksum; the zip is damaged`);
+    files.push({ path, bytes: out });
+  }
+  return files;
+}
+
+/**
+ * What of an unpacked archive belongs in a project: no macOS resource forks
+ * (`__MACOSX/`, `._name`) or Finder files (`.DS_Store`), and no single folder
+ * every entry sits in -- a template downloaded from GitHub or a journal is
+ * often `name-main/` around the project, where Overleaf's export has the
+ * files at the root. The folder is kept when it is all there is to tell the
+ * project's files apart from another's (a root file beside it).
+ */
+export function projectEntries(files) {
+  const kept = files.filter(({ path }) => {
+    const parts = path.split("/");
+    const base = parts[parts.length - 1];
+    return !parts.includes("__MACOSX") && base !== ".DS_Store" && !base.startsWith("._") && base !== "";
+  });
+  const tops = new Set(kept.map(({ path }) => (path.includes("/") ? path.slice(0, path.indexOf("/")) : null)));
+  if (kept.length && tops.size === 1 && !tops.has(null)) {
+    const top = [...tops][0];
+    return kept.map(({ path, bytes }) => ({ path: path.slice(top.length + 1), bytes }));
+  }
+  return kept;
 }

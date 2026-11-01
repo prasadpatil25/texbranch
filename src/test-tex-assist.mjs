@@ -13,7 +13,7 @@
 import { readFileSync, existsSync } from "node:fs";
 import {
   completionContext, stripComments, labelsIn, bibEntries, definitionsIn, outline, outlineTree, sectionAt,
-  includesOf, countWords, nonProse, foldEnd, COMMANDS, ENVIRONMENTS
+  includesOf, countWords, nonProse, foldEnd, toggleWrap, COMMANDS, ENVIRONMENTS
 } from "./tex/assist.js";
 
 let passed = 0, failed = 0;
@@ -226,6 +226,40 @@ console.log("\nwhat the gutter folds");
   eq("an \\end with no \\begin before it in reach is no fold",
      foldEnd((i) => ["\\begin{x}", "a", "b"][i - 1], 3, 1), null);
   eq("the scan stops at its limit", foldEnd((i) => (i === 1 ? "\\begin{x}" : "a"), 100000, 1, { limit: 50 }), null);
+}
+
+// ------------------------------------------------------------ bold and italic
+
+console.log("\nCtrl+B and Ctrl+I wrap a selection, and take the wrapping off again");
+{
+  // Applies the answer the way the editor does: changes against the original
+  // document, the later one first so the earlier offsets hold.
+  const apply = (doc, from, to, command) => {
+    const answer = toggleWrap((a, b) => doc.slice(a, b), doc.length, from, to, command);
+    let out = doc;
+    for (const c of [...answer.changes].sort((a, b) => b.from - a.from)) {
+      out = out.slice(0, c.from) + c.insert + out.slice(c.to);
+    }
+    return { doc: out, sel: out.slice(answer.anchor, answer.head), anchor: answer.anchor, head: answer.head };
+  };
+  const wrapped = apply("a word here", 2, 6, "textbf");
+  eq("a selection is wrapped", wrapped.doc, "a \\textbf{word} here");
+  eq("and stays selected inside the braces", wrapped.sel, "word");
+  const back = apply(wrapped.doc, wrapped.anchor, wrapped.head, "textbf");
+  eq("the same keys unwrap it", back.doc, "a word here");
+  eq("leaving the word selected", back.sel, "word");
+  const whole = apply("a \\textit{word} here", 2, 15, "textit");
+  eq("a selection of the whole command unwraps too", whole.doc, "a word here");
+  eq("with the word selected", whole.sel, "word");
+  const empty = apply("ab", 1, 1, "textit");
+  eq("an empty selection gets an empty argument", empty.doc, "a\\textit{}b");
+  eq("with the cursor inside it", [empty.anchor, empty.head], [9, 9]);
+  const other = apply("a \\textit{word} here", 10, 14, "textbf");
+  eq("another command's argument is wrapped, not unwrapped", other.doc, "a \\textit{\\textbf{word}} here");
+  const unbalanced = apply("\\textbf{a}b}", 0, 12, "textbf");
+  eq("a selection whose braces do not pair is wrapped, not cut", unbalanced.doc, "\\textbf{\\textbf{a}b}}");
+  const start = apply("word", 0, 4, "textbf");
+  eq("a selection at the very start", start.doc, "\\textbf{word}");
 }
 
 console.log(`\n${passed} passed, ${failed} failed`);

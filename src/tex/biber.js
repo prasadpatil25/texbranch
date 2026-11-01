@@ -21,6 +21,7 @@
 // for later sessions.
 
 import { ASSETS } from "./busytex.js";
+import { decodeCaretEscapes } from "./bibtex8.js";
 
 /** Where spikes/tex/busytex.mjs puts biber and the Perl tree it runs on. */
 export function biberAssetUrls(assets = ASSETS) {
@@ -68,7 +69,10 @@ export class BiberRunner {
 
   /**
    * Run biber on one job. `bcf` is the control file's bytes, `files` are the
-   * project's `.bib` files with the paths their \addbibresource lines name.
+   * project's `.bib` files with the paths their \addbibresource lines name;
+   * the control file's citation keys come back with TeX's ^^xx escapes
+   * resolved (sünkel's key as its own bytes), which is what biber looks up the
+   * .bib by.
    * Resolves `{ bbl: Uint8Array, output: string }`; rejects with `cancelled`
    * on stop() and with the worker's message on failure.
    */
@@ -86,10 +90,17 @@ export class BiberRunner {
     }
     const worker = this._worker ?? this._start();
     const id = ++this._id;
+    // The control file's citation keys were written by TeX, which renders a
+    // key's high bytes as a ^^xx caret escape (sünkel as s^^c3^^bcnkel) -- and
+    // biber reads the control file as bytes, so it looks for the literal
+    // "s^^c3^^bcnkel" and finds nothing. Decode before the run, as the chain
+    // does for the .aux before bibtex8 (bibtex8.js).
+    const bcfBytes = bytes(bcf);
+    const control = decodeCaretEscapes(bcfBytes) ?? bcfBytes;
     const request = {
       id,
       job,
-      bcf: bytes(bcf),
+      bcf: control,
       files: files.map(({ path, contents }) => ({ path, contents: bytes(contents) })),
       ...biberAssetUrls(this.assets)
     };
@@ -105,6 +116,8 @@ export class BiberRunner {
       };
       const pending = {
         id,
+        job,
+        bcf: control,
         onOutput,
         reject: (err) => finish(reject, err),
         resolve: (value) => finish(resolve, value)
@@ -153,6 +166,11 @@ export class BiberRunner {
         return;
       }
       const bbl = data.bbl instanceof Uint8Array ? data.bbl : new Uint8Array(data.bbl);
+      // What the last run was handed and got back. Reachable from the smoke
+      // test only (window.__smoke names the runner): its biber assertions
+      // read the decoded control file and the .bbl, which live inside the
+      // worker's request and no compile result.
+      this.last = { job: pending.job, bcf: pending.bcf, bbl, output: String(data.output || "") };
       pending.resolve({ bbl, output: String(data.output || "") });
     };
     return worker;

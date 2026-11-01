@@ -18,6 +18,9 @@
 const BLOCK_START =
   /^(!\s|!$|\(.*\.(?:tex|sty|cls|bib|fd|cfg|def|clo|bst)\b|LaTeX(?:\s\w+)?\s(?:Warning|Error|Info)|Package\s+\S+\s(?:Warning|Error|Info)|Class\s+\S+\s(?:Warning|Error)|pdfTeX\s+(?:Warning|Error)|Font(?:\sshape)?\sWarning|Overfull\s|Underfull\s|No\s(?:file|pages)|Output\s+written|Transcript\s+written|\*\*\*|Here\s+is\s+how\s+much|\{.*\}|<|\[|\()/;
 
+/** TeX Live's max_print_line: a log line this long was cut there, not ended. */
+const MAX_PRINT_LINE = 79;
+
 /** The `l.<n>` line that follows an error carries the source line number. */
 const LINE_REF = /^l\.(\d+)\s?(.*)$/;
 
@@ -599,7 +602,11 @@ function joinContinuations(lines, start, raw, source = null) {
       continue;
     }
     if (wrapped >= 4 || !next.trim() || BLOCK_START.test(next)) break;
-    message += " " + next.trim();
+    // A line of exactly 79 columns is TeX's hard wrap, which can fall inside
+    // a word -- a citation key, a file name -- so it joins with nothing
+    // between, keeping a space the wrap pushed to the next line's start.
+    // A space there split the key in the panel (`...optimizatio n').
+    message += lines[j - 1].length === MAX_PRINT_LINE ? next.trimEnd() : " " + next.trim();
     consumed++;
     wrapped++;
   }
@@ -626,24 +633,57 @@ const RERUN = /\bRerun\b|\brun LaTeX again\b|Label\(s\) may have changed/i;
  */
 const TOOL_REQUEST = /\(re\)run (?:Biber|BibTeX)\b|\brun (?:Biber|BibTeX)\b/i;
 
+/**
+ * A label or key as the user wrote it. pdfTeX without a translation file
+ * prints a byte over 127 as ^^xx, so sünkel's key reads s^^c3^^bcnkel in
+ * the log; the bytes are decoded as UTF-8 for the panel, and a run that is
+ * not UTF-8 is left as the log spelled it.
+ */
+function texName(name) {
+  if (!/\^\^[0-9a-f]{2}/.test(name)) return name;
+  const bytes = [];
+  for (let i = 0; i < name.length; i++) {
+    const escape = /^\^\^([0-9a-f]{2})/.exec(name.slice(i, i + 4));
+    if (escape) {
+      bytes.push(parseInt(escape[1], 16));
+      i += 3;
+    } else {
+      const code = name.charCodeAt(i);
+      if (code > 127) return name;
+      bytes.push(code);
+    }
+  }
+  try {
+    return new TextDecoder("utf-8", { fatal: true }).decode(new Uint8Array(bytes));
+  } catch {
+    return name;
+  }
+}
+
 /** What kind of warning this is, and where it points. */
 function classifyWarning(message, file) {
+  // The kernel quotes the name `so' and biblatex 'so' (its own
+  // \blx@warning, also without a page outside the document body). Read with
+  // the backtick alone, every undefined citation of a biblatex document was
+  // invisible: the compile reported none, the chain stopped as if all were
+  // resolved, and the smoke test's "no undefined citation" proved nothing.
   const citation = message.match(
-    /Citation `([^']+)' on page (\d+) undefined on input line (\d+)/
+    /Citation [`']([^']+)' (?:on page (\d+) )?undefined(?: on input line (\d+))?/
   );
   if (citation) {
     return {
-      kind: "citation", message, file, name: citation[1],
-      page: Number(citation[2]), line: Number(citation[3])
+      kind: "citation", message, file, name: texName(citation[1]),
+      page: citation[2] ? Number(citation[2]) : null,
+      line: citation[3] ? Number(citation[3]) : null
     };
   }
 
   const reference = message.match(
-    /Reference `([^']+)' on page (\d+) undefined on input line (\d+)/
+    /Reference [`']([^']+)' on page (\d+) undefined on input line (\d+)/
   );
   if (reference) {
     return {
-      kind: "reference", message, file, name: reference[1],
+      kind: "reference", message, file, name: texName(reference[1]),
       page: Number(reference[2]), line: Number(reference[3])
     };
   }

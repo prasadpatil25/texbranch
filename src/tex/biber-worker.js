@@ -13,7 +13,43 @@
 // would not find the file. The .bcf and every .bib are written first, then
 // biber runs in that directory.
 
-"use strict";
+// The build's XML::LibXML hands every string back as its UTF-8 bytes, the
+// utf8 flag off (libxml2 2.9.14 under Perl 5.38: `s\x{fc}n` parses to
+// 73 c3 bc 6e, utf8=0), where the native module answers characters. biber
+// reads the .bcf through XML::LibXML::Simple::XMLin and the .bib through
+// btparse, which decodes, so a citation key outside ASCII came from the
+// control file as bytes and from the database as characters, and never
+// matched: sünkel's entry was "not found", and the .bbl's \missing{} named
+// the bytes encoded a second time (su^^c3^^8c^^c2^^88nkel...). Escaping the
+// key as &#252; does not help -- a character reference comes back as bytes
+// too. So the worker loads a module of its own before biber (UTF8_FIX, by
+// -M) that wraps XMLin and decodes every byte string in its answer that is
+// valid UTF-8, which is what the native module returns; a string already
+// decoded, or ASCII, is left alone, so a build that is fixed is unaffected.
+const UTF8_FIX_DIR = "/home/web_user/rrd-perl";
+const UTF8_FIX = String.raw`package RRDBiberUTF8;
+use strict;
+use warnings;
+use XML::LibXML::Simple ();
+my $xmlin = \&XML::LibXML::Simple::XMLin;
+sub text {
+  my ($s) = @_;
+  return $s if !defined $s || ref $s || utf8::is_utf8($s) || $s !~ /[\x80-\xff]/;
+  my $c = $s;
+  return utf8::decode($c) ? $c : $s;
+}
+sub tree {
+  my ($v) = @_;
+  return { map { (text($_) => tree($v->{$_})) } keys %$v } if ref $v eq 'HASH';
+  return [ map { tree($_) } @$v ] if ref $v eq 'ARRAY';
+  return text($v);
+}
+{
+  no warnings 'redefine';
+  *XML::LibXML::Simple::XMLin = sub { tree($xmlin->(@_)) };
+}
+1;
+`;
 
 let loaded = null;
 
@@ -95,9 +131,13 @@ async function run(data) {
   const bcf = `${data.job}.bcf`;
   const bbl = `${data.job}.bbl`;
   write(bcf, data.bcf);
+  if (!FS.analyzePath(UTF8_FIX_DIR).exists) FS.mkdirTree(UTF8_FIX_DIR);
+  FS.writeFile(`${UTF8_FIX_DIR}/RRDBiberUTF8.pm`, new TextEncoder().encode(UTF8_FIX));
 
-  const argv = ["/opt/perl-wasm/bin/biber", "--output-format=bbl", `--outfile=${bbl}`, "--nolog", bcf];
-  print("$ biber " + argv.slice(1).join(" "));
+  const perl = [`-I${UTF8_FIX_DIR}`, "-MRRDBiberUTF8"];
+  const args = ["--output-format=bbl", `--outfile=${bbl}`, "--nolog", bcf];
+  const argv = [...perl, "/opt/perl-wasm/bin/biber", ...args];
+  print("$ biber " + args.join(" "));
   let code = 0;
   try {
     code = module.callMain(argv);

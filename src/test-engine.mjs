@@ -3,7 +3,7 @@
 //
 // Run with: node src/test-engine.mjs
 
-import { Machine, restore, ConflictError } from "./core/machine.js";
+import { Machine, restore, ConflictError, isZeroChunk } from "./core/machine.js";
 import { MemoryDevice } from "./device/memory.js";
 import { blobId } from "./core/objectid.js";
 import { ObjectCache, memoryStore } from "./core/objectcache.js";
@@ -2046,6 +2046,28 @@ console.log("\na browser's own copy of the chunk objects");
   await settle();
   const kept = [...secretCache.store.bytes.values()].map((b) => new TextDecoder("latin1").decode(b));
   check("an encrypted machine's cached objects are ciphertext", kept.length > 0 && kept.every((text) => !text.includes(plaintext)));
+}
+
+// A chunk handed over as a view into a larger buffer need not start on a word
+// boundary. The word view used to be built at the byte offset as given, which
+// throws there; the unaligned head is read byte by byte, and a non-zero byte
+// in it must still count.
+console.log("\na zero test on a view that does not start on a word boundary");
+{
+  const backing = new Uint8Array(4096 + 8);
+  for (const offset of [0, 1, 2, 3, 5]) {
+    const view = backing.subarray(offset, offset + 4096);
+    let threw = null;
+    let zero = null;
+    try { zero = isZeroChunk(view); } catch (err) { threw = err; }
+    check(`offset ${offset}: all zeros reads as zero`, !threw && zero === true, threw && threw.message);
+    for (const at of [0, 1, 2, 3, 2047, 4095]) {
+      view[at] = 7;
+      check(`offset ${offset}: a byte at ${at} is seen`, isZeroChunk(view) === false);
+      view[at] = 0;
+    }
+  }
+  check("a view shorter than a word", isZeroChunk(backing.subarray(1, 3)) === true);
 }
 
 console.log(`\n${passed} passed, ${failed} failed`);

@@ -504,6 +504,61 @@ console.log("\npackages that ask for another pass, in their own words");
   eq("a line prefixed by another package is not joined", two.warnings[0].message.includes("not natbib"), false);
 }
 
+console.log("\nbiblatex's undefined citation, quoted 'so', with a key TeX wrapped and escaped");
+{
+  // From a user's BusyTeX pdfLaTeX log (TeX Live 2026, biblatex 3.21): the
+  // key was sünkel's, which pdfTeX prints as ^^c3^^bc, and the line breaks
+  // at column 79 inside the key. Read with a backtick alone, the warning
+  // counted as no citation at all, and the compile reported none undefined.
+  const user =
+    "(./IEEE_TIM_DOA.bbl\n" +
+    "\n" +
+    "Package biblatex Warning: The following entry could not be found\n" +
+    "(biblatex)                in the database:\n" +
+    "(biblatex)                su^^c3^^8c^^c2^^88nkel2025quantumcircuitconstructiono\n" +
+    "ptimization\n" +
+    "(biblatex)                Please verify the spelling and rerun\n" +
+    "(biblatex)                LaTeX afterwards.\n" +
+    "\n" +
+    ")\n" +
+    "LaTeX Warning: Citation 's^^c3^^bcnkel2025quantumcircuitconstructionoptimizatio\n" +
+    "n' on page 2 undefined on input line 176.\n" +
+    "\n" +
+    "Package biblatex Warning: Citation 'later' undefined on input line 9.\n" +
+    "\n" +
+    "LaTeX Warning: Reference 'fig:x' on page 1 undefined on input line 3.\n" +
+    "\n";
+  eq("the 79th column is TeX's cut, not a line's end",
+    "LaTeX Warning: Citation 's^^c3^^bcnkel2025quantumcircuitconstructionoptimizatio".length, 79);
+  const log = parse(user);
+  eq("both of biblatex's citation warnings count", log.citations.map((c) => c.name),
+    ["sünkel2025quantumcircuitconstructionoptimization", "later"]);
+  eq("the key is joined across the wrap with nothing between, and its bytes decoded",
+    log.citations[0].name, "sünkel2025quantumcircuitconstructionoptimization");
+  eq("with its page and line", [log.citations[0].page, log.citations[0].line], [2, 176]);
+  eq("a citation biblatex names without a page has none", [log.citations[1].page, log.citations[1].line], [null, 9]);
+  eq("a reference quoted 'so' counts too", log.references.map((r) => r.name), ["fig:x"]);
+  const missing = log.warnings.find((w) => /could not be found/.test(w.message));
+  check("a wrap inside a package's prefixed line joins with nothing between",
+    missing && missing.message.includes("constructionoptimization Please verify"), missing && missing.message);
+
+  // A space TeX's cut pushed to the next line is kept, and a shorter line
+  // still joins with one.
+  const cut = "LaTeX Warning: Reference `fig:overview' on page 5 undefined on input line 40000";
+  eq("the reference's line is cut at the 79th column too", cut.length, 79);
+  const words = parse(
+    cut + "\n" +
+    " and more.\n" +
+    "\n" +
+    "LaTeX Warning: Citation `knuth' on page 1\n" +
+    "undefined on input line 2.\n");
+  check("a space at the start of the line after a cut survives the join",
+    words.warnings[0].message.endsWith("input line 40000 and more."), words.warnings[0].message);
+  eq("a line short of the cut still joins with a space", words.citations.map((c) => [c.name, c.line]), [["knuth", 2]]);
+  eq("a key with a byte that is not UTF-8 keeps the log's spelling",
+    parse("LaTeX Warning: Citation `a^^ffb' on page 1 undefined on input line 2.\n").citations[0].name, "a^^ffb");
+}
+
 console.log(`\n${passed} passed, ${failed} failed`);
 if (failed) {
   console.log("failing: " + failures.join(", "));

@@ -518,6 +518,52 @@ console.log("\na losing writer replays onto the winner's tree");
   eq("and records our change", result.index.get("main.tex"), await blobId(v2));
 }
 
+// The project's conflict detection used to read the lost-race spellings itself
+// and only know a 422 and "not a fast forward"; the machine's isLostRace() is
+// the one list of host spellings, so a refusal on a host whose lock is the git
+// ref lock -- Forgejo's 403 PushRejected -- has to ride the same replay.
+console.log("\na losing writer on a ref-locked host replays through the shared lost-race test");
+{
+  const host = new ReplacingHost();
+  const { objectId } = await seedMachine(host, "19");
+  const bib = enc.encode("@article{someone}\n");
+  const bibId = await blobId(bib);
+  const v1 = enc.encode("first version\n");
+  const first = await commit(host, {
+    branch: "19", writes: [{ path: "main.tex", bytes: v1 }], index: new Map()
+  });
+
+  host.onRefUpdate = () => {
+    const head = host.branches.get("19");
+    const theirs = host.trees.get(host.commits.get(head).tree)
+      .map((entry) => ({ path: entry.path, bytes: new Uint8Array(0), id: entry.id, skipUpload: true }));
+    theirs.push({ path: "project/refs.bib", bytes: bib, id: bibId });
+    return host.commit({
+      branch: "19", message: "their save", parent: head, branchExists: true, files: theirs
+    }).then(() => {
+      const err = new Error(
+        `POST /repos/o/r/contents -> 403 PushRejected Error: exit status 1 - remote: error: ` +
+        `cannot lock ref 'refs/heads/19': is at abcdef123456 but expected abcdef987654`);
+      err.status = 403;
+      throw err;
+    });
+  };
+
+  const commitsBefore = host.commits.size;
+  const v2 = enc.encode("second version\n");
+  const result = await commit(host, {
+    branch: "19", writes: [{ path: "main.tex", bytes: v2 }], index: first.index
+  });
+
+  eq("the rejected attempt, their commit and the retry", host.commits.size - commitsBefore, 3);
+  eq("the winner's file is still there",
+     host.paths("19"), [MANIFEST, objectPath(objectId), "project/main.tex", "project/refs.bib"].sort());
+  same("the winner's bytes are intact", host.bytesAt("19", "project/refs.bib"), bib);
+  same("and ours landed on top", host.bytesAt("19", "project/main.tex"), v2);
+  check("the index does not claim their file, which this disk never got", !result.index.has("refs.bib"));
+  eq("and records our change", result.index.get("main.tex"), await blobId(v2));
+}
+
 // ------------------------------- a save after the branch moved underneath
 
 console.log("\na save that starts after the branch moved keeps the winner's files");

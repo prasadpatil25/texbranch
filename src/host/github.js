@@ -206,8 +206,12 @@ export class GitHubHost extends Host {
 
   /** One file, through the API that works on a repository with no commits. */
   async _seed(branch, file, message) {
+    // One encode per path segment: encodeURI leaves "#" and "?" alone, and the
+    // contents API reads those as fragment and query -- a first file named
+    // "#notes" would land somewhere else entirely.
+    const encodedPath = file.path.split("/").map(encodeURIComponent).join("/");
     await this.governed(() =>
-      this.request("PUT", this.base(`/contents/${encodeURI(file.path)}`), {
+      this.request("PUT", this.base(`/contents/${encodedPath}`), {
         body: {
           message: `${message || "publish"} (first commit)`,
           content: toBase64(file.bytes),

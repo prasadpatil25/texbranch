@@ -39,6 +39,10 @@ what it does better without giving those up.
 
 ### 1. A durable browser copy of unsynced edits
 
+**Done** (`src/tex/journal.js`, `src/test-tex-journal.mjs`, the smoke's
+fifth boot; AGENTS.md, after "Dev loop"). Editor saves only: an upload's
+bytes are the user's own files, and a terminal command's are the machine's.
+
 **Problem.** Closing the tab before a sync loses the dirty set; AGENTS.md
 accepts this "by design". An edit reaches the guest disk after 2 s
 (`SAVE_DEBOUNCE_MS`) and the branch after 15 s (`SYNC_DEBOUNCE_MS`); a crash,
@@ -100,6 +104,9 @@ with browser-only edits outstanding, so flush the batch before
 `machine.sync()`.
 
 ### 4. Zip import and export
+
+**Import done:** a lone `.zip` uploaded or dropped on the tree is offered
+unpacked (`unzip()`, `projectEntries()` in `src/tex/zip.js`).
 
 **Export done:** Download .zip (`src/tex/zip.js`, deflated where it helps,
 UTF-8 names), carrying what `project/` on the branch would. Import is open:
@@ -223,10 +230,12 @@ AGENTS.md.)
   disk's copies with `tar`, then `refreshFiles()` lists with `find`): about
   0.3-0.7 s of a reboot, every guest program being cold just after a
   restore.
-- **`showPdf()` asks pdf.js for its pages one at a time** before the first
+- **Done:** `showPdf()` asks for every page at once.
+- ~~**`showPdf()` asks pdf.js for its pages one at a time**~~ before the first
   is drawn; for a long document `Promise.all` over `getPage()` would cut
   the wait before the viewer appears.
-- **The disk's PDF at boot, without a click.** A machine compile with
+- **Done:** the disk's PDF at boot (`showLastPdf()`; AGENTS.md).
+- ~~**The disk's PDF at boot, without a click.**~~ A machine compile with
   nothing changed is now answered from the disk (`upToDate()` in
   `src/tex/compile.js`), but only when Compile is pressed; the page could
   ask the same question once the boot is done and show the PDF before the

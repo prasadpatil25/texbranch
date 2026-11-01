@@ -433,3 +433,52 @@ function merge(ranges) {
   }
   return out;
 }
+
+/**
+ * Wrap a selection in a one-argument command, or take the wrapping off --
+ * Overleaf's Ctrl+B and Ctrl+I, \textbf and \textit.
+ *
+ * A selection that sits just inside `\cmd{...}` (what the wrap leaves
+ * selected) or that is `\cmd{...}` whole, with its braces balanced, is
+ * unwrapped; anything else is wrapped, and an empty selection gets an empty
+ * argument with the cursor inside it. `slice(a, b)` reads the document, so a
+ * large file is not copied for a keystroke.
+ *
+ * @returns {{changes: {from: number, to: number, insert: string}[], anchor: number, head: number}}
+ */
+export function toggleWrap(slice, length, from, to, command) {
+  const open = "\\" + command + "{";
+  const before = from >= open.length ? slice(from - open.length, from) : "";
+  const after = to < length ? slice(to, to + 1) : "";
+  const inner = slice(from, to);
+  if (before === open && after === "}" && balancedBraces(inner)) {
+    return {
+      changes: [{ from: from - open.length, to: from, insert: "" }, { from: to, to: to + 1, insert: "" }],
+      anchor: from - open.length, head: to - open.length
+    };
+  }
+  if (inner.length > open.length && inner.startsWith(open) && inner.endsWith("}") &&
+      balancedBraces(inner.slice(open.length, -1))) {
+    return {
+      changes: [{ from, to, insert: inner.slice(open.length, -1) }],
+      anchor: from, head: to - open.length - 1
+    };
+  }
+  // One insert for an empty selection: two at one place have no order.
+  if (from === to) return { changes: [{ from, to, insert: open + "}" }], anchor: from + open.length, head: from + open.length };
+  return {
+    changes: [{ from, to: from, insert: open }, { from: to, to, insert: "}" }],
+    anchor: from + open.length, head: to + open.length
+  };
+}
+
+/** Whether every brace in `text` closes one it opened, escaped braces aside. */
+function balancedBraces(text) {
+  let depth = 0;
+  for (let i = 0; i < text.length; i++) {
+    if (text[i] === "\\") { i++; continue; }
+    if (text[i] === "{") depth++;
+    else if (text[i] === "}" && --depth < 0) return false;
+  }
+  return depth === 0;
+}

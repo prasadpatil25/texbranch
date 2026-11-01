@@ -119,6 +119,7 @@ function fakeFetch(answers) {
     const answer = answers[new URL(url).hostname];
     if (!answer) throw new TypeError("Failed to fetch");
     return {
+      url: answer.url || url,
       status: answer.status || 200,
       statusText: "OK",
       headers: new Map(Object.entries(answer.headers || { "content-type": "text/plain" })),
@@ -164,6 +165,17 @@ console.log("\nwhat a machine may reach");
   eq("a leading dot admits a subdomain", sub.status, 200);
   const other = await w.request("https://notgithub.com/x");
   eq("but not a name that merely ends the same way", other.status, 403);
+  gateway.close();
+}
+{
+  const w = world();
+  // The fetch followed the redirect; the allowlist is checked on where the
+  // tab ended up, not only on where it started.
+  fakeFetch({ "api.github.com": { body: "x", url: "https://evil.test/secret" } });
+  const gateway = startGateway({ net: w.stack, allow: ["api.github.com"] });
+  const followed = await w.request("https://api.github.com/x");
+  eq("a redirect to a host outside the allowlist is refused", followed.status, 403);
+  check("naming the host it landed on", /evil\.test/.test(followed.body), followed.body);
   gateway.close();
 }
 

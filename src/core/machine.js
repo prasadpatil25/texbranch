@@ -43,9 +43,15 @@ export function isLostRace(err) {
 
 /** Whether a chunk is all zeros, which on a blank base is what "absent" means. */
 export function isZeroChunk(bytes) {
-  const words = new Uint32Array(bytes.buffer, bytes.byteOffset, bytes.byteLength >>> 2);
+  // A Uint32Array view must start on a word boundary, and a chunk sliced out
+  // of a larger buffer need not: the bytes before the first boundary and after
+  // the last whole word are read one at a time.
+  const lead = (4 - (bytes.byteOffset & 3)) & 3;
+  if (bytes.byteLength < lead + 4) return bytes.every((b) => b === 0);
+  for (let i = 0; i < lead; i++) if (bytes[i] !== 0) return false;
+  const words = new Uint32Array(bytes.buffer, bytes.byteOffset + lead, (bytes.byteLength - lead) >>> 2);
   for (let i = 0; i < words.length; i++) if (words[i] !== 0) return false;
-  for (let i = words.length << 2; i < bytes.byteLength; i++) if (bytes[i] !== 0) return false;
+  for (let i = lead + words.length * 4; i < bytes.byteLength; i++) if (bytes[i] !== 0) return false;
   return true;
 }
 
@@ -191,7 +197,14 @@ export class Machine {
     // machine as it was.
     checkCipher(manifest, this.cipher);
     await checkManifestMac(manifest, this.cipher, this.acceptUnauthenticatedManifest);
-    if (moved) this._hydrated = false;
+    if (moved) {
+      this._hydrated = false;
+      // A head moved by another machine writer names another manifest, and the
+      // digest pinned for ours no longer describes the branch; snapshot() must
+      // not keep naming the older machine. A head the project lane moved
+      // carries our manifest unchanged, and its digest still holds.
+      if (manifestEntry.id !== this._manifestObjectId) this._manifestDigest = null;
+    }
     this.head = ref.commit;
     // The head is not necessarily a commit this machine wrote: the project
     // lane moves the same branch and carries the manifest unchanged. Until

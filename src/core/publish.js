@@ -156,6 +156,9 @@ export function prepare(files) {
     if (path.split("/").includes("..")) {
       throw new Error(`${file.path} climbs out of the site, which is never what was meant`);
     }
+    if (path.split("/").some((part) => part.toLowerCase() === ".git")) {
+      throw new Error(`${file.path} is not a path a git tree can hold`);
+    }
     if (seen.has(path)) throw new Error(`${path} was collected twice`);
     seen.add(path);
 

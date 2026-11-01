@@ -54,6 +54,7 @@
 // and burning its one retry on the same lag.
 
 import { blobId } from "../core/objectid.js";
+import { isLostRace } from "../core/machine.js";
 import * as files from "./files.js";
 
 /** Where project files sit in the branch. */
@@ -631,7 +632,7 @@ export async function commit(host, {
         requests: committed.requests || 0
       };
     } catch (err) {
-      const lost = err.status === 422 || /not a fast forward/i.test(err.message || "");
+      const lost = isLostRace(err);
       if (!lost || !retryOnConflict || attempt > 0) throw err;
 
       // Someone moved the branch first, or our read of it had not caught up

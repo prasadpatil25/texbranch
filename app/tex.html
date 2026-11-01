@@ -395,14 +395,20 @@ button.small { padding: 2px 8px; font-size: 12px; }
 .hist-diff .row .n { color: var(--ink-3); text-align: right; padding-right: 6px; user-select: none; }
 .hist-diff .row.add { background: var(--accent-soft); }
 .hist-diff .row.del { background: var(--crit-soft); }
-#wordDialog {
+#wordDialog, #keysDialog {
   border: 1px solid var(--rule); border-radius: 6px; background: var(--surface); color: var(--ink);
   padding: 14px 18px; min-width: 300px; font-size: 13px;
 }
-#wordDialog::backdrop { background: rgba(0,0,0,.25); }
-#wordDialog h3 { margin: 0 0 10px; font-size: 14px; }
-#wordDialog table { border-collapse: collapse; width: 100%; margin-bottom: 8px; }
-#wordDialog td { padding: 2px 6px; border-bottom: 1px solid var(--rule-soft); }
+#wordDialog::backdrop, #keysDialog::backdrop { background: rgba(0,0,0,.25); }
+#wordDialog h3, #keysDialog h3 { margin: 0 0 10px; font-size: 14px; }
+#wordDialog table, #keysDialog table { border-collapse: collapse; width: 100%; margin-bottom: 8px; }
+#wordDialog td, #keysDialog td { padding: 2px 6px; border-bottom: 1px solid var(--rule-soft); }
+#keysDialog td:first-child { white-space: nowrap; }
+#keysDialog kbd {
+  font-family: inherit; font-size: 11.5px; padding: 0 4px; border: 1px solid var(--rule);
+  border-bottom-width: 2px; border-radius: 3px; background: var(--bg);
+}
+#keysDialog form { text-align: right; margin-top: 8px; }
 #wordDialog td.n { text-align: right; font-variant-numeric: tabular-nums; }
 #wordDialog .files { font-size: 12px; color: var(--ink-2); }
 #wordDialog form { text-align: right; margin-top: 8px; }
@@ -421,6 +427,16 @@ button.small { padding: 2px 8px; font-size: 12px; }
    on screen after a compile that wrote none. */
 #pdfnotice { padding: 5px 10px; font-size: 12px; background: var(--warn-soft); color: var(--warn); border-bottom: 1px solid var(--rule-soft); }
 #pdfnotice[hidden] { display: none; }
+/* Edits an earlier session of this browser made that never reached the
+   branch (src/tex/journal.js), offered above the editor until answered. */
+#recoverbar {
+  display: flex; flex-wrap: wrap; align-items: center; gap: 8px;
+  padding: 6px 10px; font-size: 12px; background: var(--warn-soft); color: var(--warn);
+  border-bottom: 1px solid var(--rule-soft);
+}
+#recoverbar[hidden] { display: none; }
+#recoverbar span { flex: 1; min-width: 12em; }
+#recoverbar button { padding: 2px 8px; font-size: 12px; }
 /* The viewer: every page in one column, each absolutely placed at the top
    the layout gives it (src/tex/viewer.js), drawn only near the viewport. A
    page is white whatever the theme, as paper is. */
@@ -556,7 +572,7 @@ pre.term .cur { background: var(--accent); color: var(--bg); }
       <span id="sidebarTitle">files</span>
       <span class="spacer"></span>
       <button id="newFile" disabled title="Create an empty file. A path with folders (chapters/intro.tex) creates them too.">New</button>
-      <button id="uploadFiles" disabled title="Upload files into the project's root. Files or folders dropped on this list land where they are dropped -- on a folder, inside it.">Upload</button>
+      <button id="uploadFiles" disabled title="Upload files into the project's root; a .zip (an Overleaf project, a template) can be unpacked. Files or folders dropped on this list land where they are dropped -- on a folder, inside it.">Upload</button>
       <input type="file" id="uploadFilesInput" multiple hidden>
       <button id="addFiles" disabled title="Add a folder of sources to the project: the tree is kept, so a paper's includes and figures arrive with their paths.">Folder</button>
       <input type="file" id="addFilesInput" webkitdirectory multiple hidden>
@@ -584,6 +600,12 @@ pre.term .cur { background: var(--accent); color: var(--bg); }
         <input type="checkbox" id="wrap">wrap
       </label>
       <button id="wordCount" class="small" disabled title="Count the words of the main document and the files it includes, the way texcount reports them">Words</button>
+      <button id="keysHelp" class="small" title="The editor's keyboard shortcuts">Keys</button>
+    </div>
+    <div id="recoverbar" hidden>
+      <span id="recoverText"></span>
+      <button id="recoverRestore" class="primary" title="Write these edits back to the machine's disk and sync them, as if they had just been saved. The branch's copies stay in its history.">Restore</button>
+      <button id="recoverDiscard" title="Forget these edits. The disk and the branch keep what they have.">Discard</button>
     </div>
     <div id="editor"></div>
     <div id="preview" hidden></div>
@@ -661,6 +683,26 @@ pre.term .cur { background: var(--accent); color: var(--bg); }
   </div>
 </dialog>
 
+<dialog id="keysDialog">
+  <h3>Keyboard shortcuts</h3>
+  <table>
+    <tr><td><kbd>Ctrl</kbd>+<kbd>Enter</kbd></td><td>Compile (Stop while one runs: the button)</td></tr>
+    <tr><td><kbd>Ctrl</kbd>+<kbd>S</kbd></td><td>Save to the machine's disk now (it saves by itself two seconds after typing stops)</td></tr>
+    <tr><td><kbd>Ctrl</kbd>+<kbd>B</kbd> / <kbd>Ctrl</kbd>+<kbd>I</kbd></td><td>Wrap the selection in \textbf / \textit, or unwrap it</td></tr>
+    <tr><td><kbd>Ctrl</kbd>+<kbd>/</kbd></td><td>Comment or uncomment the selected lines with %</td></tr>
+    <tr><td><kbd>Ctrl</kbd>+<kbd>F</kbd></td><td>Find and replace in the open file</td></tr>
+    <tr><td><kbd>Ctrl</kbd>+<kbd>Alt</kbd>+<kbd>G</kbd></td><td>Go to a line</td></tr>
+    <tr><td><kbd>Ctrl</kbd>+<kbd>Space</kbd></td><td>Complete a command, environment, \ref label or \cite key</td></tr>
+    <tr><td><kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>[</kbd> / <kbd>]</kbd></td><td>Fold / unfold the environment or section at the cursor</td></tr>
+    <tr><td><kbd>F8</kbd></td><td>Next problem from the last compile</td></tr>
+    <tr><td><kbd>Tab</kbd> / <kbd>Shift</kbd>+<kbd>Tab</kbd></td><td>Indent / outdent the selected lines</td></tr>
+    <tr><td><kbd>Ctrl</kbd>+<kbd>Z</kbd> / <kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>Z</kbd></td><td>Undo / redo</td></tr>
+    <tr><td>Click in the PDF</td><td>Jump to that place in the source (In PDF goes the other way)</td></tr>
+    <tr><td><kbd>Ctrl</kbd>+wheel over the PDF</td><td>Zoom the PDF</td></tr>
+  </table>
+  <p style="color:var(--ink-3);font-size:12px;margin:0">On a Mac, <kbd>Cmd</kbd> for <kbd>Ctrl</kbd>, except <kbd>Ctrl</kbd>+<kbd>Space</kbd>.</p>
+  <form method="dialog"><button>Close</button></form>
+</dialog>
 <dialog id="wordDialog">
   <h3>Word count</h3>
   <div id="wordBody"></div>

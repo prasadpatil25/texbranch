@@ -93,7 +93,7 @@ export class GitLabHost extends Host {
       const info = await this.request(
         "GET", this.base(`/repository/branches/${encodeURIComponent(branch)}`)
       );
-      return { commit: info.commit.id, tree: info.commit.id };
+      return { commit: info.commit.id, tree: info.commit.id, message: info.commit.message };
     } catch (err) {
       if (err.status === 404) return null;
       throw err;
@@ -157,6 +157,53 @@ export class GitLabHost extends Host {
       "DELETE", this.base(`/repository/branches/${encodeURIComponent(branch)}`)
     );
     return branch;
+  }
+
+  /** The branch list carries each head commit and marks the default branch. */
+  async listBranches() {
+    let defaultBranch = null;
+    const branches = [];
+    for (let page = 1; page <= 50; page++) {
+      const list = await this.request("GET", this.base(`/repository/branches?per_page=100&page=${page}`));
+      for (const b of list || []) {
+        if (b.default) defaultBranch = b.name;
+        const c = b.commit || {};
+        branches.push({
+          name: b.name,
+          commit: c.id,
+          when: c.committed_date || null,
+          message: c.title || (c.message || "").split("\n")[0],
+          author: c.author_name || ""
+        });
+      }
+      if (!list || list.length < 100) break;
+    }
+    if (!defaultBranch) defaultBranch = (await this.project()).defaultBranch;
+    return { defaultBranch, branches };
+  }
+
+  async account() {
+    const user = await this.request("GET", "/user");
+    return { login: user.username };
+  }
+
+  async repositories({ limit = 300 } = {}) {
+    const out = [];
+    for (let page = 1; out.length < limit; page++) {
+      // 30 is Developer, the level validate() asks for.
+      const list = await this.request("GET",
+        `/projects?membership=true&min_access_level=30&order_by=last_activity_at&per_page=100&page=${page}`);
+      for (const p of list || []) {
+        out.push({
+          fullName: p.path_with_namespace,
+          private: p.visibility !== "public",
+          canWrite: true,
+          when: p.last_activity_at || null
+        });
+      }
+      if (!list || list.length < 100) break;
+    }
+    return out.slice(0, limit);
   }
 
   async readTree(ref) {

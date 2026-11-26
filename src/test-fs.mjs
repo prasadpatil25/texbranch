@@ -111,18 +111,22 @@ console.log("\nreading what the guest said");
 
 console.log("\nmounting");
 {
-  const run = scriptedGuest([[/^mount \/dev\/sda/, ["", 0]]]);
+  const run = scriptedGuest([[/^mount -o noatime \/dev\/sda/, ["", 0]]]);
   const result = await mount(run);
   eq("it mounts where expected", result.mountpoint, "/disk");
   check("the mountpoint is created first", /^mkdir -p \/disk$/.test(run.seen[0]), run.seen[0]);
-  check("and only then mounted", /^mount \/dev\/sda \/disk/.test(run.seen[1]), run.seen[1]);
+  check("and only then mounted", /^mount -o noatime \/dev\/sda \/disk/.test(run.seen[1]), run.seen[1]);
+  // Under relatime a read rewrites the inode of a file last read a day ago,
+  // and every such write is a dirty chunk the next sync uploads.
+  check("without access times, so reading TeX files dirties nothing",
+        /-o noatime/.test(run.seen[1]), run.seen[1]);
 }
 {
   // The guest root comes from a read-only CD, so the mountpoint is gone on every
   // boot. Skipping the mkdir is the failure the user actually hit.
   const run = scriptedGuest([
     [/^mkdir/, ""],
-    [/^mount \/dev\/sda/, (cmd, seen) =>
+    [/^mount -o noatime \/dev\/sda/, (cmd, seen) =>
       seen.some((c) => /^mkdir/.test(c))
         ? ["", 0]
         : ["mount: mounting /dev/sda on /disk failed: No such file or directory", 1]]
@@ -132,7 +136,7 @@ console.log("\nmounting");
 }
 {
   const run = scriptedGuest([
-    [/^mount \/dev\/sda/, ["mount: mounting /dev/sda on /disk failed: Invalid argument", 1]]
+    [/^mount -o noatime \/dev\/sda/, ["mount: mounting /dev/sda on /disk failed: Invalid argument", 1]]
   ]);
   let err = null;
   try { await mount(run); } catch (e) { err = e; }
@@ -143,7 +147,7 @@ console.log("\nmounting");
   check("the guest's own words are kept", /Invalid argument/.test(err.output));
 }
 {
-  const run = scriptedGuest([[/^mount \/dev\/sda/, ["mount: /dev/sda is busy", 1]]]);
+  const run = scriptedGuest([[/^mount -o noatime \/dev\/sda/, ["mount: /dev/sda is busy", 1]]]);
   const result = await mount(run);
   check("mounting something already mounted is not an error", result.alreadyMounted === true);
 }
@@ -191,7 +195,7 @@ console.log("\nbringing the disk up");
   let formatted = false;
   const run = scriptedGuest([
     [/^mke2fs/, () => { formatted = true; return ["", 0]; }],
-    [/^mount \/dev\/sda/, () =>
+    [/^mount -o noatime \/dev\/sda/, () =>
       formatted ? ["", 0] : ["mount: mounting /dev/sda on /disk failed: Invalid argument", 1]]
   ]);
   const steps = [];
@@ -204,7 +208,7 @@ console.log("\nbringing the disk up");
   // and formatting would destroy exactly the state the user came back for.
   const run = scriptedGuest([
     [/^mke2fs/, ["", 0]],
-    [/^mount \/dev\/sda/, ["mount: mounting /dev/sda on /disk failed: Invalid argument", 1]]
+    [/^mount -o noatime \/dev\/sda/, ["mount: mounting /dev/sda on /disk failed: Invalid argument", 1]]
   ]);
   let err = null;
   try { await open(run, { allowFormat: false }); } catch (e) { err = e; }
@@ -217,7 +221,7 @@ console.log("\nbringing the disk up");
   // Permission to format is not permission to format on any failure.
   const run = scriptedGuest([
     [/^mke2fs/, ["", 0]],
-    [/^mount \/dev\/sda/, ["mount: mounting /dev/sda on /disk failed: No such file or directory", 1]]
+    [/^mount -o noatime \/dev\/sda/, ["mount: mounting /dev/sda on /disk failed: No such file or directory", 1]]
   ]);
   let err = null;
   try { await open(run, { allowFormat: true }); } catch (e) { err = e; }
@@ -225,7 +229,7 @@ console.log("\nbringing the disk up");
   check("so it is not formatted either", !run.seen.some((c) => /mke2fs/.test(c)));
 }
 {
-  const run = scriptedGuest([[/^mount \/dev\/sda/, ["", 0]]]);
+  const run = scriptedGuest([[/^mount -o noatime \/dev\/sda/, ["", 0]]]);
   const result = await open(run, { allowFormat: true });
   check("a disk that already has a filesystem is left alone", result.formatted === false);
   check("and mke2fs was never run", !run.seen.some((c) => /mke2fs/.test(c)));
@@ -288,7 +292,7 @@ console.log("\nshowing one disk at several paths");
       return ["", mounts.has(path) ? 0 : 1];
     }],
     [/^mount --bind/, (cmd) => { mounts.add(cmd.split(" ")[3]); return ["", 0]; }],
-    [/^mount \/dev\/sda/, ["", 0]],
+    [/^mount -o noatime \/dev\/sda/, ["", 0]],
     [/^umount/, (cmd) => { mounts.delete(cmd.split(" ")[1]); return ["", 0]; }]
   ]);
   const binds = [{ source: "home", target: "/home" }, { source: "root", target: "/root" }];

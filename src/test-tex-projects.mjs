@@ -1,0 +1,355 @@
+// Tests for the projects page's engine: src/tex/projects.js and the hosts'
+// branch and repository listings.
+//
+// The page lists a repository's branches as projects, and a branch listing
+// holds more than projects: the default branch, and each project's
+// `-lease` and `-site` helper refs. Showing a helper as a project offers to
+// open something that is not a machine; hiding a user's own branch that
+// ends in "-site" loses a project from the list. Deleting a project must
+// take its helpers, and copying one must be a ref and nothing more. The
+// listings are checked per host against the shapes each API answers with,
+// GitHub's GraphQL through the in-memory host the smoke test uses too.
+//
+// Run with: node src/test-tex-projects.mjs
+
+import http from "node:http";
+import {
+  projectsOf, leaseOpen, titleOf, slugify, branchProblem, copyName, relativeTime,
+  refsOf, copyProject, deleteProject, projectFiles, readAuth, writeAuth, clearAuth, AUTH_KEY
+} from "./tex/projects.js";
+import { createHost } from "./host/index.js";
+import { TTL_MS } from "./core/lease.js";
+import { createFakeGitHost } from "../tools/fake-git-host.mjs";
+
+let passed = 0, failed = 0;
+const failures = [];
+function check(name, ok, detail = "") {
+  if (ok) { passed++; console.log("  PASS  " + name); }
+  else { failed++; failures.push(name); console.log("  FAIL  " + name + (detail ? "   [" + detail + "]" : "")); }
+}
+function eq(name, actual, expected) {
+  check(name, JSON.stringify(actual) === JSON.stringify(expected),
+        `got ${JSON.stringify(actual)}, want ${JSON.stringify(expected)}`);
+}
+async function throws(name, fn, pattern) {
+  try { await fn(); check(name, false, "did not throw"); }
+  catch (err) { check(name, pattern.test(err.message), err.message); }
+}
+
+const NOW = Date.UTC(2026, 10, 25, 12, 0, 0);
+const ago = (ms) => new Date(NOW - ms).toISOString();
+const MIN = 60 * 1000;
+
+// ------------------------------------------------------------ the listing
+
+console.log("projectsOf");
+{
+  const listing = {
+    defaultBranch: "main",
+    branches: [
+      { name: "main", commit: "m", when: ago(1 * MIN), message: "readme", author: "me" },
+      { name: "Inria-Poster", commit: "a", when: ago(60 * MIN), message: "project: edit", author: "me" },
+      { name: "Inria-Poster-lease", commit: "al", when: ago(2 * MIN), message: "held by tab-1", author: "me" },
+      { name: "Inria-Poster-site", commit: "as", when: ago(30 * MIN), message: "publish 3 files", author: "me" },
+      { name: "18", commit: "b", when: ago(3 * 24 * 60 * MIN), message: "autosave", author: "other" },
+      { name: "18-lease", commit: "bl", when: ago(20 * MIN), message: "held by tab-2", author: "me" },
+      { name: "thesis", commit: "c", when: ago(5 * MIN), message: "sync 3: x", author: "me" },
+      { name: "thesis-lease", commit: "cl", when: ago(1 * MIN), message: "released by tab-3", author: "me" },
+      // A deleted project's leftovers, recognised by their own lanes' words.
+      { name: "gone-lease", commit: "gl", when: ago(MIN), message: "held by tab-4", author: "me" },
+      { name: "gone-site", commit: "gs", when: ago(MIN), message: "publish 12 files", author: "me" },
+      // A user's own branch whose name happens to end like a helper.
+      { name: "conference-site", commit: "d", when: null, message: "create machine on abc", author: "me" }
+    ]
+  };
+  const rows = projectsOf(listing, { now: NOW });
+  eq("the default branch and every helper are left out",
+     rows.map((r) => r.branch), ["thesis", "Inria-Poster", "18", "conference-site"]);
+  eq("newest first, an unknown time last", rows.map((r) => r.when === null), [false, false, false, true]);
+  const poster = rows.find((r) => r.branch === "Inria-Poster");
+  eq("a project knows its helpers", [poster.lease, poster.site], ["Inria-Poster-lease", "Inria-Poster-site"]);
+  check("a lease renewed two minutes ago is open", poster.open);
+  check("a lease held but not renewed for 20 minutes has lapsed", !rows.find((r) => r.branch === "18").open);
+  check("a released lease is not open", !rows.find((r) => r.branch === "thesis").open);
+  eq("titles read dashes as spaces", poster.title, "Inria Poster");
+  eq("a project without helpers has none", [rows[3].lease, rows[3].site], [null, null]);
+  eq("refsOf: branch first, then helpers", refsOf(poster), ["Inria-Poster", "Inria-Poster-lease", "Inria-Poster-site"]);
+  eq("no default branch named: every branch but helpers lists",
+     projectsOf({ defaultBranch: null, branches: [{ name: "main", when: null }] }).map((r) => r.branch), ["main"]);
+}
+
+console.log("leaseOpen");
+{
+  check("held, fresh", leaseOpen({ message: "held by x", when: ago(MIN) }, NOW));
+  check("held, at the lease's age", !leaseOpen({ message: "held by x", when: ago(TTL_MS) }, NOW));
+  check("held, no time: cannot say, says not", !leaseOpen({ message: "held by x", when: null }, NOW));
+  check("no lease", !leaseOpen(null, NOW));
+}
+
+console.log("names");
+{
+  eq("slugify keeps case and makes spaces dashes", slugify("Plantilla LaTeX TFT ETSII"), "Plantilla-LaTeX-TFT-ETSII");
+  eq("slugify folds accents", slugify("Résumé für Jürgen"), "Resume-fur-Jurgen");
+  eq("slugify removes what git refuses", slugify("  a..b ~^:?*[\\ c.lock "), "a.b-c-lock");
+  eq("slugify drops leading dashes and dots", slugify("--.hidden"), "hidden");
+  eq("slugify of nothing usable is empty", slugify("论文"), "");
+  eq("slugify bounds the length", slugify("x".repeat(200)).length, 80);
+  eq("titleOf reverses slugify for a plain title", titleOf(slugify("Inria Poster v2")), "Inria Poster v2");
+  const taken = new Set(["paper", "paper-lease", "drafts/one"]);
+  check("a free name is fine", branchProblem("new", taken) === null);
+  check("a taken name is refused", /already/.test(branchProblem("paper", taken)));
+  check("a helper's suffix is refused", /-lease or -site/.test(branchProblem("x-site", taken)));
+  check("a folder of branches is refused", /folder/.test(branchProblem("drafts", taken)));
+  check("an empty name is refused", /letter or digit/.test(branchProblem("", taken)));
+  eq("copyName", copyName("paper", taken), "paper-copy");
+  eq("copyName skips taken copies", copyName("paper", new Set(["paper-copy", "paper-copy-2"])), "paper-copy-3");
+}
+
+console.log("relativeTime");
+{
+  eq("just now", relativeTime(NOW - 10000, NOW), "just now");
+  eq("a minute", relativeTime(NOW - 70000, NOW), "a minute ago");
+  eq("minutes", relativeTime(NOW - 5 * MIN, NOW), "5 minutes ago");
+  eq("an hour", relativeTime(NOW - 60 * MIN, NOW), "an hour ago");
+  eq("days", relativeTime(NOW - 3 * 24 * 60 * MIN, NOW), "3 days ago");
+  eq("a month", relativeTime(NOW - 31 * 24 * 60 * MIN, NOW), "a month ago");
+  eq("months", relativeTime(NOW - 4 * 30 * 24 * 60 * MIN, NOW), "4 months ago");
+  eq("unknown", relativeTime(null, NOW), "");
+}
+
+// ------------------------------------------------------------ the sign-in
+
+console.log("auth storage");
+{
+  class Store {
+    constructor() { this.map = new Map(); }
+    getItem(k) { return this.map.has(k) ? this.map.get(k) : null; }
+    setItem(k, v) { this.map.set(k, String(v)); }
+    removeItem(k) { this.map.delete(k); }
+  }
+  const session = new Store(), local = new Store();
+  check("nothing stored reads as null", readAuth({ session, local }) === null);
+  writeAuth({ session, local }, { kind: "github", token: "t1", repo: "me/papers", login: "me", remember: true });
+  check("remember keeps it in the browser's store", local.getItem(AUTH_KEY) && !session.getItem(AUTH_KEY));
+  eq("and reads it back", readAuth({ session, local }),
+     { kind: "github", token: "t1", repo: "me/papers", login: "me", remember: true });
+  writeAuth({ session, local }, { kind: "gitlab", token: "t2", repo: "", remember: false });
+  check("not remembering moves it to the tab's store", session.getItem(AUTH_KEY) && !local.getItem(AUTH_KEY));
+  eq("the tab's copy reads", readAuth({ session, local }).kind, "gitlab");
+  local.setItem(AUTH_KEY, "{not json");
+  session.removeItem(AUTH_KEY);
+  check("a damaged record reads as none", readAuth({ session, local }) === null);
+  writeAuth({ session, local }, { kind: "github", token: "t3", remember: true });
+  clearAuth({ session, local });
+  check("sign out clears both", !session.getItem(AUTH_KEY) && !local.getItem(AUTH_KEY));
+}
+
+// ------------------------------------------------------------ actions on a host
+
+console.log("copy, delete, files");
+{
+  const enc = new TextEncoder();
+  class Host {
+    constructor() {
+      this.refs = new Map([["paper", "c1"], ["paper-lease", "l1"]]);
+      this.objects = new Map([["b1", enc.encode("\\documentclass{article}")], ["b2", enc.encode("@book{x}")],
+                              ["b3", enc.encode("aux")], ["b4", enc.encode("{}")]]);
+      this.calls = [];
+    }
+    async resolveRef(b) { this.calls.push(`resolve ${b}`); return this.refs.has(b) ? { commit: this.refs.get(b), tree: "t1" } : null; }
+    async createBranch(b, c) { this.calls.push(`create ${b}`); this.refs.set(b, c); return b; }
+    async deleteBranch(b) {
+      this.calls.push(`delete ${b}`);
+      if (!this.refs.delete(b)) { const e = new Error("Reference does not exist"); e.status = 422; throw e; }
+      return b;
+    }
+    async readTree() {
+      return [
+        { path: "manifest.json", id: "b4" }, { path: "objects/ab/cd", id: "b4" },
+        { path: "project/main.tex", id: "b1" }, { path: "project/refs/lib.bib", id: "b2" },
+        { path: "project/main.aux", id: "b3" }
+      ];
+    }
+    async readObject(id) { return this.objects.get(id); }
+  }
+  const host = new Host();
+  const copied = await copyProject(host, "paper", "paper-copy");
+  eq("a copy is one read and one ref", host.calls, ["resolve paper", "create paper-copy"]);
+  eq("at the original's head", [copied.commit, host.refs.get("paper-copy")], ["c1", "c1"]);
+  await throws("copying a branch that is gone says so", () => copyProject(host, "nope", "x"), /not on the host/);
+
+  const files = await projectFiles(host, "paper");
+  eq("a project's files: project/ only, prefix off, build outputs out",
+     files.map((f) => f.path), ["main.tex", "refs/lib.bib"]);
+  eq("with their bytes", new TextDecoder().decode(files[0].bytes), "\\documentclass{article}");
+
+  host.calls = [];
+  const project = { branch: "paper", title: "paper", lease: "paper-lease", site: "paper-site", open: false };
+  const deleted = await deleteProject(host, project);
+  eq("delete takes the branch and its helpers; one already gone is not a failure",
+     deleted, ["paper", "paper-lease"]);
+  eq("in that order", host.calls, ["delete paper", "delete paper-lease", "delete paper-site"]);
+  await throws("a project open in a tab is not deleted",
+               () => deleteProject(host, { ...project, open: true }), /open in a tab/);
+}
+
+// ------------------------------------------------------------ the hosts' listings
+
+/** fetch, answered from a table of `METHOD path` -> body, recording each call. */
+function stubFetch(routes) {
+  const calls = [];
+  globalThis.fetch = async (url, init = {}) => {
+    const u = new URL(url);
+    const key = `${init.method || "GET"} ${u.pathname}${u.search}`;
+    calls.push({ key, body: init.body ? JSON.parse(init.body) : null });
+    let answer = routes[key];
+    if (typeof answer === "function") answer = answer(init.body ? JSON.parse(init.body) : null);
+    if (answer === undefined) return new Response(JSON.stringify({ message: "Not Found" }), { status: 404 });
+    if (answer instanceof Response) return answer;
+    return new Response(JSON.stringify(answer), { status: 200, headers: { "content-type": "application/json" } });
+  };
+  return calls;
+}
+const realFetch = globalThis.fetch;
+
+console.log("GitHub listBranches (GraphQL)");
+{
+  const node = (name, date, msg) => ({ name, target: { oid: `${name}-sha`, committedDate: date, messageHeadline: msg,
+                                                      author: { name: "Real Name", user: { login: "me" } } } });
+  const calls = stubFetch({
+    "POST /graphql": (body) => body.variables.after === null
+      ? { data: { repository: { defaultBranchRef: { name: "main" },
+          refs: { pageInfo: { hasNextPage: true, endCursor: "C1" }, nodes: [node("main", ago(MIN), "x"), node("paper", ago(2 * MIN), "project: y")] } } } }
+      : { data: { repository: { defaultBranchRef: { name: "main" },
+          refs: { pageInfo: { hasNextPage: false, endCursor: null }, nodes: [node("paper-lease", ago(MIN), "held by t")] } } } }
+  });
+  const host = createHost("github", { token: "t", owner: "me", repo: "papers" });
+  const listing = await host.listBranches();
+  eq("two pages, one request each", [calls.length, host.requestCount], [2, 2]);
+  eq("the second page asks after the first's cursor", calls[1].body.variables, { owner: "me", name: "papers", after: "C1" });
+  eq("default branch", listing.defaultBranch, "main");
+  eq("branches with head, time, headline and login",
+     listing.branches[1], { name: "paper", commit: "paper-sha", when: ago(2 * MIN), message: "project: y", author: "me" });
+  eq("all of them", listing.branches.map((b) => b.name), ["main", "paper", "paper-lease"]);
+
+  const enterprise = createHost("github", { token: "t", owner: "o", repo: "r", endpoint: "https://ghe.example/api/v3" });
+  eq("an Enterprise server's GraphQL sits beside /api/v3", enterprise.graphqlUrl, "https://ghe.example/api/graphql");
+}
+
+console.log("GitHub listBranches falls back to REST");
+{
+  const calls = stubFetch({
+    "POST /graphql": { errors: [{ message: "Resource not accessible by personal access token" }] },
+    "GET /repos/me/papers": { default_branch: "main", permissions: { push: true } },
+    "GET /repos/me/papers/branches?per_page=100&page=1": [{ name: "main", commit: { sha: "m" } }, { name: "paper", commit: { sha: "p" } }]
+  });
+  const host = createHost("github", { token: "t", owner: "me", repo: "papers" });
+  const listing = await host.listBranches();
+  eq("a GraphQL refusal falls back: three requests", calls.map((c) => c.key),
+     ["POST /graphql", "GET /repos/me/papers", "GET /repos/me/papers/branches?per_page=100&page=1"]);
+  eq("names and heads, without times", listing.branches[1], { name: "paper", commit: "p", when: null, message: "", author: "" });
+  eq("default branch from the repository", listing.defaultBranch, "main");
+
+  stubFetch({ "POST /graphql": new Response("boom", { status: 500 }) });
+  await throws("a server error is not a reason to fall back", () => host.listBranches(), /500/);
+}
+
+console.log("GitHub account and repositories");
+{
+  const page1 = Array.from({ length: 100 }, (_, i) => ({ full_name: `me/r${i}`, private: i % 2 === 0, permissions: { push: i !== 1 }, pushed_at: ago(i * MIN) }));
+  const calls = stubFetch({
+    "GET /user": { login: "me" },
+    "GET /user/repos?per_page=100&sort=pushed&page=1": page1,
+    "GET /user/repos?per_page=100&sort=pushed&page=2": [{ full_name: "org/last", private: false, permissions: { push: true }, pushed_at: null }]
+  });
+  const account = createHost("github", { token: "t", account: true });
+  eq("a host for the token alone needs no repository", (await account.account()).login, "me");
+  const repos = await account.repositories();
+  eq("pages until a short one", [repos.length, calls.length], [101, 3]);
+  eq("each with its write permission", [repos[0].canWrite, repos[1].canWrite, repos[0].private], [true, false, true]);
+  eq("the limit caps it", (await account.repositories({ limit: 5 })).length, 5);
+  await throws("a repository host still needs owner and repo", async () => createHost("github", { token: "t" }), /owner and repo/);
+}
+
+console.log("GitLab listBranches and repositories");
+{
+  const branch = (name, isDefault) => ({ name, default: isDefault, commit: { id: `${name}-id`, committed_date: ago(MIN),
+                                                                    title: `${name} title`, message: "full\nbody", author_name: "Me" } });
+  const calls = stubFetch({
+    "GET /api/v4/projects/me%2Fpapers/repository/branches?per_page=100&page=1": [branch("main", true), branch("paper", false)],
+    "GET /api/v4/projects?membership=true&min_access_level=30&order_by=last_activity_at&per_page=100&page=1":
+      [{ path_with_namespace: "group/papers", visibility: "private", last_activity_at: ago(MIN) }],
+    "GET /api/v4/user": { username: "me" }
+  });
+  const host = createHost("gitlab", { token: "t", owner: "me", repo: "papers" });
+  const listing = await host.listBranches();
+  eq("one request for a short list", calls.length, 1);
+  eq("the default branch is the one marked default", listing.defaultBranch, "main");
+  eq("a branch's head", listing.branches[1], { name: "paper", commit: "paper-id", when: ago(MIN), message: "paper title", author: "Me" });
+  const account = createHost("gitlab", { token: "t", account: true });
+  eq("account", (await account.account()).login, "me");
+  eq("repositories are the projects with Developer access", await account.repositories(),
+     [{ fullName: "group/papers", private: true, canWrite: true, when: ago(MIN) }]);
+}
+
+console.log("Forgejo listBranches and repositories");
+{
+  const branch = (name) => ({ name, commit: { id: `${name}-id`, timestamp: ago(MIN), message: "headline\n\nbody", author: { name: "Me", username: "me" } } });
+  const calls = stubFetch({
+    "GET /api/v1/repos/me/papers/branches?limit=50&page=1": [branch("main"), branch("paper")],
+    "GET /api/v1/repos/me/papers/branches?limit=50&page=2": [],
+    "GET /api/v1/repos/me/papers": { default_branch: "main", permissions: { push: true } },
+    "GET /api/v1/user/repos?limit=50&page=1": [{ full_name: "me/papers", private: true, permissions: { push: true }, updated_at: ago(MIN) }],
+    "GET /api/v1/user/repos?limit=50&page=2": []
+  });
+  const host = createHost("forgejo", { token: "t", owner: "me", repo: "papers" });
+  const listing = await host.listBranches();
+  eq("pages until an empty one, then the repository's default", calls.map((c) => c.key.split("?")[0]),
+     ["GET /api/v1/repos/me/papers/branches", "GET /api/v1/repos/me/papers/branches", "GET /api/v1/repos/me/papers"]);
+  eq("default", listing.defaultBranch, "main");
+  eq("a branch's head, headline only", listing.branches[1], { name: "paper", commit: "paper-id", when: ago(MIN), message: "headline", author: "me" });
+  const repos = await createHost("forgejo", { token: "t", account: true }).repositories();
+  eq("repositories", repos.map((r) => [r.fullName, r.canWrite]), [["me/papers", true]]);
+}
+
+globalThis.fetch = realFetch;
+
+// ------------------------------------------------------------ through the in-memory host
+
+console.log("GitHubHost against tools/fake-git-host.mjs");
+{
+  const fake = createFakeGitHost({ owner: "me", repo: "papers", login: "me" });
+  const server = http.createServer((req, res) => fake.handle(req, res, req.url));
+  await new Promise((r) => server.listen(0, "127.0.0.1", r));
+  const endpoint = `http://127.0.0.1:${server.address().port}`;
+  try {
+    const host = createHost("github", { token: "t", owner: "me", repo: "papers", endpoint });
+    const enc = new TextEncoder();
+    const { blobId } = await import("./core/objectid.js");
+    async function put(branch, message, files) {
+      const head = await host.resolveRef(branch);
+      const list = await Promise.all(Object.entries(files).map(async ([path, text]) => {
+        const bytes = enc.encode(text);
+        return { path, bytes, id: await blobId(bytes) };
+      }));
+      await host.commit({ branch, message, files: list, parent: head ? head.commit : null });
+    }
+    await put("paper", "create machine on x", { "manifest.json": "{}", "project/main.tex": "hello" });
+    await put("paper-lease", "held by tab-1", { "lease.json": "{}" });
+    const listing = await host.listBranches();
+    eq("the fake answers the GraphQL listing", listing.branches.map((b) => b.name).sort(), ["paper", "paper-lease"]);
+    const rows = projectsOf(listing, { now: Date.parse(listing.branches[0].when) + MIN });
+    eq("one project, its lease a helper", rows.map((r) => [r.branch, r.lease, r.open]), [["paper", "paper-lease", true]]);
+    await copyProject(host, "paper", "paper-copy");
+    const copy = (await host.listBranches()).branches.find((b) => b.name === "paper-copy");
+    eq("the copy is a branch at the same head", copy.commit, rows[0].commit);
+    eq("its files read back", (await projectFiles(host, "paper-copy")).map((f) => f.path), ["main.tex"]);
+    await deleteProject(host, { ...rows[0], open: false });
+    eq("delete leaves only the copy", (await host.listBranches()).branches.map((b) => b.name), ["paper-copy"]);
+  } finally {
+    server.close();
+  }
+}
+
+console.log(`\n${passed} passed, ${failed} failed`);
+if (failed) { console.log("failures:\n  " + failures.join("\n  ")); process.exit(1); }

@@ -12,8 +12,8 @@
 
 import { readFileSync, existsSync } from "node:fs";
 import {
-  completionContext, stripComments, labelsIn, bibEntries, definitionsIn, outline, sectionAt,
-  includesOf, countWords, nonProse, COMMANDS, ENVIRONMENTS
+  completionContext, stripComments, labelsIn, bibEntries, definitionsIn, outline, outlineTree, sectionAt,
+  includesOf, countWords, nonProse, foldEnd, toggleWrap, COMMANDS, ENVIRONMENTS
 } from "./tex/assist.js";
 
 let passed = 0, failed = 0;
@@ -105,6 +105,18 @@ console.log("\nthe outline of a file");
   eq("the current section is the last one above the cursor", sectionAt(entries, 6), 1);
   eq("above every section there is none", sectionAt(entries, 1), -1);
 
+  const tree = outlineTree(entries);
+  eq("the outline's parents: a skipped level still nests, a section closes all",
+     tree.parent, [-1, 0, -1, 2]);
+  eq("its children are the direct ones, in document order",
+     tree.children, [[1], [], [3], []]);
+  const nested = outlineTree(outline([
+    "\\section{A}", "\\subsection{A.1}", "\\subsubsection{A.1.a}",
+    "\\subsection{A.2}", "\\section{B}"
+  ].join("\n")));
+  eq("a shallower heading closes the entries below it", nested.parent, [-1, 0, 1, 0, -1]);
+  eq("siblings stay children of the same parent", nested.children, [[1, 3], [2], [], [], []]);
+
   const sample = "texs/qdoa/paper_qdoa.tex";
   if (existsSync(sample)) {
     const real = outline(readFileSync(sample, "utf8"));
@@ -176,6 +188,78 @@ console.log("\nwhat the spellchecker must not mark");
   const dollar = "costs \\$5 and words";
   check("text after an escaped dollar stays prose",
         !nonProse(dollar).some(([f, t]) => f <= dollar.indexOf("words") && dollar.indexOf("words") < t));
+}
+
+console.log("\nwhat the gutter folds");
+{
+  const doc = [
+    "\\documentclass{article}",          // 1
+    "\\begin{document}",                  // 2
+    "\\section{Intro}",                   // 3
+    "Text.",                              // 4
+    "\\begin{figure}",                    // 5
+    "  \\begin{figure}",                  // 6  (nested, same name)
+    "  \\end{figure}",                    // 7
+    "\\end{figure}",                      // 8
+    "\\subsection{Detail}",               // 9
+    "More.",                              // 10
+    "",                                   // 11
+    "\\section*{Next}",                   // 12
+    "% \\begin{table}",                   // 13
+    "\\begin{itemize} \\item a \\end{itemize}", // 14
+    "\\begin{quote}",                     // 15
+    "\\end{quote}",                       // 16
+    "Last.",                              // 17
+    "\\end{document}"                     // 18
+  ];
+  const at = (n) => foldEnd((i) => doc[i - 1], doc.length, n);
+  eq("an environment folds to the line before its \\end", at(5), 7);
+  eq("the inner one of the same name folds on its own", at(6), null);
+  eq("a section folds to the line before the next of its level, past its subsections", at(3), 10);
+  eq("a subsection to the next heading above it, blank lines left out", at(9), 10);
+  eq("a starred section to \\end{document}", at(12), 17);
+  eq("the document environment folds too", at(2), 17);
+  eq("a commented \\begin opens nothing", at(13), null);
+  eq("nor one closed on its own line", at(14), null);
+  eq("nor one closed on the next", at(15), null);
+  eq("an ordinary line opens nothing", at(4), null);
+  eq("an \\end with no \\begin before it in reach is no fold",
+     foldEnd((i) => ["\\begin{x}", "a", "b"][i - 1], 3, 1), null);
+  eq("the scan stops at its limit", foldEnd((i) => (i === 1 ? "\\begin{x}" : "a"), 100000, 1, { limit: 50 }), null);
+}
+
+// ------------------------------------------------------------ bold and italic
+
+console.log("\nCtrl+B and Ctrl+I wrap a selection, and take the wrapping off again");
+{
+  // Applies the answer the way the editor does: changes against the original
+  // document, the later one first so the earlier offsets hold.
+  const apply = (doc, from, to, command) => {
+    const answer = toggleWrap((a, b) => doc.slice(a, b), doc.length, from, to, command);
+    let out = doc;
+    for (const c of [...answer.changes].sort((a, b) => b.from - a.from)) {
+      out = out.slice(0, c.from) + c.insert + out.slice(c.to);
+    }
+    return { doc: out, sel: out.slice(answer.anchor, answer.head), anchor: answer.anchor, head: answer.head };
+  };
+  const wrapped = apply("a word here", 2, 6, "textbf");
+  eq("a selection is wrapped", wrapped.doc, "a \\textbf{word} here");
+  eq("and stays selected inside the braces", wrapped.sel, "word");
+  const back = apply(wrapped.doc, wrapped.anchor, wrapped.head, "textbf");
+  eq("the same keys unwrap it", back.doc, "a word here");
+  eq("leaving the word selected", back.sel, "word");
+  const whole = apply("a \\textit{word} here", 2, 15, "textit");
+  eq("a selection of the whole command unwraps too", whole.doc, "a word here");
+  eq("with the word selected", whole.sel, "word");
+  const empty = apply("ab", 1, 1, "textit");
+  eq("an empty selection gets an empty argument", empty.doc, "a\\textit{}b");
+  eq("with the cursor inside it", [empty.anchor, empty.head], [9, 9]);
+  const other = apply("a \\textit{word} here", 10, 14, "textbf");
+  eq("another command's argument is wrapped, not unwrapped", other.doc, "a \\textit{\\textbf{word}} here");
+  const unbalanced = apply("\\textbf{a}b}", 0, 12, "textbf");
+  eq("a selection whose braces do not pair is wrapped, not cut", unbalanced.doc, "\\textbf{\\textbf{a}b}}");
+  const start = apply("word", 0, 4, "textbf");
+  eq("a selection at the very start", start.doc, "\\textbf{word}");
 }
 
 console.log(`\n${passed} passed, ${failed} failed`);

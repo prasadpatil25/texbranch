@@ -1,0 +1,59 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>v86 host bench</title>
+<!-- Driven by spikes/tex/v86-host.mjs over DevTools; see its header. -->
+<script src="/vendor/v86/libv86.js"></script>
+<script type="module">
+import { runWorkload } from "./workload.js";
+import { v86Options } from "./options.js";
+
+const log = (line) => console.log(`[bench] ${line}`);
+
+// The page's own work, standing in for rendering and typing: 10 ms burned of
+// every ~16, on this thread, for as long as the bench runs.
+let burning = false;
+function burn() {
+  if (!burning) return;
+  const until = performance.now() + 10;
+  while (performance.now() < until) { /* busy */ }
+  setTimeout(burn, 6);
+}
+
+async function start(config) {
+  const seen = new Set();
+  const sample = setInterval(() => seen.add(document.visibilityState), 500);
+  seen.add(document.visibilityState);
+  if (config.busy) { burning = true; burn(); }
+  try {
+    let result;
+    if (config.where === "worker") {
+      const worker = new Worker("./worker.js");
+      result = await new Promise((resolve, reject) => {
+        worker.onmessage = ({ data }) => {
+          if (data.log) log(data.log);
+          if (data.result) resolve(data.result);
+          if (data.error) reject(new Error(data.error));
+        };
+        worker.onerror = (event) => reject(new Error(event.message || "the worker failed to load"));
+        worker.postMessage(config);
+      });
+      worker.terminate();
+    } else {
+      result = await runWorkload({
+        V86: window.V86, v86Options: v86Options(config), passes: config.passes, log,
+        visibility: () => document.visibilityState
+      });
+    }
+    result.visibility = [...seen];
+    window.__bench.outcome = { result };
+  } catch (err) {
+    window.__bench.outcome = { error: err.message };
+  } finally {
+    burning = false;
+    clearInterval(sample);
+    window.__bench.done = true;
+  }
+}
+
+window.__bench = { ready: true, done: false, outcome: null, start: (config) => { start(config); return true; } };
+</script>

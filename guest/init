@@ -39,11 +39,14 @@ export PATH=/bin:/sbin:/usr/bin:/usr/sbin:/disk/usr/local/bin
 export HOME=/root
 export PS1='~% '
 
-# A moment before announcing anything. The kernel is still bringing devices up
-# and printing about it, and a banner that arrives first ends up with kernel
-# chatter underneath it -- which leaves a caller watching for a prompt looking at
-# a line about a mouse.
-sleep 1
+# No pause before the banner. One used to sit here because the kernel was still
+# bringing devices up and printing about it, and a banner that arrived first
+# ended up with kernel chatter underneath it -- a caller watching for a prompt
+# looking at a line about a mouse. The command line's loglevel=1 keeps that
+# chatter off the console (the mouse still registers, at about 3.4 s of uptime,
+# but only dmesg hears it): three boots with the pause removed each sat at a
+# clean prompt for three seconds afterwards, and the pause was a second of
+# every boot, about a fifth of the time to a shell.
 
 # To the serial line, not to the console. The console is the screen; the serial
 # line is where the tab is listening, and a caller deciding whether a shell is

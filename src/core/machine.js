@@ -43,9 +43,15 @@ export function isLostRace(err) {
 
 /** Whether a chunk is all zeros, which on a blank base is what "absent" means. */
 export function isZeroChunk(bytes) {
-  const words = new Uint32Array(bytes.buffer, bytes.byteOffset, bytes.byteLength >>> 2);
+  // A Uint32Array view must start on a word boundary, and a chunk sliced out
+  // of a larger buffer need not: the bytes before the first boundary and after
+  // the last whole word are read one at a time.
+  const lead = (4 - (bytes.byteOffset & 3)) & 3;
+  if (bytes.byteLength < lead + 4) return bytes.every((b) => b === 0);
+  for (let i = 0; i < lead; i++) if (bytes[i] !== 0) return false;
+  const words = new Uint32Array(bytes.buffer, bytes.byteOffset + lead, (bytes.byteLength - lead) >>> 2);
   for (let i = 0; i < words.length; i++) if (words[i] !== 0) return false;
-  for (let i = words.length << 2; i < bytes.byteLength; i++) if (bytes[i] !== 0) return false;
+  for (let i = lead + words.length * 4; i < bytes.byteLength; i++) if (bytes[i] !== 0) return false;
   return true;
 }
 
@@ -78,10 +84,12 @@ export class Machine {
    *   encrypted machine whose manifest carries no MAC, as one written before
    *   manifests were authenticated does; its next sync adds one
    */
-  constructor({ host, device, branch, cipher, governor, lease, onEvent, acceptUnauthenticatedManifest = false }) {
+  constructor({ host, device, branch, cipher, governor, lease, onEvent, cache = null, acceptUnauthenticatedManifest = false }) {
     this.acceptUnauthenticatedManifest = acceptUnauthenticatedManifest;
     this._carried = [];
     this.host = host;
+    /** This browser's copy of chunk objects (src/core/objectcache.js), or null. */
+    this.cache = cache;
     this.device = device;
     this.branch = branch;
     this.lease = lease || null;
@@ -92,6 +100,14 @@ export class Machine {
 
     this.manifest = null;
     this.head = null;
+    /**
+     * The commit this machine last wrote the manifest at, for a host whose
+     * update lock is a per-file "last commit that touched this file" (GitLab's
+     * last_commit_id). null after load(): the branch head may be another
+     * lane's commit, which carried the manifest without writing it, and
+     * naming that head would be refused as a stale file.
+     */
+    this._manifestCommit = null;
     /** Whether load() found an existing machine, and whether it was put back. */
     this._attachedExisting = false;
     this._hydrated = false;
@@ -181,8 +197,19 @@ export class Machine {
     // machine as it was.
     checkCipher(manifest, this.cipher);
     await checkManifestMac(manifest, this.cipher, this.acceptUnauthenticatedManifest);
-    if (moved) this._hydrated = false;
+    if (moved) {
+      this._hydrated = false;
+      // A head moved by another machine writer names another manifest, and the
+      // digest pinned for ours no longer describes the branch; snapshot() must
+      // not keep naming the older machine. A head the project lane moved
+      // carries our manifest unchanged, and its digest still holds.
+      if (manifestEntry.id !== this._manifestObjectId) this._manifestDigest = null;
+    }
     this.head = ref.commit;
+    // The head is not necessarily a commit this machine wrote: the project
+    // lane moves the same branch and carries the manifest unchanged. Until
+    // this machine commits, the manifest's own last commit is unknown here.
+    this._manifestCommit = null;
     this._manifestObjectId = manifestEntry.id;
     this.manifest = manifest;
     // Every chunk the branch now holds differently from the state this device
@@ -266,11 +293,24 @@ export class Machine {
       );
     }
     let applied = 0;
+    let cached = 0;
     const inFlight = new Map();
+    // This browser's copy first (src/core/objectcache.js): a hit is already
+    // checked against its id, and costs no request. What the host sends is
+    // kept once the chunk has passed verifyChunk below.
+    const fromHost = new Set();
     const fetchObject = (id) => {
-      if (!inFlight.has(id)) inFlight.set(id, this.host.readObject(id));
+      if (!inFlight.has(id)) {
+        inFlight.set(id, (async () => {
+          const hit = this.cache ? await this.cache.get(id) : null;
+          if (hit) { cached++; return hit; }
+          fromHost.add(id);
+          return this.host.readObject(id);
+        })());
+      }
       return inFlight.get(id);
     };
+    const kept = new Set();
     let next = 0;
     const worker = async () => {
       for (;;) {
@@ -280,12 +320,13 @@ export class Machine {
         const id = this.manifest.chunks[String(index)];
         const stored = await fetchObject(id);
         await verifyChunk(stored, this.manifest, index, id, manifestModule.requiresDigests(this.manifest));
+        if (this.cache && fromHost.has(id) && !kept.has(id)) { kept.add(id); this.cache.put(id, stored); }
         const plaintext = await this.cipher.decrypt(stored, positionAad(this.manifest.encryption, index));
         const { offset, length } = chunkExtent(index, this.chunkSize, this.manifest.diskSize);
         await this.device.writeRaw(offset, plaintext.subarray(0, length));
         this._stale.delete(index);
         applied++;
-        onProgress({ applied, total: wanted.length + absent.length });
+        onProgress({ applied, total: wanted.length + absent.length, cached });
       }
     };
     const width = Math.max(1, Math.min(Math.floor(concurrency) || 1, wanted.length || 1));
@@ -295,7 +336,13 @@ export class Machine {
       await this.device.writeRaw(offset, new Uint8Array(length));
       this._stale.delete(index);
       applied++;
-      onProgress({ applied, total: wanted.length + absent.length });
+      onProgress({ applied, total: wanted.length + absent.length, cached });
+    }
+    // What this machine uses is what the cache keeps longest. Not awaited: the
+    // bookkeeping must not hold the boot that is waiting on this hydration.
+    if (this.cache) {
+      const used = [...inFlight.keys()];
+      this.cache.touch(used).then(() => this.cache.trim());
     }
 
     if (!indices) {
@@ -308,8 +355,8 @@ export class Machine {
       this._conflict = null;
       this._hydrated = true;
     }
-    this.onEvent({ type: "hydrated", chunks: applied, partial: !!indices });
-    return { chunks: applied };
+    this.onEvent({ type: "hydrated", chunks: applied, cached, partial: !!indices });
+    return { chunks: applied, cached, fetched: fromHost.size };
   }
 
   /**
@@ -411,8 +458,17 @@ export class Machine {
    *   race may be rebased before the sync gives up: `true` is one, the
    *   policy the paper evaluates as Algorithm 3; a number bounds it; `false`
    *   surfaces the first refusal.
+   * @param {() => void} [options.onCaptured]  called once the device has
+   *   been read for the last time this sync: after the dirty chunks (or a
+   *   finding that there are none), before encryption, uploads and the
+   *   commit. Nothing later reads the device -- the commit and the conflict
+   *   path work from what was read -- so a caller holding the guest still
+   *   for the sync can let it go here, and what the guest writes from then
+   *   on is the next epoch's. The page held its guest through every upload
+   *   and ref retry, and a compile clicked meanwhile sat at "waiting for the
+   *   machine" for as long as the network took.
    */
-  async sync({ message, retryOnConflict = true } = {}) {
+  async sync({ message, retryOnConflict = true, onCaptured = () => {} } = {}) {
     const started = Date.now();
     const requestsBefore = this.host.requestCount;
 
@@ -455,7 +511,11 @@ export class Machine {
     // here until a commit lands, so a failed sync loses nothing and the next
     // one commits what the guest actually wrote.
     const sealed = [...this._carried, ...this.device.seal()];
-    this._carried = [];
+    // Kept until a commit (or the nothing-dirty exit) lands. Everything below
+    // -- reading a chunk, hashing it, encrypting it, the caller's onCaptured --
+    // can throw, and the device has already given these ranges up; clearing
+    // here would make that failure lose the epoch silently.
+    this._carried = sealed;
 
     // P2 Snapshot, P3 chunk and hash.
     const indices = dirtyChunks(sealed, this.chunkSize, this.manifest.diskSize);
@@ -483,6 +543,8 @@ export class Machine {
     const establishing = this.head === null;
 
     if (indices.length === 0 && !establishing) {
+      onCaptured();
+      this._carried = [];
       this.onEvent({ type: "sync-skipped", reason: "nothing dirty" });
       return {
         commit: this.head, chunks: 0, uploaded: 0, reused: 0,
@@ -509,6 +571,7 @@ export class Machine {
         if (late.has(index)) plaintexts.set(index, await this.device.readChunk(index, this.chunkSize));
       }
     }
+    onCaptured();
 
     const prepared = [];
     const zeroed = [];
@@ -560,11 +623,12 @@ export class Machine {
         retryOnConflict
       });
     } catch (err) {
-      this._carried = sealed;
       if (this.cipher !== plaintextCipher) this._attempt = new Map(prepared.map((c) => [c.index, c]));
       throw err;
     }
     this._attempt = null;
+    // The commit landed: the ranges it captured are on the branch now.
+    this._carried = [];
 
     const bytesUploaded = fresh.reduce((sum, c) => sum + c.bytes.length, 0);
     return {
@@ -705,12 +769,12 @@ export class Machine {
       bytes: manifestBytes,
       id: await blobId(manifestBytes),
       replaces: this._manifestObjectId,
-      // The commit this machine attached at, which is the last one that touched
-      // the manifest, since every sync does. A host with a per-file lock refuses
-      // the update if the manifest has moved since, which makes the lock on this
-      // one file a compare-and-swap on the whole machine. Measured on GitLab:
-      // the ordinary commit accepts a stale writer, this field refuses one.
-      lastCommit: this.head
+      // The commit this machine last wrote the manifest at, which is what a
+      // host with a per-file lock must be given: the branch head is not that
+      // commit when the project lane moved it, and GitLab refuses a stale
+      // value. null until this machine has committed on this attachment, so
+      // the first sync after a boot omits the lock rather than lying.
+      lastCommit: this._manifestCommit
     });
 
     try {
@@ -725,6 +789,7 @@ export class Machine {
       this._inDoubt = null;
       this.manifest = next;
       this.head = committed.commit;
+      this._manifestCommit = committed.commit;
       this._treeIds = nextIds;
       this._manifestObjectId = files[files.length - 1].id;
       // Only after the commit succeeded. A digest for a manifest the host
@@ -732,6 +797,13 @@ export class Machine {
       this._manifestDigest = manifestDigest;
       for (const chunk of fresh) this.known.add(chunk.id);
       this.known.add(this._manifestObjectId);
+      // The chunks this sync wrote are this browser's copy too; with the rest
+      // kept by the hydration and the syncs before it, the next boot of the
+      // branch here has nothing to fetch. Only now that the host took them,
+      // and not awaited: a sync is not slowed by bookkeeping.
+      if (this.cache && prepared.length) {
+        Promise.all(prepared.map((chunk) => this.cache.put(chunk.id, chunk.bytes))).then(() => this.cache.trim());
+      }
       return committed;
     } catch (err) {
       // GitHub says 422 or "not a fast forward"; GitLab's per-file lock says
@@ -805,6 +877,9 @@ export class Machine {
       for (const id of doubt.fresh) this.known.add(id);
       this.known.add(doubt.manifestObjectId);
       this._manifestDigest = doubt.manifestDigest;
+      // The head is this device's own commit, so it is the commit that wrote
+      // the manifest -- the value GitLab's per-file lock needs from here on.
+      this._manifestCommit = theirHead;
       // The reload marked as stale the chunks that differ from our parent,
       // and those are this device's own.
       this._stale = previousStale;
@@ -986,6 +1061,7 @@ export class Machine {
 
     this.manifest = next;
     this.head = committed.commit;
+    this._manifestCommit = committed.commit;
     this._manifestObjectId = files[files.length - 1].id;
     this._manifestDigest = manifestDigest;
     this.known = new Set(byId.keys());

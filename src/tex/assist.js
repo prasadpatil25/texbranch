@@ -177,6 +177,56 @@ export const ENVIRONMENTS = [
 const SECTION_LEVELS = ["part", "chapter", "section", "subsection", "subsubsection", "paragraph", "subparagraph"];
 const SECTION_RE = new RegExp(`\\\\(${SECTION_LEVELS.join("|")})(\\*?)\\s*(?:\\[[^\\]]*\\])?\\s*\\{`, "g");
 
+/** A line that opens a section: its command, from the line's start. */
+const SECTION_LINE = new RegExp(`^\\s*\\\\(${SECTION_LEVELS.join("|")})\\*?\\s*[\\[{]`);
+
+/**
+ * Where a fold that starts on line `at` ends, for the editor's gutter: an
+ * environment from its \begin to the line before its \end (which stays in
+ * sight), and a section to the line before the next heading of its level or
+ * above, before \end{document}, or to the last line -- blank lines at its end
+ * left out. A commented-out \begin or heading opens nothing, and an
+ * environment closed on its own line or the next one has nothing to fold.
+ * The gutter asks this of every line it draws, so it scans at most `limit`
+ * lines on.
+ *
+ * @param {(line: number) => string} lineText a line's text, 1-based
+ * @param {number} lines how many lines there are
+ * @param {number} at the line asked about, 1-based
+ * @returns {number|null} the last line inside the fold, or null when the line opens none
+ */
+export function foldEnd(lineText, lines, at, { limit = 5000 } = {}) {
+  const code = (n) => stripComments(lineText(n));
+  const head = code(at);
+  const last = Math.min(lines, at + limit);
+  const begin = head.match(/\\begin\s*\{([^{}]+)\}/);
+  if (begin) {
+    const name = begin[1];
+    let depth = 0;
+    for (let n = at; n <= last; n++) {
+      const text = n === at ? head.slice(begin.index) : code(n);
+      for (const match of text.matchAll(/\\(begin|end)\s*\{([^{}]+)\}/g)) {
+        if (match[2] !== name) continue;
+        depth += match[1] === "begin" ? 1 : -1;
+        if (depth === 0) return n > at + 1 ? n - 1 : null;
+      }
+    }
+    return null;
+  }
+  const section = head.match(SECTION_LINE);
+  if (!section) return null;
+  const level = SECTION_LEVELS.indexOf(section[1]);
+  let end = at;
+  for (let n = at + 1; n <= last; n++) {
+    const text = code(n);
+    const next = text.match(SECTION_LINE);
+    if ((next && SECTION_LEVELS.indexOf(next[1]) <= level) || /\\end\s*\{document\}/.test(text)) break;
+    end = n;
+  }
+  while (end > at && !lineText(end).trim()) end--;
+  return end > at ? end : null;
+}
+
 /**
  * The open file's outline: one entry per sectioning command, with its level
  * (0 = \part), its title as written (balanced braces, commands left in),
@@ -198,6 +248,29 @@ export function outline(text) {
     });
   }
   return entries;
+}
+
+/**
+ * The outline's shape: `parent[i]` is the nearest earlier entry that encloses
+ * entry i (-1 for a top-level one), and `children[i]` its direct children in
+ * document order. A jump in levels -- a \subsubsection straight under a
+ * \section -- needs no entry for the level it skipped, and a later heading at
+ * the same or a shallower level closes every section still open above it, the
+ * way TeX's sectioning does.
+ */
+export function outlineTree(entries) {
+  const parent = entries.map(() => -1);
+  const children = entries.map(() => []);
+  const open = [];
+  entries.forEach((entry, index) => {
+    while (open.length && entries[open[open.length - 1]].level >= entry.level) open.pop();
+    if (open.length) {
+      parent[index] = open[open.length - 1];
+      children[parent[index]].push(index);
+    }
+    open.push(index);
+  });
+  return { parent, children };
 }
 
 /** The text up to the brace that closes the group opened just before `from`. */
@@ -359,4 +432,53 @@ function merge(ranges) {
     else out.push([from, to]);
   }
   return out;
+}
+
+/**
+ * Wrap a selection in a one-argument command, or take the wrapping off --
+ * Overleaf's Ctrl+B and Ctrl+I, \textbf and \textit.
+ *
+ * A selection that sits just inside `\cmd{...}` (what the wrap leaves
+ * selected) or that is `\cmd{...}` whole, with its braces balanced, is
+ * unwrapped; anything else is wrapped, and an empty selection gets an empty
+ * argument with the cursor inside it. `slice(a, b)` reads the document, so a
+ * large file is not copied for a keystroke.
+ *
+ * @returns {{changes: {from: number, to: number, insert: string}[], anchor: number, head: number}}
+ */
+export function toggleWrap(slice, length, from, to, command) {
+  const open = "\\" + command + "{";
+  const before = from >= open.length ? slice(from - open.length, from) : "";
+  const after = to < length ? slice(to, to + 1) : "";
+  const inner = slice(from, to);
+  if (before === open && after === "}" && balancedBraces(inner)) {
+    return {
+      changes: [{ from: from - open.length, to: from, insert: "" }, { from: to, to: to + 1, insert: "" }],
+      anchor: from - open.length, head: to - open.length
+    };
+  }
+  if (inner.length > open.length && inner.startsWith(open) && inner.endsWith("}") &&
+      balancedBraces(inner.slice(open.length, -1))) {
+    return {
+      changes: [{ from, to, insert: inner.slice(open.length, -1) }],
+      anchor: from, head: to - open.length - 1
+    };
+  }
+  // One insert for an empty selection: two at one place have no order.
+  if (from === to) return { changes: [{ from, to, insert: open + "}" }], anchor: from + open.length, head: from + open.length };
+  return {
+    changes: [{ from, to: from, insert: open }, { from: to, to, insert: "}" }],
+    anchor: from + open.length, head: to + open.length
+  };
+}
+
+/** Whether every brace in `text` closes one it opened, escaped braces aside. */
+function balancedBraces(text) {
+  let depth = 0;
+  for (let i = 0; i < text.length; i++) {
+    if (text[i] === "\\") { i++; continue; }
+    if (text[i] === "{") depth++;
+    else if (text[i] === "}" && --depth < 0) return false;
+  }
+  return depth === 0;
 }

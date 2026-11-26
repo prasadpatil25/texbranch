@@ -9,6 +9,8 @@
 *.py   text
 *.md   text
 *.tex  text
+*.cls  text eol=lf
+*.sty  text eol=lf
 *.bib  text
 *.json text
 *.html text
@@ -23,3 +25,8 @@
 *.tar.gz   binary
 *.pdf      binary
 *.gz       binary
+*.wasm     binary
+
+# The WASM engine's map additions must keep LF: the TeX map parser reads them
+# byte for byte after the bundle's own map.
+*.map text eol=lf

@@ -1,0 +1,63 @@
+Vendored WASM TeX engine and its offline assets.
+
+Distributed so the TeX app can compile without a guest machine and without
+network access. Files:
+
+  dist/*.js                GlyphTeX text-engine wrapper (MIT), hand-written
+                           WASI imports, no Emscripten glue. From
+                           https://github.com/kanakkholwal/glyphtex,
+                           packages/tex-engine, version 0.1.0.
+  tectonic_wasm.wasm       Tectonic (MIT) compiled to WebAssembly.
+  tectonic-bundle.tar.gz   Tectonic's TeX Live macro bundle. The LaTeX kernel
+                           and most packages are LPPL 1.3c; bundled fonts
+                           include Latin Modern (GUST Font License), the
+                           Computer Modern/AMS fonts (Knuth's notices, free
+                           redistribution) and other freely licensed fonts.
+                           This bundle ships with Tectonic releases.
+  packs/pack-*.tar.gz      Optional package packs from the GlyphTeX project
+                           (MIT wrapper; contents are LPPL/free CTAN
+                           packages, e.g. beamer themes, TikZ libraries).
+  addons.tar.gz            Fonts and packages extracted from the TeX app's
+                           Alpine texmf tree image (spikes/tex/image), the
+                           tracked Lato APK, plus one encoding file fetched
+                           from CTAN. Contents:
+                           - psnfss .fd files, l3kernel/l3packages/l3backend,
+                             microtype, fontspec, pgf, pgfplots, moderncv,
+                             IEEEtran, qcircuit, braket, colortbl, fancyhdr,
+                             marvosym, arydshln, cite, catchfile, etexcmds,
+                             iftex/ifpdf (LPPL 1.3c or compatible);
+                             xy-pic (GPL 2+ with special exception);
+                             braket/qcircuit (GPL/LPPL as distributed);
+                           - URW base35 Type1 fonts and metrics (AFPL/GPL with
+                             font exception, as shipped by TeX Live);
+                           - Computer Modern Type1 and AMS fonts (free, from
+                             the amsfonts distribution);
+                           - Adobe PostScript metrics (ptm/phv/pcr .tfm/.vf;
+                             freely redistributable, as shipped by TeX Live);
+                           - 8r.enc, 7t.enc (dvips encodings, free);
+                           - t1-wgl4.enc (LPPL), fetched from
+                             https://ftp.jaist.ac.jp/pub/CTAN/fonts/verdana/
+                           - fontawesome5 (SIL OFL 1.1 font, LPPL package)
+                             with two load-time glyph-scan calls commented
+                             out and a mapping-based shim appended in
+                             fontawesome5-utex-helper.sty -- the scan traps
+                             the WASM build; the edit is marked in the file;
+                           - academicons (SIL OFL 1.1);
+                           - extsizes, pdfx, xmpincl, colorprofiles, paracol,
+                             accsupp, dashrule, changepage, afterpage,
+                             ragged2e, ifmtarg, everyshi, exscale and zref
+                             (LPPL 1.3c or compatible), with two load-time
+                             patches: pdfx gets the constant creation date it
+                             otherwise only gets with shell escape and loads
+                             xmpincl at top level (current kernels refuse a
+                             package in a group); psdextra.def is the version
+                             matching the bundle's hyperref;
+                           - Lato (SIL OFL 1.1 fonts, LPPL package) from
+                             spikes/tex/extras/texmf-dist-lato-2024.0-r0.apk,
+                             with fontspec.cfg mapping the Lato family to the
+                             shipped TTF files because Tectonic's fontconfig
+                             cannot see the virtual filesystem.
+  map-extra.map            pdftex.map additions (T1 psnfss entries pointing
+                           at the URW fonts above, raw-font entries for the
+                           small-caps VF constituents, plus xy-pic entries),
+                           appended to the bundle's map at load time.

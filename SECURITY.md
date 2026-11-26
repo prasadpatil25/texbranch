@@ -58,9 +58,16 @@ document is not controlled by a service worker, so a machine there serves one
 self-contained document. The worker chooses, says which it chose, and the
 fallback is not silent.
 
-**The token is never written to disk.** Only the repository name and the host
-kind are remembered between visits. The token lives in memory for as long as the
-tab does.
+**The token is not written to disk unless the user asks.** The machine app
+(`app/index.html`) and the classic TeX page (`app/tex.html`) remember only the
+repository name and the host kind between visits; the token lives in memory for
+as long as the tab does. The projects page (`app/projects.html`) hands the token
+to the editor it opens (`app/editor.html`) through the tab's `sessionStorage`,
+never through the URL, so it ends with the tab. Its "Keep me signed in on this
+browser" box, off unless ticked and saying what it does beside it, stores the
+token in `localStorage` instead, on the disk of that browser's profile, until
+Sign out removes it. That is a choice for a computer only its user reaches; the
+storage is the app origin's, which the machine origin cannot read (above).
 
 **The control plane is reachable only from the guest.** It listens on the tab's
 address on an emulated link with two hosts on it. Nothing outside the browser can

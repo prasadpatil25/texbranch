@@ -6,7 +6,7 @@
 //
 // Run with: node src/test-runner.mjs
 
-import { makeRunner, serialize, exclusive, cancellable, CancelledError, MAX_LINE_BYTES } from "./guest/runner.js";
+import { makeRunner, serialize, exclusive, cancellable, CancelledError, MAX_LINE_BYTES, toWire } from "./guest/runner.js";
 import { runnerFlush } from "./device/v86.js";
 import { rc, atPrompt } from "./guest/fs.js";
 
@@ -233,6 +233,31 @@ console.log("\ncommands too long for the console");
         /900/.test(message), message);
 }
 
+console.log("\na name that is not ASCII reaches the guest as UTF-8");
+{
+  // v86's serial0_send writes each code unit as one byte, so "résumé.tex"
+  // reached the guest as Latin-1 (é as e9) and 论 not at all, while names the
+  // guest wrote back and names in a tar were UTF-8. The runner sends bytes.
+  const sent = [];
+  const run = makeRunner({ send: (text) => sent.push(text), tail: () => "x\n~% ", pollMs: 1 });
+  await run("cat 'résumé 论.tex'");
+  const bytes = [...sent[0]].map((c) => c.charCodeAt(0));
+  check("every character sent is one byte", bytes.every((b) => b <= 0xff));
+  eq("and the bytes are the command's UTF-8, newline included", bytes,
+     [...new TextEncoder().encode("cat 'résumé 论.tex'\n")]);
+  eq("an ASCII command is sent exactly as it was", (await run("echo ok"), sent[1]), "echo ok\n");
+  eq("toWire is that encoding", toWire("é"), "Ã©");
+
+  // The limit is the console's, in bytes: a name of three-byte characters is
+  // three times the line its length suggests.
+  let message = "";
+  try { await run("论".repeat(301)); } catch (err) { message = err.message; }
+  check("the line limit counts the bytes the guest receives", /903 bytes/.test(message), message);
+  sent.length = 0;
+  await run("论".repeat(300));
+  eq("and a line of exactly the limit in bytes is still sent", sent.length, 1);
+}
+
 // --------------------------------------------------------------- exclusive
 
 console.log("\nholding the guest for a whole operation");
@@ -372,6 +397,81 @@ console.log("\nstopping a command on request");
   try { await run("x", { timeoutMs: 50, cancel: token }); } catch (err) { message = err.message; }
   check("a deadline still ends a wait the interrupt did not",
         /did not finish|did not return/.test(message) && Date.now() - started < 5000, message);
+}
+
+// ------------------------------------------------------------ waking on output
+
+console.log("\nnoticing a command the moment it finishes");
+{
+  // The poll interval was the whole cost of a round trip on the TeX image
+  // (126 ms for `true` at 120 ms polls). With onOutput the runner looks as
+  // soon as the console moves, so a poll interval far longer than the test
+  // must not be what decides when the command returns.
+  const guest = dribblingGuest({ reply: "rc=0\r\n~% ", perTick: 4 });
+  const watchers = new Set();
+  const run = makeRunner({
+    send: guest.send, tail: guest.tail, reset: guest.reset, pollMs: 60000,
+    onOutput: (wake) => { watchers.add(wake); return () => watchers.delete(wake); }
+  });
+  const started = Date.now();
+  const pending = rc(run, "true");
+  const timer = setInterval(() => {
+    const more = guest.tick();
+    for (const wake of watchers) wake();
+    if (!more) clearInterval(timer);
+  }, 1);
+  const result = await pending;
+  clearInterval(timer);
+  eq("the status comes back", result.code, 0);
+  check("long before the poll interval", Date.now() - started < 5000, `${Date.now() - started} ms`);
+}
+{
+  // Without a subscription the poll is still what finishes the wait.
+  const guest = dribblingGuest({ reply: "rc=0\r\n~% ", perTick: 50 });
+  const run = makeRunner({ send: guest.send, tail: guest.tail, reset: guest.reset, pollMs: 1 });
+  const pending = rc(run, "true");
+  guest.drain();
+  eq("a runner with no onOutput still finishes by polling", (await pending).code, 0);
+}
+
+console.log("\nthe marker is the whole status and the prompt after it");
+{
+  // Read the moment output arrives, `rc=1` is a complete match while the `27`
+  // of rc=127 is still on the wire -- a missing engine read as exit 1.
+  const { ended } = await import("./guest/fs.js");
+  check("a status still arriving is not finished", !ended("x; echo rc=$?\nrc=1"));
+  check("nor is a whole status before its prompt", !ended("x; echo rc=$?\nrc=127\n"));
+  check("the status and the prompt are", ended("x; echo rc=$?\nrc=127\n~% "));
+  check("over a console that keeps its carriage returns too", ended("x; echo rc=$?\r\nrc=0\r\n~% "));
+  check("the echoed rc=$? alone never is", !ended("x; echo rc=$?\n~% "));
+
+  const guest = dribblingGuest({ reply: "rc=127\r\n~% ", perTick: 1 });
+  const watchers = new Set();
+  const run = makeRunner({
+    send: guest.send, tail: guest.tail, reset: guest.reset, pollMs: 60000,
+    onOutput: (wake) => { watchers.add(wake); return () => watchers.delete(wake); }
+  });
+  const pending = rc(run, "pdflatex x.tex");
+  const timer = setInterval(() => {
+    const more = guest.tick();
+    for (const wake of watchers) wake();
+    if (!more) clearInterval(timer);
+  }, 1);
+  const result = await pending;
+  clearInterval(timer);
+  eq("a byte-at-a-time console reports the whole status", result.code, 127);
+}
+{
+  let sent = "";
+  const run = async (command, options) => {
+    sent = command;
+    const partial = "sync; echo flushed=$?\nflushed=1";
+    check("a flush status still arriving is not finished", !options.until(partial));
+    check("a whole one with its prompt is", options.until("sync; echo flushed=$?\nflushed=0\n~% "));
+    return "flushed=0\n~% ";
+  };
+  await runnerFlush(run)();
+  eq("the flush command is unchanged", sent, "sync; echo flushed=$?");
 }
 
 console.log(`\n${passed} passed, ${failed} failed`);

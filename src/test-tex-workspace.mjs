@@ -136,6 +136,26 @@ async function shellBacked() {
     check("the share copy of the scan is cleaned up",
           !spawnSync(shell, ["-c", `ls '${transfer}'`], { encoding: "utf8" }).stdout.trim());
 
+    // One command on a disk that has its project, where a mkdir -p went first
+    // on every scan; a blank disk's first look makes the directory and asks again.
+    const counted = [];
+    // The share's cleanup is the emulator's own in the page (fs9p.DeleteNode);
+    // this emulator has none, so its rm is not counted.
+    const counting = async (command) => {
+      if (!command.startsWith(`rm -f '${transfer}/`)) counted.push(command);
+      return run(command);
+    };
+    await scan(counting, emulator, opts);
+    eq("a scan of a disk with its project is one guest command", counted.length, 1);
+    check("and that command makes nothing", !/mkdir/.test(counted[0]), counted[0]);
+    const bare = { mountpoint: `${reach}/blank-disk`, transfer };
+    counted.length = 0;
+    const empty = await scan(counting, emulator, bare);
+    eq("a disk without one is scanned empty", empty.size, 0);
+    check("after the directory is made and the find asked again",
+          counted.length === 2 && /^mkdir -p /.test(counted[1]) && existsSync(`${base}/blank-disk/${PROJECT_DIR}`),
+          JSON.stringify(counted));
+
     console.log("\nwhat a compile and a terminal leave behind");
     {
       const index = new Map([["main.tex", "id1"], ["chapters/intro one.tex", "id2"]]);

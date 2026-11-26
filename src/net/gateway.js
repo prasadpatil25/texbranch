@@ -127,6 +127,20 @@ export function startGateway({ net, allow = [], port = PORT, maxBytes = 32 * 102
           `however\nreachable it is from a terminal.\n`);
       }
 
+      // The answer may have moved the tab somewhere else: the fetch followed
+      // the redirect, and the allowlist was checked on where the guest asked,
+      // not on where it landed. Re-run it on the final host, so a permitted one
+      // cannot use a redirect to carry a read to a host it did not admit.
+      const finalHost = response.url ? new URL(response.url).hostname : url.hostname;
+      if (!permitted(finalHost)) {
+        onEvent({ type: "denied", host: finalHost, target: request.target });
+        return text(403,
+          `${finalHost} is not on this machine's allowlist.\n\n` +
+          `Allowed: ${allowed.join(", ")}\n\n` +
+          `A machine can reach what it was told it may reach and nothing else. ` +
+          `Widen the list\ndeliberately, in the page that started the gateway.\n`);
+      }
+
       const body = new Uint8Array(await response.arrayBuffer());
       if (body.length > maxBytes) {
         onEvent({ type: "too-large", host: url.hostname, bytes: body.length });

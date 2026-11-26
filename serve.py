@@ -6,7 +6,7 @@ v86's AsyncXHRBuffer streams a disk image with `Range: bytes=...`, so the
 async-buffer test needs a server that answers 206 properly.
 
     python serve.py [port ...]    default 8000 8001
-    python serve.py --open        the same, and open a machine in a browser
+    python serve.py --open        the same, and open the projects page in a browser
     python serve.py --bridge      the same, and start tools/bridge.mjs beside it
     python serve.py --bridge --github-client-id ID    ... offering GitHub sign-in
 
@@ -75,6 +75,12 @@ ARGS = [a for i, a in enumerate(ARGV) if not a.startswith("--") and i not in _ta
 PORTS = [int(a) for a in ARGS] or [8000, 8001]
 
 
+# BusyTeX's packs are a pinned release (spikes/tex/busytex.mjs verifies the
+# SHA-256), so a reload should not re-download 606 MB. Everything else stays
+# no-store: the app and the image are edited in place during development.
+CACHEABLE = ("/spikes/tex/image/busytex/",)
+
+
 class RangeHandler(http.server.SimpleHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
 
@@ -90,7 +96,8 @@ class RangeHandler(http.server.SimpleHTTPRequestHandler):
 
     def end_headers(self):
         self.send_header("Accept-Ranges", "bytes")
-        self.send_header("Cache-Control", "no-store")
+        self.send_header("Cache-Control",
+                         "public, max-age=86400" if self.path.startswith(CACHEABLE) else "no-store")
         super().end_headers()
 
     def send_head(self):
@@ -201,8 +208,10 @@ if __name__ == "__main__":
             print("    could not start the bridge: %s" % err, flush=True)
 
     if OPEN:
-        # ?serve boots a machine, serves it and checks it, with nothing to type.
-        start = "http://localhost:%d/app/?serve" % PORTS[0]
+        # The LaTeX app's starting page: sign in, pick a project, open it.
+        # (app/?serve, which boots the older app's machine and serves it, is
+        # still there to open by hand.)
+        start = "http://localhost:%d/app/projects.html" % PORTS[0]
         print("    opening %s" % start, flush=True)
         threading.Timer(1.0, lambda: webbrowser.open(start)).start()
     try:

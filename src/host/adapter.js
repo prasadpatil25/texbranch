@@ -14,6 +14,37 @@
 
 import { RateLimited } from "../core/governor.js";
 
+/** Characters a clipboard adds that are never part of a token: zero-width ones and the BOM. */
+const INVISIBLE = /[​-‍⁠﻿]/g;
+
+/**
+ * A token as the hosts need it in a header, or an error that says what is
+ * wrong with it.
+ *
+ * Every host sends the token in a request header, and a browser refuses any
+ * header holding a character outside ISO-8859-1 -- with "Failed to execute
+ * 'fetch' on 'Window': ... String contains non ISO-8859-1 code point", which
+ * names neither the field nor the character. A token copied from a web page
+ * or a chat can carry a zero-width space, a byte-order mark or a no-break
+ * space at an edge; those are removed. GitHub, GitLab and Forgejo tokens are
+ * printable ASCII, so anything else left is refused here, by position and
+ * code point -- never by echoing the token, which is a secret.
+ */
+export function cleanToken(token) {
+  const cleaned = String(token).replace(INVISIBLE, "").replace(/^[\s ]+|[\s ]+$/g, "");
+  if (!cleaned) throw new Error("a token is required");
+  const bad = cleaned.search(/[^\x21-\x7E]/);
+  if (bad !== -1) {
+    const code = cleaned.codePointAt(bad).toString(16).toUpperCase().padStart(4, "0");
+    throw new Error(
+      `the token has a character no token contains (U+${code}, at position ${bad + 1} of ${cleaned.length}). ` +
+      `It was probably copied with formatting or cut short with an ellipsis: copy it again from the host's ` +
+      `token page and paste it as plain text.`
+    );
+  }
+  return cleaned;
+}
+
 /**
  * @typedef {Object} FileWrite
  * @property {string} path
@@ -50,10 +81,13 @@ export class Host {
    *   each, since Chrome then skips its preflight cache too. "all" and "none"
    *   exist for the harness that measures both.
    */
-  constructor({ token, owner, repo, endpoint, governor, maxBodyBytes, bypassCache = "reads" }) {
+  constructor({ token, owner, repo, endpoint, governor, maxBodyBytes, bypassCache = "reads", account = false }) {
     if (!token) throw new Error("a token is required");
-    if (!owner || !repo) throw new Error("owner and repo are required");
-    this.token = token;
+    // `account`: a host for the token alone, before a repository is chosen --
+    // the projects page asks it who the token is and which repositories it
+    // can write to, and nothing that names a repository.
+    if (!account && (!owner || !repo)) throw new Error("owner and repo are required");
+    this.token = cleanToken(token);
     this.owner = owner;
     this.repo = repo;
     this.endpoint = endpoint || this.constructor.defaultEndpoint;
@@ -65,6 +99,8 @@ export class Host {
     if (!["reads", "all", "none"].includes(bypassCache)) throw new Error(`bypassCache must be reads, all or none, not ${bypassCache}`);
     this.bypassCache = bypassCache;
     this.requestCount = 0;
+    /** The first pause before asking again; each later one is longer by as much. */
+    this.retryDelayMs = 2000;
   }
 
   static get defaultEndpoint() {
@@ -107,7 +143,11 @@ export class Host {
    */
   async commit() { throw new Error("not implemented"); }
 
-  /** @returns {Promise<{commit: string, tree: string}|null>} null if the branch is absent */
+  /**
+   * @returns {Promise<{commit: string, tree: string, message?: string}|null>} null if
+   *   the branch is absent. `message` is the head commit's, which every host's
+   *   answer already carries; boot's pull reads it to tell which lane wrote last.
+   */
   async resolveRef() { throw new Error("not implemented"); }
 
   /** @returns {Promise<Array<{path: string, id: string, size: number}>>} */
@@ -148,6 +188,26 @@ export class Host {
    */
   async deleteBranch() { throw new Error("not implemented"); }
 
+  /**
+   * Every branch with its head commit's time, headline and author, for the
+   * projects page: one project is one branch. One request a page on every
+   * host (GitHub's GraphQL, the others' branch lists carry the head commit),
+   * where reading each head separately was a request a branch.
+   * @returns {Promise<{defaultBranch: string|null, branches: Array<{name: string,
+   *   commit: string, when: string|null, message: string, author: string}>}>}
+   */
+  async listBranches() { throw new Error("not implemented"); }
+
+  /** Who the token is. Works on an `account` host. @returns {Promise<{login: string}>} */
+  async account() { throw new Error("not implemented"); }
+
+  /**
+   * The repositories the token can see, most recently changed first, at most
+   * `limit`. Works on an `account` host.
+   * @returns {Promise<Array<{fullName: string, private: boolean, canWrite: boolean, when: string|null}>>}
+   */
+  async repositories() { throw new Error("not implemented"); }
+
   // --- shared plumbing -------------------------------------------------------
 
   /**
@@ -173,13 +233,22 @@ export class Host {
         response = await fetch(url, init);
       } catch (err) {
         // A connection dropped mid-request is not an answer at all. On a
-        // content-addressed write it is safe to ask again.
-        if (!retryOn5xx || attempt >= 4) throw err;
-        await new Promise((r) => setTimeout(r, 2000 * attempt));
+        // content-addressed write it is safe to ask again, and on a read it
+        // always is: a read changes nothing. Reads were not retried, and the
+        // first request of an idle sync is a read -- the ref -- on whatever
+        // connection the browser kept from minutes ago, which a network that
+        // closed it meanwhile answers with nothing. One such read failed the
+        // whole sync as a bare "Failed to fetch". A write that is not
+        // content-addressed (a commit, a ref update, a lease) still is not
+        // asked again: no answer may mean it landed.
+        if (!(retryOn5xx || method === "GET") || attempt >= 4) {
+          throw unanswered(err, method, url);
+        }
+        await new Promise((r) => setTimeout(r, this.retryDelayMs * attempt));
         continue;
       }
       if (response.status < 500 || !retryOn5xx || attempt >= 4) break;
-      await new Promise((r) => setTimeout(r, 2000 * attempt));
+      await new Promise((r) => setTimeout(r, this.retryDelayMs * attempt));
     }
 
     // 429 is a refusal to be waited out. 403 is one only when the service
@@ -220,6 +289,23 @@ export class Host {
   governedAll(fns) {
     return this.governor ? this.governor.all(fns) : Promise.all(fns.map((f) => f()));
   }
+}
+
+/**
+ * A request that got no response, said as one. The browser's own words are
+ * "Failed to fetch" whatever the request was; this names the method, the path
+ * (never the token, which travels in a header) and the host, and keeps the
+ * original as the cause. `network` marks it, so a caller can tell "the host
+ * said no" from "nothing came back".
+ */
+function unanswered(err, method, url) {
+  let where = url;
+  try { const u = new URL(url); where = `${u.host}${u.pathname}`; } catch { /* a relative URL stays as it is */ }
+  const wrapped = new Error(`${method} ${where} got no response (${err && err.message || err}): ` +
+    "the network or the host dropped the connection");
+  wrapped.network = true;
+  wrapped.cause = err;
+  return wrapped;
 }
 
 /**

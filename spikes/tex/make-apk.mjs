@@ -20,11 +20,10 @@
 // and lato are built by name, and the default is fontawesome5. Each archive
 // is downloaded into this directory on first run (it is gitignored, like the
 // packages the image fetch does), then written to extras/ as
-// texmf-dist-<name>-2024.0-r0.apk. The CTAN tlnet mirrors track the current
-// TeX Live year while the image is TeX Live 2024; the payloads these packages
-// carry -- .sty, .fd, .tfm, .pfb, .map -- are stable across years, so the
-// mix is deliberate, not an oversight. After building, refresh the served
-// repository index with: node spikes/tex/refresh-repo.mjs
+// texmf-dist-<name>-2024.0-r0.apk. The version is the APK's label, not the
+// image's: the payloads these packages carry -- .sty, .fd, .tfm, .pfb, .map
+// -- are stable across TeX Live years. After building Lato or Font Awesome 5,
+// rerun node spikes/tex/busytex.mjs to rebuild the WASM pdfLaTeX font pack.
 
 import { existsSync, mkdirSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
 import { spawnSync } from "node:child_process";

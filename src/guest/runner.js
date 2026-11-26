@@ -45,18 +45,36 @@ export const MAX_LINE_BYTES = 900;
  * @param {() => void} [options.reset] forget output from before this command
  * @param {RegExp} [options.prompt]
  * @param {number} [options.pollMs]
+ * @param {(wake: () => void) => () => void} [options.onOutput] subscribe to
+ *   console output, returning an unsubscribe. With it a command is noticed
+ *   the moment its marker arrives, and the poll is only the fallback for
+ *   deadlines and cancellation. Measured on the TeX image: a `true` round
+ *   trip cost 126 ms polled at 120 ms, nearly all of it the sleep, and boot
+ *   and a compile each make dozens of round trips.
  */
-export function makeRunner({ send, tail, reset, prompt, pollMs = 120 }) {
+export function makeRunner({ send, tail, reset, prompt, pollMs = 120, onOutput = null }) {
   if (typeof send !== "function") throw new Error("send is required");
   if (typeof tail !== "function") throw new Error("tail is required");
+
+  // The waiter currently sleeping, woken early by output. Output arriving
+  // between checks coalesces: one wake per turn of the event loop, not per
+  // byte, because the waiter is gone once it has been woken.
+  let waiter = null;
+  if (onOutput) onOutput(() => { const wake = waiter; waiter = null; wake?.(); });
+  const pause = () => new Promise((resolve) => {
+    const timer = setTimeout(done, pollMs);
+    function done() { clearTimeout(timer); waiter = null; resolve(); }
+    waiter = done;
+  });
 
   return async function run(command, options = {}) {
     const { timeoutMs = 300000, until = null } =
       typeof options === "number" ? { timeoutMs: options } : options;
 
-    if (command.length > MAX_LINE_BYTES) {
+    const wire = toWire(command + "\n");
+    if (wire.length - 1 > MAX_LINE_BYTES) {
       throw new Error(
-        `this command is ${command.length} bytes, and the guest's console drops ` +
+        `this command is ${wire.length - 1} bytes, and the guest's console drops ` +
         `the end of a line past ${MAX_LINE_BYTES}. A line this long would wedge ` +
         `the shell silently. Put the work in a script, pass it through the ` +
         `share, and run that instead.`
@@ -67,7 +85,7 @@ export function makeRunner({ send, tail, reset, prompt, pollMs = 120 }) {
     if (cancel && cancel.requested) throw new CancelledError(command);
 
     if (reset) reset();
-    send(command + "\n");
+    send(wire);
 
     const deadline = Date.now() + timeoutMs;
     let interruptedAt = 0;
@@ -93,10 +111,27 @@ export function makeRunner({ send, tail, reset, prompt, pollMs = 120 }) {
       if (Date.now() > deadline) {
         throw new Error(`the guest did not finish within ${timeoutMs}ms: ${command}`);
       }
-      await new Promise((resolve) => setTimeout(resolve, pollMs));
+      await pause();
     }
     return tail();
   };
+}
+
+/**
+ * A command as the bytes the guest must receive: UTF-8, one character per
+ * byte, which is what v86's serial0_send() writes (each code unit as one
+ * byte). Sent as it was, a name like "résumé.tex" reached the guest as
+ * Latin-1 -- é as the single byte e9 -- and anything past U+00FF not at all,
+ * while every name the guest wrote back through the share, and every name a
+ * tar in the share carried, was UTF-8: the file tree showed "r�sum�.tex",
+ * opening it failed, and one file could exist under two names. The terminal
+ * already decodes what comes back as UTF-8, so the echo of such a command
+ * reads as it was sent. ASCII is unchanged.
+ */
+export function toWire(text) {
+  let wire = "";
+  for (const byte of new TextEncoder().encode(text)) wire += String.fromCharCode(byte);
+  return wire;
 }
 
 /** How long a shell may take to come back after Ctrl+C. */

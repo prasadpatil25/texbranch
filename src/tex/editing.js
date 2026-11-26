@@ -19,7 +19,7 @@
 //   because only the editor's own saves were counted (guestChanges).
 
 import { safePath } from "./files.js";
-import { isBuildOutput } from "./project.js";
+import { isBuildOutput, isTreePath } from "./project.js";
 
 /**
  * Whether a save left the buffer clean. Every edit bumps a revision; a save
@@ -84,6 +84,121 @@ export class Buffers {
     this._states.delete(from);
   }
   clear() { this._states.clear(); }
+}
+
+/**
+ * The last bytes the page read or wrote of each project file, so a file can
+ * be opened while the guest is busy.
+ *
+ * Every read goes through the guest's console, one command at a time, and a
+ * compile pass is one command: a file clicked during a compile did not open
+ * until the pass ended -- tens of seconds, minutes on a long document -- and
+ * looked like a click that did nothing. A copy opens at once; the page reads
+ * the disk again once the guest is free and follows it if it moved.
+ *
+ * A copy is tied to the scan (files.scan(): size and nanosecond mtime) that
+ * last vouched for it. One written or read since the last scan has none yet
+ * and takes the next scan's; one whose file that scan shows changed is
+ * dropped, as is one whose file is gone. So a compile, the terminal or a
+ * restore that rewrote a file invalidates its copy at the scan that follows
+ * them, and a write of the page's own between two scans (a save) is adopted.
+ * A copy can still be stale until that scan -- the reason the page reads the
+ * disk again after opening one. Kept within `limit` bytes, the least
+ * recently used dropped first.
+ */
+export class FileCopies {
+  constructor({ limit = 64 * 1048576 } = {}) {
+    this.limit = limit;
+    this._copies = new Map();   // path -> { bytes, signature }, oldest use first
+    this._bytes = 0;
+  }
+
+  /** @param {string} path @param {Uint8Array} bytes @param {string|null} [signature] the scan's, if it vouches for these bytes */
+  put(path, bytes, signature = null) {
+    this.drop(path);
+    if (bytes.length > this.limit) return;
+    this._copies.set(path, { bytes, signature });
+    this._bytes += bytes.length;
+    for (const [oldest, copy] of this._copies) {
+      if (this._bytes <= this.limit) break;
+      this._copies.delete(oldest);
+      this._bytes -= copy.bytes.length;
+    }
+  }
+
+  /** The copy's bytes, or undefined. */
+  get(path) {
+    const copy = this._copies.get(path);
+    if (!copy) return undefined;
+    this._copies.delete(path);
+    this._copies.set(path, copy);
+    return copy.bytes;
+  }
+
+  drop(path) {
+    const copy = this._copies.get(path);
+    if (!copy) return;
+    this._copies.delete(path);
+    this._bytes -= copy.bytes.length;
+  }
+
+  /** A renamed file keeps its copy under the new name. */
+  move(from, to) {
+    const copy = this._copies.get(from);
+    if (!copy) return;
+    this.drop(from);
+    this.drop(to);
+    this._copies.set(to, copy);
+    this._bytes += copy.bytes.length;
+  }
+
+  /** @param {Map<string, string>} scan path -> signature, from files.scan() */
+  scanned(scan) {
+    for (const [path, copy] of [...this._copies]) {
+      const signature = scan.get(path);
+      if (signature === undefined) this.drop(path);
+      else if (copy.signature === null) copy.signature = signature;
+      else if (copy.signature !== signature) this.drop(path);
+    }
+  }
+
+  clear() { this._copies.clear(); this._bytes = 0; }
+
+  get size() { return this._copies.size; }
+}
+
+/**
+ * Edits a queued save could not put on the disk, kept in memory until a later
+ * write or a project commit carries them.
+ *
+ * The page saves a file behind a holder (a compile, a sync) by queueing the
+ * write; the editor is already showing the next file and the buffer's own
+ * state belongs to the old one. If that write fails, dropping the bytes left
+ * the edits nowhere: reopening the file read the disk's older text, and
+ * Buffers.take then discarded the modified buffer because its text no longer
+ * matched the disk. Keeping the bytes here lets the next open show them (and
+ * mark the buffer dirty) and lets readProjectChanges() hand them to the
+ * project lane without waiting for the file to be opened again.
+ */
+export class PendingSaves {
+  constructor() { this._saves = new Map(); }
+  put(path, bytes) {
+    if (!(bytes instanceof Uint8Array)) throw new Error("a pending save holds bytes");
+    this._saves.set(path, bytes);
+  }
+  get(path) { return this._saves.get(path); }
+  has(path) { return this._saves.has(path); }
+  drop(path) { this._saves.delete(path); }
+  /** A renamed file keeps its unsaved bytes under the new name. */
+  move(from, to) {
+    if (!this._saves.has(from)) return;
+    this._saves.set(to, this._saves.get(from));
+    this._saves.delete(from);
+  }
+  /** What a push is about to carry, frozen, like DirtyPaths.snapshot(). */
+  snapshot() { return new Map(this._saves); }
+  clear() { this._saves.clear(); }
+  get size() { return this._saves.size; }
 }
 
 /** Extensions that are never text, whatever the bytes look like. */
@@ -187,6 +302,8 @@ export function previewKind(path) {
  * publishing is the lane for it. A PDF figure in figures/ is a source and is
  * picked up like any other file. Saves the editor made itself show up here
  * too; the commit hashes them against the index and sends nothing twice.
+ * A path no git tree can hold -- a cloned repository's .git/ -- is left out
+ * too (project.js isTreePath()).
  *
  * @param {Map<string, string>} before path -> signature
  * @param {Map<string, string>} after
@@ -197,12 +314,12 @@ export function guestChanges(before, after, { index }) {
   const changed = [];
   const removed = [];
   for (const [path, signature] of after) {
-    if (before.get(path) === signature || isBuildOutput(path)) continue;
+    if (before.get(path) === signature || isBuildOutput(path) || !isTreePath(path)) continue;
     if (isCompiledPdf(path, after) && !index.has(path)) continue;
     changed.push(path);
   }
   for (const path of before.keys()) {
-    if (after.has(path) || isBuildOutput(path)) continue;
+    if (after.has(path) || isBuildOutput(path) || !isTreePath(path)) continue;
     if (isCompiledPdf(path, before) && !index.has(path)) continue;
     removed.push(path);
   }

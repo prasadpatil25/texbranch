@@ -5,7 +5,7 @@
 // reading chunks back, and refusing the configurations that would corrupt a
 // machine. Run with: node src/test-device.mjs
 
-import { V86Device, serialFlush } from "./device/v86.js";
+import { V86Device, serialFlush, guardPartReads } from "./device/v86.js";
 import { Machine, restore } from "./core/machine.js";
 import { Governor } from "./core/governor.js";
 
@@ -393,6 +393,79 @@ console.log("\nend to end through the real device wrapper");
   eq("the restored disk carries the write",
      new TextDecoder().decode(restored.disk.subarray(0, written.length)), written);
   eq("and base content everywhere else", restored.disk[DISK - 1], 0x7F);
+}
+
+// ---------------------------------------------------------- part-file reads
+
+console.log("\nreading back writes through a part-file buffer");
+{
+  // libv86's part-file buffer (`Aa`), as far as reads go, with its order kept:
+  // a fetched part is copied into the answer, then handle_read keeps the
+  // written blocks in the cache. 1 KB parts over a 4 KB image of 0xaa bytes.
+  const PART = 1024;
+  const partfileBuffer = () => {
+    const block_cache = new Map();
+    const buffer = {
+      basename: "tex-disk-", block_cache, fixed_chunk_size: PART,
+      get_from_cache(offset, length) {
+        for (let i = 0; i < length / 256; i++) if (!block_cache.get(offset / 256 + i)) return undefined;
+        const out = new Uint8Array(length);
+        for (let i = 0; i < length / 256; i++) out.set(block_cache.get(offset / 256 + i), 256 * i);
+        return out;
+      },
+      handle_read(offset, length, bytes) {
+        for (let i = 0; i < length / 256; i++) {
+          const cached = block_cache.get(offset / 256 + i);
+          if (cached) bytes.set(cached, 256 * i);
+          else block_cache.set(offset / 256 + i, bytes.slice(256 * i, 256 * (i + 1)));
+        }
+      },
+      set(offset, data, callback) {
+        for (let i = 0; i < data.length / 256; i++) block_cache.set(offset / 256 + i, data.slice(256 * i, 256 * (i + 1)));
+        callback?.();
+      },
+      get(offset, length, callback) {
+        const hit = buffer.get_from_cache(offset, length);
+        if (hit) return callback(hit);
+        const first = Math.floor(offset / PART);
+        const parts = Math.ceil((offset - first * PART + length) / PART);
+        const answer = new Uint8Array(parts * PART);
+        setTimeout(() => {
+          for (let p = 0; p < parts; p++) {
+            const fetched = new Uint8Array(PART).fill(0xaa);
+            answer.set(fetched, p * PART);                      // copied first...
+            buffer.handle_read((first + p) * PART, PART, fetched); // ...writes kept after
+          }
+          callback(answer.subarray(offset - first * PART, offset - first * PART + length));
+        }, 0);
+      }
+    };
+    return buffer;
+  };
+  const read = (buffer, offset, length) => new Promise((resolve) => buffer.get(offset, length, resolve));
+
+  // Hydration writes one 256-byte block into a part nothing has read yet.
+  const bare = partfileBuffer();
+  bare.set(1024 + 256, new Uint8Array(256).fill(0x11));
+  const before = await read(bare, 1024, 1024);
+  check("unguarded, the part's fetch hides the write it holds (the fault being guarded)",
+        before[256] === 0xaa, `byte ${before[256]}`);
+
+  const guarded = partfileBuffer();
+  check("a part-file buffer is guarded", guardPartReads(guarded));
+  guarded.set(1024 + 256, new Uint8Array(256).fill(0x11));
+  const after = await read(guarded, 1024, 1024);
+  check("guarded, the write comes back", after[256] === 0x11 && after[511] === 0x11, `byte ${after[256]}`);
+  check("and the rest of the part is the image's", after[0] === 0xaa && after[1023] === 0xaa);
+  // Sector-aligned, as IDE reads are: half image, half write, in a part not
+  // fetched before.
+  guarded.set(2048 + 512, new Uint8Array(256).fill(0x22));
+  const across = await read(guarded, 2048 + 256, 512);
+  check("a read across a written block's edge is stitched from both",
+        across[0] === 0xaa && across[255] === 0xaa && across[256] === 0x22 && across[511] === 0x22,
+        `${across[255]},${across[256]}`);
+  check("guarding twice does nothing", !guardPartReads(guarded));
+  check("a raw-file buffer is left alone", !guardPartReads({ block_cache: new Map(), get() {}, get_from_cache() {} }));
 }
 
 console.log(`\n${passed} passed, ${failed} failed`);

@@ -81,7 +81,7 @@ export class Lease {
     const entry = entries.find((e) => e.path === FILE);
     if (!entry) return null;
     const bytes = await this.host.readObject(entry.id);
-    return { ...JSON.parse(decoder.decode(bytes)), commit: head.commit };
+    return { ...JSON.parse(decoder.decode(bytes)), commit: head.commit, blob: entry.id };
   }
 
   /**
@@ -196,7 +196,16 @@ export class Lease {
       const result = await this.host.commit({
         branch: this.branch,
         message: `${state} by ${this.holder}`,
-        files: [{ path: FILE, bytes, id: await blobId(bytes) }],
+        files: [{
+          path: FILE, bytes, id: await blobId(bytes),
+          // What the file holds now, for a host whose per-file API needs it:
+          // GitLab maps a present `replaces` to `update`, Forgejo to an
+          // `update` carrying the blob sha. Without it every later write is a
+          // `create` over an existing path, which both refuse -- so a renewal
+          // or a release would fail, and a tab would lose the machine when
+          // the lease expired.
+          ...(current && current.blob ? { replaces: current.blob } : {})
+        }],
         parent: current ? current.commit : null,
         branchExists: !!current
       });
@@ -246,4 +255,162 @@ export function holderName(prefix = "tab") {
     // is the older behaviour, and nothing that has storage ever sees it.
     return `${prefix}-${Math.random().toString(36).slice(2, 8)}`;
   }
+}
+
+/**
+ * Keep a held lease held, and say so when it is not.
+ *
+ * The page used to renew on a bare interval with every failure swallowed, so
+ * a tab whose lease had lapsed (a laptop asleep past the TTL) or been taken
+ * learned it only when a sync was refused -- minutes later, with the edits
+ * in between already typed against a branch it no longer owned. This renews
+ * on the same 4-minute beat, retries a failure every 30 s rather than at the
+ * next beat, and reports the two outcomes apart: trouble (the host did not
+ * answer; the lease is probably still ours) and loss (a LeaseError: somebody
+ * else holds it, or it was released). A renewal that succeeds after a lapse
+ * recovers it -- renew() checks the holder, not the expiry, so a lease nobody
+ * took in the meantime is still this tab's.
+ *
+ * holds() is what a writer that does not read the lease itself asks: whether
+ * the last confirmation is recent enough that the lease cannot have expired.
+ * Only an explicit steal can take it sooner, and the next renewal notices.
+ */
+export class LeaseKeeper {
+  constructor({
+    lease, intervalMs = 4 * 60 * 1000, retryMs = 30 * 1000, ttlMs = TTL_MS,
+    // Wrapped, not passed bare: stored on `this` and called as this.setTimer(),
+    // a browser's setTimeout throws "Illegal invocation" (its receiver must be
+    // the window). Node does not check, so only a real tab showed it.
+    now = () => Date.now(), setTimer = (fn, ms) => setTimeout(fn, ms), clearTimer = (t) => clearTimeout(t),
+    onLost = () => {}, onTrouble = () => {}, onRecovered = () => {}
+  }) {
+    Object.assign(this, { lease, intervalMs, retryMs, ttlMs, now, setTimer, clearTimer, onLost, onTrouble, onRecovered });
+    this.confirmedAt = null;
+    this.lost = false;
+    this.troubled = false;
+    this.timer = null;
+    // A keeper that has not been started, or has been stopped, must not
+    // schedule another renewal. A renewal already in flight when stop() is
+    // called would otherwise land, reschedule, and keep renewing a lease the
+    // page has given up on (a failed boot, a closed machine).
+    this.stopped = true;
+  }
+
+  /** Begin keeping a lease just acquired (or renewed) at `confirmedAt`. */
+  start(confirmedAt = this.now()) {
+    this.confirmedAt = confirmedAt;
+    this.lost = false;
+    this.stopped = false;
+    this._schedule(this.intervalMs);
+  }
+
+  stop() {
+    this.stopped = true;
+    this._clear();
+  }
+
+  /** Whether the lease is confirmed with at least `marginMs` of its TTL left. */
+  holds(marginMs = 60 * 1000) {
+    return !this.lost && this.confirmedAt !== null &&
+           this.now() - this.confirmedAt < this.ttlMs - marginMs;
+  }
+
+  /** One renewal; the timer calls it, and a caller may too. */
+  async tick() {
+    // Clear whatever was scheduled, including a timer this manual call is
+    // replacing; a stop during the renewal below must leave nothing behind.
+    this._clear();
+    if (this.lost || this.stopped) return;
+    try {
+      await this.lease.renew();
+      if (this.stopped) return;
+      this.confirmedAt = this.now();
+      if (this.troubled) { this.troubled = false; this.onRecovered(); }
+      this._schedule(this.intervalMs);
+    } catch (err) {
+      if (err instanceof LeaseError) {
+        if (this.stopped) return;
+        this.lost = true;
+        this.stop();
+        this.onLost(err);
+        return;
+      }
+      if (this.stopped) return;
+      this.troubled = true;
+      const since = this.confirmedAt === null ? Infinity : this.now() - this.confirmedAt;
+      this.onTrouble(err, { sinceMs: since, expired: since >= this.ttlMs });
+      this._schedule(this.retryMs);
+    }
+  }
+
+  _clear() {
+    if (this.timer !== null) this.clearTimer(this.timer);
+    this.timer = null;
+  }
+
+  _schedule(ms) {
+    this._clear();
+    if (this.stopped) return;
+    this.timer = this.setTimer(() => { this.tick(); }, ms);
+  }
+}
+
+/**
+ * A holder name no other open tab is using.
+ *
+ * holderName() keeps the name in sessionStorage so a reload is the same
+ * holder -- but a browser copies sessionStorage into a duplicated tab, and
+ * the duplicate then shared the original's name: both tabs "held" the lease,
+ * and the lease's whole promise (one writer) was gone. So a page asks, over
+ * a BroadcastChannel, whether a live tab already answers to its name. One
+ * that does replies "taken", and the asker takes a fresh name (and stores
+ * it, so its own reloads keep it). A reload gets no answer -- the page that
+ * had the name is gone -- and keeps its name, which is what lets it retake
+ * its own lease. The page then answers for its name for as long as it lives.
+ *
+ * @param {Object} [options]
+ * @param {{postMessage: Function, addEventListener: Function}} [options.channel]
+ *   defaults to a BroadcastChannel; null (no BroadcastChannel) skips the check
+ * @param {number} [options.waitMs] how long an answer may take
+ * @returns {Promise<string>}
+ */
+export async function uniqueHolderName({ prefix = "tab", channel, waitMs = 250, storage } = {}) {
+  const store = storage !== undefined ? storage : (() => { try { return sessionStorage; } catch { return null; } })();
+  const bus = channel !== undefined
+    ? channel
+    : (typeof BroadcastChannel === "function" ? new BroadcastChannel("rrd-lease-holders") : null);
+  const fresh = () => {
+    const minted = `${prefix}-${Math.random().toString(36).slice(2, 8)}`;
+    try { if (store) store.setItem(HOLDER_KEY, minted); } catch { /* ignore */ }
+    return minted;
+  };
+  let name = (() => {
+    try { const stored = store && store.getItem(HOLDER_KEY); if (stored) return stored; } catch { /* ignore */ }
+    return null;
+  })() || fresh();
+  if (!bus) return name;
+
+  const nonce = Math.random().toString(36).slice(2);
+  const taken = await new Promise((resolve) => {
+    const timer = setTimeout(() => { bus.removeEventListener("message", onAnswer); resolve(false); }, waitMs);
+    function onAnswer(event) {
+      const msg = event.data || {};
+      if (msg.type === "taken" && msg.name === name && msg.nonce === nonce) {
+        clearTimeout(timer);
+        bus.removeEventListener("message", onAnswer);
+        resolve(true);
+      }
+    }
+    bus.addEventListener("message", onAnswer);
+    bus.postMessage({ type: "claim", name, nonce });
+  });
+  if (taken) name = fresh();
+  // From here on this page answers for its name.
+  bus.addEventListener("message", (event) => {
+    const msg = event.data || {};
+    if (msg.type === "claim" && msg.name === name && msg.nonce !== nonce) {
+      bus.postMessage({ type: "taken", name, nonce: msg.nonce });
+    }
+  });
+  return name;
 }

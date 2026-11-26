@@ -16,7 +16,7 @@
 import { createHost } from "../src/host/index.js";
 import { Machine, ConflictError } from "../src/core/machine.js";
 import { ObjectCache, idbStore } from "../src/core/objectcache.js";
-import { Lease, LeaseKeeper, uniqueHolderName } from "../src/core/lease.js";
+import { Lease, LeaseKeeper, uniqueHolderName, claimLease, TTL_MS } from "../src/core/lease.js";
 import { V86Device, runnerFlush } from "../src/device/v86.js";
 import { prefetchRanges, prefetch } from "../src/device/prefetch.js";
 import { Governor } from "../src/core/governor.js";
@@ -121,6 +121,8 @@ const KEEP_FORMAT_MS = 8000;
 const state = {
   host: null, device: null, machine: null, emulator: null, terminal: null,
   governor: null, lease: null, keeper: null, bootFailed: false,
+  // Another tab or device holds the branch: who, until when, and the retry (leaseWaitFor()).
+  leaseWait: null, leaseRetry: null,
   booted: false, chrootReady: false, chrootChecked: false, provisioned: false,
   files: [], currentFile: null, dirty: false, compiling: false,
   saveTimer: null, syncTimer: null, syncQueue: Promise.resolve(),
@@ -702,46 +704,27 @@ $("boot").addEventListener("click", async () => {
     const leasing = (async () => {
       const leaseStarted = performance.now();
       try {
-        await state.lease.acquire();
+        // Taken, taken over from a tab of this browser that has closed, or
+        // held elsewhere and waited for (claimLease(), leaseWaitFor()).
+        const claim = await claimLease(lease);
         steps.aside("lease", performance.now() - leaseStarted);
         // The boot may have given up while this was in flight. A lease on a
         // machine that did not come up is not kept and not renewed; the next
         // attempt, here or elsewhere, is not met with a lock on nothing.
         if (state.bootFailed) {
-          await lease.release().catch(() => {});
+          if (claim.held) await lease.release().catch(() => {});
           return;
         }
-        state.keeper = new LeaseKeeper({
-          lease,
-          onTrouble: (err, { expired }) => {
-            log(`lease renewal failed (${err.message}); retrying every 30 s` +
-                (expired ? " — the lease may have lapsed, so syncs are refused until it renews" : ""), "warn");
-            if (expired) status(`${branch}: the lease could not be renewed and may have lapsed. Retrying.`, "warn");
-          },
-          onRecovered: () => {
-            log("lease renewed again", "ok");
-            status(`Running, attached to ${branch}.`, "ok");
-          },
-          onLost: (err) => {
-            // Somebody else has the branch now. This tab keeps its machine
-            // running, but writing to the branch would be a second writer.
-            state.syncable = false;
-            clearTimeout(state.syncTimer);
-            log(`${err.message} — this tab no longer syncs; its edits stay on this machine only`, "bad");
-            status(`${branch} is held by ${err.holder || "another tab"} now. This tab no longer syncs. ` +
-                   "Switch branch, or reload once it is free, to work on it again.", "bad");
-          }
-        });
-        state.keeper.start();
-        state.syncable = true;
-        addEventListener("pagehide", () => {
-          // Only the lease this boot took: a failed boot releases its own and
-          // sets state.lease aside, and a later boot's lease must not be
-          // released by this old listener.
-          if (state.lease === lease) lease.release().catch(() => {});
-        }, { once: true });
+        if (!claim.held) {
+          leaseWaitFor(lease, branch, claim);
+          return;
+        }
+        if (claim.tookOver) {
+          log(`${branch} was held by ${claim.tookOver}, a tab of this browser that has closed; this tab takes it over`, "ok");
+        }
+        keepLease(lease, branch);
       } catch (err) {
-        log(err.message + " — this tab can run the machine but cannot sync it", "warn");
+        log(`${err.message}. This tab can run the machine but cannot sync it`, "warn");
       }
     })();
 
@@ -933,9 +916,13 @@ $("boot").addEventListener("click", async () => {
     log(steps.line("booted"));
     bootHold();
     bootHold = null;
-    status(existing
-      ? `Running, attached to ${branch}.`
-      : `Running. ${branch} is created by the first sync.`, "ok");
+    if (state.leaseWait) {
+      status(`${branch} is open elsewhere; this tab is not saving to the branch yet.`, "warn");
+    } else {
+      status(existing
+        ? `Running, attached to ${branch}.`
+        : `Running. ${branch} is created by the first sync.`, "ok");
+    }
     // What the machine can run, now that nobody waits on it (probeMachine()).
     // Then, on a machine with TeX, the install index loads, not inside the
     // first compile: on the image it is two fetches and a parse, otherwise
@@ -988,6 +975,7 @@ $("boot").addEventListener("click", async () => {
     state.terminal = null;
     state.booted = false;
     state.syncable = false;
+    clearLeaseWait();
     state.chrootReady = false;
     state.chrootChecked = false;
     state.provisioned = false;
@@ -995,6 +983,156 @@ $("boot").addEventListener("click", async () => {
     enable(["boot", "connect", "branch"], true);
   }
 });
+
+// --- the lease: held, waited for, taken over ------------------------------------
+
+/**
+ * Keep a lease this tab holds: renewed every few minutes, and released when
+ * the page goes. A keeper that finds it lost -- another tab took it over --
+ * turns this tab to waiting for it, rather than to "no longer syncs" until a
+ * reload, which is what it did.
+ */
+function keepLease(lease, branch) {
+  clearLeaseWait();
+  state.keeper = new LeaseKeeper({
+    lease,
+    onTrouble: (err, { expired }) => {
+      log(`lease renewal failed (${err.message}); retrying every 30 s` +
+          (expired ? ". The lease may have lapsed, so syncs are refused until it renews" : ""), "warn");
+      if (expired) status(`${branch}: the lease could not be renewed and may have lapsed. Retrying.`, "warn");
+    },
+    onRecovered: () => {
+      log("lease renewed again", "ok");
+      status(`Running, attached to ${branch}.`, "ok");
+    },
+    onLost: (err) => {
+      // Somebody else has the branch now. This tab keeps its machine running,
+      // but writing to the branch would be a second writer; it waits instead.
+      log(`${err.message}. This tab stops saving to the branch; its edits stay on this machine`, "bad");
+      lease.read().then(
+        (now) => leaseWaitFor(lease, branch, { holder: (now && now.holder) || err.holder || "another tab", expiresAt: now && now.expiresAt }),
+        () => leaseWaitFor(lease, branch, { holder: err.holder || "another tab", expiresAt: null })
+      );
+    }
+  });
+  state.keeper.start();
+  state.syncable = true;
+  if (!lease.releasesOnHide) {
+    lease.releasesOnHide = true;
+    addEventListener("pagehide", () => {
+      // Only the lease this boot took: a failed boot releases its own and
+      // sets state.lease aside, and a later boot's lease must not be
+      // released by this old listener. release() lets go only of a lease
+      // this tab still holds.
+      if (state.lease === lease) lease.release().catch(() => {});
+    }, { once: true });
+  }
+}
+
+/**
+ * Another tab or device holds the branch. This tab runs the machine and keeps
+ * the edits on its disk, starts no sync, says so above the editor with a way
+ * to take over, and asks again when that lease lapses. It used to warn in the
+ * console only, and the first Sync failed with "is held by tab-x, not by
+ * tab-y" for the rest of the session.
+ */
+function leaseWaitFor(lease, branch, { holder, expiresAt }) {
+  if (state.lease !== lease) return;
+  state.syncable = false;
+  clearTimeout(state.syncTimer);
+  clearTimeout(state.leaseRetry);
+  state.leaseWait = { lease, branch, holder, expiresAt: expiresAt || null };
+  const until = expiresAt ? new Date(expiresAt).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" }) : null;
+  showLeaseBar(`${branch} is open in another tab or on another device (${holder})${until ? ` until ${until}` : ""}. ` +
+    "Edits here stay on this machine and are not saved to the branch until this tab holds it; " +
+    "it takes over by itself when the other lease lapses.");
+  log(`${branch} is held by ${holder}${until ? ` until ${until}` : ""}: this tab syncs once it holds the lease ` +
+      "(it asks again then, or press Take over)", "warn");
+  status(`${branch} is open elsewhere; this tab is not saving to the branch yet.`, "warn");
+  const wait = expiresAt ? expiresAt - Date.now() + 3000 : 60000;
+  state.leaseRetry = setTimeout(retryLease, Math.min(Math.max(wait, 5000), TTL_MS + 60000));
+}
+
+async function retryLease() {
+  const wait = state.leaseWait;
+  if (!wait || state.lease !== wait.lease || state.syncable) return;
+  try {
+    const claim = await claimLease(wait.lease);
+    if (state.lease !== wait.lease) return;
+    if (claim.held) leaseTaken(wait.lease, wait.branch, claim.tookOver ? `${claim.tookOver} has closed` : "the other lease lapsed");
+    else leaseWaitFor(wait.lease, wait.branch, claim);
+  } catch (err) {
+    log(`the lease could not be asked for (${err.message}); asking again in 30 s`, "warn");
+    clearTimeout(state.leaseRetry);
+    state.leaseRetry = setTimeout(retryLease, 30000);
+  }
+}
+
+function leaseTaken(lease, branch, why) {
+  keepLease(lease, branch);
+  log(`this tab now holds ${branch} (${why}) and syncs again`, "ok");
+  status(`Running, attached to ${branch}. Syncing again.`, "ok");
+  // What was edited meanwhile is owed: the planner sends it.
+  scheduleSync();
+}
+
+/** The user's choice: this tab writes, and the other learns at its next renewal. */
+async function takeOverLease() {
+  const wait = state.leaseWait;
+  if (!wait) return;
+  if (!confirm(`Take over ${wait.branch} from ${wait.holder}?\n\n` +
+               "This tab then saves to the branch. The other tab stops saving at its next check, within four " +
+               "minutes; edits it has not synced stay in its own browser.")) return;
+  const button = document.getElementById("leaseTakeOver");
+  if (button) button.disabled = true;
+  try {
+    await wait.lease.acquire({ steal: true });
+    leaseTaken(wait.lease, wait.branch, `taken over from ${wait.holder}`);
+  } catch (err) {
+    log(`could not take ${wait.branch} over: ${err.message}`, "bad");
+    status(`Could not take ${wait.branch} over: ${err.message}`, "bad");
+  } finally {
+    if (button) button.disabled = false;
+  }
+}
+
+function clearLeaseWait() {
+  clearTimeout(state.leaseRetry);
+  state.leaseRetry = null;
+  state.leaseWait = null;
+  const bar = document.getElementById("leasebar");
+  if (bar) bar.style.display = "none";
+}
+
+/**
+ * The notice above the editor. Made here rather than in the page, so tex.html
+ * and editor.html both have it without a change to either; styled from the
+ * pages' shared colour variables.
+ */
+function showLeaseBar(text) {
+  let bar = document.getElementById("leasebar");
+  if (!bar) {
+    bar = document.createElement("div");
+    bar.id = "leasebar";
+    bar.setAttribute("role", "status");
+    bar.style.cssText = "display:flex;flex-wrap:wrap;align-items:center;gap:8px;padding:6px 10px;font-size:12.5px;" +
+      "background:var(--warn-soft);color:var(--warn);border-bottom:1px solid var(--rule-soft)";
+    const span = document.createElement("span");
+    span.id = "leaseText";
+    span.style.cssText = "flex:1;min-width:12em";
+    const button = document.createElement("button");
+    button.id = "leaseTakeOver";
+    button.type = "button";
+    button.className = "btn";
+    button.textContent = "Take over";
+    button.title = "Make this tab the one that saves this project to the branch";
+    button.addEventListener("click", () => { takeOverLease().catch(report); });
+    bar.append(span, button);
+    $("editorpane").insertBefore(bar, $("recoverbar"));
+  }
+  document.getElementById("leaseText").textContent = text;
+  bar.style.display = "flex";
+}
 
 // --- switching machines ---------------------------------------------------------
 
@@ -1021,6 +1159,15 @@ $("switch").addEventListener("click", async () => {
     if (!confirm("A compile is still running. Switching cancels it, and edits " +
                  "that reached the disk but not the branch are lost. " +
                  "Switch anyway?")) return stay();
+  } else if (state.leaseWait) {
+    // Another tab holds the branch: a sync from here would be refused. What
+    // this tab changed is only on its machine, so leaving is asked about.
+    const owed = state.project && state.project.known ? owedPaths().length : 0;
+    if ((owed || state.dirty || pendingSaves.size) &&
+        !confirm(`${state.leaseWait.branch} is held by ${state.leaseWait.holder}, so this tab's changes ` +
+                 "cannot be saved to the branch. Leaving loses them. Leave anyway?")) {
+      return stay();
+    }
   } else {
     try {
       const result = await doSync({});
@@ -5431,7 +5578,16 @@ async function recordProjectBase() {
   }
 }
 
-$("sync").addEventListener("click", () => doSync({}).catch(report));
+$("sync").addEventListener("click", () => {
+  // A sync from a tab that does not hold the lease is refused by the lease
+  // itself; say why and how, rather than fail with its words.
+  if (state.leaseWait) {
+    status(`${state.leaseWait.branch} is held by ${state.leaseWait.holder}. Take over (above the editor) ` +
+           "to save from this tab, or wait: it takes over by itself when that lease lapses.", "warn");
+    return;
+  }
+  doSync({}).catch(report);
+});
 
 async function doSync({ autosave = false, lane = "full" } = {}) {
   // One sync at a time: the debounced autosave can be in flight when the Sync

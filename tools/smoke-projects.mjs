@@ -1,0 +1,583 @@
+// The projects page and the editor page, driven in headless Chrome.
+//
+// tools/smoke-tex.mjs boots tex.html. The pages around it -- app/projects.html
+// (sign-in, the project list, rename, tags, archive, trash, copy, new
+// projects from a template or a .zip) and app/editor.html (the same tex.js in
+// Overleaf's chrome) -- were checked by throwaway scripts while they were
+// built, and a change to tex.js could break editor.html without any suite
+// noticing: the page must carry every id tex.js looks up. This keeps those
+// checks.
+//
+//   node tools/smoke-projects.mjs              in-memory GitHub (tools/fake-git-host.mjs)
+//   node tools/smoke-projects.mjs --real       github.com: GITHUB_TOKEN + RRD_REPO=owner/repo
+//   node tools/smoke-projects.mjs --busytex    also: BusyTeX loaded twice in one profile,
+//                                              the second from this browser's copy
+//   ... --keep                                 leave the branches it made (--real)
+//
+// --real writes to RRD_REPO: projects named with this run's id, the
+// projects record's branch (rrd-projects) when the repository had none, and
+// their -lease and -site refs; all of it is deleted at the end unless --keep.
+// Use a repository kept for tests. Without --real, GitHub's sign-in is also
+// driven through a real tools/bridge.mjs and tools/fake-github.mjs (its device
+// flow), when port 9000 is free and a POSIX shell runs the fake's script.
+//
+// The token is typed into the page over the DevTools protocol and never
+// printed. One seam, in a copy of tex.js served under another name: the
+// host's endpoint (for the in-memory host) and window.__smoke, a handle on
+// the editor the driver reads through.
+
+import http from "node:http";
+import { createReadStream, existsSync, readFileSync, statSync, mkdtempSync, rmSync } from "node:fs";
+import { join, extname, dirname, normalize } from "node:path";
+import { tmpdir } from "node:os";
+import { spawn } from "node:child_process";
+import { fileURLToPath } from "node:url";
+import { createFakeGitHost } from "./fake-git-host.mjs";
+import { createHost } from "../src/host/index.js";
+import { blobId } from "../src/core/objectid.js";
+import { readMeta, forget, updateMeta, META_REF } from "../src/tex/meta.js";
+
+const ROOT = normalize(join(dirname(fileURLToPath(import.meta.url)), ".."));
+const REAL = process.argv.includes("--real");
+const KEEP = process.argv.includes("--keep");
+const BUSYTEX = process.argv.includes("--busytex");
+const PORT = Number(process.env.SMOKE_PORT || 8019);
+const CDP_PORT = Number(process.env.SMOKE_CDP_PORT || 9339);
+const CHROME = process.env.CHROME ||
+  ["C:/Program Files/Google/Chrome/Application/chrome.exe", "/usr/bin/google-chrome", "/usr/bin/chromium"].find((p) => existsSync(p));
+const TYPES = {
+  ".html": "text/html", ".js": "text/javascript", ".mjs": "text/javascript", ".css": "text/css",
+  ".json": "application/json", ".wasm": "application/wasm", ".txt": "text/plain", ".png": "image/png"
+};
+const BUSYTEX_DIR = "/spikes/tex/image/busytex/";
+
+if (!existsSync(join(ROOT, "spikes/tex/image/tex-disk.img"))) {
+  console.error("no spikes/tex/image/tex-disk.img: build the TeX image first (spikes/tex/build-image.mjs)");
+  process.exit(2);
+}
+if (!CHROME) { console.error("no Chrome found; set CHROME"); process.exit(2); }
+if (BUSYTEX && !existsSync(join(ROOT, "spikes/tex/image/busytex/busytex.wasm"))) {
+  console.error("--busytex needs spikes/tex/image/busytex/; run node spikes/tex/busytex.mjs");
+  process.exit(2);
+}
+
+let owner = "smoke", repo = "rrd", token = "smoke-token-not-a-secret", fake = null;
+if (REAL) {
+  token = process.env.GITHUB_TOKEN || "";
+  [owner, repo] = String(process.env.RRD_REPO || "").replace(/^https:\/\/github\.com\//, "").replace(/\.git$/, "").split("/");
+  if (!token || !owner || !repo) {
+    console.error("--real needs GITHUB_TOKEN and RRD_REPO=owner/repo in the environment");
+    process.exit(2);
+  }
+} else {
+  fake = createFakeGitHost({ owner, repo, login: "smoke-tester" });
+}
+/** This run's mark: in every branch and title it makes, so a shared repository's other branches are told apart. */
+const RUN = Date.now().toString(36).slice(-5);
+
+function testScript() {
+  let js = readFileSync(join(ROOT, "app/tex.js"), "utf8");
+  const create = "state.host = createHost(kind, { token, owner, repo, governor: state.governor });";
+  if (!js.includes(create)) throw new Error("tex.js no longer creates its host where the smoke test expects");
+  if (!REAL) js = js.replace(create, "state.host = createHost(kind, { token, owner, repo, governor: state.governor, endpoint: `${location.origin}/__github` });");
+  return js + "\nwindow.__smoke = { view, state };\n";
+}
+
+// The BusyTeX probe page: load, compile one line, report; stale pack entries
+// are planted first when asked, for the clean-up to find.
+const BUSYTEX_PAGE = String.raw`<!doctype html><script type="module">
+import { busytexCompiler, ASSETS } from "/src/tex/busytex.js";
+const out = { summary: null, err: null };
+const P = "%2Fsrc%2Ftex%2Fbuild/wasm/";
+if (location.search.includes("plant=1")) {
+  await new Promise((resolve) => {
+    const q = indexedDB.open("EM_PRELOAD_CACHE", 1);
+    q.onsuccess = () => {
+      const tx = q.result.transaction(["METADATA", "PACKAGES"], "readwrite");
+      tx.objectStore("METADATA").put({ uuid: "old", chunkCount: 1 }, "metadata/" + P + "texlive-basic.data");
+      tx.objectStore("PACKAGES").put(new ArrayBuffer(1024), "package/" + P + "texlive-basic.data/0");
+      tx.oncomplete = () => { q.result.close(); resolve(); };
+    };
+    q.onerror = () => resolve();
+  });
+}
+try {
+  const worker = await busytexCompiler.load((e) => { if (e.type === "ready") out.summary = e.summary; });
+  const result = await new Promise((resolve) => {
+    worker.onmessage = ({ data }) => { if (data.pdf !== undefined || data.exception || data.exit_code !== undefined) resolve(data); };
+    worker.postMessage({ files: [{ path: "main.tex", contents: "\\documentclass{article}\\begin{document}Kept.\\end{document}\n" }],
+      main_tex_path: "main.tex", bibtex: null, biber: false, makeindex: null, rerun: true, verbose: "silent",
+      driver: "pdftex_bibtex8", data_packages_js: [new URL("texlive-extra.js", ASSETS).href] });
+  });
+  out.pdf = result.pdf ? (result.pdf.length || result.pdf.byteLength) : 0;
+} catch (e) { out.err = String(e && e.message || e); }
+for (let i = 0; i < 40 && !out.summary; i++) await new Promise((r) => setTimeout(r, 250));
+const db = await new Promise((r) => { const q = indexedDB.open("EM_PRELOAD_CACHE"); q.onsuccess = () => r(q.result); q.onerror = () => r(null); });
+out.metadata = db ? await new Promise((r) => { const q = db.transaction("METADATA").objectStore("METADATA").getAllKeys(); q.onsuccess = () => r(q.result.map(String)); }) : [];
+window.__busytex = out;
+</script>`;
+
+// ------------------------------------------------------------------- server
+
+const busytexServed = [];
+const server = http.createServer(async (req, res) => {
+  try {
+    const u = new URL(req.url, "http://x");
+    const url = decodeURIComponent(u.pathname);
+    if (fake && url.startsWith("/__github/")) return await fake.handle(req, res, url.slice("/__github".length) + u.search);
+    if (url === "/app/editor.html") {
+      res.writeHead(200, { "content-type": "text/html", "cache-control": "no-store" });
+      return res.end(readFileSync(join(ROOT, "app/editor.html"), "utf8").replace('src="./tex.js"', 'src="./tex-projects-smoke.js"'));
+    }
+    if (url === "/app/tex-projects-smoke.js") { res.writeHead(200, { "content-type": "text/javascript", "cache-control": "no-store" }); return res.end(testScript()); }
+    if (url === "/__busytex.html") { res.writeHead(200, { "content-type": "text/html", "cache-control": "no-store" }); return res.end(BUSYTEX_PAGE); }
+    const path = normalize(join(ROOT, url));
+    if (!path.startsWith(ROOT) || !existsSync(path) || statSync(path).isDirectory()) { res.writeHead(404); return res.end(); }
+    if (url.startsWith(BUSYTEX_DIR)) busytexServed.push(url.slice(BUSYTEX_DIR.length));
+    const size = statSync(path).size;
+    // As serve.py: the BusyTeX folder may be cached for a day, nothing else.
+    const headers = {
+      "content-type": TYPES[extname(path)] || "application/octet-stream", "accept-ranges": "bytes",
+      "cache-control": url.startsWith(BUSYTEX_DIR) ? "public, max-age=86400" : "no-store"
+    };
+    const range = /bytes=(\d*)-(\d*)/.exec(req.headers.range || "");
+    if (range) {
+      const start = range[1] ? Number(range[1]) : size - Number(range[2]);
+      const end = range[1] && range[2] ? Math.min(Number(range[2]), size - 1) : size - 1;
+      res.writeHead(206, { ...headers, "content-range": `bytes ${start}-${end}/${size}`, "content-length": end - start + 1 });
+      if (req.method === "HEAD") return res.end();
+      return createReadStream(path, { start, end }).pipe(res);
+    }
+    res.writeHead(200, { ...headers, "content-length": size });
+    if (req.method === "HEAD") return res.end();
+    createReadStream(path).pipe(res);
+  } catch (err) {
+    res.writeHead(500); res.end(String(err.message));
+  }
+});
+await new Promise((r) => server.listen(PORT, "127.0.0.1", r));
+const origin = `http://127.0.0.1:${PORT}`;
+const host = createHost("github", { token, owner, repo, ...(REAL ? {} : { endpoint: `${origin}/__github` }) });
+
+// GitHub's sign-in through a real bridge and the fake GitHub's device flow.
+const FAKE_GITHUB = "http://127.0.0.1:9100";
+const helpers = [];
+async function bridgeFree() {
+  try { await fetch("http://localhost:9000/_bridge/status", { signal: AbortSignal.timeout(1000) }); return false; } catch { return true; }
+}
+let bridge = false;
+if (!REAL && await bridgeFree()) {
+  helpers.push(spawn(process.execPath, [join(ROOT, "tools/fake-github.mjs"), "--port", "9100"], { stdio: "ignore" }));
+  helpers.push(spawn(process.execPath, [join(ROOT, "tools/bridge.mjs"), "--github-client-id", "Iv1.test-client-do-not-trust", "--github-base", FAKE_GITHUB], { stdio: "ignore" }));
+  bridge = true;
+}
+
+// ------------------------------------------------------------------- chrome
+
+const profile = mkdtempSync(join(tmpdir(), "rrd-projects-smoke-"));
+const chrome = spawn(CHROME, ["--headless=new", "--disable-gpu", `--user-data-dir=${profile}`, `--remote-debugging-port=${CDP_PORT}`,
+  "--window-size=1500,950", "--no-first-run", "--disable-background-timer-throttling", "--disable-renderer-backgrounding", "about:blank"], { stdio: "ignore" });
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+let target;
+for (let i = 0; i < 100 && !target; i++) {
+  try { target = (await (await fetch(`http://127.0.0.1:${CDP_PORT}/json`)).json()).find((t) => t.type === "page"); } catch { /* not up yet */ }
+  if (!target) await sleep(200);
+}
+if (!target) { console.error("Chrome did not open its DevTools port"); process.exit(2); }
+const ws = new WebSocket(target.webSocketDebuggerUrl);
+await new Promise((r) => ws.addEventListener("open", r, { once: true }));
+let nextId = 0;
+const pending = new Map();
+const pageErrors = [];
+ws.addEventListener("message", (event) => {
+  const msg = JSON.parse(event.data);
+  if (msg.id && pending.has(msg.id)) { pending.get(msg.id)(msg); pending.delete(msg.id); }
+  if (msg.method === "Runtime.exceptionThrown") {
+    const d = msg.params.exceptionDetails;
+    pageErrors.push((d.exception && d.exception.description) || d.text);
+  }
+  // A page left with unsynced work asks; Chrome asks only after a user
+  // gesture, which this driver never makes, but one is answered if it comes.
+  if (msg.method === "Page.javascriptDialogOpening") {
+    ws.send(JSON.stringify({ id: ++nextId, method: "Page.handleJavaScriptDialog", params: { accept: true } }));
+  }
+});
+const send = (method, params = {}) => new Promise((resolve) => {
+  const id = ++nextId;
+  pending.set(id, resolve);
+  ws.send(JSON.stringify({ id, method, params }));
+});
+/** Evaluate in the page. The expression is never printed: it may hold the token. */
+async function page(expression) {
+  const r = await send("Runtime.evaluate", { expression, awaitPromise: true, returnByValue: true });
+  if (r.result.exceptionDetails) throw new Error((r.result.exceptionDetails.exception && r.result.exceptionDetails.exception.description) || r.result.exceptionDetails.text);
+  return r.result.result.value;
+}
+async function go(url) { await send("Page.navigate", { url }); await sleep(1500); }
+async function waitFor(label, expression, ms) {
+  const t0 = Date.now();
+  while (Date.now() - t0 < ms) { try { if (await page(expression)) return true; } catch { /* navigating */ } await sleep(500); }
+  console.log(`      | timed out waiting for ${label}`);
+  return false;
+}
+/** A condition on the host, asked until it holds: a real host's reads lag its writes. */
+async function until(fn, ms = REAL ? 30000 : 5000) {
+  const t0 = Date.now();
+  for (;;) {
+    try { if (await fn()) return true; } catch { /* asked again */ }
+    if (Date.now() - t0 > ms) return false;
+    await sleep(REAL ? 2000 : 300);
+  }
+}
+
+let passed = 0, failed = 0;
+const failures = [];
+function record(name, ok, detail = "") {
+  if (ok) { passed++; console.log(`  PASS  ${name}`); }
+  else { failed++; failures.push(name); console.log(`  FAIL  ${name}${detail ? `   [${detail}]` : ""}`); }
+}
+const section = (title) => console.log(`\n${title}`);
+
+const click = (sel) => page(`(() => { const el = document.querySelector(${JSON.stringify(sel)}); if (!el) throw new Error("no " + ${JSON.stringify(sel)}); el.click(); return true; })()`);
+const typeInto = (sel, text) => page(`(() => { const el = document.querySelector(${JSON.stringify(sel)}); el.value = ${JSON.stringify(text)}; el.dispatchEvent(new Event("input")); return true; })()`);
+const rowTitles = () => page(`[...document.querySelectorAll("#rows a.title")].map(a => a.textContent)`);
+async function rowMenu(title, item) {
+  await page(`(() => { const tr = [...document.querySelectorAll("#rows tr")].find(t => t.querySelector("a.title")?.textContent === ${JSON.stringify(title)}); tr.querySelector(".icon-btn.more").click(); return true; })()`);
+  await page(`(() => { const b = [...document.querySelectorAll(".pop.open .pop-menu button")].find(b => b.textContent === ${JSON.stringify(item)}); b.click(); return true; })()`);
+  await sleep(300);
+}
+/** The list, narrowed to this run's projects (a real repository may hold others). */
+async function narrow() {
+  await typeInto("#search", RUN);
+  await page(`document.getElementById("search").dispatchEvent(new Event("input")); true`);
+  await sleep(200);
+}
+const branchPaths = async (name) => {
+  const ref = await host.resolveRef(name);
+  return ref ? (await host.readTree(ref.tree)).map((e) => e.path) : null;
+};
+const meta = async () => (await readMeta(host)).meta;
+const projectsUrl = `${origin}/app/projects.html${REAL ? "" : `?api=${encodeURIComponent(`${origin}/__github`)}`}`;
+
+/** Every branch this run made, for the clean-up. */
+const made = new Set();
+const metaExisted = !!(await host.resolveRef(META_REF));
+
+async function put(branch, files) {
+  const head = await host.resolveRef(branch);
+  const list = await Promise.all(Object.entries(files).map(async ([p, t]) => {
+    const bytes = new TextEncoder().encode(t);
+    return { path: p, bytes, id: await blobId(bytes) };
+  }));
+  await host.commit({ branch, message: "create machine on smoke", files: list, parent: head ? head.commit : null });
+  made.add(branch);
+}
+
+// ------------------------------------------------------------------- run
+
+async function run() {
+  const THESIS = `opencode-${RUN}-Thesis`;
+  const NOTES = `opencode-${RUN}-Old-Notes`;
+  await put(THESIS, { "manifest.json": "{}", "project/main.tex": "a" });
+  await put(NOTES, { "manifest.json": "{}", "project/main.tex": "b" });
+  await send("Page.enable");
+  await send("Runtime.enable");
+
+  section("sign-in");
+  await go(projectsUrl);
+  await page(`localStorage.clear(); sessionStorage.clear(); true`);
+  await go(projectsUrl);
+  record("Keep me signed in starts unticked", (await page(`document.getElementById("remember").checked`)) === false);
+  const offered = bridge && await waitFor("GitHub sign-in", `!document.getElementById("oauthBox").hidden`, 6000);
+  if (bridge && offered) {
+    record("Sign in with GitHub is offered when the bridge can do it", true);
+    await page(`window.open = () => null; document.getElementById("githubSignIn").click(); true`);
+    await waitFor("device code", `document.getElementById("deviceUserCode").textContent.length > 3`, 15000);
+    const code = await page(`document.getElementById("deviceUserCode").textContent`);
+    const approved = await fetch(`${FAKE_GITHUB}/login/device?user_code=${encodeURIComponent(code)}&outcome=approve`).then((r) => r.ok, () => false);
+    record("the fake GitHub approves the code", approved);
+    record("GitHub's sign-in leads to the repository step", await waitFor("repository step", `!document.getElementById("repoStep").hidden`, 30000),
+      await page(`document.getElementById("signinMsg").textContent`));
+  } else {
+    console.log(`      | GitHub's sign-in not driven: ${REAL ? "--real signs in with the token" : "port 9000 is busy, or the bridge did not start"}`);
+  }
+  if (!(await page(`!document.getElementById("repoStep").hidden`))) {
+    await typeInto("#token", token);
+    await click("#signinGo");
+    record("the token signs in", await waitFor("repository step", `!document.getElementById("repoStep").hidden`, 30000),
+      await page(`document.getElementById("signinMsg").textContent`));
+  }
+  record("the token stays in this tab, not the browser's storage", await page(`!localStorage.getItem("rrd.auth") && !!sessionStorage.getItem("rrd.auth")`));
+  await waitFor("repositories", `document.querySelectorAll("#repoList button").length > 0`, 30000);
+  record("the repositories are listed in groups", (await page(`document.querySelectorAll("#repoList .grp").length`)) >= 1);
+  await typeInto("#repoFilter", `${owner}/${repo}`);
+  await click("#repoGo");
+  await waitFor("the list", `document.querySelectorAll("#rows a.title").length > 0 || !!document.querySelector(".empty-state")`, 30000);
+  await narrow();
+  const listed = await until(async () => {
+    await narrow();
+    const t = await rowTitles();
+    if (t.length < 2) { await click("#refresh"); await sleep(REAL ? 2500 : 500); await narrow(); }
+    return (await rowTitles()).length === 2;
+  });
+  record("the list shows this run's projects (one branch listing)", listed, (await rowTitles()).join(" | "));
+
+  section("rename, tags, archive, trash");
+  const thesisTitle = (await rowTitles()).find((t) => /Thesis/.test(t));
+  const notesTitle = (await rowTitles()).find((t) => /Notes/.test(t));
+  const renamed = `Mémoire de thèse ${RUN}`;
+  await rowMenu(thesisTitle, "Rename");
+  await typeInto("#askInput", renamed);
+  await click("#askGo");
+  await waitFor("renamed", `[...document.querySelectorAll("#rows a.title")].some(a => a.textContent === ${JSON.stringify(renamed)})`, 30000);
+  record("rename shows the new title", (await rowTitles()).includes(renamed));
+  record("the record holds it, on its own branch", await until(async () => (await meta()).projects[THESIS]?.title === renamed));
+  record("the project's branch is untouched", JSON.stringify(await branchPaths(THESIS)) === JSON.stringify(["manifest.json", "project/main.tex"]));
+  const tag = `PhD-${RUN}`;
+  await click("#newTag");
+  await typeInto("#askInput", tag);
+  await click("#askGo");
+  await waitFor("tag", `[...document.querySelectorAll("#tagNav .nm")].some(n => n.textContent === ${JSON.stringify(tag)})`, 30000);
+  record("a new tag shows in the sidebar", true);
+  await rowMenu(renamed, "Tags");
+  await page(`document.querySelector('#tagList input[data-tag=${JSON.stringify(tag)}]').click(); true`);
+  await page(`document.querySelector('#tagsDialog button[value="go"]').click(); true`);
+  await waitFor("chip", `[...document.querySelectorAll("#rows .chip")].some(c => c.textContent === ${JSON.stringify(tag)})`, 30000);
+  record("the tag shows on the row", true);
+  record("and in the record", await until(async () => (await meta()).projects[THESIS]?.tags?.includes(tag)));
+  await page(`[...document.querySelectorAll("#tagNav .go")].find(b => b.textContent.includes(${JSON.stringify(tag)})).click(); true`);
+  await sleep(300);
+  record("the tag's view lists it", JSON.stringify(await rowTitles()) === JSON.stringify([renamed]));
+  await click('.nav [data-view="all"]');
+  await narrow();
+  // A record write on github.com takes 3-4.5 s. In memory the same is made
+  // by holding the record's ref updates, so an archive is still out when the
+  // trash behind it is clicked: the page must show both, in order.
+  if (fake) fake.holdRef(META_REF, 3000);
+  await rowMenu(notesTitle, "Archive");
+  await sleep(300);
+  record("archive takes it off the list at once", !(await rowTitles()).includes(notesTitle));
+  await click('.nav [data-view="archived"]');
+  await sleep(300);
+  record("into Archived", (await rowTitles()).includes(notesTitle));
+  await rowMenu(notesTitle, "Move to trash");
+  await click('.nav [data-view="trash"]');
+  await sleep(300);
+  record("from the archive into the trash, while the archive is still being written", (await rowTitles()).includes(notesTitle));
+  // The window the bug lived in: the archive has landed, the trash has not.
+  // A page that showed each write's answer as it came put the project back
+  // in Archived here.
+  if (await until(async () => (await meta()).projects[NOTES]?.archived === true, REAL ? 30000 : 10000)) {
+    await sleep(500);
+    record("the archive landing first does not take it out of the trash", (await rowTitles()).includes(notesTitle));
+  }
+  const bothLanded = await until(async () => (await meta()).projects[NOTES]?.trashed > 0, REAL ? 60000 : 15000);
+  record("both writes land, the trash last", bothLanded && !(await meta()).projects[NOTES]?.archived);
+  await sleep(REAL ? 1000 : 3500);
+  record("and the page still shows it in the trash once they have", (await rowTitles()).includes(notesTitle));
+  if (fake) fake.holdRef(META_REF, 0);
+  await page(`[...document.querySelectorAll("#rows tr")].find(t => t.querySelector("a.title")?.textContent === ${JSON.stringify(notesTitle)}).querySelector('.icon-btn[title="Restore"]').click(); true`);
+  await sleep(REAL ? 3000 : 800);
+  await click('.nav [data-view="all"]');
+  await narrow();
+  record("restore brings it back", (await rowTitles()).includes(notesTitle));
+  await rowMenu(notesTitle, "Move to trash");
+  await sleep(REAL ? 3000 : 800);
+  await click('.nav [data-view="trash"]');
+  await sleep(300);
+  await page(`[...document.querySelectorAll("#rows tr")].find(t => t.querySelector("a.title")?.textContent === ${JSON.stringify(notesTitle)}).querySelector('.icon-btn[title="Delete forever"]').click(); true`);
+  await sleep(300);
+  record("delete forever names the refs it removes", (await page(`document.getElementById("confirmList").textContent`)).includes(NOTES));
+  await click("#confirmGo");
+  await waitFor("deleted", `![...document.querySelectorAll("#rows a.title")].some(a => a.textContent === ${JSON.stringify(notesTitle)})`, 30000);
+  record("delete forever removes the branch", await until(async () => !(await host.resolveRef(NOTES))));
+  record("and its record", await until(async () => !(await meta()).projects[NOTES]));
+  made.delete(NOTES);
+
+  section("copy");
+  await click('.nav [data-view="all"]');
+  await narrow();
+  await rowMenu(renamed, "Make a copy");
+  const preview = await page(`document.getElementById("askPreview").textContent`);
+  const copyBranch = `Memoire-de-these-${RUN}-copy`;
+  record("the copy's branch is shown before it is made", preview === `Branch: ${copyBranch}`, preview);
+  await click("#askGo");
+  made.add(copyBranch);
+  const copied = await until(async () => {
+    await narrow();
+    if (!(await rowTitles()).includes(`${renamed} (copy)`)) { await click("#refresh"); await sleep(REAL ? 2500 : 500); }
+    return (await rowTitles()).includes(`${renamed} (copy)`);
+  });
+  record("a copy with its own title", copied, (await rowTitles()).join(" | "));
+  const original = await host.resolveRef(THESIS), copy = await host.resolveRef(copyBranch);
+  record("at the original's commit", !!copy && copy.commit === original.commit);
+
+  section("a new project from a template, in editor.html");
+  await click("#newProject");
+  await click('[data-new="template"]');
+  await sleep(300);
+  await page(`[...document.querySelectorAll("#gallery button")].find(b => b.querySelector("b").textContent === "Article").click(); true`);
+  await sleep(300);
+  const article = `Quantum Notes ${RUN}`;
+  const articleBranch = `Quantum-Notes-${RUN}`;
+  await typeInto("#askInput", article);
+  await page(`setTimeout(() => document.getElementById("askGo").click(), 50); true`);
+  made.add(articleBranch);
+  await waitFor("editor", `location.pathname.endsWith("/editor.html")`, 30000);
+  await sleep(500);
+  record("the template opens the editor with its files handed over", /seed=[0-9a-f]{24}/.test(await page(`location.search`)));
+  const t0 = Date.now();
+  record("the new project boots", await waitFor("boot", `!document.getElementById("switch").disabled`, 240000), `${((Date.now() - t0) / 1000).toFixed(1)} s`);
+  record("the opening screen goes", await waitFor("opening screen", `document.getElementById("opening").hidden`, 5000));
+  await waitFor("tree", `document.querySelectorAll("#filetree .tree-file").length >= 2`, 15000);
+  const tree = await page(`[...document.querySelectorAll("#filetree .tree-file")].map(f => f.dataset.path).sort().join()`);
+  record("the template's files and no starter", tree === "main.tex,references.bib", tree);
+  record("the editor shows the template's text", await waitFor("text", `/The Title of Your Article/.test(window.__smoke.view.state.doc.toString())`, 15000));
+  record("the file tab names the open file", await waitFor("tab", `document.getElementById("fileTabName").textContent === "main.tex"`, 10000));
+  record("the title is the project's", (await page(`document.getElementById("projTitle").textContent`)) === article);
+
+  await click("#compile");
+  record("Recompile shows a PDF", await waitFor("PDF", `document.getElementById("pdfpages").childElementCount > 0 && !document.getElementById("downloadPdf").disabled`, 300000));
+  await sleep(1000);
+  const state = await page(`document.getElementById("compilestate").textContent`);
+  record("its citation and references resolve", !/undefined|\?\?|error/i.test(state), state);
+
+  section("the editor's menus, toolbar, layout and panels");
+  const doc = () => page(`window.__smoke.view.state.doc.toString()`);
+  const before = await doc();
+  await page(`(() => { const v = window.__smoke.view; const i = v.state.doc.toString().indexOf("Start here."); v.dispatch({ selection: { anchor: i, head: i + 10 } }); return true; })()`);
+  await page(`[...document.querySelectorAll(".menus .menu-btn")].find(b => b.textContent === "Format").click(); true`);
+  await page(`document.querySelector('#formatMenu [data-style="textbf"]').click(); true`);
+  record("Format > Bold wraps the selection", (await doc()).includes("\\textbf{Start here}"));
+  await page(`(() => { const v = window.__smoke.view; const i = v.state.doc.toString().indexOf("\\\\section{Conclusion}"); v.dispatch({ selection: { anchor: i } }); return true; })()`);
+  await page(`[...document.querySelectorAll(".menus .menu-btn")].find(b => b.textContent === "Insert").click(); true`);
+  await page(`document.querySelector('#insertMenu [data-insert="figure"]').click(); true`);
+  record("Insert > Figure adds a figure, its file name selected",
+    (await doc()).split("\\begin{figure}").length === 3 &&
+    (await page(`(() => { const v = window.__smoke.view, s = v.state.selection.main; return v.state.sliceDoc(s.from, s.to); })()`)) === "image");
+  await click('#edtools [data-cmd="undo"]');
+  await click('#edtools [data-cmd="undo"]');
+  record("the toolbar's Undo takes both back", (await doc()) === before);
+  await click('#edtools [data-cmd="find"]');
+  record("the toolbar's Find opens the search panel", await page(`!!document.querySelector("#editor .cm-search")`));
+  await click('.menu.right .menu-btn');
+  await click('.menu.right [data-layout="editor"]');
+  await sleep(500);
+  record("Editor only hides the PDF", await page(`document.getElementById("pdfpane").getBoundingClientRect().width < 2`));
+  await click('.menu.right .menu-btn');
+  await click('.menu.right [data-layout="split"]');
+  await click('[data-rail="term"]');
+  await sleep(400);
+  record("the rail's Terminal shows the terminal", await page(`!document.getElementById("panel").classList.contains("collapsed") && document.querySelector("#panel .tab.active").dataset.pane === "term"`));
+  await page(`document.getElementById("termInput").value = "ls"; document.getElementById("termInput").dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true })); true`);
+  record("the terminal runs a command", await waitFor("ls", `document.getElementById("term").textContent.includes("references.bib")`, 15000));
+  const visibleRows = () => page(`[...document.querySelectorAll("#filetree .tree-row")].filter(r => r.offsetParent).map(r => r.querySelector(".tree-file, .tree-head").textContent).join("|")`);
+  record("build files stay out of the tree", !/\.(aux|log|bbl|blg)\b/.test(await visibleRows()), await visibleRows());
+  await click('[data-view="build"]');
+  await sleep(300);
+  record("View > Build files shows them", /\.aux/.test(await visibleRows()));
+  await click('[data-view="build"]');
+  await page(`document.querySelector(".rail .menu-btn").click(); true`);
+  record("the settings show BusyTeX's storage", await waitFor("storage", `/BusyTeX/.test(document.getElementById("busytexStore").textContent)`, 5000));
+  await page(`document.body.click(); true`);
+
+  await click("#home");
+  record("Home syncs and goes back to the projects page", await waitFor("projects page", `location.pathname.endsWith("/projects.html")`, 120000));
+  record("the first sync carried the template's files and the machine", await until(async () => {
+    const paths = await branchPaths(articleBranch);
+    return !!paths && ["manifest.json", "project/main.tex", "project/references.bib"].every((p) => paths.includes(p));
+  }, REAL ? 60000 : 10000));
+
+  section("a new project from a .zip, titled in another script");
+  await go(projectsUrl);
+  await waitFor("the list", `document.querySelectorAll("#rows a.title").length > 0`, 30000);
+  await page(`(async () => {
+    const { zip } = await import("/src/tex/zip.js");
+    const enc = new TextEncoder();
+    const bs = String.fromCharCode(92);
+    const bytes = await zip([
+      { path: "paper/main.tex", bytes: enc.encode(bs + "documentclass{article}\\n" + bs + "begin{document}\\nZip paper.\\n" + bs + "input{sections/intro}\\n" + bs + "end{document}\\n") },
+      { path: "paper/sections/intro.tex", bytes: enc.encode("Intro from a zip.\\n") }
+    ]);
+    const dt = new DataTransfer();
+    dt.items.add(new File([bytes], "overleaf-export.zip", { type: "application/zip" }));
+    const input = document.getElementById("zipInput");
+    input.files = dt.files;
+    input.dispatchEvent(new Event("change"));
+    return true;
+  })()`);
+  await waitFor("dialog", `document.getElementById("askDialog").open`, 10000);
+  record("the zip's name is offered as the title", (await page(`document.getElementById("askInput").value`)) === "overleaf-export");
+  const zipTitle = `论文 draft ${RUN}`;
+  const zipBranch = `draft-${RUN}`;
+  await typeInto("#askInput", zipTitle);
+  record("a title in another script gets a branch git can take", (await page(`document.getElementById("askPreview").textContent`)) === `Branch: ${zipBranch}`);
+  await page(`setTimeout(() => document.getElementById("askGo").click(), 50); true`);
+  made.add(zipBranch);
+  await waitFor("editor", `location.pathname.endsWith("/editor.html")`, 30000);
+  await sleep(500);
+  record("the editor shows the title", (await page(`document.getElementById("projTitle").textContent`)) === zipTitle);
+  await waitFor("boot", `!document.getElementById("switch").disabled`, 240000);
+  await waitFor("tree", `document.querySelectorAll("#filetree .tree-file").length >= 2`, 15000);
+  const ztree = await page(`[...document.querySelectorAll("#filetree .tree-file")].map(f => f.dataset.path).sort().join()`);
+  record("the zip's files, its wrapping folder taken off", ztree === "main.tex,sections/intro.tex", ztree);
+  await click("#home");
+  await waitFor("projects page", `location.pathname.endsWith("/projects.html")`, 120000);
+  const shown = await until(async () => {
+    await go(projectsUrl);
+    await waitFor("the list", `document.querySelectorAll("#rows a.title").length > 0`, 30000);
+    await narrow();
+    return (await rowTitles()).includes(zipTitle);
+  }, REAL ? 60000 : 10000);
+  record("the list shows the zip project by its title", shown, (await rowTitles()).join(" | "));
+
+  if (BUSYTEX) {
+    section("BusyTeX kept in this browser");
+    busytexServed.length = 0;
+    await go(`${origin}/__busytex.html`);
+    await waitFor("BusyTeX", `!!window.__busytex`, 300000);
+    const first = await page(`window.__busytex`);
+    console.log(`      | ${first.summary}`);
+    record("the first load compiles", first.pdf > 0 && !first.err, first.err || "");
+    busytexServed.length = 0;
+    await go(`${origin}/__busytex.html?plant=1`);
+    await waitFor("BusyTeX again", `!!window.__busytex`, 300000);
+    const second = await page(`window.__busytex`);
+    console.log(`      | ${second.summary}`);
+    record("the next asks the server for SOURCE.txt alone", JSON.stringify(busytexServed) === '["SOURCE.txt"]', busytexServed.join(", "));
+    record("and says it downloaded nothing", /nothing downloaded/.test(second.summary || ""));
+    record("and compiles", second.pdf > 0 && !second.err, second.err || "");
+    record("a stale pack's entry is removed", !second.metadata.some((k) => k.includes("texlive-basic")) && /texlive-basic/.test(second.summary || ""));
+  }
+}
+
+// ------------------------------------------------------------------- clean up
+
+async function cleanUp() {
+  if (!REAL) return;
+  if (KEEP) { console.log(`\n--keep: left ${[...made].join(", ")}`); return; }
+  for (const branch of made) {
+    for (const ref of [branch, `${branch}-lease`, `${branch}-site`]) {
+      try { if (await host.resolveRef(ref)) await host.deleteBranch(ref); } catch (err) { console.log(`      | could not delete ${ref}: ${err.message}`); }
+    }
+  }
+  try {
+    if (!metaExisted) { if (await host.resolveRef(META_REF)) await host.deleteBranch(META_REF); }
+    else await updateMeta(host, (m) => [...made].reduce(forget, m), { message: "projects: forget the smoke test's projects" });
+  } catch (err) { console.log(`      | could not clean the projects record: ${err.message}`); }
+  console.log(`\ndeleted this run's branches${metaExisted ? "" : ` and ${META_REF}`}`);
+}
+
+let crashed = null;
+try { await run(); } catch (err) { crashed = err; record("the run reached its end", false, err.message); }
+await cleanUp().catch((err) => console.log(`clean-up failed: ${err.message}`));
+if (pageErrors.length) record("no page errors", false, pageErrors.slice(0, 3).join(" / "));
+console.log(`\n${passed} passed, ${failed} failed`);
+if (failed) console.log("failures:\n  " + failures.join("\n  "));
+for (const h of helpers) h.kill();
+ws.close();
+chrome.kill();
+server.close();
+await sleep(1500);
+try { rmSync(profile, { recursive: true, force: true }); } catch { /* Chrome may still hold it */ }
+process.exit(failed || crashed ? 1 : 0);

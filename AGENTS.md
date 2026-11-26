@@ -141,7 +141,7 @@ Get-ChildItem src/test*.mjs | ForEach-Object { node $_.FullName }   # all of the
 Each prints `N passed, 0 failed` and exits non-zero on failure. There is no
 shared test library: each file defines its own `check(name, ok, detail)` /
 `eq` / `same` helpers and a header comment saying why the suite exists. Follow
-that shape when adding one. Current state: 46 suites, 3703 assertions, no
+that shape when adding one. Current state: 46 suites, 3705 assertions, no
 network, no tokens (`test-fake-github.mjs` self-skips with a reason when there
 is no POSIX shell; `test-tex-wasm.mjs` reads the vendored archives from disk;
 `test-tex-biber.mjs` drives a fake worker, and runs the worker script once on
@@ -856,7 +856,24 @@ node tools/smoke-tex.mjs --shell    # plus a document running a program the mach
 node tools/smoke-tex.mjs --biber    # plus a biblatex document: the page's biber (with --busytex, its pdfLaTeX lane too)
 node tools/smoke-tex.mjs --etsii    # --busytex, plus the Spanish ETSII template: babel-spanish from the mirror
 node tools/smoke-tex.mjs --etsii-machine  # --etsii, plus the template from scratch on the machine (~20 min) and the tab's offer
+node tools/smoke-projects.mjs           # projects.html + editor.html, in-memory GitHub (~4 min)
+node tools/smoke-projects.mjs --real    # the same on github.com: GITHUB_TOKEN + RRD_REPO, a repository kept for tests
+node tools/smoke-projects.mjs --busytex # plus BusyTeX loaded twice in one profile, the second from this browser's copy
 ```
+
+`tools/smoke-projects.mjs` covers the pages around tex.js: sign-in (token,
+and GitHub's own through a real `tools/bridge.mjs` and `tools/fake-github.mjs`
+when port 9000 is free), the repository picker, the project list from one
+branch listing, rename, tags, archive, trash, delete forever and copy (each
+checked on the host: the record on `rrd-projects`, the branches), a new
+project from a template and from a .zip opened in `editor.html` (booted,
+compiled, the menus, toolbar, layouts, rail, terminal and build-file toggle
+used, then synced by Home), and with `--busytex` the second session asking
+the server for SOURCE.txt alone. Run it after any change to `app/` as well
+as smoke-tex: editor.html carries every id tex.js looks up, and only a boot
+of it shows one missing. `--real` names everything with the run's id,
+deletes what it made (and `rrd-projects` when the repository had none) unless
+`--keep`, and waits on its host checks, since GitHub's reads lag its writes.
 
 It serves the repo with Range support, boots the page in headless Chrome from
 the local TeX image, edits, waits for the autosave lanes, compiles through the

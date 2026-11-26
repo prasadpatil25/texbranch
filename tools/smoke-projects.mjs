@@ -40,6 +40,7 @@ import { createHost } from "../src/host/index.js";
 import { blobId } from "../src/core/objectid.js";
 import { readMeta, forget, updateMeta, META_REF } from "../src/tex/meta.js";
 import { stagedFiles } from "./stage-assets.mjs";
+import { Lease } from "../src/core/lease.js";
 
 const ROOT = normalize(join(dirname(fileURLToPath(import.meta.url)), ".."));
 const REAL = process.argv.includes("--real");
@@ -231,12 +232,17 @@ for (let i = 0; i < 100 && !target; i++) {
   if (!target) await sleep(200);
 }
 if (!target) { console.error("Chrome did not open its DevTools port"); process.exit(2); }
-const ws = new WebSocket(target.webSocketDebuggerUrl);
-await new Promise((r) => ws.addEventListener("open", r, { once: true }));
+let ws = null;
 let nextId = 0;
 const pending = new Map();
 const pageErrors = [];
-ws.addEventListener("message", (event) => {
+/** Drive the tab at `url` from now on (the lease section moves to a new tab). */
+async function attach(url) {
+  ws = new WebSocket(url);
+  await new Promise((r) => ws.addEventListener("open", r, { once: true }));
+  ws.addEventListener("message", onMessage);
+}
+function onMessage(event) {
   const msg = JSON.parse(event.data);
   if (msg.id && pending.has(msg.id)) { pending.get(msg.id)(msg); pending.delete(msg.id); }
   if (msg.method === "Runtime.exceptionThrown") {
@@ -248,7 +254,8 @@ ws.addEventListener("message", (event) => {
   if (msg.method === "Page.javascriptDialogOpening") {
     ws.send(JSON.stringify({ id: ++nextId, method: "Page.handleJavaScriptDialog", params: { accept: true } }));
   }
-});
+}
+await attach(target.webSocketDebuggerUrl);
 const send = (method, params = {}) => new Promise((resolve) => {
   const id = ++nextId;
   pending.set(id, resolve);
@@ -546,6 +553,9 @@ async function run() {
     return !!paths && ["manifest.json", "project/main.tex", "project/references.bib"].every((p) => paths.includes(p));
   }, REAL ? 60000 : 10000));
 
+  section("the lease between tabs and devices");
+  await leaseSection(articleBranch);
+
   section("a new project from a .zip, titled in another script");
   await go(projectsUrl);
   await waitFor("the list", `document.querySelectorAll("#rows a.title").length > 0`, 30000);
@@ -590,6 +600,83 @@ async function run() {
   record("the list shows the zip project by its title", shown, (await rowTitles()).join(" | "));
 
   if (BUSYTEX) await busytexSection();
+}
+
+/**
+ * Who may write a project. A tab closed or crashed while holding the lease
+ * cannot be counted on to release it, and the same project opened in another
+ * tab could not sync ("is held by tab-x, not by tab-y") until the lease
+ * lapsed and the page was reloaded. Now: another device's lease is shown and
+ * waited out (or taken over by hand), and this browser's own gone tab is
+ * taken over at once.
+ */
+async function leaseSection(branch) {
+  const editorUrl = `${origin}/app/editor.html?host=github&repo=${encodeURIComponent(`${owner}/${repo}`)}&branch=${encodeURIComponent(branch)}`;
+  const holderNow = async () => { const l = await new Lease({ host, branch, holder: "smoke-reader" }).read(); return l && l.state === "held" ? l.holder : null; };
+  // A real host's reads lag its writes: the device's acquire is asked until it lands.
+  const deviceTakes = async (holder, ttlMs) => until(async () => { await new Lease({ host, branch, holder, ttlMs }).acquire(); return true; });
+  // Booted: the console's "booted in" line, after the boot's last status line.
+  const openEditor = async () => { await go(editorUrl); return waitFor("boot", `!document.getElementById("switch").disabled && /booted in/.test(document.getElementById("log").textContent)`, 240000); };
+  const banner = () => page(`(() => { const b = document.getElementById("leasebar"); return b && b.style.display !== "none" ? document.getElementById("leaseText").textContent : ""; })()`);
+  const consoleText = () => page(`document.getElementById("log").textContent`);
+  const tabName = () => page(`sessionStorage.getItem("machine-holder")`);
+  const goHome = async () => { await click("#home"); return waitFor("projects page", `location.pathname.endsWith("/projects.html")`, 120000); };
+
+  // 1. Another device holds it, and its lease lapses: waited out, then taken.
+  record("another device takes the lease (25 s)", await deviceTakes("laptop-smoke", 25000));
+  record("the project still opens", await openEditor());
+  const text = await banner();
+  record("above the editor it says another device holds it, naming it", /laptop-smoke/.test(text), text);
+  record("the sync line says not syncing", await waitFor("not syncing", `document.getElementById("syncstate").textContent === "not syncing"`, 5000));
+  await click("#sync");
+  await sleep(300);
+  const said = await page(`document.getElementById("status").textContent`);
+  record("Sync explains instead of failing", /held by laptop-smoke/.test(said) && !/ERROR/.test(await consoleText()), said);
+  const lapsed = await waitFor("take-over at expiry", `document.getElementById("leasebar").style.display === "none"`, REAL ? 120000 : 60000);
+  record("when that lease lapses, the tab takes over by itself", lapsed && /now holds/.test(await consoleText()));
+  const first = await tabName();
+  record("and the lease names this tab", await until(async () => (await holderNow()) === first));
+  record("Home lets it go", await goHome());
+
+  // 2. Another device holds it for the full ten minutes: Take over.
+  record("another device takes the lease (10 min)", await deviceTakes("desktop-smoke"));
+  await openEditor();
+  record("the notice names that device", /desktop-smoke/.test(await banner()));
+  await click("#leaseTakeOver"); // its confirm() is accepted by the driver
+  const took = await waitFor("taken over", `document.getElementById("leasebar").style.display === "none"`, 60000);
+  record("Take over makes this tab the writer", took && await until(async () => (await holderNow()) === first));
+  await page(`(() => { const v = window.__smoke.view; v.dispatch({ changes: { from: v.state.doc.length, insert: "% written after a take-over\\n" } }); return true; })()`);
+  await click("#sync");
+  const synced = await waitFor("synced", `document.getElementById("syncstate").textContent === "synced"`, 120000);
+  const onBranch = await until(async () => {
+    const ref = await host.resolveRef(branch);
+    const entry = ref && (await host.readTree(ref.tree)).find((e) => e.path === "project/main.tex");
+    return !!entry && new TextDecoder().decode(await host.readObject(entry.id)).includes("% written after a take-over");
+  });
+  const errorLines = (await page(`[...document.querySelectorAll("#log div")].map((d) => d.textContent).filter((t) => /ERROR/.test(t)).join(" | ")`));
+  record("and an edit syncs from it", synced && onBranch && !errorLines,
+    `synced ${synced}, on the branch ${onBranch}, sync line "${await page(`document.getElementById("syncstate").textContent`)}"${errorLines ? `, ${errorLines}` : ""}`);
+
+  // 3. This browser's tab crashes holding it; the project is opened in a new tab.
+  ws.send(JSON.stringify({ id: ++nextId, method: "Page.crash" })); // no answer comes from a crashed page
+  await sleep(2000);
+  record("the tab holding it crashed without letting go", (await holderNow()) === first);
+  const created = await (await fetch(`http://127.0.0.1:${CDP_PORT}/json/new?about:blank`, { method: "PUT" })).json();
+  await attach(created.webSocketDebuggerUrl);
+  await send("Page.enable");
+  await send("Runtime.enable");
+  // sessionStorage is per tab: the new one signs in again.
+  await go(projectsUrl);
+  await page(`sessionStorage.setItem("rrd.auth", ${JSON.stringify(JSON.stringify({ kind: "github", token, repo: `${owner}/${repo}`, login: REAL ? owner : "smoke-tester" }))}); true`);
+  record("the project opens in a new tab", await openEditor());
+  record("which takes over at once: the crashed tab was this browser's and does not answer",
+    /has closed; this tab takes it over/.test(await consoleText()) && !(await banner()));
+  const second = await tabName();
+  record("the lease names the new tab", second !== first && await until(async () => (await holderNow()) === second));
+  await page(`(() => { const v = window.__smoke.view; v.dispatch({ changes: { from: v.state.doc.length, insert: "% written in the new tab\\n" } }); return true; })()`);
+  await click("#sync");
+  record("and Sync works from it, with no error", await waitFor("synced", `document.getElementById("syncstate").textContent === "synced"`, 120000) && !/ERROR/.test(await consoleText()));
+  record("Home lets it go", await goHome());
 }
 
 async function busytexSection() {

@@ -241,10 +241,15 @@ function raced(err) {
  * @param {Object} [options]
  * @param {string} [options.message]
  * @param {number} [options.tries]
+ * @param {number} [options.retryDelayMs] the wait before a replay, times its number:
+ *   GitHub's ref reads can answer the head a write just replaced for some
+ *   seconds (AGENTS.md, "eventually consistent"), and a replay read at once
+ *   would build on that stale head and be refused again
  * @returns {Promise<Object>} the record as it now stands
  */
-export async function updateMeta(host, change, { message = "projects: update", tries = 3 } = {}) {
+export async function updateMeta(host, change, { message = "projects: update", tries = 4, retryDelayMs = 1000 } = {}) {
   for (let attempt = 1; ; attempt++) {
+    if (attempt > 1 && retryDelayMs) await new Promise((r) => setTimeout(r, retryDelayMs * (attempt - 1)));
     const current = await readMeta(host);
     const next = normalizeMeta(change(current.meta));
     const same = JSON.stringify(next) === JSON.stringify(current.meta);

@@ -152,19 +152,25 @@ console.log("updateMeta");
   eq("the same title again commits nothing", host.writes, before);
 
   // Another tab tags `paper` between this tab's read and its write.
-  host.raceOnce = () => updateMeta(host, (m) => setTagged(m, "paper", "theirs", true));
-  const after = await updateMeta(host, (m) => setTagged(m, "paper", "mine", true));
+  host.raceOnce = () => updateMeta(host, (m) => setTagged(m, "paper", "theirs", true), { retryDelayMs: 0 });
+  const after = await updateMeta(host, (m) => setTagged(m, "paper", "mine", true), { retryDelayMs: 0 });
   eq("a raced write is replayed on the new head: both tags survive", after.projects.paper.tags, ["mine", "theirs"]);
   eq("as the branch says", (await readMeta(host)).meta.projects.paper.tags, ["mine", "theirs"]);
 
   const stuck = new Host();
   stuck.commit = async () => { stuck.writes++; const e = new Error("Update is not a fast forward"); e.status = 422; throw e; };
-  await throws("a write refused every time gives up after its tries", () => updateMeta(stuck, (m) => setArchived(m, "x", true), { tries: 3 }), /fast forward/);
+  await throws("a write refused every time gives up after its tries", () => updateMeta(stuck, (m) => setArchived(m, "x", true), { tries: 3, retryDelayMs: 0 }), /fast forward/);
   eq("three tries", stuck.writes, 3);
   const broken = new Host();
   broken.commit = async () => { broken.writes++; const e = new Error("Bad credentials"); e.status = 401; throw e; };
   await throws("another error is not retried", () => updateMeta(broken, (m) => setArchived(m, "x", true)), /credentials/);
   eq("one try", broken.writes, 1);
+  // A replay waits, longer each time, for GitHub's ref reads to catch up.
+  const slow = new Host();
+  slow.commit = async () => { slow.writes++; const e = new Error("Update is not a fast forward"); e.status = 422; throw e; };
+  const began = Date.now();
+  await throws("replays wait between tries", () => updateMeta(slow, (m) => setArchived(m, "x", true), { tries: 3, retryDelayMs: 40 }), /fast forward/);
+  check("40 ms, then 80 ms", Date.now() - began >= 110, String(Date.now() - began));
 }
 
 console.log("through the GitHub adapter and tools/fake-git-host.mjs");

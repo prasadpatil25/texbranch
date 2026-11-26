@@ -69,6 +69,16 @@ token in `localStorage` instead, on the disk of that browser's profile, until
 Sign out removes it. That is a choice for a computer only its user reaches; the
 storage is the app origin's, which the machine origin cannot read (above).
 
+**An asset host is trusted like the app.** A static deployment fetches the
+large files under `spikes/tex/` from the host `assets.json` names
+(`src/tex/assets.js`). BusyTeX's scripts from there run in the app origin's
+workers, and the image becomes the machine's disk, so whoever controls that
+host controls what the app runs, as whoever controls the app's own files
+does. That is why the base comes only from `assets.json`, a file in the
+repository, keyed by the page's hostname: there is no URL parameter for it,
+because a link carrying one would be a way to run someone's code beside the
+token. Pin a base to one build and serve it over HTTPS.
+
 **The control plane is reachable only from the guest.** It listens on the tab's
 address on an emulated link with two hosts on it. Nothing outside the browser can
 route to it.

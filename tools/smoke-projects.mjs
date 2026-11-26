@@ -12,6 +12,9 @@
 //   node tools/smoke-projects.mjs --real       github.com: GITHUB_TOKEN + RRD_REPO=owner/repo
 //   node tools/smoke-projects.mjs --busytex    also: BusyTeX loaded twice in one profile,
 //                                              the second from this browser's copy
+//   node tools/smoke-projects.mjs --remote-assets
+//                                              the large assets from another origin, as on a
+//                                              static host (assets.json; tools/stage-assets.mjs)
 //   ... --keep                                 leave the branches it made (--real)
 //
 // --real writes to RRD_REPO: projects named with this run's id, the
@@ -36,11 +39,13 @@ import { createFakeGitHost } from "./fake-git-host.mjs";
 import { createHost } from "../src/host/index.js";
 import { blobId } from "../src/core/objectid.js";
 import { readMeta, forget, updateMeta, META_REF } from "../src/tex/meta.js";
+import { stagedFiles } from "./stage-assets.mjs";
 
 const ROOT = normalize(join(dirname(fileURLToPath(import.meta.url)), ".."));
 const REAL = process.argv.includes("--real");
 const KEEP = process.argv.includes("--keep");
 const BUSYTEX = process.argv.includes("--busytex");
+const REMOTE_ASSETS = process.argv.includes("--remote-assets");
 const PORT = Number(process.env.SMOKE_PORT || 8019);
 const CDP_PORT = Number(process.env.SMOKE_CDP_PORT || 9339);
 const CHROME = process.env.CHROME ||
@@ -120,6 +125,38 @@ window.__busytex = out;
 // ------------------------------------------------------------------- server
 
 const busytexServed = [];
+
+/** A file, with Range and HEAD, the way serve.py serves one; `extra` headers on top. */
+function sendFile(req, res, url, path, extra = {}) {
+  const size = statSync(path).size;
+  // As serve.py: the BusyTeX folder may be cached for a day, nothing else.
+  const headers = {
+    "content-type": TYPES[extname(path)] || "application/octet-stream", "accept-ranges": "bytes",
+    "cache-control": url.startsWith(BUSYTEX_DIR) ? "public, max-age=86400" : "no-store", ...extra
+  };
+  const range = /bytes=(\d*)-(\d*)/.exec(req.headers.range || "");
+  if (range) {
+    const start = range[1] ? Number(range[1]) : size - Number(range[2]);
+    const end = range[1] && range[2] ? Math.min(Number(range[2]), size - 1) : size - 1;
+    res.writeHead(206, { ...headers, "content-range": `bytes ${start}-${end}/${size}`, "content-length": end - start + 1 });
+    if (req.method === "HEAD") return res.end();
+    return createReadStream(path, { start, end }).pipe(res);
+  }
+  res.writeHead(200, { ...headers, "content-length": size });
+  if (req.method === "HEAD") return res.end();
+  createReadStream(path).pipe(res);
+}
+
+// --remote-assets: the app on localhost, the large assets on another origin
+// with dots in its name (127.0.0.1, another port), laid out as
+// tools/stage-assets.mjs stages them and served with CORS, as an object store
+// would. The app's own server then answers nothing under spikes/tex/.
+const APP_HOST = REMOTE_ASSETS ? "localhost" : "127.0.0.1";
+const ASSET_PORT = PORT + 1;
+const ASSET_BASE = `http://127.0.0.1:${ASSET_PORT}/`;
+const appAssetAsks = [];
+const assetAsks = [];
+
 const server = http.createServer(async (req, res) => {
   try {
     const u = new URL(req.url, "http://x");
@@ -131,33 +168,43 @@ const server = http.createServer(async (req, res) => {
     }
     if (url === "/app/tex-projects-smoke.js") { res.writeHead(200, { "content-type": "text/javascript", "cache-control": "no-store" }); return res.end(testScript()); }
     if (url === "/__busytex.html") { res.writeHead(200, { "content-type": "text/html", "cache-control": "no-store" }); return res.end(BUSYTEX_PAGE); }
+    if (REMOTE_ASSETS && url === "/assets.json") {
+      res.writeHead(200, { "content-type": "application/json", "cache-control": "no-store" });
+      return res.end(JSON.stringify({ assets: { [APP_HOST]: ASSET_BASE } }));
+    }
+    if (REMOTE_ASSETS && url.startsWith("/spikes/tex/")) { appAssetAsks.push(url); res.writeHead(404); return res.end(); }
     const path = normalize(join(ROOT, url));
     if (!path.startsWith(ROOT) || !existsSync(path) || statSync(path).isDirectory()) { res.writeHead(404); return res.end(); }
     if (url.startsWith(BUSYTEX_DIR)) busytexServed.push(url.slice(BUSYTEX_DIR.length));
-    const size = statSync(path).size;
-    // As serve.py: the BusyTeX folder may be cached for a day, nothing else.
-    const headers = {
-      "content-type": TYPES[extname(path)] || "application/octet-stream", "accept-ranges": "bytes",
-      "cache-control": url.startsWith(BUSYTEX_DIR) ? "public, max-age=86400" : "no-store"
-    };
-    const range = /bytes=(\d*)-(\d*)/.exec(req.headers.range || "");
-    if (range) {
-      const start = range[1] ? Number(range[1]) : size - Number(range[2]);
-      const end = range[1] && range[2] ? Math.min(Number(range[2]), size - 1) : size - 1;
-      res.writeHead(206, { ...headers, "content-range": `bytes ${start}-${end}/${size}`, "content-length": end - start + 1 });
-      if (req.method === "HEAD") return res.end();
-      return createReadStream(path, { start, end }).pipe(res);
-    }
-    res.writeHead(200, { ...headers, "content-length": size });
-    if (req.method === "HEAD") return res.end();
-    createReadStream(path).pipe(res);
+    sendFile(req, res, url, path);
   } catch (err) {
     res.writeHead(500); res.end(String(err.message));
   }
 });
 await new Promise((r) => server.listen(PORT, "127.0.0.1", r));
-const origin = `http://127.0.0.1:${PORT}`;
-const host = createHost("github", { token, owner, repo, ...(REAL ? {} : { endpoint: `${origin}/__github` }) });
+const origin = `http://${APP_HOST}:${PORT}`;
+// Node asks the in-memory host by address: "localhost" may resolve to ::1 first.
+const host = createHost("github", { token, owner, repo, ...(REAL ? {} : { endpoint: `http://127.0.0.1:${PORT}/__github` }) });
+
+let assetServer = null;
+if (REMOTE_ASSETS) {
+  const staged = new Map(stagedFiles().files.map((f) => [`/${f.path}`, f.source]));
+  const cors = { "access-control-allow-origin": origin, "access-control-expose-headers": "Content-Length, Content-Range, Accept-Ranges" };
+  assetServer = http.createServer((req, res) => {
+    const url = decodeURIComponent(new URL(req.url, "http://x").pathname);
+    if (req.method === "OPTIONS") {
+      res.writeHead(204, { ...cors, "access-control-allow-methods": "GET, HEAD", "access-control-allow-headers": "*", "access-control-max-age": "86400" });
+      return res.end();
+    }
+    const source = staged.get(url);
+    assetAsks.push(url);
+    if (!source) { res.writeHead(404, cors); return res.end(); }
+    if (url.startsWith(BUSYTEX_DIR)) busytexServed.push(url.slice(BUSYTEX_DIR.length));
+    sendFile(req, res, url, source, cors);
+  });
+  await new Promise((r) => assetServer.listen(ASSET_PORT, "127.0.0.1", r));
+  console.log(`assets from ${ASSET_BASE} (${staged.size} files as staged), the app from ${origin}`);
+}
 
 // GitHub's sign-in through a real bridge and the fake GitHub's device flow.
 const FAKE_GITHUB = "http://127.0.0.1:9100";
@@ -276,6 +323,12 @@ async function put(branch, files) {
 // ------------------------------------------------------------------- run
 
 async function run() {
+  // SMOKE_ONLY=busytex: the BusyTeX section alone, for working on it.
+  if (process.env.SMOKE_ONLY === "busytex") {
+    await send("Page.enable");
+    await send("Runtime.enable");
+    return busytexSection();
+  }
   const THESIS = `opencode-${RUN}-Thesis`;
   const NOTES = `opencode-${RUN}-Old-Notes`;
   await put(THESIS, { "manifest.json": "{}", "project/main.tex": "a" });
@@ -428,6 +481,11 @@ async function run() {
   record("the template opens the editor with its files handed over", /seed=[0-9a-f]{24}/.test(await page(`location.search`)));
   const t0 = Date.now();
   record("the new project boots", await waitFor("boot", `!document.getElementById("switch").disabled`, 240000), `${((Date.now() - t0) / 1000).toFixed(1)} s`);
+  if (REMOTE_ASSETS) {
+    const parts = assetAsks.filter((u) => /\/parts\/tex-disk-\d+-\d+\.img\.zst$/.test(u));
+    record("the disk came from the asset host, as .img.zst parts", parts.length > 0, `${parts.length} parts`);
+    record("the image's record and saved machine too", ["image.json", "boot-state.zst"].every((n) => assetAsks.includes(`/spikes/tex/image/${n}`)));
+  }
   record("the opening screen goes", await waitFor("opening screen", `document.getElementById("opening").hidden`, 5000));
   await waitFor("tree", `document.querySelectorAll("#filetree .tree-file").length >= 2`, 15000);
   const tree = await page(`[...document.querySelectorAll("#filetree .tree-file")].map(f => f.dataset.path).sort().join()`);
@@ -531,24 +589,27 @@ async function run() {
   }, REAL ? 60000 : 10000);
   record("the list shows the zip project by its title", shown, (await rowTitles()).join(" | "));
 
-  if (BUSYTEX) {
-    section("BusyTeX kept in this browser");
-    busytexServed.length = 0;
-    await go(`${origin}/__busytex.html`);
-    await waitFor("BusyTeX", `!!window.__busytex`, 300000);
-    const first = await page(`window.__busytex`);
-    console.log(`      | ${first.summary}`);
-    record("the first load compiles", first.pdf > 0 && !first.err, first.err || "");
-    busytexServed.length = 0;
-    await go(`${origin}/__busytex.html?plant=1`);
-    await waitFor("BusyTeX again", `!!window.__busytex`, 300000);
-    const second = await page(`window.__busytex`);
-    console.log(`      | ${second.summary}`);
-    record("the next asks the server for SOURCE.txt alone", JSON.stringify(busytexServed) === '["SOURCE.txt"]', busytexServed.join(", "));
-    record("and says it downloaded nothing", /nothing downloaded/.test(second.summary || ""));
-    record("and compiles", second.pdf > 0 && !second.err, second.err || "");
-    record("a stale pack's entry is removed", !second.metadata.some((k) => k.includes("texlive-basic")) && /texlive-basic/.test(second.summary || ""));
-  }
+  if (BUSYTEX) await busytexSection();
+}
+
+async function busytexSection() {
+  section("BusyTeX kept in this browser");
+  busytexServed.length = 0;
+  await go(`${origin}/__busytex.html`);
+  await waitFor("BusyTeX", `!!window.__busytex`, 300000);
+  const first = await page(`window.__busytex`);
+  console.log(`      | ${first.summary}`);
+  console.log(`      | first load asked for: ${busytexServed.join(", ")}; pack entries after: ${first.metadata.length}`);
+  record("the first load compiles", first.pdf > 0 && !first.err, first.err || "");
+  busytexServed.length = 0;
+  await go(`${origin}/__busytex.html?plant=1`);
+  await waitFor("BusyTeX again", `!!window.__busytex`, 300000);
+  const second = await page(`window.__busytex`);
+  console.log(`      | ${second.summary}`);
+  record("the next asks the server for SOURCE.txt alone", JSON.stringify(busytexServed) === '["SOURCE.txt"]', busytexServed.join(", "));
+  record("and says it downloaded nothing", /nothing downloaded/.test(second.summary || ""));
+  record("and compiles", second.pdf > 0 && !second.err, second.err || "");
+  record("a stale pack's entry is removed", !second.metadata.some((k) => k.includes("texlive-basic")) && /texlive-basic/.test(second.summary || ""));
 }
 
 // ------------------------------------------------------------------- clean up
@@ -570,6 +631,9 @@ async function cleanUp() {
 
 let crashed = null;
 try { await run(); } catch (err) { crashed = err; record("the run reached its end", false, err.message); }
+if (REMOTE_ASSETS) {
+  record("the app's own server was asked for no large asset", appAssetAsks.length === 0, appAssetAsks.slice(0, 3).join(", "));
+}
 await cleanUp().catch((err) => console.log(`clean-up failed: ${err.message}`));
 if (pageErrors.length) record("no page errors", false, pageErrors.slice(0, 3).join(" / "));
 console.log(`\n${passed} passed, ${failed} failed`);
@@ -578,6 +642,7 @@ for (const h of helpers) h.kill();
 ws.close();
 chrome.kill();
 server.close();
+assetServer?.close();
 await sleep(1500);
 try { rmSync(profile, { recursive: true, force: true }); } catch { /* Chrome may still hold it */ }
 process.exit(failed || crashed ? 1 : 0);

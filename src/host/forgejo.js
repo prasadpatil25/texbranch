@@ -146,6 +146,51 @@ export class ForgejoHost extends Host {
     return branch;
   }
 
+  /**
+   * The branch list carries each head commit. Pages stop on an empty one, as
+   * history() does: an instance's page maximum may be below what was asked.
+   */
+  async listBranches() {
+    const branches = [];
+    for (let page = 1; page <= 100; page++) {
+      const list = await this.request("GET", this.base(`/branches?limit=50&page=${page}`));
+      if (!list || !list.length) break;
+      for (const b of list) {
+        const c = b.commit || {};
+        branches.push({
+          name: b.name,
+          commit: c.id,
+          when: c.timestamp || null,
+          message: (c.message || "").split("\n")[0],
+          author: (c.author && (c.author.username || c.author.name)) || ""
+        });
+      }
+    }
+    return { defaultBranch: (await this.repository()).defaultBranch, branches };
+  }
+
+  async account() {
+    const user = await this.request("GET", "/user");
+    return { login: user.login };
+  }
+
+  async repositories({ limit = 300 } = {}) {
+    const out = [];
+    for (let page = 1; out.length < limit; page++) {
+      const list = await this.request("GET", `/user/repos?limit=50&page=${page}`);
+      if (!list || !list.length) break;
+      for (const r of list) {
+        out.push({
+          fullName: r.full_name,
+          private: !!r.private,
+          canWrite: !!(r.permissions && r.permissions.push),
+          when: r.updated_at || null
+        });
+      }
+    }
+    return out.slice(0, limit);
+  }
+
   async readTree(treeIsh) {
     // The recursive listing comes in pages, a server setting deep (1,000
     // entries by default), and says how many entries the whole tree has. A

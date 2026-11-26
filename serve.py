@@ -6,7 +6,7 @@ v86's AsyncXHRBuffer streams a disk image with `Range: bytes=...`, so the
 async-buffer test needs a server that answers 206 properly.
 
     python serve.py [port ...]    default 8000 8001
-    python serve.py --open        the same, and open a machine in a browser
+    python serve.py --open        the same, and open the projects page in a browser
     python serve.py --bridge      the same, and start tools/bridge.mjs beside it
     python serve.py --bridge --github-client-id ID    ... offering GitHub sign-in
 
@@ -208,8 +208,10 @@ if __name__ == "__main__":
             print("    could not start the bridge: %s" % err, flush=True)
 
     if OPEN:
-        # ?serve boots a machine, serves it and checks it, with nothing to type.
-        start = "http://localhost:%d/app/?serve" % PORTS[0]
+        # The LaTeX app's starting page: sign in, pick a project, open it.
+        # (app/?serve, which boots the older app's machine and serves it, is
+        # still there to open by hand.)
+        start = "http://localhost:%d/app/projects.html" % PORTS[0]
         print("    opening %s" % start, flush=True)
         threading.Timer(1.0, lambda: webbrowser.open(start)).start()
     try:

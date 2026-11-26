@@ -1,0 +1,443 @@
+// The chrome around tex.js on the Overleaf-shaped editor (app/editor.html).
+//
+// tex.js is the editor: it boots the machine, opens files, compiles, syncs
+// and owns every element it looks up by id. This module adds what Overleaf
+// puts around those: the menu bar, the icon rail, a layout switch, the
+// editor's toolbar, and a screen over the panes while the project opens.
+// It never reaches into tex.js's state. It reads the page (a button tex.js
+// enabled, the file tree's open row, the status line), clicks tex.js's own
+// buttons, and edits through the CodeMirror view tex.js made, found from its
+// DOM: editor.html's import map hands this module the same CodeMirror
+// instances, so EditorView.findFromDOM and the history commands work on it.
+//
+// What "booted" means here is what tex.js does at the end of a boot: it
+// enables Close project (#switch). A boot that failed enables Open (#boot)
+// again with the machine still not running.
+
+import { EditorView, runScopeHandlers } from "@codemirror/view";
+import { EditorSelection } from "@codemirror/state";
+import { undo, redo, toggleComment, selectAll } from "@codemirror/commands";
+import { openSearchPanel, gotoLine } from "@codemirror/search";
+import { toggleWrap } from "../src/tex/assist.js";
+import { insertion, INSERTIONS, HEADINGS, STYLES } from "../src/tex/insert.js";
+import { titleOf, readAuth } from "../src/tex/projects.js";
+import { isBuildOutput } from "../src/tex/project.js";
+import { storageReport, keepStorage, clearBusytexCopy } from "../src/tex/busytex-cache.js";
+
+const $ = (id) => document.getElementById(id);
+const params = new URLSearchParams(location.search);
+const branch = params.get("branch");
+
+// This page opens a project; the list of them is where one is chosen.
+if (!branch) location.replace("./projects.html");
+
+// The projects page passes a title the user chose (src/tex/meta.js); the
+// branch name read as words otherwise.
+const title = params.get("title") || titleOf(branch || "");
+$("projTitle").textContent = title;
+$("projBranch").textContent = branch && branch !== title ? branch : "";
+$("openingTitle").textContent = `Opening ${title}`;
+document.title = `${title} - LaTeX on git`;
+$("classicLink").href = `./tex.html?${params}`;
+$("pdfEmpty").hidden = true;
+
+const booted = () => !$("switch").disabled;
+
+// ------------------------------------------------------------------ menus
+
+function closeMenus(except = null) {
+  for (const m of document.querySelectorAll("[data-menu].open")) if (m !== except) m.classList.remove("open");
+}
+
+for (const menu of document.querySelectorAll("[data-menu]")) {
+  const button = menu.querySelector(":scope > .menu-btn");
+  button.addEventListener("click", (event) => {
+    event.stopPropagation();
+    const open = !menu.classList.contains("open");
+    closeMenus(menu);
+    menu.classList.toggle("open", open);
+    if (open) refreshChecks();
+    if (open && menu.contains($("busytexStore"))) showStorage();
+  });
+  // Moving across the bar with a menu open opens the next, as menu bars do.
+  button.addEventListener("mouseenter", () => {
+    if (menu.closest(".menus") && document.querySelector(".menus [data-menu].open") && !menu.classList.contains("open")) {
+      closeMenus(menu);
+      menu.classList.add("open");
+      refreshChecks();
+    }
+  });
+  // A command chosen closes its menu; a checkbox or a select does not.
+  menu.querySelector(".menu-pop").addEventListener("click", (event) => {
+    if (event.target.closest("button, a")) closeMenus();
+  });
+}
+document.addEventListener("click", (event) => {
+  if (!event.target.closest("[data-menu]")) closeMenus();
+});
+document.addEventListener("keydown", (event) => {
+  if (event.key === "Escape") closeMenus();
+});
+
+// A menu entry that stands for a button tex.js owns: clicking it clicks that
+// button, and it is enabled exactly when that button is.
+for (const item of document.querySelectorAll("[data-proxy]")) {
+  const target = $(item.dataset.proxy);
+  const mirror = () => { item.disabled = target.disabled; };
+  mirror();
+  new MutationObserver(mirror).observe(target, { attributes: true, attributeFilter: ["disabled"] });
+  item.addEventListener("click", () => target.click());
+}
+
+// ------------------------------------------------------------------ the editor
+
+const mac = /Mac|iPhone|iPad/.test(navigator.platform);
+
+function editorView() {
+  const dom = $("editor").querySelector(".cm-editor");
+  return dom ? EditorView.findFromDOM(dom) : null;
+}
+
+/** The view, when a text file is open in it and the machine is running. */
+function activeView() {
+  const view = editorView();
+  if (!view || $("editor").hidden || !booted()) return null;
+  return view;
+}
+
+/** A key the editor's own keymap binds (Ctrl+S saves), run as if pressed. */
+function press(view, key, { shift = false } = {}) {
+  const event = new KeyboardEvent("keydown", { key, ctrlKey: !mac, metaKey: mac, shiftKey: shift });
+  return runScopeHandlers(view, event, "editor");
+}
+
+/** tex.js's own wrap for Ctrl+B and Ctrl+I, for any one-argument command. */
+function wrap(view, command) {
+  const st = view.state;
+  if (st.readOnly) return;
+  const slice = (a, b) => st.sliceDoc(a, b);
+  view.dispatch(st.update(st.changeByRange((range) => {
+    const answer = toggleWrap(slice, st.doc.length, range.from, range.to, command);
+    return { changes: st.changes(answer.changes), range: EditorSelection.range(answer.anchor, answer.head) };
+  }), { scrollIntoView: true, userEvent: "input" }));
+}
+
+function insert(view, kind) {
+  const st = view.state;
+  if (st.readOnly) return;
+  const { from, to } = st.selection.main;
+  const line = st.doc.lineAt(from);
+  const lineStart = !st.sliceDoc(line.from, from).trim();
+  const out = insertion(kind, st.sliceDoc(from, to), { lineStart });
+  // A block insertion at the start of an indented line keeps the indent off
+  // its first line: the text begins where the cursor is.
+  view.dispatch({
+    changes: { from, to, insert: out.text },
+    selection: EditorSelection.range(from + out.from, from + out.to),
+    scrollIntoView: true,
+    userEvent: "input"
+  });
+}
+
+const COMMANDS = {
+  undo: (v) => undo(v),
+  redo: (v) => redo(v),
+  find: (v) => openSearchPanel(v),
+  gotoLine: (v) => gotoLine(v),
+  comment: (v) => toggleComment(v),
+  selectAll: (v) => selectAll(v),
+  save: (v) => press(v, "s")
+};
+
+function runEditor(fn) {
+  const view = activeView();
+  if (!view) {
+    flash(booted() ? "Open a text file first." : "The editor works once the project is open.");
+    return;
+  }
+  fn(view);
+  view.focus();
+}
+
+function flash(text) {
+  const el = $("status");
+  el.className = "status warn";
+  el.textContent = text;
+}
+
+// The Insert and Format menus, from the lists their module keeps.
+for (const [kind, label] of Object.entries(INSERTIONS)) {
+  const b = document.createElement("button");
+  b.dataset.insert = kind;
+  b.textContent = label;
+  $("insertMenu").append(b);
+}
+{
+  const menu = $("formatMenu");
+  const group = (text) => { const g = document.createElement("div"); g.className = "group"; g.textContent = text; menu.append(g); };
+  group("Text");
+  for (const [command, label] of Object.entries(STYLES)) {
+    const b = document.createElement("button");
+    b.dataset.style = command;
+    b.innerHTML = `<span></span>${command === "textbf" ? '<span class="kbd">Ctrl+B</span>' : command === "textit" ? '<span class="kbd">Ctrl+I</span>' : ""}`;
+    b.firstChild.textContent = label;
+    menu.append(b);
+  }
+  menu.append(document.createElement("hr"));
+  group("Heading");
+  for (const [command, label] of Object.entries(HEADINGS)) {
+    const b = document.createElement("button");
+    b.dataset.style = command;
+    b.textContent = label;
+    menu.append(b);
+  }
+}
+
+document.addEventListener("click", (event) => {
+  const el = event.target.closest("[data-cmd], [data-insert], [data-style]");
+  if (!el || el.disabled) return;
+  if (el.dataset.cmd) runEditor(COMMANDS[el.dataset.cmd]);
+  else if (el.dataset.insert) runEditor((v) => insert(v, el.dataset.insert));
+  else runEditor((v) => wrap(v, el.dataset.style));
+});
+
+// The open file's name on the editor's tab. tex.js says it two ways: the
+// tree's highlighted row, drawn when the tree is, and the save line, which
+// names the file the moment it opens: the bare name, or the name followed by
+// a dash and "unsaved" or "preview", or "opening" before it. Whichever
+// spoke last wins; the save line's text is a file only if the tree has it.
+/** The dash tex.js puts between a file name and what it says of it. */
+const DASH = String.fromCharCode(0x2014);
+let openPath = "";
+function showFileTab() {
+  $("fileTabName").textContent = openPath ? openPath.split("/").pop() : "No file open";
+  $("fileTab").title = openPath;
+  // The save line repeating the tab says nothing; its other words stay.
+  $("savestate").style.visibility = $("savestate").textContent === openPath ? "hidden" : "";
+}
+function fromTree() {
+  // Build outputs (.aux, .log and the rest, isBuildOutput()) are marked, so
+  // the View menu can keep them out of the tree as Overleaf does.
+  for (const file of $("filetree").querySelectorAll(".tree-file[data-path]")) {
+    file.parentElement.classList.toggle("build", isBuildOutput(file.dataset.path));
+  }
+  const on = $("filetree").querySelector(".tree-file.on");
+  if (on) openPath = on.dataset.path;
+  showFileTab();
+}
+function fromSaveLine() {
+  const named = $("savestate").textContent.replace(/^opening /, "").split(` ${DASH} `)[0];
+  if (named && $("filetree").querySelector(`.tree-file[data-path="${CSS.escape(named)}"]`)) openPath = named;
+  showFileTab();
+}
+new MutationObserver(fromTree).observe($("filetree"), { subtree: true, childList: true, attributes: true, attributeFilter: ["class"] });
+new MutationObserver(fromSaveLine).observe($("savestate"), { childList: true, characterData: true, subtree: true });
+
+// ------------------------------------------------------------------ layout
+
+const LAYOUT_KEY = "editor.layout";
+let layout = "split";
+try { layout = ["split", "editor", "pdf"].includes(localStorage.getItem(LAYOUT_KEY)) ? localStorage.getItem(LAYOUT_KEY) : "split"; } catch { /* ignore */ }
+
+function applyLayout() {
+  const main = document.querySelector("main");
+  main.classList.toggle("only-editor", layout === "editor");
+  main.classList.toggle("only-pdf", layout === "pdf");
+  try { localStorage.setItem(LAYOUT_KEY, layout); } catch { /* ignore */ }
+  refreshChecks();
+}
+
+for (const b of document.querySelectorAll("[data-layout]")) {
+  b.addEventListener("click", () => { layout = b.dataset.layout; applyLayout(); });
+}
+const BUILD_KEY = "editor.showBuild";
+let showBuild = false;
+try { showBuild = localStorage.getItem(BUILD_KEY) === "1"; } catch { /* ignore */ }
+function applyBuild() {
+  $("filetree").classList.toggle("hide-build", !showBuild);
+  try { localStorage.setItem(BUILD_KEY, showBuild ? "1" : ""); } catch { /* ignore */ }
+  refreshChecks();
+}
+for (const b of document.querySelectorAll("[data-view]")) {
+  b.addEventListener("click", () => {
+    if (b.dataset.view === "build") { showBuild = !showBuild; applyBuild(); return; }
+    $(b.dataset.view === "files" ? "sidebarToggle" : "panelToggle").click();
+  });
+}
+for (const b of document.querySelectorAll("[data-panel]")) {
+  b.addEventListener("click", () => document.querySelector(`#panel .tab[data-pane="${b.dataset.panel}"]`).click());
+}
+
+const filesShown = () => !$("sidebar").classList.contains("collapsed");
+const panelShown = () => !$("panel").classList.contains("collapsed");
+const activeTab = () => document.querySelector("#panel .tab.active")?.dataset.pane;
+
+// The rail: the file tree, and one button per tab of the bottom panel, each
+// showing its tab or, when it is the one showing, folding the panel away.
+for (const b of document.querySelectorAll("[data-rail]")) {
+  b.addEventListener("click", () => {
+    const which = b.dataset.rail;
+    if (which === "files") $("sidebarToggle").click();
+    else if (panelShown() && activeTab() === which) $("panelToggle").click();
+    else document.querySelector(`#panel .tab[data-pane="${which}"]`).click();
+    refreshChecks();
+  });
+}
+
+function refreshChecks() {
+  for (const b of document.querySelectorAll("[data-layout]")) b.querySelector(".check").textContent = b.dataset.layout === layout ? "✓" : "";
+  for (const b of document.querySelectorAll("[data-view]")) {
+    const on = b.dataset.view === "files" ? filesShown() : b.dataset.view === "build" ? showBuild : panelShown();
+    b.querySelector(".check").textContent = on ? "✓" : "";
+  }
+  for (const b of document.querySelectorAll("[data-rail]")) {
+    const which = b.dataset.rail;
+    b.classList.toggle("on", which === "files" ? filesShown() : panelShown() && activeTab() === which);
+  }
+}
+new MutationObserver(refreshChecks).observe($("sidebar"), { attributes: true, attributeFilter: ["class"] });
+new MutationObserver(refreshChecks).observe($("panel"), { subtree: true, attributes: true, attributeFilter: ["class"] });
+applyLayout();
+applyBuild();
+
+// The compile's error count on the rail's log button.
+new MutationObserver(() => {
+  const n = $("diagnostics").querySelectorAll(".d.error").length;
+  $("errBadge").hidden = n === 0;
+  $("errBadge").textContent = n > 99 ? "99+" : String(n);
+}).observe($("diagnostics"), { childList: true, subtree: true });
+
+// "Compile to see the PDF" until there is one to see.
+const showPdfHint = () => { $("pdfEmpty").hidden = !booted() || $("pdfpages").childElementCount > 0; };
+new MutationObserver(showPdfHint).observe($("pdfpages"), { childList: true });
+
+// The status line keeps its whole text as a tooltip; the bar shows the start.
+new MutationObserver(() => { $("status").title = $("status").textContent; })
+  .observe($("status"), { childList: true, characterData: true, subtree: true });
+
+// ------------------------------------------------------------------ opening the project
+
+const opening = $("opening");
+let bootStarted = $("boot").disabled;
+
+function failed(message) {
+  opening.classList.add("failed");
+  $("openingStep").textContent = "The project did not open.";
+  $("openingError").hidden = !message;
+  $("openingError").textContent = message || "";
+  $("conn").hidden = false;
+  $("token").value ? $("boot").focus() : $("token").focus();
+}
+
+function opened() {
+  opening.classList.add("done");
+  setTimeout(() => { opening.hidden = true; }, 300);
+  showPdfHint();
+  refreshChecks();
+}
+
+// The newest console line is the step the boot is on.
+new MutationObserver(() => {
+  if (opening.hidden) return;
+  const last = $("log").lastElementChild;
+  if (last && !opening.classList.contains("failed")) $("openingStep").textContent = last.textContent;
+}).observe($("log"), { childList: true });
+
+new MutationObserver(() => { if (booted()) opened(); })
+  .observe($("switch"), { attributes: true, attributeFilter: ["disabled"] });
+
+new MutationObserver(() => {
+  if (booted()) return;
+  if ($("boot").disabled) {
+    // Started (again): the form steps aside while it runs.
+    bootStarted = true;
+    opening.classList.remove("failed");
+    $("openingError").hidden = true;
+    $("conn").hidden = true;
+  } else if (bootStarted) {
+    failed($("status").className.includes("bad") ? $("status").textContent : "");
+  }
+}).observe($("boot"), { attributes: true, attributeFilter: ["disabled"] });
+
+// A connection the token could not make never starts a boot: say why.
+new MutationObserver(() => {
+  if (!booted() && !$("boot").disabled && $("status").className.includes("bad")) failed($("status").textContent);
+}).observe($("status"), { attributes: true, attributeFilter: ["class"] });
+
+{
+  let auth = null;
+  try { auth = readAuth({ session: sessionStorage, local: localStorage }); } catch { /* no storage */ }
+  const kind = params.get("host") || (auth && auth.kind);
+  if (!auth || auth.kind !== kind) {
+    opening.classList.add("failed");
+    $("openingStep").textContent = "Sign in to open this project: enter an access token, or sign in on the projects page.";
+    $("conn").hidden = false;
+    $("token").focus();
+  }
+}
+
+$("connect").addEventListener("click", () => { $("openingError").hidden = true; });
+$("showBootLog").addEventListener("click", () => document.querySelector('#panel .tab[data-pane="boot"]').click());
+
+// ------------------------------------------------------------------ BusyTeX's copy
+
+const MB = (bytes) => (bytes >= 1073741824 ? `${(bytes / 1073741824).toFixed(1)} GB` : `${Math.round(bytes / 1048576)} MB`);
+
+/** The settings' line on what this browser keeps of BusyTeX, and whether it may be cleared. */
+async function showStorage() {
+  const line = $("busytexStore");
+  const r = await storageReport();
+  const has = r.packs || r.caches.length > 0;
+  const used = r.usage != null && r.quota != null ? `This site uses ${MB(r.usage)} of the ${MB(r.quota)} the browser allows. ` : "";
+  const what = has ? "BusyTeX is kept in this browser" : "BusyTeX is not in this browser yet; the first compile in the tab downloads it";
+  const kept = r.persisted
+    ? ", and the browser will not clear it on its own."
+    : has ? ", but the browser may clear it when the disk runs low." : ".";
+  line.textContent = used + what + kept;
+  line.classList.toggle("warn", has && !r.persisted);
+  $("busytexKeep").hidden = !!r.persisted;
+  $("busytexClear").disabled = !has;
+}
+
+$("busytexKeep").addEventListener("click", async (event) => {
+  event.stopPropagation();
+  const kept = await keepStorage();
+  await showStorage();
+  if (!kept) {
+    $("busytexStore").textContent += " The browser did not agree to keep it: Chrome decides by how the site is used (a bookmark helps); freeing disk space is what stops the clearing.";
+  }
+});
+
+let clearArmed = null;
+$("busytexClear").addEventListener("click", async (event) => {
+  event.stopPropagation();
+  const button = $("busytexClear");
+  // Twice to clear: the next compile in the tab downloads ~400 MB again.
+  if (!clearArmed) {
+    button.textContent = "Click again to clear it";
+    clearArmed = setTimeout(() => { clearArmed = null; button.textContent = "Clear BusyTeX's copy"; }, 4000);
+    return;
+  }
+  clearTimeout(clearArmed);
+  clearArmed = null;
+  button.textContent = "Clear BusyTeX's copy";
+  const done = await clearBusytexCopy();
+  await showStorage();
+  $("busytexStore").textContent = done.database === "after-reload"
+    ? "Cleared the engine files. The packs are in use by this tab and go when it reloads."
+    : "Cleared. The next compile in the tab downloads BusyTeX again.";
+});
+
+// Home goes through Close project once the machine runs, so the work is
+// synced first; before that there is nothing of this tab's to lose.
+$("home").addEventListener("click", (event) => {
+  if (booted()) {
+    event.preventDefault();
+    $("switch").click();
+  }
+});
+
+if (booted()) opened();
+refreshChecks();
+fromTree();
+fromSaveLine();

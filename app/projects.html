@@ -1,0 +1,479 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Projects - LaTeX on git</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Archivo:wght@500;600;700&family=IBM+Plex+Mono:wght@400;500&family=IBM+Plex+Sans:wght@400;500;600&display=swap">
+<script>
+  // The editor's theme key, applied before the first paint (tex.html does the same).
+  try {
+    const savedTheme = localStorage.getItem("tex.theme");
+    if (savedTheme === "light" || savedTheme === "dark") document.documentElement.dataset.theme = savedTheme;
+  } catch { /* storage may be unavailable */ }
+</script>
+<style>
+/* The editor's palette (app/tex.html), so the pages read as one app. */
+:root {
+  color-scheme: light;
+  --bg: #EFF2F1; --surface: #FBFCFC; --surface-2: #E6EBE9;
+  --ink: #131C1A; --ink-2: #4A5754; --ink-3: #6E7C78;
+  --rule: #D1D9D6; --rule-soft: #E1E7E5;
+  --accent: #14685A; --accent-ink: #FFFFFF; --accent-soft: #DBEAE5;
+  --warn: #8A6318; --warn-soft: #F0E6CE;
+  --crit: #8E4230; --crit-soft: #F2DDD7;
+  --side: #E3E9E7;
+  --shadow: 0 10px 30px rgba(10, 20, 18, .14);
+}
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) {
+    color-scheme: dark;
+    --bg: #0D1412; --surface: #141D1A; --surface-2: #1A2521;
+    --ink: #E1E9E6; --ink-2: #A2B0AC; --ink-3: #7E8C88;
+    --rule: #263330; --rule-soft: #1E2A27;
+    --accent: #55C4A6; --accent-ink: #08130F; --accent-soft: #16322B;
+    --warn: #D6A751; --warn-soft: #2C2617;
+    --crit: #DD8A72; --crit-soft: #32201B;
+    --side: #101815;
+    --shadow: 0 10px 30px rgba(0, 0, 0, .45);
+  }
+}
+:root[data-theme="dark"] {
+  color-scheme: dark;
+  --bg: #0D1412; --surface: #141D1A; --surface-2: #1A2521;
+  --ink: #E1E9E6; --ink-2: #A2B0AC; --ink-3: #7E8C88;
+  --rule: #263330; --rule-soft: #1E2A27;
+  --accent: #55C4A6; --accent-ink: #08130F; --accent-soft: #16322B;
+  --warn: #D6A751; --warn-soft: #2C2617;
+  --crit: #DD8A72; --crit-soft: #32201B;
+  --side: #101815;
+  --shadow: 0 10px 30px rgba(0, 0, 0, .45);
+}
+
+* { box-sizing: border-box; }
+html, body { margin: 0; height: 100%; }
+body { background: var(--bg); color: var(--ink); font: 14px/1.45 "IBM Plex Sans", system-ui, sans-serif; }
+button, input, select { font: inherit; color: inherit; }
+a { color: var(--accent); }
+[hidden] { display: none !important; }
+.mono { font-family: "IBM Plex Mono", ui-monospace, monospace; }
+svg.i { width: 16px; height: 16px; flex: none; fill: none; stroke: currentColor; stroke-width: 1.8; stroke-linecap: round; stroke-linejoin: round; }
+
+/* --- buttons -------------------------------------------------------------- */
+.btn {
+  display: inline-flex; align-items: center; gap: 6px;
+  border: 1px solid var(--rule); background: var(--surface); color: var(--ink);
+  padding: 6px 12px; border-radius: 999px; cursor: pointer; white-space: nowrap; text-decoration: none;
+}
+.btn:hover:not(:disabled) { border-color: var(--ink-3); }
+.btn:disabled { opacity: .5; cursor: default; }
+.btn.primary { background: var(--accent); color: var(--accent-ink); border-color: var(--accent); font-weight: 600; }
+.btn.primary:hover:not(:disabled) { filter: brightness(1.08); }
+.btn.danger { color: var(--crit); }
+.btn.danger.solid { background: var(--crit); color: #fff; border-color: var(--crit); }
+.btn.block { width: 100%; justify-content: center; }
+.icon-btn {
+  display: inline-grid; place-items: center; width: 30px; height: 30px;
+  border: 0; background: transparent; color: var(--ink-2); border-radius: 6px; cursor: pointer;
+}
+.icon-btn:hover { background: var(--surface-2); color: var(--ink); }
+.icon-btn.danger:hover { color: var(--crit); }
+:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+
+/* --- pop-up menus ---------------------------------------------------------- */
+.pop { position: relative; }
+.pop-menu {
+  display: none; position: absolute; top: calc(100% + 6px); left: 0; z-index: 40; min-width: 220px;
+  background: var(--surface); border: 1px solid var(--rule); border-radius: 8px; box-shadow: var(--shadow); padding: 5px;
+}
+.pop.open .pop-menu { display: block; }
+.pop.right .pop-menu { left: auto; right: 0; }
+.pop-menu button {
+  display: flex; align-items: center; gap: 10px; width: 100%; text-align: left; padding: 7px 10px;
+  border: 0; border-radius: 5px; background: transparent; cursor: pointer; font-size: 13.5px; color: var(--ink);
+}
+.pop-menu button:hover { background: var(--surface-2); }
+.pop-menu button.danger { color: var(--crit); }
+.pop-menu hr { border: 0; border-top: 1px solid var(--rule-soft); margin: 5px 4px; }
+.pop-menu .sub { display: block; color: var(--ink-3); font-size: 12px; }
+
+/* --- sign-in -------------------------------------------------------------- */
+#signin { min-height: 100%; display: grid; place-items: center; padding: 24px 16px; }
+.card {
+  width: min(460px, 100%); background: var(--surface); border: 1px solid var(--rule);
+  border-radius: 12px; padding: 28px; box-shadow: var(--shadow);
+}
+.brand { display: flex; align-items: center; gap: 10px; margin-bottom: 18px; }
+.brand .mark {
+  width: 34px; height: 34px; border-radius: 9px; background: var(--accent); color: var(--accent-ink);
+  display: grid; place-items: center; font: 700 15px "Archivo", sans-serif; letter-spacing: -.5px; flex: none;
+}
+.brand .name { font: 700 18px "Archivo", sans-serif; }
+.brand .sub { color: var(--ink-3); font-size: 12px; }
+.card h2 { font: 600 20px "Archivo", sans-serif; margin: 0 0 4px; }
+.card p.lead { color: var(--ink-2); margin: 0 0 18px; }
+.field { display: grid; gap: 5px; margin-bottom: 14px; }
+.field label { font-size: 12px; font-weight: 600; color: var(--ink-2); }
+.field input[type=text], .field input[type=password], .field select, .text {
+  width: 100%; padding: 8px 10px; border: 1px solid var(--rule); border-radius: 6px; background: var(--bg);
+}
+.field input:focus, .field select:focus, .text:focus { outline: none; border-color: var(--accent); }
+.field .hint, .hint { font-size: 12px; color: var(--ink-3); }
+.check { display: flex; align-items: flex-start; gap: 8px; margin: 4px 0 18px; font-size: 13px; color: var(--ink-2); }
+.check input { margin-top: 3px; }
+.card .actions { display: flex; justify-content: space-between; align-items: center; gap: 8px; }
+.msg { font-size: 13px; margin: 0 0 12px; padding: 8px 10px; border-radius: 6px; }
+.msg.bad { background: var(--crit-soft); color: var(--crit); }
+.msg.ok { background: var(--accent-soft); color: var(--accent); }
+.msg.idle { background: var(--surface-2); color: var(--ink-2); }
+.or { display: flex; align-items: center; gap: 10px; color: var(--ink-3); font-size: 12px; margin: 16px 0; }
+.or::before, .or::after { content: ""; flex: 1; border-top: 1px solid var(--rule); }
+.devicecode { text-align: center; padding: 12px; border: 1px dashed var(--rule); border-radius: 8px; margin-bottom: 14px; }
+.devicecode .code { font: 600 24px "IBM Plex Mono", monospace; letter-spacing: .18em; margin: 6px 0; user-select: all; }
+
+.repo-list { max-height: 300px; overflow: auto; border: 1px solid var(--rule); border-radius: 6px; margin: 8px 0 14px; }
+.repo-list .grp { padding: 8px 12px 4px; font-size: 11px; text-transform: uppercase; letter-spacing: .06em; color: var(--ink-3); background: var(--surface); position: sticky; top: 0; }
+.repo-list button {
+  display: flex; width: 100%; align-items: center; gap: 8px; text-align: left;
+  padding: 9px 12px; border: 0; border-bottom: 1px solid var(--rule-soft); background: transparent; cursor: pointer;
+}
+.repo-list button:hover { background: var(--surface-2); }
+.repo-list .when { margin-left: auto; color: var(--ink-3); font-size: 12px; white-space: nowrap; }
+.repo-list .empty { padding: 12px; color: var(--ink-3); font-size: 13px; }
+.tag-pill { font-size: 11px; padding: 1px 7px; border-radius: 999px; background: var(--surface-2); color: var(--ink-2); white-space: nowrap; }
+.tag-pill.open { background: var(--warn-soft); color: var(--warn); }
+
+/* --- the app shell -------------------------------------------------------- */
+#app { display: grid; grid-template-columns: 248px minmax(0, 1fr); min-height: 100%; }
+aside.side {
+  background: var(--side); border-right: 1px solid var(--rule);
+  display: flex; flex-direction: column; padding: 16px 12px; gap: 6px;
+  position: sticky; top: 0; height: 100vh; overflow: auto;
+}
+aside .brand { margin: 0 4px 14px; }
+aside .newwrap { margin-bottom: 10px; }
+aside .newwrap > .btn { width: 100%; justify-content: center; padding: 8px; }
+aside .newwrap .pop-menu { width: 100%; }
+.nav button {
+  display: flex; width: 100%; align-items: center; gap: 10px; padding: 7px 10px;
+  border: 0; border-radius: 6px; background: transparent; cursor: pointer; color: var(--ink-2); text-align: left;
+}
+.nav button:hover { background: var(--surface-2); color: var(--ink); }
+.nav button.active { background: var(--accent-soft); color: var(--accent); font-weight: 600; }
+.nav .count { margin-left: auto; font-size: 12px; color: var(--ink-3); }
+.side-label { display: flex; align-items: center; font-size: 11px; text-transform: uppercase; letter-spacing: .06em; color: var(--ink-3); padding: 12px 10px 4px; }
+.side-label button { margin-left: auto; border: 0; background: transparent; color: var(--ink-3); cursor: pointer; padding: 0 2px; font-size: 12px; text-transform: none; letter-spacing: 0; }
+.side-label button:hover { color: var(--accent); }
+.tagnav .tagrow { display: flex; align-items: center; border-radius: 6px; }
+.tagnav .tagrow:hover { background: var(--surface-2); }
+.tagnav .tagrow button.go { flex: 1; min-width: 0; }
+.tagnav .tagrow button.go span.nm { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.tagnav .tagrow .edit { opacity: 0; width: 26px; height: 26px; }
+.tagnav .tagrow:hover .edit, .tagnav .tagrow .edit:focus-visible { opacity: 1; }
+.dot { width: 9px; height: 9px; border-radius: 50%; flex: none; }
+.tagnav .none { padding: 2px 10px 6px; color: var(--ink-3); font-size: 12px; }
+aside .spacer { flex: 1; min-height: 12px; }
+.side-section { border-top: 1px solid var(--rule); padding-top: 10px; display: grid; gap: 2px; }
+.side-section .label { font-size: 11px; text-transform: uppercase; letter-spacing: .06em; color: var(--ink-3); padding: 0 10px 4px; }
+.repo-name { padding: 0 10px; font-weight: 600; overflow-wrap: anywhere; }
+.who { padding: 2px 10px 6px; color: var(--ink-3); font-size: 12px; }
+
+main.content { padding: 24px 32px 40px; min-width: 0; }
+.top { display: flex; align-items: center; gap: 12px; margin-bottom: 16px; flex-wrap: wrap; }
+.top h1 { font: 600 22px "Archivo", sans-serif; margin: 0; display: flex; align-items: center; gap: 8px; }
+.top .spacer { flex: 1; }
+.searchbar {
+  display: flex; align-items: center; gap: 8px; padding: 0 12px; height: 38px;
+  border: 1px solid var(--rule); border-radius: 8px; background: var(--surface); margin-bottom: 14px; color: var(--ink-3);
+}
+.searchbar:focus-within { border-color: var(--accent); }
+.searchbar input { flex: 1; border: 0; background: transparent; outline: none; height: 100%; }
+#banner { margin-bottom: 14px; }
+.bulk {
+  display: flex; align-items: center; gap: 8px; padding: 8px 12px; margin-bottom: 10px; flex-wrap: wrap;
+  background: var(--accent-soft); border-radius: 8px; color: var(--ink);
+}
+.bulk .spacer { flex: 1; }
+
+.table { background: var(--surface); border: 1px solid var(--rule); border-radius: 10px; }
+table { width: 100%; border-collapse: collapse; table-layout: fixed; }
+th.when-h { width: 30%; }
+th.acts { width: 176px; }
+td { overflow: hidden; text-overflow: ellipsis; }
+td.acts { overflow: visible; }
+th, td { padding: 10px 12px; text-align: left; border-bottom: 1px solid var(--rule-soft); }
+tr:last-child td { border-bottom: 0; }
+th { font-size: 12px; font-weight: 600; color: var(--ink-2); }
+th button.sort { border: 0; background: transparent; padding: 0; font-weight: 600; cursor: pointer; color: inherit; display: inline-flex; align-items: center; gap: 4px; }
+th button.sort .arrow { opacity: 0; }
+th button.sort.on .arrow { opacity: 1; }
+td.sel, th.sel { width: 36px; padding-right: 0; }
+tbody tr:hover { background: var(--surface-2); }
+tbody tr.chosen { background: var(--accent-soft); }
+.title-cell { display: flex; align-items: center; gap: 6px; min-width: 0; flex-wrap: wrap; }
+a.title { color: var(--ink); text-decoration: none; font-weight: 500; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 100%; }
+a.title:hover { color: var(--accent); text-decoration: underline; }
+.chip {
+  display: inline-flex; align-items: center; gap: 5px; font-size: 11.5px; padding: 1px 8px 1px 6px; border-radius: 999px;
+  background: var(--surface-2); color: var(--ink-2); white-space: nowrap; border: 0; cursor: pointer;
+}
+.chip:hover { color: var(--ink); }
+.branch { color: var(--ink-3); font-size: 12px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+td.when { color: var(--ink-2); white-space: nowrap; }
+td.acts { text-align: right; white-space: nowrap; }
+td.acts .icon-btn { opacity: .55; }
+tbody tr:hover td.acts .icon-btn, td.acts .icon-btn:focus-visible, td.acts .pop.open .icon-btn { opacity: 1; }
+.empty-state { padding: 48px 16px; text-align: center; color: var(--ink-2); }
+.empty-state h3 { font: 600 17px "Archivo", sans-serif; margin: 0 0 6px; color: var(--ink); }
+.empty-state p { margin: 0 0 16px; }
+.foot { text-align: center; color: var(--ink-3); font-size: 13px; margin-top: 14px; }
+.skeleton td { color: var(--ink-3); }
+
+/* --- dialogs -------------------------------------------------------------- */
+dialog {
+  border: 1px solid var(--rule); border-radius: 12px; padding: 0; width: min(480px, calc(100vw - 32px));
+  background: var(--surface); color: var(--ink); box-shadow: var(--shadow);
+}
+dialog.wide { width: min(780px, calc(100vw - 32px)); }
+dialog::backdrop { background: rgba(5, 10, 9, .5); }
+dialog form { padding: 22px; }
+dialog h3 { font: 600 18px "Archivo", sans-serif; margin: 0 0 14px; }
+dialog .row { display: flex; justify-content: flex-end; gap: 8px; margin-top: 18px; }
+dialog ul { margin: 8px 0; padding-left: 20px; color: var(--ink-2); }
+dialog .preview { font-size: 12px; color: var(--ink-3); margin-top: 6px; }
+dialog .preview.bad { color: var(--crit); }
+dialog p.body { margin: 0; color: var(--ink-2); }
+.gallery { display: grid; grid-template-columns: repeat(auto-fill, minmax(200px, 1fr)); gap: 10px; }
+.gallery button {
+  text-align: left; border: 1px solid var(--rule); background: var(--bg); border-radius: 10px; padding: 14px; cursor: pointer;
+  display: grid; gap: 6px; align-content: start;
+}
+.gallery button:hover { border-color: var(--accent); }
+.gallery .glyph { width: 36px; height: 44px; border-radius: 4px; background: var(--surface); border: 1px solid var(--rule); display: grid; place-items: center; color: var(--accent); font: 700 12px "Archivo", sans-serif; }
+.gallery b { font-size: 14px; }
+.gallery span { font-size: 12.5px; color: var(--ink-2); }
+.taglist { display: grid; gap: 2px; max-height: 260px; overflow: auto; margin-bottom: 10px; }
+.taglist label { display: flex; align-items: center; gap: 9px; padding: 6px 8px; border-radius: 6px; cursor: pointer; }
+.taglist label:hover { background: var(--surface-2); }
+.taglist .none { color: var(--ink-3); font-size: 13px; padding: 6px 8px; }
+.newtag { display: flex; gap: 8px; }
+.newtag .text { flex: 1; }
+.swatches { display: flex; gap: 6px; margin-top: 10px; }
+.swatches button { width: 22px; height: 22px; border-radius: 50%; border: 2px solid transparent; cursor: pointer; }
+.swatches button.on { border-color: var(--ink); }
+
+/* --- phones --------------------------------------------------------------- */
+@media (max-width: 760px) {
+  #app { grid-template-columns: minmax(0, 1fr); }
+  aside.side { position: static; height: auto; flex-direction: row; flex-wrap: wrap; align-items: center; padding: 10px 16px; overflow: visible; }
+  aside .brand { margin: 0; flex: 1; }
+  aside .newwrap { margin: 0; }
+  aside .newwrap .pop-menu { width: 240px; left: auto; right: 0; }
+  .nav, .side-label, .tagnav, aside .spacer, .side-section { display: none; }
+  main.content { padding: 16px; }
+  th.when-h, td.when { display: none; }
+  .branch { display: none; }
+  th.acts { width: 72px; }
+  td.acts .icon-btn:not(.more) { display: none; }
+  td.acts .icon-btn { opacity: 1; }
+}
+</style>
+</head>
+<body>
+
+<!-- Sign-in: GitHub's own sign-in when the bridge is running, or a token. -->
+<section id="signin" hidden>
+  <div class="card">
+    <div class="brand">
+      <div class="mark">TeX</div>
+      <div><div class="name">LaTeX on git</div><div class="sub">every project is a branch of your repository</div></div>
+    </div>
+
+    <form id="tokenStep">
+      <h2>Sign in</h2>
+      <p class="lead">Your projects live in a git repository on GitHub, GitLab or Codeberg.</p>
+      <div id="signinMsg" class="msg" hidden></div>
+      <div id="oauthBox" hidden>
+        <button class="btn primary block" type="button" id="githubSignIn">
+          <svg class="i" viewBox="0 0 24 24"><path d="M9 19c-4 1.5-4-2-6-2.5m12 5v-3.5c0-1 .1-1.4-.5-2 2.8-.3 5.5-1.4 5.5-6a4.6 4.6 0 0 0-1.3-3.2 4.2 4.2 0 0 0-.1-3.2s-1.1-.3-3.5 1.3a12 12 0 0 0-6.2 0C6.5 2.8 5.4 3.1 5.4 3.1a4.2 4.2 0 0 0-.1 3.2A4.6 4.6 0 0 0 4 9.5c0 4.6 2.7 5.7 5.5 6-.6.6-.6 1.2-.5 2V21"/></svg>
+          Sign in with GitHub
+        </button>
+        <div id="deviceCode" class="devicecode" hidden>
+          <div class="hint">Enter this code at GitHub, then come back to this tab:</div>
+          <div class="code" id="deviceUserCode"></div>
+          <a id="deviceLink" target="_blank" rel="noopener"></a>
+        </div>
+        <div class="or">or use an access token</div>
+      </div>
+      <div class="field">
+        <label for="hostKind">Host</label>
+        <select id="hostKind">
+          <option value="github">GitHub</option>
+          <option value="forgejo">Forgejo / Codeberg</option>
+          <option value="gitlab">GitLab</option>
+        </select>
+      </div>
+      <div class="field">
+        <label for="token">Access token</label>
+        <input type="password" id="token" autocomplete="off" spellcheck="false" placeholder="github_pat_...">
+        <span class="hint" id="tokenHint"></span>
+      </div>
+      <label class="check"><input type="checkbox" id="remember">
+        <span>Keep me signed in on this browser. <span class="hint">This saves the token in the browser's storage, on this computer's disk. Left off, it is forgotten when the tab closes.</span></span></label>
+      <div class="actions">
+        <span></span>
+        <button class="btn primary" id="signinGo" type="submit">Continue</button>
+      </div>
+    </form>
+
+    <form id="repoStep" hidden>
+      <h2>Choose a repository</h2>
+      <p class="lead">Your projects live here, one branch each. Use a repository you keep for papers; a private one is best.</p>
+      <div id="repoMsg" class="msg" hidden></div>
+      <input type="text" class="text" id="repoFilter" placeholder="Filter, or type owner/repo" spellcheck="false" autocomplete="off">
+      <div class="repo-list" id="repoList"><div class="empty">Loading your repositories...</div></div>
+      <div class="actions">
+        <button class="btn" type="button" id="repoBack">Back</button>
+        <button class="btn primary" type="submit" id="repoGo">Open repository</button>
+      </div>
+    </form>
+  </div>
+</section>
+
+<!-- The project list. -->
+<div id="app" hidden>
+  <aside class="side">
+    <div class="brand">
+      <div class="mark">TeX</div>
+      <div class="name">LaTeX on git</div>
+    </div>
+    <div class="pop newwrap" id="newWrap">
+      <button class="btn primary" id="newProject" type="button"><svg class="i" viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></svg>New project</button>
+      <div class="pop-menu">
+        <button type="button" data-new="blank"><svg class="i" viewBox="0 0 24 24"><path d="M6 3h8l4 4v14H6z"/><path d="M14 3v4h4"/></svg><span>Blank project<span class="sub">A one-page document to start from</span></span></button>
+        <button type="button" data-new="template"><svg class="i" viewBox="0 0 24 24"><rect x="3" y="3" width="7" height="9" rx="1"/><rect x="14" y="3" width="7" height="5" rx="1"/><rect x="14" y="12" width="7" height="9" rx="1"/><rect x="3" y="16" width="7" height="5" rx="1"/></svg><span>From a template<span class="sub">Article, report, slides, letter, CV</span></span></button>
+        <button type="button" data-new="zip"><svg class="i" viewBox="0 0 24 24"><path d="M12 16V4M7 9l5-5 5 5M5 20h14"/></svg><span>Upload a project<span class="sub">A .zip, such as Overleaf's download</span></span></button>
+      </div>
+      <input type="file" id="zipInput" accept=".zip,application/zip" hidden>
+    </div>
+    <nav class="nav">
+      <button class="active" data-view="all"><svg class="i" viewBox="0 0 24 24"><path d="M4 5h16M4 12h16M4 19h16"/></svg>All projects<span class="count" id="countAll"></span></button>
+      <button data-view="open"><svg class="i" viewBox="0 0 24 24"><circle cx="12" cy="12" r="8"/><path d="M12 8v4l3 2"/></svg>Open in a tab<span class="count" id="countOpen"></span></button>
+      <button data-view="archived"><svg class="i" viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="4" rx="1"/><path d="M5 8v11h14V8M10 12h4"/></svg>Archived<span class="count" id="countArchived"></span></button>
+      <button data-view="trash"><svg class="i" viewBox="0 0 24 24"><path d="M5 7h14M10 7V4h4v3M7 7l1 13h8l1-13"/></svg>Trash<span class="count" id="countTrash"></span></button>
+    </nav>
+    <div class="side-label">Tags <button type="button" id="newTag" title="New tag">+ New tag</button></div>
+    <div class="tagnav nav" id="tagNav"></div>
+    <div class="spacer"></div>
+    <div class="side-section">
+      <div class="label">Repository</div>
+      <div class="repo-name mono" id="repoName"></div>
+      <div class="who" id="whoami"></div>
+      <div class="nav">
+        <button id="changeRepo"><svg class="i" viewBox="0 0 24 24"><path d="M3 7h13l-3-3M21 17H8l3 3"/></svg>Change repository</button>
+        <button id="themeBtn"><svg class="i" viewBox="0 0 24 24"><path d="M20 14.5A8 8 0 0 1 9.5 4 8 8 0 1 0 20 14.5z"/></svg><span id="themeLabel">Theme</span></button>
+        <button id="signOut"><svg class="i" viewBox="0 0 24 24"><path d="M15 4h4v16h-4M10 8l-4 4 4 4M6 12h10"/></svg>Sign out</button>
+      </div>
+    </div>
+  </aside>
+
+  <main class="content">
+    <div class="top">
+      <h1 id="viewTitle">All projects</h1>
+      <span class="spacer"></span>
+      <button class="icon-btn" id="refresh" title="Refresh the list"><svg class="i" viewBox="0 0 24 24"><path d="M20 11a8 8 0 1 0-2.3 5.7M20 5v6h-6"/></svg></button>
+    </div>
+    <label class="searchbar">
+      <svg class="i" viewBox="0 0 24 24"><circle cx="11" cy="11" r="6"/><path d="M20 20l-4.5-4.5"/></svg>
+      <input type="search" id="search" placeholder="Search in all projects..." autocomplete="off" spellcheck="false">
+    </label>
+    <div id="banner" class="msg" hidden></div>
+    <div class="bulk" id="bulk" hidden>
+      <span id="bulkCount"></span>
+      <span class="spacer"></span>
+      <button class="btn" id="bulkTag"><svg class="i" viewBox="0 0 24 24"><path d="M3 12V4h8l10 10-8 8z"/><circle cx="7.5" cy="8.5" r="1.2"/></svg>Tags</button>
+      <button class="btn" id="bulkZip"><svg class="i" viewBox="0 0 24 24"><path d="M12 4v11M7 10l5 5 5-5M5 20h14"/></svg>Download</button>
+      <button class="btn" id="bulkArchive"><svg class="i" viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="4" rx="1"/><path d="M5 8v11h14V8M10 12h4"/></svg><span>Archive</span></button>
+      <button class="btn" id="bulkRestore"><svg class="i" viewBox="0 0 24 24"><path d="M3 12a9 9 0 1 0 3-6.7M3 4v5h5"/></svg>Restore</button>
+      <button class="btn danger" id="bulkTrash"><svg class="i" viewBox="0 0 24 24"><path d="M5 7h14M10 7V4h4v3M7 7l1 13h8l1-13"/></svg><span>Move to trash</span></button>
+    </div>
+    <div class="table">
+      <table>
+        <thead>
+          <tr>
+            <th class="sel"><input type="checkbox" id="selectAll" aria-label="Select all projects"></th>
+            <th><button class="sort" data-sort="title">Title <span class="arrow">↓</span></button></th>
+            <th class="when-h"><button class="sort on" data-sort="when">Last modified <span class="arrow">↓</span></button></th>
+            <th class="acts" aria-label="Actions"></th>
+          </tr>
+        </thead>
+        <tbody id="rows"></tbody>
+      </table>
+    </div>
+    <div class="foot" id="foot"></div>
+  </main>
+</div>
+
+<!-- A name: a new project, a copy, a rename, a tag. -->
+<dialog id="askDialog">
+  <form method="dialog">
+    <h3 id="askHeading"></h3>
+    <div class="field">
+      <label for="askInput" id="askLabel"></label>
+      <input type="text" id="askInput" class="text" autocomplete="off" spellcheck="false">
+      <div class="preview" id="askPreview"></div>
+    </div>
+    <div class="swatches" id="askSwatches" hidden></div>
+    <p class="hint" id="askNote" style="margin:0"></p>
+    <div class="row">
+      <button class="btn danger" type="button" id="askDelete" hidden style="margin-right:auto" onclick="this.closest('dialog').close('delete')">Delete tag</button>
+      <button class="btn" type="button" onclick="this.closest('dialog').close('cancel')">Cancel</button>
+      <button class="btn primary" id="askGo" value="go"></button>
+    </div>
+  </form>
+</dialog>
+
+<!-- A question with a yes and a no. -->
+<dialog id="confirmDialog">
+  <form method="dialog">
+    <h3 id="confirmHeading"></h3>
+    <p class="body" id="confirmBody"></p>
+    <ul id="confirmList" class="mono"></ul>
+    <p class="hint" id="confirmNote" style="margin:0"></p>
+    <div class="row">
+      <button class="btn" type="button" onclick="this.closest('dialog').close('cancel')">Cancel</button>
+      <button class="btn danger solid" value="go" id="confirmGo"></button>
+    </div>
+  </form>
+</dialog>
+
+<dialog id="templateDialog" class="wide">
+  <form method="dialog">
+    <h3>Start from a template</h3>
+    <div class="gallery" id="gallery"></div>
+    <div class="row">
+      <button class="btn" type="button" onclick="this.closest('dialog').close('cancel')">Cancel</button>
+    </div>
+  </form>
+</dialog>
+
+<dialog id="tagsDialog">
+  <form method="dialog">
+    <h3 id="tagsHeading">Tags</h3>
+    <div class="taglist" id="tagList"></div>
+    <div class="newtag">
+      <input type="text" class="text" id="tagNewName" placeholder="A new tag" autocomplete="off" spellcheck="false">
+      <button class="btn" type="button" id="tagNewAdd">Add</button>
+    </div>
+    <div class="row">
+      <button class="btn" type="button" onclick="this.closest('dialog').close('cancel')">Cancel</button>
+      <button class="btn primary" value="go">Save</button>
+    </div>
+  </form>
+</dialog>
+
+<script type="module" src="./projects.js"></script>
+</body>
+</html>

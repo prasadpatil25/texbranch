@@ -30,7 +30,8 @@ src/tex/           project.js (the project lane), files.js (workspace), compile,
                   outline, folding, word count, spellcheck exclusions), history (versions,
                   line diffs), lint (chktex), syncplan (which lane syncs when),
                   busytex (BusyTeX: the WASM pdfLaTeX and XeLaTeX),
-                  busytex-worker (its single-file .bcf read), busytex-runs
+                  busytex-worker (its single-file .bcf read, and its files
+                  through busytex-cache: this browser's copy), busytex-runs
                   (the engine runs a BusyTeX compile leaves out), bibtex8 (pdfTeX's
                   .aux escapes for BusyTeX's BibTeX), biber (BusyTeX's
                   standalone biber runner, used by both compile lanes),
@@ -38,10 +39,34 @@ src/tex/           project.js (the project lane), files.js (workspace), compile,
                   preamble (a document's preamble dumped as a format),
                   opentype (what a font file says its family and face are),
                   zip (the project as a .zip, and a .zip into the project),
-                  journal (this browser's copy of edits not yet on the branch)
+                  journal (this browser's copy of edits not yet on the branch),
+                  projects (the projects page: a branch listing as projects,
+                  their helper refs, copy/delete/.zip, the stored sign-in),
+                  insert (the editor page's Insert menu: figure, table, lists,
+                  math, references, each with what it leaves selected),
+                  meta (titles, tags, archive and trash: projects.json on the
+                  `rrd-projects` branch), templates (the starter documents a
+                  new project can begin from), seed (a new project's first
+                  files, handed from the projects page to the editor in
+                  IndexedDB; tex.js writes them in place of the starter)
 src/ui/           terminal renderer and keyboard mapping
 src/analysis/     measurement harnesses behind the paper's tables (some need tokens)
-app/tex.html+tex.js    the LaTeX app (the main thing being built)
+app/projects.html+projects.js  the starting page: GitHub sign-in through the
+                  bridge or a token, repository (yours / shared with you),
+                  the project list (one project = one branch) with rename,
+                  tags, archive, trash, copy, .zip, and new projects blank,
+                  from a template or from a .zip; opens
+                  editor.html?host=&repo=&branch=[&title=][&seed=], the token
+                  kept in this tab's storage (`rrd.auth`; the browser's only
+                  when "Keep me signed in" is ticked), never in the URL
+app/editor.html+editor-shell.js  the Overleaf-shaped editor: the same tex.js
+                  (every id it looks up, `main`'s grid, #panel), with a menu
+                  bar, icon rail, layouts, a toolbar and an opening screen
+                  around it; the shell only reads the DOM, clicks tex.js's
+                  buttons and edits through its CodeMirror view. A new id in
+                  tex.js must be added to both pages
+app/tex.html+tex.js    the LaTeX app (the main thing being built); tex.html is
+                  the classic page and stays as it is
 app/index.html+app.js  the older general app (blank Alpine machine, Serve/Repo panels)
 app/idp.js        test identity provider: public signing key, do not trust
 net-sw.js         service worker that serves a machine; at root so it can claim root
@@ -68,7 +93,8 @@ paper/            the manuscript, gitignored, under review -- never publish or m
   the README is Unix-style; translate when needed).
 - Node 20+ (developed on 22). Python 3 only to serve.
 - Serve the project: `python serve.py --open` -- port 8000 is the app, port 8001
-  is machine origins. The mass of the app is at `/app/tex.html`. The page must be
+  is machine origins. `--open` opens `/app/projects.html`, the starting page;
+  the mass of the app is at `/app/tex.html`. The page must be
   served (it imports `../src` and `../vendor` by relative path); opening the HTML
   from disk will not work.
 - Syntax check an edited file: `node --check <file>`. For `app/*.js` that
@@ -115,7 +141,7 @@ Get-ChildItem src/test*.mjs | ForEach-Object { node $_.FullName }   # all of the
 Each prints `N passed, 0 failed` and exits non-zero on failure. There is no
 shared test library: each file defines its own `check(name, ok, detail)` /
 `eq` / `same` helpers and a header comment saying why the suite exists. Follow
-that shape when adding one. Current state: 42 suites, 3454 assertions, no
+that shape when adding one. Current state: 46 suites, 3703 assertions, no
 network, no tokens (`test-fake-github.mjs` self-skips with a reason when there
 is no POSIX shell; `test-tex-wasm.mjs` reads the vendored archives from disk;
 `test-tex-biber.mjs` drives a fake worker, and runs the worker script once on
@@ -178,6 +204,13 @@ Mechanics (`src/host/adapter.js` capabilities, `src/host/github.js:20`):
   parentless commits appends instead of replacing the site's history.
   `src/analysis/publish-cost.mjs` models the adapter (a fake that stores
   `skipUpload` bytes would hide re-uploads).
+- The projects record (`src/tex/meta.js`, ref `rrd-projects`) is a branch of
+  its own too, holding `projects.json` alone: titles, tags, archived, trashed.
+  Nothing about a project is written to the project's branch, and a rename
+  changes the record, never the branch (the journal, kept formats and digests
+  are keyed by branch name). It commits as the lease does (`replaces`,
+  `parent`, `branchExists`) and replays a write refused for a moved head.
+  `projectsOf()` hides the ref; `branchProblem()` refuses it as a name.
 - Do not "fix" this by passing `base_tree` to the GitHub API: the machine lane
   deliberately deletes objects by omission (GC), and `base_tree` would undo it.
 
@@ -475,7 +508,22 @@ builds them). The page loads only `texlive-extra` (341 MB): the release's
 three packs are tiers, and every path in `texlive-basic` and
 `texlive-recommended` is also in extra (`PACKS` in `src/tex/busytex.js`; the
 suite checks it against the unpacked release). The packs' own loaders cache
-them in IndexedDB (`EM_PRELOAD_CACHE`), so only the first session downloads;
+them in IndexedDB (`EM_PRELOAD_CACHE`), and **every other file of the
+assets folder goes through Cache Storage** (`src/tex/busytex-cache.js`,
+wired in `busytex-worker.js` and `biber-worker.js`): the cache is named by
+SOURCE.txt's pinned SHA-256, so a new build replaces it; `importScripts()`
+gets blob URLs fetched through it ahead. It used to be the HTTP cache's,
+and on a disk with 1.1 GB free Chrome kept none of busytex.wasm's 31 MB:
+every session downloaded it. The body is read whole before `Cache.put()`:
+given the network's response or a clone, Chrome refused the wasm with
+"encountered a network error" every time (measured in a worker). After a
+load the page asks for persistent storage, removes stale `EM_PRELOAD_CACHE`
+entries (packs no longer loaded, chunks past a pack's count, chunks a
+refused write left with no metadata; `planPrune()`), and logs where BusyTeX
+came from (`describeLoad()`); the editor's settings show the storage and
+clear it. Measured, two headless sessions in one profile: the second asked
+the server for SOURCE.txt alone and was ready in 1.3 s. Only the first
+session downloads, as long as the browser keeps the site's storage;
 the page starts that load in the background after boot when the tab's
 choice is WASM pdfLaTeX (`preloadBusytex()`). Those packs omit collection-publishers, collection-science and
 Lato from collection-fontsextra. **What a document needs from those comes from

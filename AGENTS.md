@@ -48,7 +48,10 @@ src/tex/           project.js (the project lane), files.js (workspace), compile,
                   `rrd-projects` branch), templates (the starter documents a
                   new project can begin from), seed (a new project's first
                   files, handed from the projects page to the editor in
-                  IndexedDB; tex.js writes them in place of the starter)
+                  IndexedDB; tex.js writes them in place of the starter),
+                  assets (where the large files under spikes/tex/ are fetched
+                  from: beside the app, or an asset host assets.json names
+                  for the page's hostname; IMAGE.url stays the image's name)
 src/ui/           terminal renderer and keyboard mapping
 src/analysis/     measurement harnesses behind the paper's tables (some need tokens)
 app/projects.html+projects.js  the starting page: GitHub sign-in through the
@@ -141,7 +144,7 @@ Get-ChildItem src/test*.mjs | ForEach-Object { node $_.FullName }   # all of the
 Each prints `N passed, 0 failed` and exits non-zero on failure. There is no
 shared test library: each file defines its own `check(name, ok, detail)` /
 `eq` / `same` helpers and a header comment saying why the suite exists. Follow
-that shape when adding one. Current state: 46 suites, 3705 assertions, no
+that shape when adding one. Current state: 47 suites, 3743 assertions, no
 network, no tokens (`test-fake-github.mjs` self-skips with a reason when there
 is no POSIX shell; `test-tex-wasm.mjs` reads the vendored archives from disk;
 `test-tex-biber.mjs` drives a fake worker, and runs the worker script once on
@@ -859,6 +862,8 @@ node tools/smoke-tex.mjs --etsii-machine  # --etsii, plus the template from scra
 node tools/smoke-projects.mjs           # projects.html + editor.html, in-memory GitHub (~4 min)
 node tools/smoke-projects.mjs --real    # the same on github.com: GITHUB_TOKEN + RRD_REPO, a repository kept for tests
 node tools/smoke-projects.mjs --busytex # plus BusyTeX loaded twice in one profile, the second from this browser's copy
+node tools/smoke-projects.mjs --remote-assets  # the large files from another origin, as a static deployment fetches them
+node tools/stage-assets.mjs [--out dir]  # the asset host's tree (parts as .img.zst); lists it without --out
 ```
 
 `tools/smoke-projects.mjs` covers the pages around tex.js: sign-in (token,
@@ -874,6 +879,24 @@ as smoke-tex: editor.html carries every id tex.js looks up, and only a boot
 of it shows one missing. `--real` names everything with the run's id,
 deletes what it made (and `rrd-projects` when the repository had none) unless
 `--keep`, and waits on its host checks, since GitHub's reads lag its writes.
+
+**Deploying on a static host.** GitHub Pages publishes the code (at most
+1 GB, no file over 100 MB); the files under `spikes/tex/` (about 2.3 GB with
+the mirror) go on an asset host with CORS, laid out by
+`tools/stage-assets.mjs`, and `assets.json` at the root maps the page's
+hostname to that base (`src/tex/assets.js`; a host not listed, localhost
+included, keeps everything beside the app). Rules that keep it working:
+the image's identity is `IMAGE.url` and never moves -- every branch's
+manifest names it -- only where it is fetched from does; the parts are
+`.img.zst` there, because v86 cuts a part's name at the leftmost
+`/\.[^\.]+(\.zst)?$/` and a dotted host otherwise garbled every part name
+(it then retries a 404 forever); a host without the raw image is fine, the
+parts' record gives the disk's length, and with neither the boot says so
+instead of hanging; a new image build gets a new base. The asset host runs
+code in the app's origin (BusyTeX's scripts, the disk), so its base comes
+from the committed file and never from the URL. `--remote-assets` serves
+the staged tree from 127.0.0.1 to an app on localhost and checks the app's
+own server is asked for nothing under spikes/tex/.
 
 It serves the repo with Range support, boots the page in headless Chrome from
 the local TeX image, edits, waits for the autosave lanes, compiles through the

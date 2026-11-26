@@ -73,9 +73,13 @@ import { texImports, texBiblatexStyles, texBabelLanguages, texFonts, familyFiles
 import { fontFace, familyFaces, fontspecFile, fontspecName } from "./opentype.js";
 import { TEX_PROGRAMS } from "./busytex-runs.js";
 import { keepStorage, prunePreloadCache, describeLoad } from "./busytex-cache.js";
+import { asset } from "./assets.js";
 
-/** Where spikes/tex/busytex.mjs puts the engine and packs. */
-export const ASSETS = new URL("../../spikes/tex/image/busytex/", import.meta.url);
+/**
+ * Where spikes/tex/busytex.mjs puts the engine and packs: beside the app, or
+ * on the asset host assets.json names (src/tex/assets.js).
+ */
+export const ASSETS = new URL(asset("../spikes/tex/image/busytex/"));
 
 /**
  * The packs to preload and to offer to BusyTeX's package resolver.

@@ -144,7 +144,7 @@ Get-ChildItem src/test*.mjs | ForEach-Object { node $_.FullName }   # all of the
 Each prints `N passed, 0 failed` and exits non-zero on failure. There is no
 shared test library: each file defines its own `check(name, ok, detail)` /
 `eq` / `same` helpers and a header comment saying why the suite exists. Follow
-that shape when adding one. Current state: 47 suites, 3743 assertions, no
+that shape when adding one. Current state: 47 suites, 3762 assertions, no
 network, no tokens (`test-fake-github.mjs` self-skips with a reason when there
 is no POSIX shell; `test-tex-wasm.mjs` reads the vendored archives from disk;
 `test-tex-biber.mjs` drives a fake worker, and runs the worker script once on
@@ -245,6 +245,21 @@ whose `ReplacingHost` is shaped like the host that ate branch 19.
   without the check both tabs held one lease. `sync()` refuses without a lease when
   one was given. Real branches (`18`, `19`, ...) may be held by a user's open
   tab; do not force-push or rewrite user branches casually.
+- **A tab that closes or crashes keeps its lease** until it lapses: the
+  release is a commit, seven requests on GitHub, fired from pagehide, and the
+  browser ends the page first. The same project opened in another tab then
+  could not sync ("is held by tab-x, not by tab-y") until a reload after the
+  lapse. Boot now claims it with `claimLease()`: every holder name a browser
+  mints is recorded in its localStorage (`rememberHolder()`), and a lease held
+  by one of those that no live tab answers for (`holderAlive()`, the same
+  BroadcastChannel claim) is taken over at once. A holder named elsewhere --
+  another browser, another device -- is never assumed gone: the page shows a
+  notice above the editor (`leaseWaitFor()` in `app/tex.js`, made by tex.js so
+  both pages have it) with **Take over** (`acquire({ steal: true })`, asked
+  first), starts no sync, answers Sync with why, and claims the lease again
+  when it lapses; a keeper that loses its lease waits the same way rather
+  than stopping until a reload. `tools/smoke-projects.mjs` drives all three:
+  a lapsing device lease, Take over, and a crashed tab's (`Page.crash`).
 - GitHub's ref reads are eventually consistent: a resolve moments after a push
   can still answer the head that push replaced. It bit both lanes separately
   on real branches. The project lane: the machine lane had just pushed in the

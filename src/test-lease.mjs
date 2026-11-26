@@ -11,7 +11,7 @@
 //
 // Run with: node src/test-lease.mjs
 
-import { Lease, LeaseError, LeaseKeeper, holderName, uniqueHolderName, FILE, TTL_MS } from "./core/lease.js";
+import { Lease, LeaseError, LeaseKeeper, holderName, uniqueHolderName, FILE, TTL_MS, rememberHolder, isOwnHolder, holderAlive, claimLease } from "./core/lease.js";
 
 let passed = 0, failed = 0;
 const failures = [];
@@ -22,6 +22,10 @@ function check(name, ok, detail = "") {
 function eq(name, actual, expected) {
   check(name, JSON.stringify(actual) === JSON.stringify(expected),
         `got ${JSON.stringify(actual)}, want ${JSON.stringify(expected)}`);
+}
+async function throws(name, fn, pattern) {
+  try { await fn(); check(name, false, "did not throw"); }
+  catch (err) { check(name, pattern.test(err.message), err.message); }
 }
 const dec = new TextDecoder();
 
@@ -544,6 +548,67 @@ console.log("\none holder name per live tab");
 
   eq("without a channel the stored name is used as before",
      await uniqueHolderName({ channel: null, storage: fakeStorage({ "machine-holder": "tab-zzz" }) }), "tab-zzz");
+}
+
+// A tab closed without letting go -- the pagehide release is seven requests
+// on GitHub, and the browser ends the page first -- left its lease held for
+// up to TTL_MS. The same project opened in another tab of the same browser
+// could not sync ("is held by tab-x, not by tab-y"). A holder this browser
+// named, that no live tab answers for, is gone and its lease is taken now; a
+// holder named anywhere else is waited out or taken over by hand.
+console.log("\na lease left by a tab that has gone");
+{
+  const local = fakeStorage();
+  const bus = fakeBus();
+  const name = await uniqueHolderName({ channel: bus.join(), storage: fakeStorage(), local, waitMs: 20 });
+  check("a tab's name is recorded as this browser's", isOwnHolder(name, local));
+  check("a name minted elsewhere is not", !isOwnHolder("tab-elsewhere", local));
+  for (let i = 0; i < 60; i++) rememberHolder(`tab-${i}`, local);
+  check("the record keeps the newest fifty", isOwnHolder("tab-59", local) && !isOwnHolder("tab-0", local));
+  rememberHolder("tab-59", local);
+  check("and a name once", JSON.parse(local.getItem("rrd.lease.holders")).filter((n) => n === "tab-59").length === 1);
+
+  // Liveness: a live page answers for its name; a gone one does not.
+  const live = fakeBus();
+  await uniqueHolderName({ channel: live.join(), storage: fakeStorage({ "machine-holder": "tab-live" }), local: fakeStorage(), waitMs: 20 });
+  check("a live tab answers", await holderAlive("tab-live", { channel: live.join(), waitMs: 50 }));
+  check("a gone tab does not", !(await holderAlive("tab-gone", { channel: live.join(), waitMs: 50 })));
+  check("without a channel nothing is assumed gone", await holderAlive("tab-gone", { channel: null }));
+
+  let clock = 1_000_000;
+  const now = () => clock;
+  const host = new Host();
+  const closed = new Lease({ host, branch: "paper", holder: "tab-closed", now });
+  await closed.acquire();
+  clock += 60_000;
+  const next = new Lease({ host, branch: "paper", holder: "tab-next", now });
+
+  const gone = await claimLease(next, { isOwn: (n) => n === "tab-closed", alive: async () => false });
+  eq("this browser's closed tab: taken over at once", gone, { held: true, tookOver: "tab-closed" });
+  check("the lease names the new tab", (await next.read()).holder === "tab-next");
+  await throws("the closed tab cannot renew it any more", () => closed.renew(), /no longer held by tab-closed/);
+
+  const other = new Lease({ host, branch: "paper", holder: "tab-other", now });
+  const alive = await claimLease(other, { isOwn: () => true, alive: async () => true });
+  eq("a live tab of this browser: waited for, with its expiry", [alive.held, alive.holder, alive.expiresAt], [false, "tab-next", clock + TTL_MS]);
+  check("and its lease untouched", (await next.read()).holder === "tab-next");
+  const elsewhere = await claimLease(other, { isOwn: () => false, alive: async () => false });
+  eq("another browser's or device's: waited for, never assumed gone", [elsewhere.held, elsewhere.holder], [false, "tab-next"]);
+
+  clock += TTL_MS + 1;
+  eq("once it lapses, an ordinary claim takes it", await claimLease(other, { isOwn: () => false }), { held: true });
+  check("the lease names that tab", (await other.read()).holder === "tab-other");
+
+  // Take over by hand: the user's choice, for a holder elsewhere.
+  const device = new Lease({ host, branch: "paper", holder: "laptop-tab", now });
+  const refused = await claimLease(device, { isOwn: () => false });
+  check("a holder elsewhere is reported", refused.held === false && refused.holder === "tab-other");
+  await device.acquire({ steal: true });
+  check("Take over makes it this tab's", (await device.read()).holder === "laptop-tab");
+  await throws("and the other tab's next renewal finds it gone", () => other.renew(), /no longer held by tab-other/);
+
+  const fresh = new Lease({ host, branch: "new-paper", holder: "tab-first", now });
+  eq("a lease nobody holds is simply taken", await claimLease(fresh), { held: true });
 }
 
 console.log(`\n${passed} passed, ${failed} failed`);

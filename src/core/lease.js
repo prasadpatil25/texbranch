@@ -374,8 +374,9 @@ export class LeaseKeeper {
  * @param {number} [options.waitMs] how long an answer may take
  * @returns {Promise<string>}
  */
-export async function uniqueHolderName({ prefix = "tab", channel, waitMs = 250, storage } = {}) {
+export async function uniqueHolderName({ prefix = "tab", channel, waitMs = 250, storage, local } = {}) {
   const store = storage !== undefined ? storage : (() => { try { return sessionStorage; } catch { return null; } })();
+  const browserStore = local !== undefined ? local : (() => { try { return localStorage; } catch { return null; } })();
   const bus = channel !== undefined
     ? channel
     : (typeof BroadcastChannel === "function" ? new BroadcastChannel("rrd-lease-holders") : null);
@@ -388,7 +389,7 @@ export async function uniqueHolderName({ prefix = "tab", channel, waitMs = 250, 
     try { const stored = store && store.getItem(HOLDER_KEY); if (stored) return stored; } catch { /* ignore */ }
     return null;
   })() || fresh();
-  if (!bus) return name;
+  if (!bus) { rememberHolder(name, browserStore); return name; }
 
   const nonce = Math.random().toString(36).slice(2);
   const taken = await new Promise((resolve) => {
@@ -405,6 +406,7 @@ export async function uniqueHolderName({ prefix = "tab", channel, waitMs = 250, 
     bus.postMessage({ type: "claim", name, nonce });
   });
   if (taken) name = fresh();
+  rememberHolder(name, browserStore);
   // From here on this page answers for its name.
   bus.addEventListener("message", (event) => {
     const msg = event.data || {};
@@ -413,4 +415,98 @@ export async function uniqueHolderName({ prefix = "tab", channel, waitMs = 250, 
     }
   });
   return name;
+}
+
+// --- a lease left by a tab that has gone ---------------------------------------
+
+/**
+ * The holder names this browser has used, kept in its localStorage.
+ *
+ * A tab that is closed, or crashes, cannot be counted on to release its
+ * lease: the release is a commit -- seven requests on GitHub -- fired from
+ * pagehide, and the browser ends the page before they land. The lease then
+ * stayed held for up to TTL_MS, and the same project opened in another tab of
+ * the same browser could not sync, with "is held by tab-x, not by tab-y" on
+ * its first Sync. A holder this browser named, that no tab of this browser
+ * answers for, is gone: its lease can be taken at once. A holder named
+ * elsewhere -- another browser, another device -- is never assumed gone; its
+ * lease is waited out or taken over by hand.
+ */
+const HOLDERS_KEY = "rrd.lease.holders";
+const HOLDERS_KEPT = 50;
+
+export function rememberHolder(name, local) {
+  if (!local || !name) return;
+  try {
+    const list = JSON.parse(local.getItem(HOLDERS_KEY) || "[]").filter((n) => typeof n === "string" && n !== name);
+    list.push(name);
+    local.setItem(HOLDERS_KEY, JSON.stringify(list.slice(-HOLDERS_KEPT)));
+  } catch { /* storage refused: such a tab is treated as another browser's */ }
+}
+
+export function isOwnHolder(name, local = (() => { try { return localStorage; } catch { return null; } })()) {
+  if (!local || !name) return false;
+  try { return JSON.parse(local.getItem(HOLDERS_KEY) || "[]").includes(name); } catch { return false; }
+}
+
+/**
+ * Whether a tab of this browser answers to `name` now: the claim
+ * uniqueHolderName() makes, which every live page answers for its own name.
+ * A tab the browser has frozen does not answer either; it is woken into a
+ * lease it has lost, and its keeper says so at the next renewal.
+ */
+export async function holderAlive(name, { channel, waitMs = 400 } = {}) {
+  const own = channel === undefined;
+  const bus = own ? (typeof BroadcastChannel === "function" ? new BroadcastChannel("rrd-lease-holders") : null) : channel;
+  // Without a channel nothing can be asked, and nothing is assumed gone.
+  if (!bus) return true;
+  const nonce = Math.random().toString(36).slice(2);
+  try {
+    return await new Promise((resolve) => {
+      const timer = setTimeout(() => { bus.removeEventListener("message", onAnswer); resolve(false); }, waitMs);
+      function onAnswer(event) {
+        const msg = event.data || {};
+        if (msg.type === "taken" && msg.name === name && msg.nonce === nonce) {
+          clearTimeout(timer);
+          bus.removeEventListener("message", onAnswer);
+          resolve(true);
+        }
+      }
+      bus.addEventListener("message", onAnswer);
+      bus.postMessage({ type: "claim", name, nonce });
+    });
+  } finally {
+    if (own && bus.close) bus.close();
+  }
+}
+
+/**
+ * Take the lease, or take it over from a tab of this browser that has gone,
+ * or say who holds it and until when.
+ *
+ * @param {Lease} lease
+ * @param {Object} [options]
+ * @param {(name: string) => boolean} [options.isOwn] a holder this browser named
+ * @param {(name: string) => Promise<boolean>} [options.alive] whether it answers now
+ * @returns {Promise<{held: true, tookOver?: string} | {held: false, holder: string, expiresAt: number}>}
+ */
+export async function claimLease(lease, { isOwn = isOwnHolder, alive = (name) => holderAlive(name) } = {}) {
+  try {
+    await lease.acquire();
+    return { held: true };
+  } catch (err) {
+    if (!(err instanceof LeaseError) || !err.holder) throw err;
+    if (isOwn(err.holder) && !(await alive(err.holder))) {
+      try {
+        await lease.acquire({ steal: true });
+        return { held: true, tookOver: err.holder };
+      } catch (raced) {
+        // Another tab took it in between: it is that tab's now.
+        if (!(raced instanceof LeaseError)) throw raced;
+        const now = await lease.read().catch(() => null);
+        return { held: false, holder: (now && now.holder) || raced.holder || err.holder, expiresAt: (now && now.expiresAt) || err.expiresAt };
+      }
+    }
+    return { held: false, holder: err.holder, expiresAt: err.expiresAt };
+  }
 }

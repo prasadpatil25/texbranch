@@ -81,9 +81,12 @@ export class Host {
    *   each, since Chrome then skips its preflight cache too. "all" and "none"
    *   exist for the harness that measures both.
    */
-  constructor({ token, owner, repo, endpoint, governor, maxBodyBytes, bypassCache = "reads" }) {
+  constructor({ token, owner, repo, endpoint, governor, maxBodyBytes, bypassCache = "reads", account = false }) {
     if (!token) throw new Error("a token is required");
-    if (!owner || !repo) throw new Error("owner and repo are required");
+    // `account`: a host for the token alone, before a repository is chosen --
+    // the projects page asks it who the token is and which repositories it
+    // can write to, and nothing that names a repository.
+    if (!account && (!owner || !repo)) throw new Error("owner and repo are required");
     this.token = cleanToken(token);
     this.owner = owner;
     this.repo = repo;
@@ -184,6 +187,26 @@ export class Host {
    * callers are expected to delete only what they made.
    */
   async deleteBranch() { throw new Error("not implemented"); }
+
+  /**
+   * Every branch with its head commit's time, headline and author, for the
+   * projects page: one project is one branch. One request a page on every
+   * host (GitHub's GraphQL, the others' branch lists carry the head commit),
+   * where reading each head separately was a request a branch.
+   * @returns {Promise<{defaultBranch: string|null, branches: Array<{name: string,
+   *   commit: string, when: string|null, message: string, author: string}>}>}
+   */
+  async listBranches() { throw new Error("not implemented"); }
+
+  /** Who the token is. Works on an `account` host. @returns {Promise<{login: string}>} */
+  async account() { throw new Error("not implemented"); }
+
+  /**
+   * The repositories the token can see, most recently changed first, at most
+   * `limit`. Works on an `account` host.
+   * @returns {Promise<Array<{fullName: string, private: boolean, canWrite: boolean, when: string|null}>>}
+   */
+  async repositories() { throw new Error("not implemented"); }
 
   // --- shared plumbing -------------------------------------------------------
 

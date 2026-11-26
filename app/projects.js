@@ -1,0 +1,1011 @@
+// The projects page: the app's starting page, shaped after Overleaf's list.
+//
+// One project is one branch of one repository (src/tex/projects.js says why
+// and what else lives on a branch). The page signs in (GitHub's own sign-in
+// through the bridge, or a token), picks the repository, and lists the
+// projects from one branch listing, with what the record beside them says:
+// titles, tags, archived, in the trash (src/tex/meta.js, a branch of its
+// own). Opening one hands over to the editor (editor.html) in the same tab,
+// with the project in the URL and the token in this tab's storage, never in
+// the URL, where history and referrers would keep it.
+//
+// A new project is not committed here. A fresh branch must be established by
+// its machine first (its first commit carries the manifest; a project-only
+// first commit would be born without one, AGENTS.md "two lanes"), so the
+// editor makes it on its first boot. A template's or a .zip's files wait in
+// this browser for that boot (src/tex/seed.js).
+//
+// Trash is a mark, not a delete: a project in the trash keeps its branch
+// until it is deleted forever from there, which removes the branch and its
+// helper refs. Archive is a mark too, that keeps a project out of the list.
+
+import { createHost } from "../src/host/index.js";
+import { zip, unzip, projectEntries } from "../src/tex/zip.js";
+import {
+  projectsOf, titleOf, slugify, branchProblem, copyName, relativeTime, refsOf,
+  copyProject, deleteProject, projectFiles, readAuth, writeAuth, clearAuth
+} from "../src/tex/projects.js";
+import {
+  emptyMeta, normalizeMeta, readMeta, updateMeta, withMeta, tagCounts, tagName, TAG_COLORS,
+  setTitle, setArchived, setTrashed, setTagged, addTag, renameTag, deleteTag, setTagColor, forget
+} from "../src/tex/meta.js";
+import { TEMPLATES, templateFiles } from "../src/tex/templates.js";
+import { idbSeedStore, putSeed } from "../src/tex/seed.js";
+
+const $ = (id) => document.getElementById(id);
+
+function stores() {
+  const out = {};
+  try { out.session = sessionStorage; } catch { /* unavailable */ }
+  try { out.local = localStorage; } catch { /* unavailable */ }
+  return out;
+}
+
+// A development seam: ?api=<url> points the page at another API, such as the
+// in-memory host tools/fake-git-host.mjs serves. The editor has no such seam.
+const API = new URLSearchParams(location.search).get("api") || undefined;
+/** tools/bridge.mjs, which runs GitHub's device flow for a page (app/app.js does the same). */
+const BRIDGE = "http://localhost:9000";
+
+const state = {
+  auth: readAuth(stores()),
+  host: null,
+  listing: null,
+  meta: emptyMeta(),
+  rows: [],
+  view: "all",
+  sort: { key: "when", desc: true },
+  query: "",
+  selected: new Set(),
+  busy: false
+};
+
+const TOKEN_HINTS = {
+  github: 'A fine-grained token with <b>Contents: read and write</b> on the repository. <a href="https://github.com/settings/personal-access-tokens/new" target="_blank" rel="noopener">Create one</a>.',
+  forgejo: "An access token with repository read and write. On Codeberg: Settings, then Applications.",
+  gitlab: "A personal access token with the <b>api</b> scope, Developer access or more."
+};
+
+// ------------------------------------------------------------------ helpers
+
+function show(el, text, kind = "idle") {
+  el.hidden = !text;
+  el.textContent = text || "";
+  el.className = `msg ${kind}`;
+}
+const banner = (text, kind) => show($("banner"), text, kind);
+
+function hostFor(auth, { account = false } = {}) {
+  const [owner, repo] = (auth.repo || "").split("/");
+  return createHost(auth.kind, account
+    ? { token: auth.token, account: true, endpoint: API }
+    : { token: auth.token, owner, repo, endpoint: API });
+}
+
+function editorUrl(branch, { seed = null } = {}) {
+  const params = new URLSearchParams({ host: state.auth.kind, repo: state.auth.repo, branch });
+  const row = state.rows.find((r) => r.branch === branch);
+  const title = row ? row.title : state.meta.projects[branch]?.title;
+  if (title && title !== titleOf(branch)) params.set("title", title);
+  if (seed) params.set("seed", seed);
+  return `./editor.html?${params}`;
+}
+
+function download(bytes, name) {
+  const url = URL.createObjectURL(new Blob([bytes], { type: "application/zip" }));
+  const a = document.createElement("a");
+  a.href = url;
+  a.download = name;
+  document.body.append(a);
+  a.click();
+  a.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 10000);
+}
+
+function svg(path) {
+  return `<svg class="i" viewBox="0 0 24 24" aria-hidden="true">${path}</svg>`;
+}
+const ICON = {
+  copy: svg('<rect x="8" y="8" width="12" height="12" rx="2"/><path d="M16 8V5a1 1 0 0 0-1-1H5a1 1 0 0 0-1 1v10a1 1 0 0 0 1 1h3"/>'),
+  zip: svg('<path d="M12 4v11M7 10l5 5 5-5M5 20h14"/>'),
+  archive: svg('<rect x="3" y="4" width="18" height="4" rx="1"/><path d="M5 8v11h14V8M10 12h4"/>'),
+  unarchive: svg('<rect x="3" y="4" width="18" height="4" rx="1"/><path d="M5 8v11h14V8M12 17v-6M9.5 13.5L12 11l2.5 2.5"/>'),
+  trash: svg('<path d="M5 7h14M10 7V4h4v3M7 7l1 13h8l1-13"/>'),
+  restore: svg('<path d="M3 12a9 9 0 1 0 3-6.7M3 4v5h5"/>'),
+  more: svg('<circle cx="5" cy="12" r="1.2"/><circle cx="12" cy="12" r="1.2"/><circle cx="19" cy="12" r="1.2"/>'),
+  tag: svg('<path d="M3 12V4h8l10 10-8 8z"/><circle cx="7.5" cy="8.5" r="1.2"/>'),
+  pencil: svg('<path d="M4 20h4L19 9l-4-4L4 16z"/>')
+};
+
+// Pop-up menus: one open at a time, closed by a click elsewhere or Escape.
+function closePops(except = null) {
+  for (const p of document.querySelectorAll(".pop.open")) if (p !== except) p.classList.remove("open");
+}
+document.addEventListener("click", (e) => { if (!e.target.closest(".pop")) closePops(); });
+document.addEventListener("keydown", (e) => { if (e.key === "Escape") closePops(); });
+function togglePop(pop) {
+  const open = !pop.classList.contains("open");
+  closePops(pop);
+  pop.classList.toggle("open", open);
+}
+
+// ------------------------------------------------------------------ dialogs
+
+/**
+ * Ask for a name. Resolves with the text, or null when cancelled.
+ * `preview(text)` returns [line, ok] to show under the field.
+ */
+function ask({ heading, label, value = "", go, note = "", preview = null, swatches = null, deletable = false }) {
+  const dialog = $("askDialog");
+  $("askHeading").textContent = heading;
+  $("askLabel").textContent = label;
+  $("askInput").value = value;
+  $("askGo").textContent = go;
+  $("askNote").textContent = note;
+  $("askDelete").hidden = !deletable;
+  let color = swatches ? swatches.value : null;
+  const box = $("askSwatches");
+  box.hidden = !swatches;
+  box.replaceChildren();
+  if (swatches) {
+    for (const c of TAG_COLORS) {
+      const b = document.createElement("button");
+      b.type = "button";
+      b.style.background = c;
+      b.title = c;
+      b.classList.toggle("on", c === color);
+      b.addEventListener("click", () => { color = c; for (const x of box.children) x.classList.toggle("on", x === b); });
+      box.append(b);
+    }
+  }
+  const update = () => {
+    const text = $("askInput").value.trim();
+    const [line, ok] = preview ? preview(text) : ["", !!text];
+    $("askPreview").textContent = line;
+    $("askPreview").className = `preview${ok ? "" : " bad"}`;
+    $("askGo").disabled = !ok;
+  };
+  $("askInput").oninput = update;
+  update();
+  // Escape closes without a value and leaves the last one standing.
+  dialog.returnValue = "";
+  dialog.showModal();
+  $("askInput").select();
+  return new Promise((resolve) => {
+    dialog.addEventListener("close", () => {
+      if (dialog.returnValue === "delete") resolve({ delete: true });
+      else resolve(dialog.returnValue === "go" ? { text: $("askInput").value.trim(), color } : null);
+    }, { once: true });
+  });
+}
+
+/** A yes-or-no question. Resolves true for yes. */
+function confirmBox({ heading, body, list = [], note = "", go }) {
+  const dialog = $("confirmDialog");
+  $("confirmHeading").textContent = heading;
+  $("confirmBody").textContent = body;
+  $("confirmNote").textContent = note;
+  $("confirmGo").textContent = go;
+  const ul = $("confirmList");
+  ul.replaceChildren(...list.map((t) => { const li = document.createElement("li"); li.textContent = t; return li; }));
+  ul.hidden = !list.length;
+  dialog.returnValue = "";
+  dialog.showModal();
+  return new Promise((resolve) => dialog.addEventListener("close", () => resolve(dialog.returnValue === "go"), { once: true }));
+}
+
+// ------------------------------------------------------------------ sign-in
+
+function showSignin(step) {
+  $("app").hidden = true;
+  $("signin").hidden = false;
+  $("tokenStep").hidden = step !== "token";
+  $("repoStep").hidden = step !== "repo";
+  if (step === "token") {
+    if (state.auth) {
+      $("hostKind").value = state.auth.kind;
+      $("remember").checked = state.auth.remember;
+    }
+    $("tokenHint").innerHTML = TOKEN_HINTS[$("hostKind").value] || "";
+    $("token").focus();
+    checkBridge();
+  }
+}
+
+$("hostKind").addEventListener("change", () => {
+  $("tokenHint").innerHTML = TOKEN_HINTS[$("hostKind").value] || "";
+});
+
+/** GitHub's own sign-in is offered only when the bridge is there and can do it. */
+async function checkBridge() {
+  try {
+    const status = await (await fetch(`${BRIDGE}/_bridge/status`, { signal: AbortSignal.timeout(1500) })).json();
+    $("oauthBox").hidden = !status.github;
+  } catch {
+    $("oauthBox").hidden = true;
+  }
+}
+
+/** A token in hand, from either way in: who it is, then which repository. */
+async function signedIn(kind, token) {
+  const host = createHost(kind, { token, account: true, endpoint: API });
+  const { login } = await host.account();
+  state.auth = { kind, token: host.token, login, repo: "", remember: $("remember").checked };
+  writeAuth(stores(), state.auth);
+  $("token").value = "";
+  show($("signinMsg"), "");
+  showSignin("repo");
+  loadRepositories(host);
+}
+
+$("tokenStep").addEventListener("submit", async (event) => {
+  event.preventDefault();
+  if (!$("token").value.trim()) { show($("signinMsg"), "Paste an access token, or sign in with GitHub.", "bad"); return; }
+  $("signinGo").disabled = true;
+  show($("signinMsg"), "Checking the token...");
+  try {
+    await signedIn($("hostKind").value, $("token").value);
+  } catch (err) {
+    show($("signinMsg"), err.status === 401
+      ? "The host did not accept that token. Check it was copied whole and has not expired."
+      : err.message, "bad");
+  } finally {
+    $("signinGo").disabled = false;
+  }
+});
+
+// GitHub's device flow through the bridge: a code to type at github.com, and
+// this page asks the bridge until GitHub says yes, no, or the code expires.
+$("githubSignIn").addEventListener("click", async () => {
+  const button = $("githubSignIn");
+  button.disabled = true;
+  try {
+    const started = await (await fetch(`${BRIDGE}/_bridge/github/start`)).json();
+    if (started.error) throw new Error(started.detail ? `${started.error}: ${started.detail}` : started.error);
+    $("deviceUserCode").textContent = started.userCode;
+    $("deviceLink").href = started.verificationUri;
+    $("deviceLink").textContent = started.verificationUri;
+    $("deviceCode").hidden = false;
+    show($("signinMsg"), "Waiting for you to sign in at GitHub.");
+    window.open(started.verificationUri, "_blank", "noopener");
+    const every = Math.max(1, Number(started.interval) || 5) * 1000;
+    const until = Date.now() + (Number(started.expiresIn) || 900) * 1000;
+    while (Date.now() < until) {
+      await new Promise((r) => setTimeout(r, every));
+      const result = await (await fetch(`${BRIDGE}/_bridge/github/poll?handle=${encodeURIComponent(started.handle)}`)).json();
+      if (result.status === "pending") continue;
+      if (result.status === "done") {
+        $("deviceCode").hidden = true;
+        $("hostKind").value = "github";
+        await signedIn("github", result.token);
+        return;
+      }
+      throw new Error({
+        denied: "You declined it at GitHub.",
+        expired: "The code expired. Press Sign in with GitHub again.",
+        unknown: "The bridge has forgotten this sign-in. Press Sign in with GitHub again."
+      }[result.status] || `${result.error || result.status}${result.description ? ": " + result.description : ""}`);
+    }
+    throw new Error("The code expired before it was entered.");
+  } catch (err) {
+    $("deviceCode").hidden = true;
+    show($("signinMsg"), err.message, "bad");
+  } finally {
+    button.disabled = false;
+  }
+});
+
+let repositories = [];
+
+async function loadRepositories(host = hostFor(state.auth, { account: true })) {
+  $("repoList").innerHTML = '<div class="empty">Loading your repositories...</div>';
+  $("repoFilter").value = state.auth.repo || "";
+  $("repoFilter").focus();
+  try {
+    repositories = (await host.repositories())
+      .filter((r) => r.canWrite)
+      .sort((a, b) => String(b.when || "").localeCompare(String(a.when || "")));
+  } catch (err) {
+    repositories = [];
+    show($("repoMsg"), `Could not list repositories (${err.message}). Type owner/repo instead.`, "idle");
+  }
+  renderRepositories();
+}
+
+/** Yours first, then the ones someone else owns and lets you write to: Overleaf's "Shared with you". */
+function renderRepositories() {
+  const q = $("repoFilter").value.trim().toLowerCase();
+  const list = repositories.filter((r) => !q || r.fullName.toLowerCase().includes(q));
+  const box = $("repoList");
+  box.replaceChildren();
+  if (!list.length) {
+    const empty = document.createElement("div");
+    empty.className = "empty";
+    empty.textContent = q.includes("/")
+      ? `Press Open to use ${$("repoFilter").value.trim()}.`
+      : repositories.length ? "No repository matches." : "No repository you can write to was listed.";
+    box.append(empty);
+    return;
+  }
+  const login = (state.auth.login || "").toLowerCase();
+  const mine = list.filter((r) => r.fullName.split("/")[0].toLowerCase() === login);
+  const shared = list.filter((r) => !mine.includes(r));
+  for (const [label, group] of [["Your repositories", mine], ["Shared with you", shared]]) {
+    if (!group.length) continue;
+    const head = document.createElement("div");
+    head.className = "grp";
+    head.textContent = label;
+    box.append(head);
+    for (const r of group.slice(0, 200)) {
+      const b = document.createElement("button");
+      b.type = "button";
+      b.innerHTML = `<span class="mono"></span>${r.private ? '<span class="tag-pill">private</span>' : ""}<span class="when"></span>`;
+      b.querySelector(".mono").textContent = r.fullName;
+      b.querySelector(".when").textContent = r.when ? relativeTime(Date.parse(r.when)) : "";
+      b.addEventListener("click", () => chooseRepository(r.fullName));
+      box.append(b);
+    }
+  }
+}
+
+$("repoFilter").addEventListener("input", renderRepositories);
+$("repoBack").addEventListener("click", () => showSignin("token"));
+$("repoStep").addEventListener("submit", (event) => {
+  event.preventDefault();
+  const typed = $("repoFilter").value.trim().replace(/^https?:\/\/[^/]+\//, "").replace(/\.git$/, "");
+  const q = typed.toLowerCase();
+  const only = repositories.filter((r) => r.fullName.toLowerCase().includes(q));
+  chooseRepository(typed.includes("/") ? typed : only.length === 1 ? only[0].fullName : typed);
+});
+
+async function chooseRepository(fullName) {
+  const [owner, repo, extra] = String(fullName).split("/");
+  if (!owner || !repo || extra) {
+    show($("repoMsg"), "Name the repository as owner/repo.", "bad");
+    return;
+  }
+  $("repoGo").disabled = true;
+  show($("repoMsg"), `Opening ${owner}/${repo}...`);
+  try {
+    const host = hostFor({ ...state.auth, repo: `${owner}/${repo}` });
+    const info = await host.validate();
+    if (!info.canWrite) throw new Error(`the token cannot write to ${owner}/${repo}; projects need write access`);
+    state.auth = { ...state.auth, repo: `${owner}/${repo}`, login: info.login || state.auth.login };
+    writeAuth(stores(), state.auth);
+    show($("repoMsg"), "");
+    openProjects();
+  } catch (err) {
+    show($("repoMsg"), err.status === 404 ? `${owner}/${repo} was not found, or the token cannot see it.` : err.message, "bad");
+  } finally {
+    $("repoGo").disabled = false;
+  }
+}
+
+// ------------------------------------------------------------------ the list
+
+function openProjects() {
+  $("signin").hidden = true;
+  $("app").hidden = false;
+  $("repoName").textContent = state.auth.repo;
+  $("whoami").textContent = state.auth.login ? `signed in as ${state.auth.login}` : "";
+  state.host = hostFor(state.auth);
+  state.listing = null;
+  state.meta = emptyMeta();
+  refresh();
+}
+
+function rebuildRows() {
+  state.rows = state.listing ? withMeta(projectsOf(state.listing), state.meta) : [];
+  const live = new Set(state.rows.map((p) => p.branch));
+  for (const b of [...state.selected]) if (!live.has(b)) state.selected.delete(b);
+}
+
+async function refresh() {
+  state.busy = true;
+  $("refresh").disabled = true;
+  if (!state.listing) $("rows").innerHTML = '<tr class="skeleton"><td></td><td colspan="3">Loading projects...</td></tr>';
+  try {
+    const [listing, record] = await Promise.all([
+      state.host.listBranches(),
+      // Titles and tags are a hint: a record that cannot be read leaves the
+      // list with branch names, and says so.
+      readMeta(state.host).catch((err) => { banner(`Titles and tags could not be read: ${err.message}`, "bad"); return null; })
+    ]);
+    state.listing = listing;
+    if (record) state.meta = record.meta;
+    rebuildRows();
+    if (listing.branches.length && !listing.branches.some((b) => b.when)) {
+      banner("This token cannot ask for the branches' times, so the list is sorted by name.");
+    }
+  } catch (err) {
+    banner(`Could not list the projects: ${err.message}`, "bad");
+  } finally {
+    state.busy = false;
+    $("refresh").disabled = false;
+    render();
+  }
+}
+
+/**
+ * Change the record: shown at once, then written; a write that fails is
+ * said, and the list read again so it shows what the branch holds.
+ */
+async function changeMeta(change, message) {
+  const before = state.meta;
+  state.meta = normalizeMeta(change(state.meta));
+  rebuildRows();
+  render();
+  try {
+    state.meta = await updateMeta(state.host, change, { message });
+    rebuildRows();
+    render();
+    return true;
+  } catch (err) {
+    state.meta = before;
+    rebuildRows();
+    render();
+    banner(`Could not save that: ${err.message}`, "bad");
+    return false;
+  }
+}
+
+const VIEW_TITLES = { all: "All projects", open: "Open in a tab", archived: "Archived projects", trash: "Trash" };
+
+function inView(p, view = state.view) {
+  if (view === "trash") return !!p.trashed;
+  if (p.trashed) return false;
+  if (view === "archived") return p.archived;
+  if (p.archived) return false;
+  if (view === "open") return p.open;
+  if (view.startsWith("tag:")) return p.tags.includes(view.slice(4));
+  return true;
+}
+
+function visible() {
+  const q = state.query.toLowerCase();
+  const list = state.rows.filter((p) => inView(p) &&
+    (!q || p.title.toLowerCase().includes(q) || p.branch.toLowerCase().includes(q) || p.tags.some((t) => t.toLowerCase().includes(q))));
+  const { key, desc } = state.sort;
+  return [...list].sort((a, b) => {
+    const r = key === "title"
+      ? a.title.localeCompare(b.title, undefined, { sensitivity: "base", numeric: true })
+      : (a.when ?? -Infinity) - (b.when ?? -Infinity);
+    return desc ? -r : r;
+  });
+}
+
+function render() {
+  const count = (view) => state.rows.filter((p) => inView(p, view)).length || "";
+  $("countAll").textContent = count("all");
+  $("countOpen").textContent = count("open");
+  $("countArchived").textContent = count("archived");
+  $("countTrash").textContent = count("trash");
+  for (const b of document.querySelectorAll(".nav [data-view]")) b.classList.toggle("active", b.dataset.view === state.view);
+  renderTagNav();
+  const tag = state.view.startsWith("tag:") ? state.view.slice(4) : null;
+  if (tag) {
+    $("viewTitle").innerHTML = '<span class="dot"></span><span></span>';
+    $("viewTitle").firstChild.style.background = state.meta.tags[tag]?.color || "var(--ink-3)";
+    $("viewTitle").lastChild.textContent = tag;
+  } else {
+    $("viewTitle").textContent = VIEW_TITLES[state.view];
+  }
+  for (const b of document.querySelectorAll("th button.sort")) {
+    const on = b.dataset.sort === state.sort.key;
+    b.classList.toggle("on", on);
+    b.querySelector(".arrow").textContent = on && !state.sort.desc ? "↑" : "↓";
+  }
+
+  const list = visible();
+  const rows = $("rows");
+  rows.replaceChildren();
+  if (!state.listing) return;
+  if (!list.length) rows.append(emptyRow());
+  const now = Date.now();
+  for (const p of list) rows.append(row(p, now));
+
+  $("foot").textContent = list.length
+    ? `Showing ${list.length} project${list.length === 1 ? "" : "s"}${state.view === "trash" ? ". Projects stay in the trash until they are deleted forever." : "."}`
+    : "";
+  const chosen = state.selected.size;
+  const trash = state.view === "trash";
+  $("bulk").hidden = chosen === 0;
+  $("bulkCount").textContent = `${chosen} selected`;
+  $("bulkRestore").hidden = !trash;
+  $("bulkTag").hidden = trash;
+  $("bulkArchive").hidden = trash;
+  $("bulkArchive").lastChild.textContent = state.view === "archived" ? "Unarchive" : "Archive";
+  $("bulkTrash").lastChild.textContent = trash ? "Delete forever" : "Move to trash";
+  $("selectAll").checked = list.length > 0 && list.every((p) => state.selected.has(p.branch));
+  $("selectAll").indeterminate = !$("selectAll").checked && list.some((p) => state.selected.has(p.branch));
+}
+
+function emptyRow() {
+  const tr = document.createElement("tr");
+  const td = document.createElement("td");
+  td.colSpan = 4;
+  const words = {
+    archived: ["Nothing archived", "Archived projects are kept out of the list without being deleted."],
+    trash: ["The trash is empty", "Projects moved to the trash wait here until they are restored or deleted forever."],
+    open: ["No project is open", "A project shows here while a tab holds its machine."]
+  }[state.view] || (state.view.startsWith("tag:")
+    ? ["No project has this tag", "Tag a project from its menu, or select several and press Tags."]
+    : state.query ? ["No project matches", "Nothing here matches what you searched for."] : null);
+  if (words && (state.rows.length || state.view !== "all")) {
+    td.innerHTML = '<div class="empty-state"><h3></h3><p></p></div>';
+    td.querySelector("h3").textContent = words[0];
+    td.querySelector("p").textContent = words[1];
+  } else {
+    td.innerHTML = '<div class="empty-state"><h3>No projects yet</h3><p></p><button class="btn primary" type="button" data-first>Create your first project</button></div>';
+    td.querySelector("p").textContent = `A project is a branch of ${state.auth.repo} holding your files and the machine that compiles them.`;
+    td.querySelector("[data-first]").addEventListener("click", () => newProject("blank"));
+  }
+  tr.append(td);
+  return tr;
+}
+
+function renderTagNav() {
+  const box = $("tagNav");
+  box.replaceChildren();
+  const counts = tagCounts(state.rows.filter((p) => !p.trashed));
+  const names = Object.keys(state.meta.tags).sort((a, b) => a.localeCompare(b));
+  if (!names.length) {
+    const none = document.createElement("div");
+    none.className = "none";
+    none.textContent = "Tags group projects. Make one with New tag.";
+    box.append(none);
+    return;
+  }
+  for (const name of names) {
+    const rowEl = document.createElement("div");
+    rowEl.className = "tagrow";
+    rowEl.innerHTML = `<button class="go"><span class="dot"></span><span class="nm"></span><span class="count"></span></button><button class="icon-btn edit" title="Edit tag">${ICON.pencil}</button>`;
+    const go = rowEl.querySelector(".go");
+    go.classList.toggle("active", state.view === `tag:${name}`);
+    go.querySelector(".dot").style.background = state.meta.tags[name].color;
+    go.querySelector(".nm").textContent = name;
+    go.querySelector(".count").textContent = counts[name] || "";
+    go.addEventListener("click", () => { state.view = `tag:${name}`; state.selected.clear(); render(); });
+    rowEl.querySelector(".edit").addEventListener("click", () => editTag(name));
+    box.append(rowEl);
+  }
+}
+
+function chip(name) {
+  const b = document.createElement("button");
+  b.type = "button";
+  b.className = "chip";
+  b.title = `Show the projects tagged ${name}`;
+  b.innerHTML = '<span class="dot"></span><span></span>';
+  b.firstChild.style.background = state.meta.tags[name]?.color || "var(--ink-3)";
+  b.lastChild.textContent = name;
+  b.addEventListener("click", () => { state.view = `tag:${name}`; state.selected.clear(); render(); });
+  return b;
+}
+
+function row(p, now) {
+  const tr = document.createElement("tr");
+  if (state.selected.has(p.branch)) tr.classList.add("chosen");
+  const trash = !!p.trashed;
+  tr.innerHTML = `
+    <td class="sel"><input type="checkbox" aria-label="Select"></td>
+    <td><div class="title-cell"><a class="title"></a></div><div class="branch mono"></div></td>
+    <td class="when"></td>
+    <td class="acts"></td>`;
+  const box = tr.querySelector("input");
+  box.checked = state.selected.has(p.branch);
+  box.addEventListener("change", () => {
+    if (box.checked) state.selected.add(p.branch); else state.selected.delete(p.branch);
+    render();
+  });
+  const a = tr.querySelector("a.title");
+  a.textContent = p.title;
+  a.href = editorUrl(p.branch);
+  a.title = p.message ? `Last change: ${p.message}` : "";
+  const cell = tr.querySelector(".title-cell");
+  for (const t of p.tags) cell.append(chip(t));
+  if (p.open) {
+    const pill = document.createElement("span");
+    pill.className = "tag-pill open";
+    pill.textContent = "open in a tab";
+    pill.title = "A tab holds this project's machine now. Opening it here waits for that tab to let go (up to 10 minutes after it closes).";
+    cell.append(pill);
+  }
+  tr.querySelector(".branch").textContent = p.title === p.branch ? "" : p.branch;
+  const when = tr.querySelector(".when");
+  if (trash) {
+    when.textContent = `trashed ${relativeTime(p.trashed, now)}`;
+  } else if (p.when != null) {
+    when.textContent = `${relativeTime(p.when, now)}${p.author ? ` by ${p.author === state.auth.login ? "you" : p.author}` : ""}`;
+    when.title = new Date(p.when).toLocaleString();
+  }
+
+  const acts = tr.querySelector(".acts");
+  const icon = (label, svgText, run, cls = "") => {
+    const b = document.createElement("button");
+    b.type = "button";
+    b.className = `icon-btn ${cls}`;
+    b.title = label;
+    b.setAttribute("aria-label", label);
+    b.innerHTML = svgText;
+    b.addEventListener("click", run);
+    acts.append(b);
+  };
+  const items = trash
+    ? [["Restore", () => setBin([p], false)], ["Delete forever", () => deleteForever([p]), "danger"]]
+    : [
+        ["Rename", () => rename(p)],
+        ["Tags", () => editTags([p])],
+        ["Make a copy", () => copy(p)],
+        ["Download .zip", () => downloadProjects([p])],
+        null,
+        [p.archived ? "Unarchive" : "Archive", () => setArchive([p], !p.archived)],
+        ["Move to trash", () => setBin([p], true), "danger"]
+      ];
+  if (trash) {
+    icon("Restore", ICON.restore, () => setBin([p], false));
+    icon("Delete forever", ICON.trash, () => deleteForever([p]), "danger");
+  } else {
+    icon("Make a copy", ICON.copy, () => copy(p));
+    icon("Download .zip", ICON.zip, () => downloadProjects([p]));
+    icon(p.archived ? "Unarchive" : "Archive", p.archived ? ICON.unarchive : ICON.archive, () => setArchive([p], !p.archived));
+    icon("Move to trash", ICON.trash, () => setBin([p], true), "danger");
+  }
+  const pop = document.createElement("span");
+  pop.className = "pop right";
+  pop.innerHTML = `<button type="button" class="icon-btn more" title="More" aria-label="More">${ICON.more}</button><div class="pop-menu"></div>`;
+  const menu = pop.querySelector(".pop-menu");
+  for (const item of items) {
+    if (!item) { menu.append(document.createElement("hr")); continue; }
+    const [label, run, cls] = item;
+    const b = document.createElement("button");
+    b.type = "button";
+    b.textContent = label;
+    if (cls) b.className = cls;
+    b.addEventListener("click", () => { closePops(); run(); });
+    menu.append(b);
+  }
+  pop.firstChild.addEventListener("click", (e) => { e.stopPropagation(); togglePop(pop); });
+  acts.append(pop);
+  return tr;
+}
+
+// ------------------------------------------------------------------ actions
+
+const taken = () => new Set((state.listing?.branches || []).map((b) => b.name));
+
+/**
+ * A free branch for a title: its slug, or "project" for a title with no
+ * letters git takes, then -2, -3... past the names in use. A reserved name
+ * (a helper's suffix, the record's branch) gets "-project" first.
+ */
+function branchFor(title) {
+  const names = taken();
+  let base = slugify(title) || "project";
+  if (branchProblem(base, new Set())) base = `${base}-project`;
+  if (!branchProblem(base, names)) return base;
+  for (let n = 2; ; n++) if (!branchProblem(`${base}-${n}`, names)) return `${base}-${n}`;
+}
+
+function branchPreview(text) {
+  if (!text) return ["", false];
+  return [`Branch: ${branchFor(text)}`, true];
+}
+
+/**
+ * Make a project: a branch name, the title if the branch name does not say
+ * it, the first files left for the editor, and the editor opened on it.
+ */
+async function createProject(title, seed = null) {
+  const branch = branchFor(title);
+  banner(`Creating ${title}...`);
+  if (title !== titleOf(branch)) {
+    // A title the branch cannot spell (another script, punctuation) is kept
+    // in the record; a failure leaves the branch name as the title.
+    try { state.meta = await updateMeta(state.host, (m) => setTitle(m, branch, title, titleOf(branch)), { message: `projects: name ${branch}` }); }
+    catch (err) { banner(`The title could not be saved (${err.message}); the project is named ${branch}.`, "bad"); }
+  }
+  let id = null;
+  if (seed) {
+    try { id = await putSeed(idbSeedStore(), { branch, files: seed.files, main: seed.main }); }
+    catch (err) { banner(`The files could not be handed to the editor: ${err.message}`, "bad"); return; }
+  }
+  location.href = editorUrl(branch, { seed: id });
+}
+
+async function newProject(kind, { title = "", seed = null, heading = "New project" } = {}) {
+  const answer = await ask({
+    heading, label: "Project name", value: title, go: "Create", preview: branchPreview,
+    note: seed
+      ? `The project starts with ${seed.files.length} file${seed.files.length === 1 ? "" : "s"}. They reach the repository with the first sync.`
+      : "Opens the editor on a new machine with a one-page document. The branch is created by its first sync."
+  });
+  if (!answer) return;
+  await createProject(answer.text, seed);
+}
+
+for (const b of document.querySelectorAll("[data-new]")) {
+  b.addEventListener("click", () => {
+    closePops();
+    if (b.dataset.new === "blank") newProject("blank");
+    else if (b.dataset.new === "template") openTemplates();
+    else $("zipInput").click();
+  });
+}
+$("newProject").addEventListener("click", (e) => { e.stopPropagation(); togglePop($("newWrap")); });
+
+function openTemplates() {
+  const gallery = $("gallery");
+  gallery.replaceChildren();
+  for (const t of TEMPLATES) {
+    const b = document.createElement("button");
+    b.type = "button";
+    b.innerHTML = `<span class="glyph"></span><b></b><span></span>`;
+    b.querySelector(".glyph").textContent = t.title.slice(0, 2).toUpperCase();
+    b.querySelector("b").textContent = t.title;
+    b.querySelector("span:last-child").textContent = t.description;
+    b.addEventListener("click", () => {
+      $("templateDialog").close("cancel");
+      newProject("template", { title: t.title === "CV" ? "My CV" : `My ${t.title.toLowerCase()}`, seed: templateFiles(t.id), heading: `New project from the ${t.title.toLowerCase()} template` });
+    });
+    gallery.append(b);
+  }
+  $("templateDialog").showModal();
+}
+
+$("zipInput").addEventListener("change", async () => {
+  const file = $("zipInput").files[0];
+  $("zipInput").value = "";
+  if (!file) return;
+  try {
+    const files = projectEntries(await unzip(new Uint8Array(await file.arrayBuffer())));
+    if (!files.length) throw new Error(`${file.name} holds no files`);
+    await newProject("zip", { title: file.name.replace(/\.zip$/i, ""), seed: { files, main: null }, heading: `New project from ${file.name}` });
+  } catch (err) {
+    banner(`Could not use ${file.name}: ${err.message}`, "bad");
+  }
+});
+
+async function rename(p) {
+  const answer = await ask({
+    heading: "Rename project", label: "Project name", value: p.title, go: "Rename",
+    note: `The branch stays ${p.branch}; only the name shown here and in the editor changes.`
+  });
+  if (!answer || answer.text === p.title) return;
+  await changeMeta((m) => setTitle(m, p.branch, answer.text, titleOf(p.branch)), `projects: rename ${p.branch}`);
+}
+
+async function copy(p) {
+  const answer = await ask({
+    heading: `Copy "${p.title}"`, label: "Name of the copy", value: `${p.title} (copy)`, go: "Copy", preview: branchPreview,
+    note: "The copy starts as this project is on the branch now: its files, its history and its machine, with any packages it installed."
+  });
+  if (!answer) return;
+  const branch = branchFor(answer.text);
+  banner(`Copying ${p.title}...`);
+  try {
+    await copyProject(state.host, p.branch, branch);
+    if (answer.text !== titleOf(branch)) {
+      await updateMeta(state.host, (m) => setTitle(m, branch, answer.text, titleOf(branch)), { message: `projects: name ${branch}` }).catch(() => {});
+    }
+    banner(`Copied ${p.title} to ${answer.text}.`, "ok");
+    await refresh();
+  } catch (err) {
+    banner(`Could not copy ${p.title}: ${err.message}`, "bad");
+  }
+}
+
+async function downloadProjects(list) {
+  const label = list.length === 1 ? list[0].title : `${list.length} projects`;
+  banner(`Reading ${label} from the repository...`);
+  try {
+    const files = [];
+    for (const p of list) {
+      const own = await projectFiles(state.host, p.branch);
+      for (const f of own) files.push(list.length === 1 ? f : { path: `${p.branch}/${f.path}`, bytes: f.bytes });
+    }
+    if (!files.length) {
+      banner(`${label} has no files on the branch yet: they reach it with the first sync.`);
+      return;
+    }
+    download(await zip(files), list.length === 1 ? `${list[0].branch}.zip` : "projects.zip");
+    banner("");
+  } catch (err) {
+    banner(`Could not download ${label}: ${err.message}`, "bad");
+  }
+}
+
+function setArchive(list, on) {
+  for (const p of list) state.selected.delete(p.branch);
+  return changeMeta((m) => list.reduce((acc, p) => setArchived(acc, p.branch, on), m),
+    `projects: ${on ? "archive" : "unarchive"} ${list.map((p) => p.branch).join(", ")}`);
+}
+
+function setBin(list, on) {
+  for (const p of list) state.selected.delete(p.branch);
+  const when = Date.now();
+  return changeMeta((m) => list.reduce((acc, p) => setTrashed(acc, p.branch, on ? when : null), m),
+    `projects: ${on ? "trash" : "restore"} ${list.map((p) => p.branch).join(", ")}`);
+}
+
+async function deleteForever(list) {
+  const open = list.filter((p) => p.open);
+  if (open.length) {
+    banner(`${open.map((p) => p.title).join(", ")} ${open.length === 1 ? "is" : "are"} open in a tab. Close ${open.length === 1 ? "it" : "them"} there first.`, "bad");
+    return;
+  }
+  const yes = await confirmBox({
+    heading: list.length === 1 ? `Delete "${list[0].title}" forever?` : `Delete ${list.length} projects forever?`,
+    body: "These branches are removed from the repository:",
+    list: list.flatMap(refsOf),
+    note: "Their commits stay reachable on the host only until it collects them. Download a .zip first if you may want the files back.",
+    go: "Delete forever"
+  });
+  if (!yes) return;
+  banner(`Deleting ${list.length === 1 ? list[0].title : `${list.length} projects`}...`);
+  const failed = [];
+  const gone = [];
+  for (const p of list) {
+    try { await deleteProject(state.host, p); gone.push(p.branch); state.selected.delete(p.branch); }
+    catch (err) { failed.push(`${p.title}: ${err.message}`); }
+  }
+  if (gone.length) await updateMeta(state.host, (m) => gone.reduce(forget, m), { message: `projects: forget ${gone.join(", ")}` }).catch(() => {});
+  banner(failed.length ? `Not deleted: ${failed.join("; ")}` : "Deleted.", failed.length ? "bad" : "ok");
+  await refresh();
+}
+
+/** Tags for one or more projects: a box per tag, ticked where every project has it. */
+function editTags(list) {
+  const dialog = $("tagsDialog");
+  $("tagsHeading").textContent = list.length === 1 ? `Tags for "${list[0].title}"` : `Tags for ${list.length} projects`;
+  const box = $("tagList");
+  const initial = new Map();
+  const draw = (names) => {
+    box.replaceChildren();
+    if (!names.length) {
+      const none = document.createElement("div");
+      none.className = "none";
+      none.textContent = "No tags yet. Add one below.";
+      box.append(none);
+    }
+    for (const name of names) {
+      const label = document.createElement("label");
+      label.innerHTML = '<input type="checkbox"><span class="dot"></span><span></span>';
+      const input = label.firstChild;
+      const have = list.filter((p) => p.tags.includes(name)).length;
+      if (!initial.has(name)) initial.set(name, have === list.length ? "all" : have ? "some" : "none");
+      input.checked = initial.get(name) === "all";
+      input.indeterminate = initial.get(name) === "some";
+      input.dataset.tag = name;
+      label.querySelector(".dot").style.background = state.meta.tags[name]?.color || TAG_COLORS[0];
+      label.lastChild.textContent = name;
+      box.append(label);
+    }
+  };
+  const names = Object.keys(state.meta.tags).sort((a, b) => a.localeCompare(b));
+  draw(names);
+  $("tagNewName").value = "";
+  $("tagNewAdd").onclick = () => {
+    const name = tagName($("tagNewName").value);
+    if (!name) return;
+    if (!names.includes(name)) { names.push(name); initial.set(name, "none"); }
+    draw(names);
+    const input = box.querySelector(`input[data-tag="${CSS.escape(name)}"]`);
+    if (input) input.checked = true;
+    $("tagNewName").value = "";
+  };
+  $("tagNewName").onkeydown = (e) => { if (e.key === "Enter") { e.preventDefault(); $("tagNewAdd").click(); } };
+  dialog.returnValue = "";
+  dialog.showModal();
+  dialog.addEventListener("close", () => {
+    if (dialog.returnValue !== "go") return;
+    const changes = [];
+    for (const input of box.querySelectorAll("input[data-tag]")) {
+      const was = initial.get(input.dataset.tag);
+      if (input.indeterminate) continue;
+      if (input.checked && was !== "all") changes.push([input.dataset.tag, true]);
+      if (!input.checked && was !== "none") changes.push([input.dataset.tag, false]);
+    }
+    if (!changes.length) return;
+    changeMeta((m) => changes.reduce((acc, [tag, on]) => list.reduce((a, p) => setTagged(a, p.branch, tag, on), acc), m),
+      `projects: tag ${list.map((p) => p.branch).join(", ")}`);
+  }, { once: true });
+}
+
+async function editTag(name) {
+  const answer = await ask({
+    heading: "Edit tag", label: "Tag name", value: name, go: "Save", deletable: true,
+    swatches: { value: state.meta.tags[name]?.color }
+  });
+  if (!answer) return;
+  if (answer.delete) {
+    const yes = await confirmBox({ heading: `Delete the tag "${name}"?`, body: "It is taken off every project. The projects themselves stay.", go: "Delete tag" });
+    if (!yes) return;
+    if (state.view === `tag:${name}`) state.view = "all";
+    await changeMeta((m) => deleteTag(m, name), `projects: delete tag ${name}`);
+    return;
+  }
+  const to = answer.text;
+  if (state.view === `tag:${name}`) state.view = `tag:${to}`;
+  await changeMeta((m) => setTagColor(renameTag(m, name, to), to, answer.color), `projects: edit tag ${to}`);
+}
+
+$("newTag").addEventListener("click", async () => {
+  const answer = await ask({ heading: "New tag", label: "Tag name", go: "Create", swatches: { value: TAG_COLORS[Object.keys(state.meta.tags).length % TAG_COLORS.length] } });
+  if (!answer) return;
+  await changeMeta((m) => setTagColor(addTag(m, answer.text), tagName(answer.text), answer.color), `projects: new tag ${answer.text}`);
+});
+
+const selectedRows = () => state.rows.filter((p) => state.selected.has(p.branch));
+$("bulkZip").addEventListener("click", () => downloadProjects(selectedRows()));
+$("bulkTag").addEventListener("click", () => editTags(selectedRows()));
+$("bulkArchive").addEventListener("click", () => setArchive(selectedRows(), state.view !== "archived"));
+$("bulkRestore").addEventListener("click", () => setBin(selectedRows(), false));
+$("bulkTrash").addEventListener("click", () => (state.view === "trash" ? deleteForever(selectedRows()) : setBin(selectedRows(), true)));
+
+$("selectAll").addEventListener("change", () => {
+  for (const p of visible()) {
+    if ($("selectAll").checked) state.selected.add(p.branch); else state.selected.delete(p.branch);
+  }
+  render();
+});
+
+for (const b of document.querySelectorAll("th button.sort")) {
+  b.addEventListener("click", () => {
+    const key = b.dataset.sort;
+    state.sort = state.sort.key === key ? { key, desc: !state.sort.desc } : { key, desc: key === "when" };
+    render();
+  });
+}
+
+for (const b of document.querySelectorAll(".nav [data-view]")) {
+  b.addEventListener("click", () => { state.view = b.dataset.view; state.selected.clear(); render(); });
+}
+
+$("search").addEventListener("input", () => { state.query = $("search").value.trim(); render(); });
+$("refresh").addEventListener("click", () => { if (!state.busy) refresh(); });
+
+$("changeRepo").addEventListener("click", () => {
+  state.listing = null;
+  state.rows = [];
+  state.selected.clear();
+  showSignin("repo");
+  loadRepositories();
+});
+
+$("signOut").addEventListener("click", () => {
+  clearAuth(stores());
+  state.auth = null;
+  state.host = null;
+  state.listing = null;
+  state.rows = [];
+  state.selected.clear();
+  showSignin("token");
+});
+
+// The editor's theme key and toggle: light or dark, following the system
+// until chosen.
+function themeMode() {
+  const set = document.documentElement.dataset.theme;
+  if (set === "light" || set === "dark") return set;
+  return matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light";
+}
+function showTheme() {
+  $("themeLabel").textContent = themeMode() === "dark" ? "Light theme" : "Dark theme";
+}
+$("themeBtn").addEventListener("click", () => {
+  const next = themeMode() === "dark" ? "light" : "dark";
+  document.documentElement.dataset.theme = next;
+  try { localStorage.setItem("tex.theme", next); } catch { /* ignore */ }
+  showTheme();
+});
+showTheme();
+
+// Back from the editor (or another tab's change), the list is read again.
+addEventListener("pageshow", (event) => { if (event.persisted && state.host) refresh(); });
+
+// ------------------------------------------------------------------ start
+
+if (!state.auth) showSignin("token");
+else if (!state.auth.repo) { showSignin("repo"); loadRepositories(); }
+else openProjects();

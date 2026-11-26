@@ -72,6 +72,7 @@ import { parseBytes as parseSynctex } from "./synctex.js";
 import { texImports, texBiblatexStyles, texBabelLanguages, texFonts, familyFiles } from "./packages.js";
 import { fontFace, familyFaces, fontspecFile, fontspecName } from "./opentype.js";
 import { TEX_PROGRAMS } from "./busytex-runs.js";
+import { keepStorage, prunePreloadCache, describeLoad } from "./busytex-cache.js";
 
 /** Where spikes/tex/busytex.mjs puts the engine and packs. */
 export const ASSETS = new URL("../../spikes/tex/image/busytex/", import.meta.url);
@@ -300,6 +301,12 @@ export class BusytexCompiler {
       return Promise.reject(new Error("BusyTeX needs a Web Worker, which this environment does not have"));
     }
     this._lastPercent = -1;
+    // What this load took from the network: the packs' bytes (their loader's
+    // progress, which only a download prints) and the cache's counts for the
+    // other files (the worker's asset_cache message).
+    this._packBytes = 0;
+    const startedAt = Date.now();
+    let assets = null;
     const generation = ++this._generation;
     const worker = new this.WorkerImpl(workerUrl(this.assets));
     this._worker = worker;
@@ -339,12 +346,17 @@ export class BusytexCompiler {
           this._progress(data.print, onStep);
           return;
         }
+        if (data.asset_cache) {
+          assets = data.asset_cache;
+          return;
+        }
         if (data.initialized) {
           settled = true;
           clearTimeout(idle);
           this._rejectLoad = null;
           worker.onmessage = null;
           resolve(worker);
+          this._settle({ ms: Date.now() - startedAt, packBytes: this._packBytes, assets }, onStep);
           return;
         }
         if (data.exception) fail(new Error(data.exception));
@@ -363,6 +375,22 @@ export class BusytexCompiler {
     });
   }
 
+  /**
+   * After a load: ask for storage the browser does not evict, remove stale
+   * copies from the packs' IndexedDB (busytex-cache.js), and say where
+   * BusyTeX came from. Behind the load, never in its way: `lastLoad` and a
+   * "ready" step carry the answer.
+   */
+  async _settle(load, onStep) {
+    if (typeof indexedDB !== "undefined") {
+      const keep = [...PACKS.map((p) => p.replace(/\.js$/, ".data")), "biber.data"];
+      load.pruned = (await prunePreloadCache({ keep })).packs;
+    }
+    load.persisted = typeof navigator !== "undefined" && navigator.storage ? await keepStorage(navigator.storage) : null;
+    this.lastLoad = load;
+    try { onStep({ type: "ready", load, summary: describeLoad(load) }); } catch { /* a listener's failure is its own */ }
+  }
+
   /** Download progress from the pack loader's ("Preparing data... (x/y)"). */
   _progress(message, onStep) {
     const match = /\((\d+)\/(\d+)\)/.exec(String(message));
@@ -372,6 +400,8 @@ export class BusytexCompiler {
     // The same print is used for "n of 3 packs" while the module starts; the
     // byte totals are far larger, and only those mean anything to the user.
     if (!total || total < 10000) return;
+    // Only a download prints byte counts: a pack read from IndexedDB does not.
+    this._packBytes = Math.max(this._packBytes, total);
     const percent = Math.floor((loaded / total) * 100);
     if (percent < this._lastPercent + 5 && percent !== 100) return;
     this._lastPercent = percent;

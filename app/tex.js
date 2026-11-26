@@ -42,6 +42,8 @@ import {
   countWords, nonProse, foldEnd, toggleWrap, COMMANDS, ENVIRONMENTS
 } from "../src/tex/assist.js";
 import { zip, unzip, projectEntries } from "../src/tex/zip.js";
+import { readAuth } from "../src/tex/projects.js";
+import { idbSeedStore, takeSeed, dropSeed } from "../src/tex/seed.js";
 import { labelsFromAux } from "../src/tex/xref.js";
 import { shellEscapeNotes, machineReason, engineMismatch, collapseRepeats } from "../src/tex/log.js";
 import { chktexCommand, parseChktex, REPORT_ON_DISK } from "../src/tex/lint.js";
@@ -301,6 +303,8 @@ function applyEngineKind() {
  * and the compile line only while a compile is waiting on it.
  */
 function busytexAssetStep(e) {
+  // Where BusyTeX came from, and whether this browser keeps it (src/tex/busytex-cache.js).
+  if (e.type === "ready") { log(e.summary, e.load.persisted === false ? "warn" : "ok"); return; }
   const mb = (bytes) => `${(bytes / 1048576).toFixed(0)} MB`;
   if (state.compiling) $("compilestate").textContent = `BusyTeX ${e.percent}%.`;
   log(`BusyTeX assets: ${e.percent}% (${mb(e.loaded)} of ${mb(e.total)})`);
@@ -357,7 +361,7 @@ async function connectRepository() {
   const kind = $("hostKind").value;
   if (!token || !owner || !repo) {
     status("Enter a token and owner/repo.", "bad");
-    return;
+    return false;
   }
 
   state.governor = new Governor({ ratePerMin: 150, concurrency: 8 });
@@ -372,12 +376,41 @@ async function connectRepository() {
       localStorage.setItem("machine.hostKind", kind);
     } catch { /* ignore */ }
     enable(["boot"], true);
+    return true;
   } catch (err) {
     status(err.message, "bad");
+    return false;
   }
 }
 
 $("connect").addEventListener("click", connectRepository);
+
+/**
+ * Opened from the projects page (app/projects.html): the URL names the
+ * project -- `?host=github&repo=owner/repo&branch=x` -- and the sign-in that
+ * page kept (src/tex/projects.js readAuth; never in the URL) carries the
+ * token, so the page connects and boots with nothing to type. A URL whose
+ * host has no sign-in fills the form and waits for a token.
+ */
+async function openFromUrl() {
+  const params = new URLSearchParams(location.search);
+  const branch = params.get("branch");
+  if (!branch) return;
+  let auth = null;
+  try { auth = readAuth({ session: sessionStorage, local: localStorage }); } catch { /* no storage */ }
+  const kind = params.get("host") || (auth && auth.kind) || $("hostKind").value;
+  const repo = params.get("repo") || (auth && auth.repo) || "";
+  $("hostKind").value = kind;
+  $("repo").value = repo;
+  $("branch").value = branch;
+  if (!auth || auth.kind !== kind) {
+    status(`Enter a token for ${repo}, then Connect and Boot to open ${branch}.`, "idle");
+    return;
+  }
+  $("token").value = auth.token;
+  status(`Opening ${branch}…`, "idle");
+  if (await connectRepository()) $("boot").click();
+}
 
 // --- boot ----------------------------------------------------------------------
 
@@ -874,7 +907,11 @@ $("boot").addEventListener("click", async () => {
     if (existing && state.syncable && state.project.known && !state.project.index.size && state.files.length) {
       if (!await commitProject({ message: "project: initial import from the machine" })) planner.projectFailed();
     }
-    if (!state.files.length) await starterDocument();
+    if (!state.files.length) {
+      // A new project made from a template or a .zip starts with those files.
+      const seeded = !existing && await seedProject(branch);
+      if (!seeded) await starterDocument();
+    }
     // The main document first; the first file in sorted order can be a figure.
     // From the page's copy when it has one: the pull read it and the starter
     // wrote it with the guest held since, so the disk is not asked again --
@@ -993,7 +1030,10 @@ $("switch").addEventListener("click", async () => {
   await state.lease?.release().catch(() => {});
   // Asked and answered above; the unload guard does not ask again.
   state.leaving = true;
-  location.reload();
+  // Opened from the projects page, the URL names this branch, and a reload
+  // would boot it again: go back to the list instead.
+  if (new URLSearchParams(location.search).has("branch")) location.href = "./projects.html";
+  else location.reload();
 });
 
 /**
@@ -2475,6 +2515,46 @@ async function starterDocument() {
 }
 
 /**
+ * A new project's first files, when the projects page made it from a
+ * template or a .zip: they wait in this browser under the URL's `seed=` id
+ * (src/tex/seed.js), and are written in place of the starter, as one archive
+ * the way an upload is. Marked owed like an upload, they reach the branch
+ * with the first sync. False when the URL names no seed or none is left for
+ * this branch -- a reload after the first boot finds it used -- and the
+ * starter is written as before.
+ */
+async function seedProject(branch) {
+  const id = new URLSearchParams(location.search).get("seed");
+  if (!id) return false;
+  const store = idbSeedStore();
+  let seed = null;
+  try { seed = await takeSeed(store, id, branch); } catch (err) { log(`the new project's files could not be read: ${err.message}`, "warn"); }
+  if (!seed) return false;
+  for (const { path } of seed.files) texFiles.safePath(path);
+  let batch = [];
+  let size = 0;
+  for (const file of seed.files) {
+    if (batch.length && size + file.bytes.length > UPLOAD_BATCH_BYTES) {
+      await texFiles.apply(guestRun, state.emulator, { writes: batch });
+      batch = [];
+      size = 0;
+    }
+    batch.push(file);
+    size += file.bytes.length;
+  }
+  if (batch.length) await texFiles.apply(guestRun, state.emulator, { writes: batch });
+  for (const { path, bytes } of seed.files) {
+    copies.put(path, bytes);
+    state.project.dirty.mark(path);
+  }
+  await refreshFiles();
+  if (seed.main && state.files.includes(seed.main)) setMain(seed.main);
+  await dropSeed(store, id).catch(() => {});
+  log(`the new project starts with ${seed.files.length} file${seed.files.length === 1 ? "" : "s"}`, "ok");
+  return true;
+}
+
+/**
  * Show a project file in the editor pane. A file that is not text is shown
  * as a preview instead -- an image as itself, a PDF figure as its first page
  * -- and never reaches the editor: decoded, an image becomes replacement
@@ -3776,7 +3856,7 @@ async function runCompile({ onlyIfCurrent = false } = {}) {
           // the engine's own biber flattens nested .bib paths.
           biber: { run: (request) => biberRunner().run(request) },
           onStep: (e) => {
-            if (e.type === "asset") busytexAssetStep(e);
+            if (e.type === "asset" || e.type === "ready") busytexAssetStep(e);
             if (e.type === "engine") {
               $("compilestate").textContent = "compiling.";
               log(`BusyTeX ready: ${e.driver}, ${e.files} project files`);
@@ -5897,3 +5977,7 @@ $("termInput").addEventListener("keydown", (event) => {
 $("termrow").addEventListener("click", (event) => {
   if (event.target !== $("termInput")) $("termInput").focus();
 });
+
+// Last, once every listener above is in place: a project named in the URL
+// opens by itself.
+openFromUrl();

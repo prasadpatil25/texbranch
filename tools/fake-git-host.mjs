@@ -79,7 +79,29 @@ export function createFakeGitHost({ owner = "smoke", repo = "rrd", login = "smok
 
     if (method === "GET" && route === "/user") return json(res, 200, { login });
     if (method === "GET" && route === prefix) {
-      return json(res, 200, { full_name: `${owner}/${repo}`, private: true, permissions: { push: true } });
+      return json(res, 200, { full_name: `${owner}/${repo}`, private: true, permissions: { push: true }, default_branch: "main" });
+    }
+    if (method === "GET" && route === "/user/repos") {
+      return json(res, 200, Number(url.searchParams.get("page") || 1) > 1 ? [] : [{
+        full_name: `${owner}/${repo}`, private: true, permissions: { push: true }, pushed_at: new Date(clock).toISOString()
+      }]);
+    }
+    // The projects page's one query (GitHubHost.listBranches): every ref under
+    // refs/heads/ with its head commit, in one page. The query's text is not
+    // read; its answer is shaped as GitHub's.
+    if (method === "POST" && route === "/graphql") {
+      const nodes = [...refs].filter(([name]) => name.startsWith("heads/")).map(([name, sha]) => ({
+        name: name.slice("heads/".length),
+        target: {
+          oid: sha, committedDate: commits.get(sha).date,
+          messageHeadline: commits.get(sha).message.split("\n")[0],
+          author: { name: login, user: { login } }
+        }
+      }));
+      return json(res, 200, { data: { repository: {
+        defaultBranchRef: refs.has("heads/main") ? { name: "main" } : null,
+        refs: { pageInfo: { hasNextPage: false, endCursor: null }, nodes }
+      } } });
     }
     if (!route.startsWith(`${prefix}/`)) return fail(res, 404, "Not Found");
     const rest = route.slice(prefix.length);

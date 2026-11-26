@@ -67,13 +67,31 @@ self.onmessage = async ({ data }) => {
   }
 };
 
+/**
+ * biber.js and biber.wasm through this browser's copy (busytex-cache.js),
+ * as BusyTeX's own worker takes its files; biber.data its loader keeps in
+ * IndexedDB itself. Without Cache Storage -- the suite runs this script in
+ * Node -- a plain fetch, as before.
+ */
+async function assetCache(scriptUrl) {
+  const plain = { scriptUrl: async (u) => u, fetch: (u) => fetch(u) };
+  if (!self.caches || !self.location) return plain;
+  try {
+    const { AssetCache } = await import(new URL("busytex-cache.js", self.location.href).href);
+    return await AssetCache.open({ base: new URL(".", scriptUrl).href, caches: self.caches, fetch: (u, init) => fetch(u, init) });
+  } catch {
+    return plain;
+  }
+}
+
 function assets(data) {
   if (!loaded) {
     const promise = (async () => {
-      importScripts(data.biber_js);
+      const cache = await assetCache(data.biber_js);
+      importScripts(await cache.scriptUrl(data.biber_js));
       const factory = self.biber;
       if (typeof factory !== "function") throw new Error("biber.js did not define biber()");
-      const response = await fetch(data.biber_wasm);
+      const response = await cache.fetch(data.biber_wasm);
       if (!response.ok) throw new Error(`biber.wasm answered HTTP ${response.status}`);
       const compiled = await WebAssembly.compile(await response.arrayBuffer());
       return { factory, compiled, wasm: data.biber_wasm, data: data.biber_data };

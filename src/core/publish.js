@@ -37,6 +37,13 @@ export async function publish({
 } = {}) {
   if (!host) throw new Error("a host is required");
   if (!branch) throw new Error("a branch to publish to is required");
+  const capabilities = host.constructor && host.constructor.capabilities;
+  if (orphan && capabilities && !capabilities.orphanCommit) {
+    throw new Error(
+      `${host.constructor.name} cannot replace the history of ${branch}. Publish ` +
+      `without orphan to add a commit instead, or delete and recreate the branch.`
+    );
+  }
   const prepared = prepare(files);
 
   if (!prepared.length) {
@@ -58,50 +65,61 @@ export async function publish({
   const existing = await host.resolveRef(branch);
   onEvent({ type: "publishing", branch, files: prepared.length, existing: !!existing });
 
-  // What the branch already holds, on a host whose tree is exactly what a
-  // commit lists. A path whose id did not change is carried by reference: its
-  // bytes do not travel, and on a republish that edits a page or two the
-  // difference is sending the whole site versus sending the edit. On a merging
-  // host there is nothing to carry -- the previous tree is inherited -- and no
-  // tree read is spent finding that out.
-  const known = existing && replacesTree(host)
+  // Read the branch's tree once, on every host. A replacing host needs the
+  // existing ids so unchanged paths can be carried by reference (bytes not
+  // sent). A merging host needs them for a different reason: its file API tells
+  // create from update by the blob a file replaces, and refuses a create over
+  // an existing path (GitLab and Forgejo both measured) -- without this read
+  // every republish would fail, not merely re-upload. The tree also names the
+  // paths the site has dropped, which a merging host must delete explicitly.
+  const known = existing
     ? new Map((await host.readTree(existing.tree)).map((entry) => [entry.path, entry.id]))
     : null;
+  const named = new Set(prepared.map((file) => file.path));
+  const removed = known
+    ? [...known.keys()].filter((path) => !named.has(path)).map((path) => ({ path, id: known.get(path) }))
+    : [];
   if (known) {
     for (const file of prepared) {
-      if (known.get(file.path) === file.id) file.skipUpload = true;
+      const current = known.get(file.path);
+      if (current === file.id) {
+        // Unchanged: a replacing host names it by reference, a merging host
+        // leaves it out of the actions altogether.
+        file.skipUpload = true;
+      } else if (current) {
+        // Changed: a merging host must be told what it replaces, or its API
+        // sends a create and refuses it. A replacing host ignores the field.
+        file.replaces = current;
+      }
     }
   }
 
   // A publish that changes nothing is already the branch's state. Making a
-  // commit for it would put a no-op in the history and spend three writes; the
-  // reads that established sameness are the whole cost. An orphan publish is
-  // asked for by name -- it is how a history is replaced -- so it commits even
-  // then, and so does a publish whose site dropped a file the branch still has.
+  // commit for it would put a no-op in the history; the reads that established
+  // sameness are the whole cost. An orphan publish is asked for by name -- it
+  // is how a history is replaced -- so it commits even then, and so does a
+  // publish whose site dropped a file the branch still has.
   const bytes = prepared.reduce((total, file) => total + file.bytes.length, 0);
-  if (known && !orphan && prepared.every((file) => file.skipUpload)) {
-    const named = new Set(prepared.map((file) => file.path));
-    const dropped = [...known.keys()].some((path) => !named.has(path));
-    if (!dropped) {
-      onEvent({
-        type: "published", branch, commit: existing.commit,
-        files: prepared.length, bytes, unchanged: true
-      });
-      return {
-        branch,
-        commit: existing.commit,
-        files: prepared.length,
-        bytes,
-        requests: before === null ? null : host.requestCount - before,
-        unchanged: true
-      };
-    }
+  if (known && !orphan && !removed.length && prepared.every((file) => file.skipUpload)) {
+    onEvent({
+      type: "published", branch, commit: existing.commit,
+      files: prepared.length, bytes, unchanged: true
+    });
+    return {
+      branch,
+      commit: existing.commit,
+      files: prepared.length,
+      bytes,
+      requests: before === null ? null : host.requestCount - before,
+      unchanged: true
+    };
   }
 
   const result = await host.commit({
     branch,
     message: message || `publish ${prepared.length} files`,
     files: prepared,
+    removed,
     parent: existing ? existing.commit : null,
     branchExists: !!existing,
     orphan
@@ -115,18 +133,6 @@ export async function publish({
     bytes,
     requests: result.requests === undefined ? null : result.requests
   };
-}
-
-/**
- * Whether this host's commits replace the branch tree rather than merge.
- *
- * A replacing host drops every path a commit does not name, so what the branch
- * already holds is only knowable by reading its tree. A merging host inherits
- * the previous tree, makes the whole question moot, and is not asked.
- */
-function replacesTree(host) {
-  const capabilities = host.constructor && host.constructor.capabilities;
-  return !!(capabilities && capabilities.replaceTree);
 }
 
 /**
@@ -149,6 +155,9 @@ export function prepare(files) {
     if (!path) throw new Error(`not a usable path: ${JSON.stringify(file.path)}`);
     if (path.split("/").includes("..")) {
       throw new Error(`${file.path} climbs out of the site, which is never what was meant`);
+    }
+    if (path.split("/").some((part) => part.toLowerCase() === ".git")) {
+      throw new Error(`${file.path} is not a path a git tree can hold`);
     }
     if (seen.has(path)) throw new Error(`${path} was collected twice`);
     seen.add(path);
@@ -186,4 +195,16 @@ export function missingIndex(files) {
     ? `there is no ${INDEX} at the top level, though ${candidate} exists: ` +
       `publishing from one directory further down would put it at the root`
     : `there is no ${INDEX}, so opening the site's root will not show a page`;
+}
+
+/**
+ * Text made safe to place in HTML, as content or as a quoted attribute. The
+ * TeX page builds its site's index.html from the job name and the
+ * repository, and a job name may be anything checkJob allows -- `<`, `&`
+ * and quotes included -- so it is escaped rather than trusted to be a word.
+ */
+export function escapeHtml(text) {
+  return String(text).replace(/[&<>"']/g, (ch) => ({
+    "&": "&amp;", "<": "&lt;", ">": "&gt;", "\"": "&quot;", "'": "&#39;"
+  })[ch]);
 }

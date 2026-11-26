@@ -1,4 +1,6 @@
-// Tests for packing the disk image into the zstd chunks v86 streams.
+// Tests for packing the disk image into the zstd chunks v86 reads when told
+// to use_parts. The page boots from them when image.json's parts entry names
+// the digest of the image it describes; this is the packer's contract.
 //
 // The contract under test is v86's, not the packer's: chunk files are named
 // `<base>-<start>-<end>.zst` for the base URL the page boots with, every
@@ -87,7 +89,9 @@ console.log("\nthe record beside the image names the parts");
   });
   const meta = JSON.parse(readFileSync(f.metaPath, "utf8"));
   eq("the record gains the parts entry",
-     Object.keys(meta.parts), ["chunkSize", "files", "bytes", "compressedBytes"]);
+     Object.keys(meta.parts), ["chunkSize", "files", "bytes", "compressedBytes", "sha256"]);
+  eq("naming the build it was cut from, which the page compares before booting from it",
+     meta.parts.sha256, "0".repeat(64));
   eq("with the chunk size the page must boot with", meta.parts.chunkSize, 32);
   eq("the file count", meta.parts.files, 3);
   eq("the uncompressed size", meta.parts.bytes, 96);

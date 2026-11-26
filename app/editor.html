@@ -1,0 +1,872 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Editor - LaTeX on git</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Archivo:wght@600;700&family=IBM+Plex+Mono:wght@400;500;600&family=IBM+Plex+Sans:wght@400;500;600&display=swap">
+<!--
+  The Overleaf-shaped editor. It runs the same tex.js as tex.html: every
+  element id tex.js looks up is here once, `main` is still the grid whose
+  columns tex.js sizes (--sidebar-w, --editor-fr, --pdf-fr), and #panel is
+  still the bottom panel it folds and resizes. What is new is the chrome
+  around them, wired by editor-shell.js through the DOM and the editor's
+  own CodeMirror view. The import map is tex.html's, so the shell's
+  CodeMirror modules are the same instances tex.js loaded.
+-->
+<script type="importmap">
+{
+  "imports": {
+    "@codemirror/state": "../vendor/codemirror/@codemirror/state/dist/index.js",
+    "@codemirror/view": "../vendor/codemirror/@codemirror/view/dist/index.js",
+    "@codemirror/commands": "../vendor/codemirror/@codemirror/commands/dist/index.js",
+    "@codemirror/language": "../vendor/codemirror/@codemirror/language/dist/index.js",
+    "@codemirror/search": "../vendor/codemirror/@codemirror/search/dist/index.js",
+    "@codemirror/autocomplete": "../vendor/codemirror/@codemirror/autocomplete/dist/index.js",
+    "@codemirror/lint": "../vendor/codemirror/@codemirror/lint/dist/index.js",
+    "@codemirror/legacy-modes/mode/stex": "../vendor/codemirror/@codemirror/legacy-modes/mode/stex.js",
+    "@lezer/highlight": "../vendor/codemirror/@lezer/highlight/dist/index.js",
+    "@lezer/common": "../vendor/codemirror/@lezer/common/dist/index.js",
+    "@lezer/lr": "../vendor/codemirror/@lezer/lr/dist/index.js",
+    "@codemirror/streamparser": "../vendor/codemirror/@codemirror/streamparser/dist/index.js",
+    "@marijn/find-cluster-break": "../vendor/codemirror/@marijn/find-cluster-break/src/index.js",
+    "style-mod": "../vendor/codemirror/style-mod/src/style-mod.js",
+    "w3c-keyname": "../vendor/codemirror/w3c-keyname/index.js",
+    "crelt": "../vendor/codemirror/crelt/index.js"
+  }
+}
+</script>
+<script>
+  // The theme before the first paint, as tex.html does; tex.js owns it after.
+  try {
+    const savedTheme = localStorage.getItem("tex.theme");
+    if (savedTheme === "light" || savedTheme === "dark") document.documentElement.dataset.theme = savedTheme;
+  } catch { /* storage may be unavailable */ }
+  // A script that fails to load leaves buttons that do nothing; say so in
+  // the status line instead (tex.html's handler, in shorter words).
+  addEventListener("error", (e) => {
+    const el = document.getElementById("status");
+    const target = e.target;
+    if (!el || (target && target !== window && target.tagName !== "SCRIPT")) return;
+    if (/^ResizeObserver loop/.test(e.message || "")) return;
+    el.className = "status bad";
+    el.textContent = e.message ? "Script error: " + e.message
+      : "Failed to load " + ((target && target.src) || "a script") + ". Serve the repository with python serve.py and reload.";
+  }, true);
+  addEventListener("unhandledrejection", (e) => {
+    const el = document.getElementById("status");
+    if (!el) return;
+    el.className = "status bad";
+    el.textContent = "Error: " + ((e.reason && e.reason.message) || e.reason);
+  });
+</script>
+<style>
+:root {
+  color-scheme: light;
+  --bg: #EFF2F1; --surface: #FBFCFC; --surface-2: #E6EBE9;
+  --ink: #131C1A; --ink-2: #4A5754; --ink-3: #6E7C78;
+  --rule: #D1D9D6; --rule-soft: #E1E7E5;
+  --accent: #14685A; --accent-ink: #FFFFFF; --accent-soft: #DBEAE5;
+  --warn: #8A6318; --warn-soft: #F0E6CE;
+  --crit: #8E4230; --crit-soft: #F2DDD7;
+  --code-bg: #E8EDEB;
+  --chrome: #E3E9E7; --chrome-ink: #24302D; --chrome-hover: #D3DCD9;
+  --pdf-bg: #D9E0DD;
+  --shadow: 0 8px 28px rgba(10, 20, 18, .16);
+}
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) {
+    color-scheme: dark;
+    --bg: #0D1412; --surface: #141D1A; --surface-2: #1A2521;
+    --ink: #E1E9E6; --ink-2: #A2B0AC; --ink-3: #7E8C88;
+    --rule: #263330; --rule-soft: #1E2A27;
+    --accent: #55C4A6; --accent-ink: #08130F; --accent-soft: #16322B;
+    --warn: #D6A751; --warn-soft: #2C2617;
+    --crit: #DD8A72; --crit-soft: #32201B;
+    --code-bg: #18231F;
+    --chrome: #0A100E; --chrome-ink: #D3DDD9; --chrome-hover: #1A2521;
+    --pdf-bg: #26302D;
+    --shadow: 0 8px 28px rgba(0, 0, 0, .5);
+  }
+}
+:root[data-theme="dark"] {
+  color-scheme: dark;
+  --bg: #0D1412; --surface: #141D1A; --surface-2: #1A2521;
+  --ink: #E1E9E6; --ink-2: #A2B0AC; --ink-3: #7E8C88;
+  --rule: #263330; --rule-soft: #1E2A27;
+  --accent: #55C4A6; --accent-ink: #08130F; --accent-soft: #16322B;
+  --warn: #D6A751; --warn-soft: #2C2617;
+  --crit: #DD8A72; --crit-soft: #32201B;
+  --code-bg: #18231F;
+  --chrome: #0A100E; --chrome-ink: #D3DDD9; --chrome-hover: #1A2521;
+  --pdf-bg: #26302D;
+  --shadow: 0 8px 28px rgba(0, 0, 0, .5);
+}
+:root { scrollbar-color: var(--rule) transparent; }
+
+* { box-sizing: border-box; }
+html, body { height: 100%; margin: 0; }
+body {
+  display: flex; flex-direction: column; overflow: hidden;
+  background: var(--bg); color: var(--ink);
+  font: 13px/1.45 "IBM Plex Sans", system-ui, sans-serif; -webkit-font-smoothing: antialiased;
+}
+[hidden] { display: none !important; }
+button, input, select { font: inherit; color: inherit; }
+.mono { font-family: "IBM Plex Mono", ui-monospace, Consolas, monospace; }
+svg.i { width: 16px; height: 16px; flex: none; fill: none; stroke: currentColor; stroke-width: 1.8; stroke-linecap: round; stroke-linejoin: round; }
+:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+input[type=text], input[type=password], input[type=search], select {
+  background: var(--bg); border: 1px solid var(--rule); border-radius: 5px; padding: 4px 8px; font-size: 12.5px;
+}
+input:focus, select:focus { outline: none; border-color: var(--accent); }
+button { cursor: pointer; }
+button:disabled { opacity: .45; cursor: default; }
+
+/* A plain button, and the kinds tex.js toggles (primary, hint). */
+.btn, #pdfpane .head button, .pdftools button, #recoverbar button, #histClose, dialog form button, .conn button {
+  display: inline-flex; align-items: center; gap: 6px; white-space: nowrap;
+  border: 1px solid var(--rule); background: var(--surface); color: var(--ink);
+  padding: 4px 10px; border-radius: 5px; font-size: 12.5px;
+}
+.btn:hover:not(:disabled), #pdfpane .head button:hover:not(:disabled), .pdftools button:hover:not(:disabled) { border-color: var(--ink-3); }
+button.primary { background: var(--accent) !important; border-color: var(--accent) !important; color: var(--accent-ink) !important; font-weight: 600; }
+button.hint { background: var(--warn-soft) !important; border-color: var(--warn) !important; color: var(--warn) !important; }
+.icon { display: inline-grid; place-items: center; width: 28px; height: 28px; padding: 0 !important; border: 0 !important; background: transparent !important; color: var(--ink-2) !important; border-radius: 5px !important; }
+.icon:hover:not(:disabled) { background: var(--surface-2) !important; color: var(--ink) !important; }
+
+/* --- top bar ---------------------------------------------------------------- */
+.topbar {
+  flex: none; height: 42px; display: flex; align-items: center; gap: 4px; padding: 0 8px;
+  background: var(--chrome); color: var(--chrome-ink); border-bottom: 1px solid var(--rule);
+  position: relative; z-index: 20;
+}
+.home {
+  display: grid; place-items: center; width: 30px; height: 30px; border-radius: 7px; margin-right: 4px;
+  background: var(--accent); color: var(--accent-ink); text-decoration: none;
+  font: 700 12px "Archivo", sans-serif; letter-spacing: -.4px; border: 0;
+}
+.menus { display: flex; align-items: center; gap: 1px; }
+.menu { position: relative; }
+.menu > .menu-btn, .topbtn {
+  border: 0; background: transparent; color: var(--chrome-ink); padding: 5px 9px; border-radius: 5px; font-size: 13px;
+  display: inline-flex; align-items: center; gap: 6px;
+}
+.menu > .menu-btn:hover, .menu.open > .menu-btn, .topbtn:hover:not(:disabled) { background: var(--chrome-hover); }
+.menu-pop {
+  display: none; position: absolute; top: calc(100% + 4px); left: 0; min-width: 230px; z-index: 30;
+  background: var(--surface); color: var(--ink); border: 1px solid var(--rule); border-radius: 8px;
+  box-shadow: var(--shadow); padding: 5px;
+}
+.menu.right .menu-pop { left: auto; right: 0; }
+.menu.open .menu-pop { display: block; }
+.menu-pop > button, .menu-pop > label, .menu-pop > a {
+  display: flex; align-items: center; gap: 9px; width: 100%; text-align: left; padding: 6px 10px;
+  border: 0; border-radius: 5px; background: transparent; color: var(--ink); font-size: 13px; text-decoration: none;
+}
+.menu-pop > button:hover:not(:disabled), .menu-pop > label:hover, .menu-pop > a:hover { background: var(--surface-2); }
+.menu-pop .kbd { margin-left: auto; color: var(--ink-3); font-size: 11.5px; padding-left: 16px; }
+.menu-pop hr { border: 0; border-top: 1px solid var(--rule-soft); margin: 5px 4px; }
+.menu-pop .group { padding: 6px 10px 2px; font-size: 11px; text-transform: uppercase; letter-spacing: .05em; color: var(--ink-3); }
+.menu-pop .check { width: 14px; text-align: center; color: var(--accent); }
+.menu-pop #theme::first-letter { text-transform: uppercase; }
+.menu-pop .storeline { padding: 2px 10px 6px; font-size: 12px; color: var(--ink-2); max-width: 280px; line-height: 1.4; }
+.menu-pop .storeline.warn { color: var(--warn); }
+.title {
+  position: absolute; left: 50%; transform: translateX(-50%); max-width: 34%;
+  display: flex; align-items: baseline; gap: 8px; pointer-events: none;
+  font-weight: 600; white-space: nowrap; overflow: hidden;
+}
+.title #projTitle { overflow: hidden; text-overflow: ellipsis; }
+.title .branch { color: var(--ink-3); font-weight: 400; font-size: 11.5px; }
+.topbar .spacer { flex: 1; }
+.status {
+  max-width: 300px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+  font-size: 12px; padding: 3px 10px; border-radius: 999px; background: var(--surface-2); color: var(--ink-2);
+}
+.status.ok { background: var(--accent-soft); color: var(--accent); }
+.status.bad { background: var(--crit-soft); color: var(--crit); }
+.status.warn { background: var(--warn-soft); color: var(--warn); }
+.syncstate { font-size: 12px; color: var(--ink-3); white-space: nowrap; padding: 0 4px; }
+.syncstate.owed { color: var(--warn); }
+#publish.topbtn { background: var(--accent); color: var(--accent-ink); font-weight: 600; padding: 5px 12px; border-radius: 999px; }
+#publish.topbtn:hover:not(:disabled) { filter: brightness(1.08); background: var(--accent); }
+
+/* --- the work area: rail, panes, panel ---------------------------------------- */
+.work { flex: 1; min-height: 0; display: flex; }
+.rail {
+  flex: none; width: 44px; display: flex; flex-direction: column; align-items: center; gap: 2px; padding: 6px 0;
+  /* Above the opening screen (#opening, 15), so its settings menu is not under it. */
+  background: var(--chrome); border-right: 1px solid var(--rule); position: relative; z-index: 18;
+}
+/* The rail's own buttons only: the settings menu's entries are ordinary rows. */
+.rail > button, .rail > .menu > .menu-btn {
+  width: 34px; height: 34px; border: 0; border-radius: 7px; background: transparent; color: var(--ink-3);
+  display: grid; place-items: center; position: relative;
+}
+.rail > button:hover, .rail > .menu > .menu-btn:hover { background: var(--chrome-hover); color: var(--chrome-ink); }
+.rail > button.on { color: var(--accent); background: var(--accent-soft); }
+.rail > button.on::before { content: ""; position: absolute; left: -5px; top: 7px; bottom: 7px; width: 3px; border-radius: 2px; background: var(--accent); }
+.rail .spacer { flex: 1; }
+.rail .badge {
+  position: absolute; top: 3px; right: 3px; min-width: 14px; height: 14px; padding: 0 3px; border-radius: 7px;
+  background: var(--crit); color: #fff; font-size: 9.5px; line-height: 14px; font-weight: 600;
+}
+.stage { flex: 1; min-width: 0; display: flex; flex-direction: column; }
+.mainwrap { flex: 1; min-height: 0; position: relative; display: flex; }
+main {
+  flex: 1; min-width: 0; display: grid; gap: 0;
+  grid-template-columns: var(--sidebar-w, 230px) minmax(0, var(--editor-fr, 0.5fr)) minmax(0, var(--pdf-fr, 0.5fr));
+}
+main.only-editor { grid-template-columns: var(--sidebar-w, 230px) minmax(0, 1fr) 0 !important; }
+main.only-pdf { grid-template-columns: var(--sidebar-w, 230px) 0 minmax(0, 1fr) !important; }
+main.only-editor #pdfpane, main.only-pdf #editorpane { visibility: hidden; overflow: hidden; border: 0; }
+main.only-editor #editorGrip, main.only-pdf #editorGrip { display: none; }
+.pane { display: flex; flex-direction: column; min-height: 0; min-width: 0; overflow: hidden; background: var(--surface); }
+.pane > .head {
+  flex: none; display: flex; align-items: center; gap: 6px; padding: 0 8px; height: 36px;
+  border-bottom: 1px solid var(--rule); background: var(--surface); color: var(--ink-2); font-size: 12.5px;
+}
+.pane > .head .spacer { flex: 1; }
+
+/* --- file tree ---------------------------------------------------------------- */
+#sidebar { position: relative; border-right: 1px solid var(--rule); background: var(--surface); }
+#sidebar .head button.rail-toggle {
+  border: 0; background: transparent; color: var(--ink-3); padding: 2px 4px; font-size: 11px; border-radius: 4px;
+}
+#sidebar .head button.rail-toggle:hover { color: var(--ink); background: var(--surface-2); }
+#sidebarTitle { font-weight: 600; color: var(--ink); }
+#filetree { flex: 1; min-height: 0; overflow: auto; padding: 4px 0 8px; }
+#filetree .empty { padding: 8px 12px; color: var(--ink-3); font-size: 12px; }
+#filetree .tree-row { display: flex; align-items: center; margin: 0 4px; border-radius: 5px; }
+#filetree .tree-row:hover { background: var(--surface-2); }
+#filetree .tree-row > .tree-head, #filetree .tree-row > .tree-file { flex: 1; min-width: 0; }
+#filetree .tree-head, #filetree .tree-file {
+  display: flex; align-items: center; gap: 6px; width: 100%; text-align: left; border: 0; background: transparent;
+  padding: 4px 8px; padding-left: calc(8px + var(--depth, 0) * 14px); font-size: 13px; color: var(--ink);
+  white-space: nowrap; overflow: hidden; text-overflow: ellipsis; border-radius: 5px;
+}
+#filetree .tree-head { color: var(--ink-2); }
+#filetree .tree-head .chev { color: var(--ink-3); font-size: 10px; width: 10px; }
+#filetree .tree-file::before {
+  content: ""; flex: none; width: 14px; height: 14px; border-radius: 2px;
+  background: var(--ink-3); opacity: .55;
+  -webkit-mask: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='2' stroke-linejoin='round'%3E%3Cpath d='M6 3h8l4 4v14H6z'/%3E%3Cpath d='M14 3v4h4'/%3E%3C/svg%3E") center / contain no-repeat;
+          mask: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='2' stroke-linejoin='round'%3E%3Cpath d='M6 3h8l4 4v14H6z'/%3E%3Cpath d='M14 3v4h4'/%3E%3C/svg%3E") center / contain no-repeat;
+}
+#filetree .tree-file[data-path$=".tex"]::before { background: var(--accent); opacity: .9; }
+#filetree .tree-file[data-path$=".bib"]::before { background: var(--warn); opacity: .9; }
+#filetree .tree-file.on { background: var(--accent); color: var(--accent-ink); font-weight: 500; }
+#filetree .tree-file.on::before { background: var(--accent-ink); opacity: 1; }
+#filetree .tree-row:has(.tree-file.on) { background: var(--accent); }
+#filetree .tree-row .acts { display: none; gap: 1px; padding-right: 4px; }
+#filetree .tree-row:hover .acts, #filetree .tree-row:focus-within .acts { display: flex; }
+#filetree .tree-row .acts button {
+  border: 0; background: transparent; padding: 1px 5px; font-size: 11px; color: var(--ink-3); border-radius: 3px;
+}
+#filetree .tree-row:has(.tree-file.on) .acts button { color: var(--accent-ink); }
+#filetree .tree-row .acts button:hover { color: var(--ink); background: var(--surface); }
+#filetree .tree-row .acts button.del:hover { color: var(--crit); }
+#filetree.hide-build .tree-row.build { display: none; }
+#sidebar.dropping { outline: 2px dashed var(--accent); outline-offset: -3px; }
+#filetree .tree-row.drop-target > .tree-head { background: var(--accent-soft); color: var(--accent); }
+#sidebarGrip { position: absolute; top: 0; right: -3px; bottom: 0; width: 6px; cursor: ew-resize; z-index: 4; }
+#sidebarGrip:hover { background: var(--accent-soft); }
+#sidebar.collapsed .head { padding: 0 4px; justify-content: center; }
+#sidebar.collapsed #sidebarTitle, #sidebar.collapsed .head .icon, #sidebar.collapsed .head .spacer,
+#sidebar.collapsed #filetree, #sidebar.collapsed #sidebarGrip, #sidebar.collapsed #outlinePane { display: none; }
+#outlinePane { border-top: 1px solid var(--rule); max-height: 40%; display: flex; flex-direction: column; min-height: 0; }
+#outlinePane .outline-head {
+  display: flex; align-items: center; gap: 6px; height: 32px; padding: 0 10px; flex: none;
+  font-weight: 600; color: var(--ink); font-size: 12.5px;
+}
+#outline { overflow: auto; padding: 0 0 8px; min-height: 0; }
+#outline .empty { padding: 4px 12px; color: var(--ink-3); font-size: 12px; }
+#outline .outline-row { display: flex; align-items: center; padding-left: calc(6px + var(--depth, 0) * 12px); }
+#outline button { background: none; border: none; padding: 2px 4px; font-size: 12.5px; color: var(--ink-2); }
+#outline button:hover { color: var(--ink); }
+#outline .outline-toggle { width: 16px; flex: none; padding: 2px 0; color: var(--ink-3); font-size: 10px; text-align: center; }
+#outline .outline-toggle.leaf { visibility: hidden; }
+#outline .outline-entry { display: block; flex: 1; min-width: 0; text-align: left; padding: 3px 8px 3px 2px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; border-radius: 4px; }
+#outline .outline-entry:hover { background: var(--surface-2); }
+#outline .outline-entry.on { color: var(--accent); background: var(--accent-soft); }
+
+/* --- editor --------------------------------------------------------------------- */
+#editorpane { position: relative; border-right: 1px solid var(--rule); }
+#editorpane > .head { padding: 0; gap: 0; background: var(--chrome); }
+.filetab {
+  display: flex; align-items: center; gap: 7px; height: 100%; padding: 0 14px; max-width: 60%;
+  background: var(--surface); color: var(--ink); border-right: 1px solid var(--rule); font-weight: 500;
+  white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+}
+.filetab .dot { width: 7px; height: 7px; border-radius: 50%; background: var(--warn); flex: none; }
+#savestate { color: var(--ink-3); font-size: 12px; padding: 0 10px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.edtools {
+  flex: none; display: flex; align-items: center; gap: 1px; padding: 3px 6px; flex-wrap: wrap;
+  border-bottom: 1px solid var(--rule); background: var(--surface);
+}
+.edtools button {
+  min-width: 28px; height: 28px; padding: 0 6px; border: 0; border-radius: 5px; background: transparent; color: var(--ink-2);
+  display: inline-grid; place-items: center; font-size: 13px;
+}
+.edtools button:hover { background: var(--surface-2); color: var(--ink); }
+.edtools .sep { width: 1px; height: 18px; background: var(--rule); margin: 0 4px; }
+.edtools .b { font-weight: 700; font-family: "IBM Plex Serif", Georgia, serif; }
+.edtools .it { font-style: italic; font-family: Georgia, serif; }
+.edtools .tx { font-family: "IBM Plex Mono", monospace; font-size: 12px; }
+#recoverbar { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; padding: 6px 10px; font-size: 12.5px; background: var(--warn-soft); color: var(--warn); border-bottom: 1px solid var(--rule-soft); }
+#recoverbar[hidden] { display: none; }
+#recoverbar span { flex: 1; min-width: 12em; }
+#editor { flex: 1; min-height: 0; overflow: hidden; }
+#editor .cm-editor { height: 100%; font-size: 13.5px; }
+#editor .cm-scroller { font-family: "IBM Plex Mono", ui-monospace, Consolas, monospace; line-height: 1.55; }
+#editor .cm-foldGutter .cm-gutterElement { color: var(--ink-3); cursor: pointer; padding: 0 2px; }
+#editor .cm-foldGutter .cm-gutterElement:hover { color: var(--accent); }
+#editor .cm-foldPlaceholder { background: var(--accent-soft); border: 1px solid var(--rule); color: var(--accent); padding: 0 4px; }
+#editor .cm-matchingBracket { background: var(--accent-soft); outline: 1px solid var(--rule); }
+#editor .cm-nonmatchingBracket { color: var(--crit); }
+#preview { flex: 1; min-height: 0; overflow: auto; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 8px; padding: 12px; color: var(--ink-3); font-size: 12.5px; }
+#preview[hidden], #editor[hidden] { display: none; }
+#preview img, #preview canvas { max-width: 100%; height: auto; background: #fff; }
+#diagnostics { max-height: 150px; overflow: auto; border-top: 1px solid var(--rule); }
+#diagnostics:empty { border-top: 0; }
+#diagnostics .d { padding: 5px 10px; font-size: 12.5px; cursor: pointer; border-bottom: 1px solid var(--rule-soft); display: flex; gap: 8px; }
+#diagnostics .d:hover { background: var(--surface-2); }
+#diagnostics .d.error { color: var(--crit); }
+#diagnostics .d.warning { color: var(--warn); }
+#diagnostics .d .where { color: var(--ink-3); flex-shrink: 0; }
+#editorGrip { position: absolute; top: 0; right: -3px; bottom: 0; width: 6px; cursor: ew-resize; z-index: 4; }
+#editorGrip:hover { background: var(--accent-soft); }
+
+/* --- PDF ------------------------------------------------------------------------ */
+#pdfpane { position: relative; background: var(--pdf-bg); }
+#pdfpane > .head { flex-wrap: nowrap; }
+.compile-group { display: inline-flex; }
+#compile { border-radius: 999px 0 0 999px !important; padding: 5px 14px 5px 12px !important; font-weight: 600; }
+#compile::before {
+  content: ""; width: 14px; height: 14px; background: currentColor;
+  -webkit-mask: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='2.4' stroke-linecap='round'%3E%3Cpath d='M20 11a8 8 0 1 0-2.3 5.7M20 5v6h-6'/%3E%3C/svg%3E") center / contain no-repeat;
+          mask: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='2.4' stroke-linecap='round'%3E%3Cpath d='M20 11a8 8 0 1 0-2.3 5.7M20 5v6h-6'/%3E%3C/svg%3E") center / contain no-repeat;
+}
+#compile:not(.primary) { background: var(--crit-soft) !important; color: var(--crit) !important; border-color: var(--crit) !important; }
+#compileMenuBtn { border-radius: 0 999px 999px 0 !important; border-left: 1px solid rgba(0,0,0,.15) !important; padding: 5px 9px !important; background: var(--accent) !important; color: var(--accent-ink) !important; border-color: var(--accent) !important; }
+.compile-pop { min-width: 290px; padding: 8px; }
+.compile-pop .row { display: grid; grid-template-columns: 96px 1fr; align-items: center; gap: 8px; padding: 4px 6px; }
+.compile-pop .row label { color: var(--ink-2); font-size: 12.5px; }
+.compile-pop .row select { width: 100%; }
+#compilestate { color: var(--ink-3); font-size: 12px; cursor: pointer; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; min-width: 0; }
+#compilestate:hover { color: var(--ink-2); text-decoration: underline; }
+.pdftools {
+  flex: none; display: flex; flex-wrap: wrap; row-gap: 4px; align-items: center; gap: 4px; padding: 4px 8px;
+  border-bottom: 1px solid var(--rule); background: var(--surface); font-size: 12px; color: var(--ink-2);
+}
+.pdftools .find { display: flex; align-items: center; gap: 4px; margin-left: auto; }
+.pdftools .sep { width: 1px; height: 16px; background: var(--rule-soft); margin: 0 4px; }
+.pdftools button { padding: 2px 8px !important; }
+#pageLabel { min-width: 32px; }
+#pageInput { width: 42px; padding: 2px 4px; text-align: right; }
+#zoomLabel { min-width: 40px; text-align: center; }
+#pdfSearch { width: 130px; padding: 3px 6px; }
+#searchCount { min-width: 40px; color: var(--ink-3); white-space: nowrap; }
+#pdfnotice { padding: 5px 10px; font-size: 12.5px; background: var(--warn-soft); color: var(--warn); border-bottom: 1px solid var(--rule-soft); }
+#pdfnotice[hidden] { display: none; }
+#pdfwrap { flex: 1; min-height: 0; overflow: auto; scrollbar-gutter: stable; background: var(--pdf-bg); outline: none; }
+#pdfpages { position: relative; margin: 0 auto; }
+.pdfpage { position: absolute; background: #fff; box-shadow: 0 1px 8px rgba(0,0,0,.28); cursor: pointer; overflow: hidden; }
+.pdfpage canvas { position: absolute; inset: 0; width: 100%; height: 100%; display: block; }
+.pdfhit { position: absolute; background: rgba(255, 200, 0, .35); pointer-events: none; border-radius: 1px; }
+.pdfhit.current { background: rgba(255, 120, 0, .55); outline: 1px solid rgba(200, 80, 0, .8); }
+.synctex-mark { position: absolute; border: 2px solid var(--accent); background: var(--accent-soft); opacity: .55; pointer-events: none; border-radius: 2px; }
+.pdf-empty {
+  position: absolute; inset: 80px 0 0; display: grid; place-items: center; pointer-events: none;
+  color: var(--ink-3); text-align: center; font-size: 13px;
+}
+#passes { font-size: 11.5px; color: var(--ink-2); padding: 6px 10px; border-top: 1px solid var(--rule); background: var(--surface); }
+#passes:empty { display: none; }
+#passes .p { display: flex; gap: 8px; }
+#passes .p b { color: var(--accent); font-weight: 600; }
+
+/* --- bottom panel: terminal, console, compile log, boot log ----------------- */
+#panel {
+  flex-shrink: 0; display: flex; flex-direction: column; height: 240px; min-height: 0;
+  background: var(--surface); border-top: 1px solid var(--rule);
+}
+#panel .grip { height: 5px; flex-shrink: 0; cursor: ns-resize; margin-top: -3px; }
+#panel .grip:hover { background: var(--accent-soft); }
+#panel .tabs { display: flex; gap: 2px; align-items: center; padding: 0 8px; border-bottom: 1px solid var(--rule-soft); flex-shrink: 0; }
+#panel .tabs .spacer { flex: 1; }
+.tab { background: none; border: 0; border-bottom: 2px solid transparent; padding: 6px 10px; font-size: 12.5px; color: var(--ink-3); }
+.tab:hover { color: var(--ink-2); }
+.tab.active { color: var(--accent); border-bottom-color: var(--accent); }
+#panel .tabs button.ghost { background: none; border: 0; color: var(--ink-3); padding: 4px 8px; font-size: 12.5px; }
+#panel .tabs button.ghost:hover { color: var(--ink); }
+#panel.collapsed { height: auto; }
+#panel.collapsed .grip { display: none; }
+#panel .body { flex: 1; min-height: 0; display: flex; }
+#panel.collapsed .body { display: none; }
+.tabpane { flex: 1; min-height: 0; display: none; }
+.tabpane.active { display: flex; flex-direction: column; }
+pre.term, #bootlog, #rawlog, #log {
+  margin: 0; padding: 8px 12px; flex: 1; min-height: 0; overflow: auto;
+  font: 12px/1.45 "IBM Plex Mono", ui-monospace, Consolas, monospace; white-space: pre-wrap; word-break: break-all;
+}
+pre.term .cur { background: var(--accent); color: var(--bg); }
+#rawlog { position: relative; }
+#rawlog .err { color: var(--crit); font-weight: 500; }
+#rawlog .warn { color: var(--warn); }
+#termrow { display: flex; gap: 6px; align-items: center; flex-shrink: 0; border-top: 1px solid var(--rule-soft); padding: 5px 12px; font-family: "IBM Plex Mono", monospace; }
+#termprompt { color: var(--accent); font-size: 12px; white-space: nowrap; }
+#termInput { flex: 1; border: none !important; background: transparent !important; padding: 2px 0; font: 12.5px "IBM Plex Mono", monospace; }
+#log .ok { color: var(--accent); }
+#log .warn { color: var(--warn); }
+#log .bad { color: var(--crit); }
+
+/* --- opening the project ------------------------------------------------------ */
+#opening {
+  position: absolute; inset: 0; z-index: 15; display: grid; place-items: center; padding: 16px;
+  background: var(--bg); transition: opacity .25s;
+}
+#opening.done { opacity: 0; pointer-events: none; }
+.opencard {
+  width: min(480px, 100%); background: var(--surface); border: 1px solid var(--rule); border-radius: 12px;
+  padding: 26px; box-shadow: var(--shadow); text-align: center;
+}
+.opencard h2 { font: 600 19px "Archivo", sans-serif; margin: 14px 0 4px; overflow-wrap: anywhere; }
+.opencard .step { color: var(--ink-2); min-height: 1.45em; margin: 0 0 4px; overflow-wrap: anywhere; }
+.opencard .err { color: var(--crit); background: var(--crit-soft); border-radius: 6px; padding: 8px 10px; margin: 10px 0 0; text-align: left; overflow-wrap: anywhere; }
+.opencard .acts { display: flex; justify-content: center; gap: 8px; margin-top: 16px; flex-wrap: wrap; }
+.opencard a.btn { text-decoration: none; }
+.spinner {
+  width: 34px; height: 34px; margin: 0 auto; border-radius: 50%;
+  border: 3px solid var(--accent-soft); border-top-color: var(--accent); animation: spin .9s linear infinite;
+}
+#opening.failed .spinner { animation: none; border-color: var(--crit-soft); border-top-color: var(--crit); }
+@keyframes spin { to { transform: rotate(360deg); } }
+.conn { display: grid; gap: 8px; text-align: left; margin-top: 14px; }
+.conn .f { display: grid; gap: 3px; }
+.conn label { font-size: 11.5px; font-weight: 600; color: var(--ink-2); }
+.conn .row { display: flex; gap: 8px; justify-content: flex-end; }
+
+/* --- dialogs (tex.js's) ------------------------------------------------------ */
+dialog { border: 1px solid var(--rule); border-radius: 10px; background: var(--surface); color: var(--ink); box-shadow: var(--shadow); }
+dialog::backdrop { background: rgba(5, 10, 9, .45); }
+#historyDialog { padding: 0; width: min(1200px, 94vw); height: min(780px, 88vh); font-size: 12.5px; }
+#historyDialog[open] { display: flex; flex-direction: column; }
+.hist-head { display: flex; align-items: center; gap: 10px; padding: 10px 14px; border-bottom: 1px solid var(--rule-soft); }
+.hist-head .spacer { flex: 1; }
+.toggle { color: var(--ink-2); font-size: 12px; display: flex; align-items: center; gap: 5px; }
+#histBranch, #histStatus { color: var(--ink-3); }
+.hist-body { flex: 1; min-height: 0; display: grid; grid-template-columns: 290px 260px minmax(0, 1fr); }
+.hist-body > div { overflow: auto; min-height: 0; border-right: 1px solid var(--rule-soft); }
+.hist-body > div:last-child { border-right: none; }
+.hist-body .empty { padding: 10px 12px; color: var(--ink-3); }
+.hist-version, .hist-file { display: block; width: 100%; text-align: left; background: none; border: none; border-bottom: 1px solid var(--rule-soft); padding: 7px 12px; color: var(--ink); }
+.hist-version:hover, .hist-file:hover { background: var(--surface-2); }
+.hist-version.on, .hist-file.on { background: var(--accent-soft); }
+.hist-version .msg { display: block; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.hist-version .meta { display: block; color: var(--ink-3); font-size: 11.5px; margin-top: 2px; }
+.hist-version.machine .msg { color: var(--ink-3); }
+.hist-file { display: flex; gap: 8px; align-items: baseline; }
+.hist-file .kind { width: 14px; font-weight: 600; }
+.hist-file .kind.added { color: var(--accent); }
+.hist-file .kind.removed { color: var(--crit); }
+.hist-file .kind.modified { color: var(--warn); }
+.hist-file .path { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.hist-file .stat { color: var(--ink-3); font-size: 11px; }
+.hist-actions { padding: 8px 12px; border-bottom: 1px solid var(--rule-soft); display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+.hist-actions button { border: 1px solid var(--rule); background: var(--surface); border-radius: 5px; padding: 3px 9px; }
+.hist-actions .note { color: var(--ink-3); }
+.hist-diff { font: 12px/1.45 "IBM Plex Mono", monospace; }
+.hist-diff .hunk { border-bottom: 1px solid var(--rule-soft); }
+.hist-diff .hunk-head { color: var(--ink-3); background: var(--surface-2); padding: 2px 10px; }
+.hist-diff .row { display: grid; grid-template-columns: 44px 44px 16px minmax(0, 1fr); white-space: pre-wrap; word-break: break-word; }
+.hist-diff .row .n { color: var(--ink-3); text-align: right; padding-right: 6px; user-select: none; }
+.hist-diff .row.add { background: var(--accent-soft); }
+.hist-diff .row.del { background: var(--crit-soft); }
+#wordDialog, #keysDialog { padding: 16px 20px; min-width: 320px; font-size: 13px; }
+#wordDialog h3, #keysDialog h3 { margin: 0 0 10px; font: 600 16px "Archivo", sans-serif; }
+#wordDialog table, #keysDialog table { border-collapse: collapse; width: 100%; margin-bottom: 8px; }
+#wordDialog td, #keysDialog td { padding: 4px 6px; border-bottom: 1px solid var(--rule-soft); }
+#keysDialog td:first-child { white-space: nowrap; }
+#keysDialog kbd { font: 11.5px "IBM Plex Mono", monospace; padding: 0 4px; border: 1px solid var(--rule); border-bottom-width: 2px; border-radius: 3px; background: var(--bg); }
+#wordDialog td.n { text-align: right; font-variant-numeric: tabular-nums; }
+#wordDialog .files { font-size: 12px; color: var(--ink-2); }
+dialog form { text-align: right; margin-top: 8px; }
+
+/* --- narrow windows: one pane at a time ---------------------------------------- */
+@media (max-width: 820px) {
+  .menus .menu:not(:first-child), .title .branch, .topbtn .label, #syncstate { display: none; }
+  .title { position: static; transform: none; max-width: none; flex: 1; }
+  .status { max-width: 140px; }
+  main, main.only-editor, main.only-pdf { grid-template-columns: 0 minmax(0, 1fr) 0 !important; }
+  main.only-pdf { grid-template-columns: 0 0 minmax(0, 1fr) !important; }
+  #sidebar { visibility: hidden; }
+  main:not(.only-pdf) #pdfpane, main.only-pdf #editorpane { visibility: hidden; }
+  #editorGrip, #sidebarGrip { display: none; }
+  .rail { width: 40px; }
+}
+</style>
+</head>
+<body>
+
+<header class="topbar">
+  <a class="home" id="home" href="./projects.html" title="Back to your projects. Unsaved work is synced first.">TeX</a>
+  <nav class="menus">
+    <div class="menu" data-menu>
+      <button class="menu-btn" type="button">File</button>
+      <div class="menu-pop" role="menu">
+        <button data-proxy="newFile">New file</button>
+        <button data-proxy="uploadFiles">Upload files</button>
+        <button data-proxy="addFiles">Upload a folder</button>
+        <hr>
+        <button id="zipProject" disabled title="The project's files as one .zip, build outputs and the compiled PDF left out.">Download source (.zip)</button>
+        <button data-proxy="downloadPdf">Download PDF</button>
+        <button data-proxy="publish">Publish as a site</button>
+        <hr>
+        <button data-proxy="sync">Sync now</button>
+        <button data-proxy="history">History</button>
+        <button id="wordCount" disabled title="Count the words of the main document and the files it includes, the way texcount reports them">Word count</button>
+        <hr>
+        <button id="provision" disabled title="Puts Alpine and the TeX distribution on the disk. Once per machine; every later session restores it from the branch.">Install TeX on this machine</button>
+        <hr>
+        <button id="switch" disabled title="Sync, close this machine and go back to your projects.">Close project</button>
+      </div>
+    </div>
+    <div class="menu" data-menu>
+      <button class="menu-btn" type="button">Edit</button>
+      <div class="menu-pop" role="menu">
+        <button data-cmd="undo">Undo<span class="kbd">Ctrl+Z</span></button>
+        <button data-cmd="redo">Redo<span class="kbd">Ctrl+Shift+Z</span></button>
+        <hr>
+        <button data-cmd="find">Find and replace<span class="kbd">Ctrl+F</span></button>
+        <button data-cmd="gotoLine">Go to line<span class="kbd">Ctrl+Alt+G</span></button>
+        <hr>
+        <button data-cmd="comment">Comment or uncomment<span class="kbd">Ctrl+/</span></button>
+        <button data-cmd="selectAll">Select all<span class="kbd">Ctrl+A</span></button>
+        <hr>
+        <button data-cmd="save">Save to the machine now<span class="kbd">Ctrl+S</span></button>
+      </div>
+    </div>
+    <div class="menu" data-menu>
+      <button class="menu-btn" type="button">Insert</button>
+      <div class="menu-pop" role="menu" id="insertMenu"></div>
+    </div>
+    <div class="menu" data-menu>
+      <button class="menu-btn" type="button">View</button>
+      <div class="menu-pop" role="menu">
+        <div class="group">Layout</div>
+        <button data-layout="split"><span class="check"></span>Editor and PDF</button>
+        <button data-layout="editor"><span class="check"></span>Editor only</button>
+        <button data-layout="pdf"><span class="check"></span>PDF only</button>
+        <hr>
+        <button data-view="files"><span class="check"></span>File tree</button>
+        <button data-view="build"><span class="check"></span>Build files in the tree</button>
+        <button data-view="panel"><span class="check"></span>Bottom panel</button>
+        <div class="group">Panels</div>
+        <button data-panel="term">Terminal</button>
+        <button data-panel="console">Console</button>
+        <button data-panel="log">Compile log</button>
+        <button data-panel="boot">Boot log</button>
+        <hr>
+        <button data-proxy="zoomFit">Fit the PDF to the pane</button>
+        <button data-proxy="zoomIn">Zoom in</button>
+        <button data-proxy="zoomOut">Zoom out</button>
+        <hr>
+        <button id="theme" type="button">dark theme</button>
+      </div>
+    </div>
+    <div class="menu" data-menu>
+      <button class="menu-btn" type="button">Format</button>
+      <div class="menu-pop" role="menu" id="formatMenu"></div>
+    </div>
+    <div class="menu" data-menu>
+      <button class="menu-btn" type="button">Help</button>
+      <div class="menu-pop" role="menu">
+        <button id="keysHelp" title="The editor's keyboard shortcuts">Keyboard shortcuts</button>
+        <button data-panel="boot">The machine's boot log</button>
+        <hr>
+        <a href="https://www.overleaf.com/learn" target="_blank" rel="noopener">Learn LaTeX (Overleaf's guides)</a>
+        <a href="./tex.html" id="classicLink">Open in the classic page</a>
+      </div>
+    </div>
+  </nav>
+
+  <div class="title"><span id="projTitle">Project</span><span class="branch mono" id="projBranch"></span></div>
+  <span class="spacer"></span>
+
+  <div id="status" class="status" title="">Opening the project.</div>
+  <span id="syncstate" class="syncstate"></span>
+  <button id="sync" class="topbtn" disabled title="Commit everything this tab has not put on the branch yet">
+    <svg class="i" viewBox="0 0 24 24"><path d="M4 12a8 8 0 0 1 14-5.3M20 12a8 8 0 0 1-14 5.3M18 3v4h-4M6 21v-4h4"/></svg><span class="label">Sync</span>
+  </button>
+  <button id="history" class="topbtn" disabled title="The project's versions on this branch: what each save changed, and a way back to any of them">
+    <svg class="i" viewBox="0 0 24 24"><path d="M3 12a9 9 0 1 0 3-6.7M3 4v5h5M12 7v5l3 2"/></svg><span class="label">History</span>
+  </button>
+  <div class="menu right" data-menu>
+    <button class="topbtn menu-btn" type="button" title="Layout">
+      <svg class="i" viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M12 4v16"/></svg><span class="label">Layout</span>
+    </button>
+    <div class="menu-pop" role="menu">
+      <button data-layout="split"><span class="check"></span>Editor and PDF</button>
+      <button data-layout="editor"><span class="check"></span>Editor only</button>
+      <button data-layout="pdf"><span class="check"></span>PDF only</button>
+      <hr>
+      <button data-view="files"><span class="check"></span>File tree</button>
+      <button data-view="panel"><span class="check"></span>Bottom panel</button>
+    </div>
+  </div>
+  <button id="publish" class="topbtn" disabled title="Publish the compiled PDF as a site on the branch's -site ref">
+    <svg class="i" viewBox="0 0 24 24"><path d="M12 15V3M7 8l5-5 5 5M5 14v6h14v-6"/></svg><span class="label">Publish</span>
+  </button>
+</header>
+
+<div class="work">
+  <nav class="rail" aria-label="Panels">
+    <button data-rail="files" title="File tree"><svg class="i" viewBox="0 0 24 24"><path d="M6 3h8l4 4v14H6z"/><path d="M14 3v4h4"/></svg></button>
+    <button data-rail="term" title="Terminal: a shell in the machine at /project"><svg class="i" viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M7 9l3 3-3 3M12 15h5"/></svg></button>
+    <button data-rail="console" title="Console: what the app is doing with the machine"><svg class="i" viewBox="0 0 24 24"><path d="M4 6h16M4 10h10M4 14h16M4 18h8"/></svg></button>
+    <button data-rail="log" title="Compile log"><svg class="i" viewBox="0 0 24 24"><path d="M12 3l9 16H3z"/><path d="M12 10v4M12 17v.5"/></svg><span class="badge" id="errBadge" hidden></span></button>
+    <button data-rail="boot" title="Boot log: the machine's kernel and init messages"><svg class="i" viewBox="0 0 24 24"><path d="M12 3v8"/><path d="M6.3 7.5a8 8 0 1 0 11.4 0"/></svg></button>
+    <span class="spacer"></span>
+    <div class="menu" data-menu style="position:relative">
+      <button class="menu-btn" type="button" title="Editor settings" style="width:34px;height:34px;padding:0;display:grid;place-items:center;color:var(--ink-3)"><svg class="i" viewBox="0 0 24 24"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.7 1.7 0 0 0 .3 1.8l.1.1a2 2 0 1 1-2.8 2.8l-.1-.1a1.7 1.7 0 0 0-1.8-.3 1.7 1.7 0 0 0-1 1.5V21a2 2 0 1 1-4 0v-.1a1.7 1.7 0 0 0-1.1-1.5 1.7 1.7 0 0 0-1.8.3l-.1.1a2 2 0 1 1-2.8-2.8l.1-.1a1.7 1.7 0 0 0 .3-1.8 1.7 1.7 0 0 0-1.5-1H3a2 2 0 1 1 0-4h.1a1.7 1.7 0 0 0 1.5-1.1 1.7 1.7 0 0 0-.3-1.8l-.1-.1a2 2 0 1 1 2.8-2.8l.1.1a1.7 1.7 0 0 0 1.8.3H9a1.7 1.7 0 0 0 1-1.5V3a2 2 0 1 1 4 0v.1a1.7 1.7 0 0 0 1 1.5 1.7 1.7 0 0 0 1.8-.3l.1-.1a2 2 0 1 1 2.8 2.8l-.1.1a1.7 1.7 0 0 0-.3 1.8V9a1.7 1.7 0 0 0 1.5 1H21a2 2 0 1 1 0 4h-.1a1.7 1.7 0 0 0-1.5 1z"/></svg></button>
+      <div class="menu-pop" role="menu" style="left:calc(100% + 8px);top:auto;bottom:0">
+        <div class="group">Editor</div>
+        <label for="wrap" title="Wrap long lines at the pane's edge. Off, long lines scroll sideways."><input type="checkbox" id="wrap"> Wrap long lines</label>
+        <label for="spellcheck" title="The browser's own spellchecker over the prose. Commands, labels, citation keys, math and comments are left out of it."><input type="checkbox" id="spellcheck"> Check spelling</label>
+        <label for="lint" title="Check the open .tex file with the machine's chktex after each save. Marks show in the gutter; they are suggestions, not errors."><input type="checkbox" id="lint" disabled> Lint with chktex</label>
+        <hr>
+        <div class="group">The tab's TeX (BusyTeX)</div>
+        <div class="storeline" id="busytexStore">Checking this browser's storage.</div>
+        <button id="busytexKeep" type="button" title="Ask the browser not to clear this site's storage when the disk runs low. Chrome decides by itself; Firefox asks you.">Keep it in this browser</button>
+        <button id="busytexClear" type="button" title="Forget BusyTeX's copy (about 400 MB). The next compile in the tab downloads it again.">Clear BusyTeX's copy</button>
+        <hr>
+        <button data-proxy="keysHelp">Keyboard shortcuts</button>
+      </div>
+    </div>
+  </nav>
+
+  <div class="stage">
+    <div class="mainwrap">
+      <main>
+        <aside class="pane" id="sidebar">
+          <div class="head">
+            <button class="rail-toggle" id="sidebarToggle" title="Collapse the file tree"></button>
+            <span id="sidebarTitle">File tree</span>
+            <span class="spacer"></span>
+            <button class="icon" id="newFile" disabled title="New file. A path with folders (chapters/intro.tex) creates them too."><svg class="i" viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></svg></button>
+            <button class="icon" id="uploadFiles" disabled title="Upload files; a .zip (an Overleaf project, a template) can be unpacked. Files dropped on the tree land where they are dropped."><svg class="i" viewBox="0 0 24 24"><path d="M12 16V4M7 9l5-5 5 5M5 20h14"/></svg></button>
+            <input type="file" id="uploadFilesInput" multiple hidden>
+            <button class="icon" id="addFiles" disabled title="Upload a folder of sources; its tree is kept."><svg class="i" viewBox="0 0 24 24"><path d="M3 6h6l2 2h10v11H3z"/></svg></button>
+            <input type="file" id="addFilesInput" webkitdirectory multiple hidden>
+          </div>
+          <div id="filetree"></div>
+          <div id="outlinePane">
+            <div class="outline-head">File outline</div>
+            <div id="outline"><div class="empty">Sections of the open file appear here.</div></div>
+          </div>
+          <div id="sidebarGrip" title="Drag to resize the file tree"></div>
+        </aside>
+
+        <section class="pane" id="editorpane">
+          <div class="head">
+            <span class="filetab" id="fileTab"><span id="fileTabName">No file open</span></span>
+            <span class="spacer"></span>
+            <span id="savestate"></span>
+          </div>
+          <div class="edtools" id="edtools">
+            <button data-cmd="undo" title="Undo (Ctrl+Z)"><svg class="i" viewBox="0 0 24 24"><path d="M9 14L4 9l5-5"/><path d="M4 9h11a5 5 0 0 1 0 10h-3"/></svg></button>
+            <button data-cmd="redo" title="Redo (Ctrl+Shift+Z)"><svg class="i" viewBox="0 0 24 24"><path d="M15 14l5-5-5-5"/><path d="M20 9H9a5 5 0 0 0 0 10h3"/></svg></button>
+            <span class="sep"></span>
+            <button data-style="textbf" class="b" title="Bold (Ctrl+B)">B</button>
+            <button data-style="textit" class="it" title="Italic (Ctrl+I)">I</button>
+            <span class="sep"></span>
+            <button data-insert="inlineMath" class="tx" title="Inline math">$x$</button>
+            <button data-insert="displayMath" class="tx" title="Display math">\[ \]</button>
+            <span class="sep"></span>
+            <button data-insert="ref" class="tx" title="Cross-reference">\ref</button>
+            <button data-insert="cite" class="tx" title="Citation">\cite</button>
+            <button data-insert="href" title="Link"><svg class="i" viewBox="0 0 24 24"><path d="M10 14a4 4 0 0 0 5.7 0l3-3a4 4 0 0 0-5.7-5.7l-1 1"/><path d="M14 10a4 4 0 0 0-5.7 0l-3 3a4 4 0 0 0 5.7 5.7l1-1"/></svg></button>
+            <span class="sep"></span>
+            <button data-insert="figure" title="Figure"><svg class="i" viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="16" rx="2"/><circle cx="9" cy="10" r="2"/><path d="M21 17l-5-5-9 8"/></svg></button>
+            <button data-insert="table" title="Table"><svg class="i" viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M3 10h18M3 15h18M10 4v16"/></svg></button>
+            <span class="sep"></span>
+            <button data-insert="itemize" title="Bulleted list"><svg class="i" viewBox="0 0 24 24"><path d="M9 6h12M9 12h12M9 18h12"/><circle cx="4" cy="6" r="1"/><circle cx="4" cy="12" r="1"/><circle cx="4" cy="18" r="1"/></svg></button>
+            <button data-insert="enumerate" title="Numbered list"><svg class="i" viewBox="0 0 24 24"><path d="M10 6h11M10 12h11M10 18h11M4 4v4M3 18h3l-3 3h3" /></svg></button>
+            <span class="sep"></span>
+            <button data-cmd="find" title="Find and replace (Ctrl+F)"><svg class="i" viewBox="0 0 24 24"><circle cx="11" cy="11" r="6"/><path d="M20 20l-4.5-4.5"/></svg></button>
+          </div>
+          <div id="recoverbar" hidden>
+            <span id="recoverText"></span>
+            <button id="recoverRestore" class="primary" title="Write these edits back to the machine's disk and sync them, as if they had just been saved.">Restore</button>
+            <button id="recoverDiscard" title="Forget these edits. The disk and the branch keep what they have.">Discard</button>
+          </div>
+          <div id="editor"></div>
+          <div id="preview" hidden></div>
+          <div id="diagnostics"></div>
+          <div id="editorGrip" title="Drag to resize the editor and the PDF"></div>
+        </section>
+
+        <section class="pane" id="pdfpane">
+          <div class="head">
+            <span class="compile-group">
+              <button id="compile" class="primary" disabled title="Ctrl+Enter in the editor">Compile</button>
+              <span class="menu" data-menu>
+                <button class="menu-btn" id="compileMenuBtn" type="button" title="Compile options" aria-label="Compile options"><svg class="i" viewBox="0 0 24 24" style="width:12px;height:12px"><path d="M6 9l6 6 6-6"/></svg></button>
+                <div class="menu-pop compile-pop" role="menu">
+                  <label for="autoCompile" title="Compile by itself after each pause in typing, once the edit is saved. Off by default: a compile on the machine takes tens of seconds and holds it while it runs."><input type="checkbox" id="autoCompile" disabled> Auto compile</label>
+                  <button id="cleanCompile" disabled title="Delete the main document's auxiliary files (.aux, .toc, .bbl and the rest), then compile it from scratch.">Recompile from scratch</button>
+                  <hr>
+                  <div class="row"><label for="mainDoc">Main document</label>
+                    <select id="mainDoc" disabled title="What Compile builds, whichever file is open. Only .tex files at the project root can be one."></select></div>
+                  <div class="row"><label for="compiler">Compiler</label>
+                    <select id="compiler" disabled>
+                      <option value="pdflatex" selected>pdfLaTeX</option>
+                      <option value="latex">LaTeX (DVI)</option>
+                      <option value="xelatex">XeLaTeX</option>
+                      <option value="lualatex">LuaLaTeX</option>
+                    </select></div>
+                  <div class="row"><label for="engineKind">Runs on</label>
+                    <select id="engineKind" disabled title="The machine's own LaTeX over the guest, or BusyTeX (WebAssembly) in this tab. The machine's disk holds the project either way.">
+                      <option value="machine" selected>the machine</option>
+                      <option value="wasm">this tab (WASM)</option>
+                    </select></div>
+                </div>
+              </span>
+            </span>
+            <button id="tryWasm" class="hint" hidden title="Compile this document with BusyTeX in this tab: TeX Live 2026's own pdfTeX and XeTeX as WebAssembly, many times faster than the machine on a heavy document. Its first use downloads about 340 MB, which the browser keeps.">Compile in the tab</button>
+            <span id="compilestate" title="Click for the last compile's full log"></span>
+            <span class="spacer"></span>
+            <button id="showInPdf" class="icon" disabled title="Show this line's place in the PDF"><svg class="i" viewBox="0 0 24 24"><path d="M5 12h14M13 6l6 6-6 6"/></svg></button>
+            <button id="downloadPdf" class="icon" disabled title="Download the PDF (or the DVI, when the LaTeX compiler ran without a converter)"><svg class="i" viewBox="0 0 24 24"><path d="M12 4v11M7 10l5 5 5-5M5 20h14"/></svg></button>
+          </div>
+          <div class="pdftools">
+            <button id="prevPage" disabled title="Previous page">&larr;</button>
+            <input id="pageInput" type="text" inputmode="numeric" disabled title="The page in view: type a number and press Enter to go there">
+            <span id="pageLabel"></span>
+            <button id="nextPage" disabled title="Next page">&rarr;</button>
+            <span class="sep"></span>
+            <button id="zoomOut" disabled title="Zoom out (Ctrl+wheel over the PDF)">&minus;</button>
+            <span id="zoomLabel"></span>
+            <button id="zoomIn" disabled title="Zoom in (Ctrl+wheel over the PDF)">+</button>
+            <button id="zoomFit" disabled title="Fit the page width to the pane">Fit</button>
+            <span class="find">
+              <input id="pdfSearch" type="search" placeholder="Search the PDF" disabled title="Enter for the next match, Shift+Enter for the previous">
+              <span id="searchCount"></span>
+              <button id="searchPrev" disabled title="Previous match">&uarr;</button>
+              <button id="searchNext" disabled title="Next match">&darr;</button>
+            </span>
+          </div>
+          <div id="pdfnotice" hidden></div>
+          <div id="pdfwrap" tabindex="-1"><div id="pdfpages"></div></div>
+          <div class="pdf-empty" id="pdfEmpty">Compile to see the PDF here.<br>Ctrl+Enter in the editor does the same.</div>
+          <div id="passes"></div>
+        </section>
+      </main>
+
+      <!-- Over the panes until the machine is running; the bottom panel stays
+           in view, so the console and the boot log can be watched. -->
+      <div id="opening">
+        <div class="opencard">
+          <div class="spinner"></div>
+          <h2 id="openingTitle">Opening the project</h2>
+          <p class="step" id="openingStep">Starting.</p>
+          <div class="err" id="openingError" hidden></div>
+          <div class="conn" id="conn" hidden>
+            <div class="f"><label for="hostKind">Host</label>
+              <select id="hostKind">
+                <option value="github" selected>GitHub</option>
+                <option value="forgejo">Forgejo / Codeberg</option>
+                <option value="gitlab">GitLab</option>
+              </select></div>
+            <div class="f"><label for="repo">Repository (owner/repo)</label><input type="text" id="repo" spellcheck="false" placeholder="you/papers"></div>
+            <div class="f"><label for="token">Access token</label><input type="password" id="token" autocomplete="off" spellcheck="false" placeholder="github_pat_..."></div>
+            <div class="f"><label for="branch">Project (branch)</label><input type="text" id="branch" spellcheck="false"></div>
+            <div class="row"><button id="connect">Connect</button><button id="boot" class="primary">Open</button></div>
+          </div>
+          <div class="acts">
+            <button class="btn" type="button" id="showBootLog">Show the boot log</button>
+            <a class="btn" href="./projects.html">Back to projects</a>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <section id="panel">
+      <div class="grip" id="panelGrip" title="Drag to resize the panel"></div>
+      <div class="tabs">
+        <button class="tab active" data-pane="term" title="A shell inside the machine's TeX chroot at the project directory">Terminal</button>
+        <button class="tab" data-pane="console" title="What the app is doing with the machine: boot progress, compile passes, syncs">Console</button>
+        <button class="tab" data-pane="log" title="The last compile's log, as the engine wrote it">Compile log</button>
+        <button class="tab" data-pane="boot" title="Kernel and init messages, captured from power-on to the shell prompt">Boot log</button>
+        <span class="spacer"></span>
+        <button class="ghost" id="panelClear" title="Clear the active tab">Clear</button>
+        <button class="ghost" id="panelToggle" title="Collapse the panel"></button>
+      </div>
+      <div class="body">
+        <div class="tabpane active" id="pane-term">
+          <pre class="term" id="term"></pre>
+          <div id="termrow">
+            <span id="termprompt">/project&nbsp;$</span>
+            <input id="termInput" spellcheck="false" autocomplete="off" disabled placeholder="a command, run in the machine's TeX chroot at /project">
+          </div>
+        </div>
+        <div class="tabpane" id="pane-console"><div id="log"></div></div>
+        <div class="tabpane" id="pane-log"><pre id="rawlog">No compile yet: the last compile's log shows here.</pre></div>
+        <div class="tabpane" id="pane-boot"><pre id="bootlog"></pre></div>
+      </div>
+    </section>
+  </div>
+</div>
+
+<dialog id="historyDialog">
+  <div class="hist-head">
+    <b>History</b>
+    <span id="histBranch"></span>
+    <label class="toggle" title="Machine commits (autosaves) too. They carry the project unchanged, so they rarely show a change.">
+      <input type="checkbox" id="histAll">all commits
+    </label>
+    <span id="histStatus"></span>
+    <span class="spacer"></span>
+    <button id="histClose">Close</button>
+  </div>
+  <div class="hist-body">
+    <div id="histVersions"></div>
+    <div id="histFiles"></div>
+    <div id="histDiff"><div class="empty">Choose a version, then a file.</div></div>
+  </div>
+</dialog>
+
+<dialog id="keysDialog">
+  <h3>Keyboard shortcuts</h3>
+  <table>
+    <tr><td><kbd>Ctrl</kbd>+<kbd>Enter</kbd></td><td>Compile (the button stops one that is running)</td></tr>
+    <tr><td><kbd>Ctrl</kbd>+<kbd>S</kbd></td><td>Save to the machine's disk now (it saves by itself two seconds after typing stops)</td></tr>
+    <tr><td><kbd>Ctrl</kbd>+<kbd>B</kbd> / <kbd>Ctrl</kbd>+<kbd>I</kbd></td><td>Wrap the selection in \textbf / \textit, or unwrap it</td></tr>
+    <tr><td><kbd>Ctrl</kbd>+<kbd>/</kbd></td><td>Comment or uncomment the selected lines with %</td></tr>
+    <tr><td><kbd>Ctrl</kbd>+<kbd>F</kbd></td><td>Find and replace in the open file</td></tr>
+    <tr><td><kbd>Ctrl</kbd>+<kbd>Alt</kbd>+<kbd>G</kbd></td><td>Go to a line</td></tr>
+    <tr><td><kbd>Ctrl</kbd>+<kbd>Space</kbd></td><td>Complete a command, environment, \ref label or \cite key</td></tr>
+    <tr><td><kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>[</kbd> / <kbd>]</kbd></td><td>Fold / unfold the environment or section at the cursor</td></tr>
+    <tr><td><kbd>F8</kbd></td><td>Next problem from the last compile</td></tr>
+    <tr><td><kbd>Tab</kbd> / <kbd>Shift</kbd>+<kbd>Tab</kbd></td><td>Indent / outdent the selected lines</td></tr>
+    <tr><td><kbd>Ctrl</kbd>+<kbd>Z</kbd> / <kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>Z</kbd></td><td>Undo / redo</td></tr>
+    <tr><td>Click in the PDF</td><td>Jump to that place in the source (the arrow over the PDF goes the other way)</td></tr>
+    <tr><td><kbd>Ctrl</kbd>+wheel over the PDF</td><td>Zoom the PDF</td></tr>
+  </table>
+  <p style="color:var(--ink-3);font-size:12px;margin:0">On a Mac, <kbd>Cmd</kbd> for <kbd>Ctrl</kbd>, except <kbd>Ctrl</kbd>+<kbd>Space</kbd>.</p>
+  <form method="dialog"><button>Close</button></form>
+</dialog>
+<dialog id="wordDialog">
+  <h3>Word count</h3>
+  <div id="wordBody"></div>
+  <form method="dialog"><button>Close</button></form>
+</dialog>
+
+<script src="../vendor/v86/libv86.js"></script>
+<script type="module" src="./tex.js"></script>
+<script type="module" src="./editor-shell.js"></script>
+</body>
+</html>

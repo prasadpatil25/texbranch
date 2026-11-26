@@ -102,7 +102,7 @@ claims.
 | Restore cost is the live set plus three requests, constant in history | `node src/analysis/restore-scaling.mjs` | no |
 | Write amplification and the chunk-size trade-off | `node src/analysis/report.mjs traces/mke2fs-256mb.json` | no |
 | What a publish costs, and how it scales | `node src/analysis/publish-cost.mjs` | no |
-| Every invariant the design rests on (1810 assertions, 27 suites) | see below | no |
+| Every invariant the design rests on (2423 assertions, 38 suites) | see below | no |
 | GitHub costs 20x the requests and 13x the time of a batch-commit host | `node src/analysis/batch-commit.mjs github <owner/repo>` then `gitlab` | **yes** |
 | Whether a batch-commit host offers a compare-and-swap | `node src/analysis/cas-probe.mjs gitlab <owner/repo>` | **yes** |
 
@@ -119,16 +119,18 @@ disk, not a synthetic workload.
 
 ```
 for t in test test-engine test-device test-fs test-runner test-terminal \
-         test-keyboard test-alpine test-sweep test-bisect test-nbd test-batch \
+         test-keyboard test-alpine test-prefetch test-sweep test-bisect test-nbd test-batch \
          test-net test-publish test-lease test-gateway test-idp test-device-flow \
-         test-fake-github test-tex-compile test-tex-files test-tex-log \
-         test-tex-packages test-tex-parts test-tex-project test-tex-synctex \
+         test-fake-github test-tex-assist test-tex-busytex test-tex-compile test-tex-editing \
+         test-tex-files test-tex-history test-tex-lint test-tex-log \
+         test-tex-packages test-tex-parts test-tex-preamble test-tex-project test-tex-syncplan \
+         test-tex-synctex test-tex-viewer test-tex-wasm test-tex-workspace \
          test-tex-xref; do
   node src/$t.mjs
 done
 ```
 
-1810 assertions. They need no network and no credentials. `test-nbd.mjs` speaks
+2423 assertions. They need no network and no credentials. `test-nbd.mjs` speaks
 the client half of the NBD protocol over a real socket, so the wire format and
 the server loop are exercised rather than mocked; the one hop that needs Linux
 is `nbd-client` binding the export to `/dev/nbd0`. `test-net.mjs` does the same
@@ -530,8 +532,10 @@ commit and the reference. Every path whose blob id did not change is named in th
 tree by that id, so a site's size is paid once, not once per publish. A repository
 with no commits costs one more the first time, because it has to be seeded before
 the git data API will accept anything. Base64 inflates the wire by 1.42x. On a
-batch-commit host the same publish is **one** request and meets a body limit
-instead -- the trade the disk lane already reports.
+batch-commit host the same publish reads the ref and its tree once -- to tell an
+update from a create and to delete a path the site dropped -- and then sends one
+commit, so the constraint moves from request count to body size, the trade the
+disk lane already reports.
 
 **A request, forty times.** Through the stack, to the guest's own web server:
 
@@ -1063,6 +1067,9 @@ tools/idp-login.mjs  the client half: a real login, in one command
 idp-test/       its JWKS and discovery document, served by the static host
 src/ui/         terminal renderer and keyboard mapping
 src/analysis/   the measurement harnesses behind the paper's tables
+src/tex/        the LaTeX app's engine-side pieces: project lane, compile chain,
+                and the WASM engine lanes (wasm.js over vendored Tectonic,
+                busytex.js over the TL2026 packs beside the TeX image)
 traces/         captured write traces
 vendor/         redistributed third-party material; see NOTICE
 ```

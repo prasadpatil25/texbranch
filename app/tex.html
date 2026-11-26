@@ -56,6 +56,11 @@
     // thrown exception has no target at all.
     const target = e.target;
     if (target && target !== window && target.tagName !== "SCRIPT") return;
+    // The browser's note that a ResizeObserver callback resized what it
+    // observes: the notifications go out next frame and nothing is lost, so
+    // it is not a script failing. The editor's own observers can cause it
+    // while a panel is dragged, as the PDF pane's did.
+    if (/^ResizeObserver loop/.test(e.message || "")) return;
     el.className = "status bad";
     const src = target && target.src;
     if (e.message) {
@@ -196,6 +201,9 @@ button {
   border-color: var(--rule); color: var(--ink);
 }
 button.primary { background: var(--accent); border-color: var(--accent); color: var(--bg); }
+/* An offer the page makes once, beside what it is about. */
+button.hint { background: var(--warn-soft); border-color: var(--warn); color: var(--warn); }
+button.hint[hidden] { display: none; }
 button:disabled { opacity: .45; cursor: default; }
 .status {
   /* The bar bottom-aligns its children, and the labelled fields make it
@@ -209,6 +217,9 @@ button:disabled { opacity: .45; cursor: default; }
 .status.ok { background: var(--accent-soft); color: var(--accent); }
 .status.bad { background: var(--crit-soft); color: var(--crit); }
 .status.warn { background: var(--warn-soft); color: var(--warn); }
+/* What this tab has not put on the branch yet, beside Sync. */
+.syncstate { font-size: 11.5px; color: var(--ink-3); align-self: center; white-space: nowrap; }
+.syncstate.owed { color: var(--warn); }
 main {
   /* The sidebar is a pixel width (its grip measures pixels); editor and PDF
      split what is left as flex factors, so a window resize keeps their
@@ -280,9 +291,19 @@ main {
   cursor: ew-resize; z-index: 4;
 }
 #editorGrip:hover { background: var(--accent-soft); }
+#sidebar .head button:not(.rail) { padding: 2px 7px; font-size: 12px; }
+/* Narrower than its buttons (the default width is, and the grip goes to
+   150px), the header puts them on a second line, at its right edge, rather
+   than cut the last one off. */
+#sidebar .head { flex-wrap: wrap; row-gap: 4px; justify-content: flex-end; }
+/* Files dragged over the list: the list says it takes them, and a folder
+   row under the pointer says they land inside it. */
+#sidebar.dropping { outline: 2px dashed var(--accent); outline-offset: -3px; }
+#filetree .tree-row.drop-target > .tree-head { background: var(--accent-soft); color: var(--accent); }
 #sidebar.collapsed .head { padding: 7px 4px; }
 #sidebar.collapsed #sidebarTitle,
 #sidebar.collapsed #addFiles,
+#sidebar.collapsed #uploadFiles,
 #sidebar.collapsed #newFile,
 #sidebar.collapsed .head .spacer,
 #sidebar.collapsed #filetree,
@@ -290,6 +311,12 @@ main {
 #editor { flex: 1; min-height: 0; overflow: hidden; }
 #editor .cm-editor { height: 100%; font-size: 13px; }
 #editor .cm-scroller { font-family: inherit; }
+/* The fold gutter: quiet until a line can fold, like the line numbers. */
+#editor .cm-foldGutter .cm-gutterElement { color: var(--ink-3); cursor: pointer; padding: 0 2px; }
+#editor .cm-foldGutter .cm-gutterElement:hover { color: var(--accent); }
+#editor .cm-foldPlaceholder { background: var(--accent-soft); border: 1px solid var(--rule); color: var(--accent); padding: 0 4px; }
+#editor .cm-matchingBracket { background: var(--accent-soft); outline: 1px solid var(--rule); }
+#editor .cm-nonmatchingBracket { color: var(--crit); }
 /* A binary file shows here instead of the editor: an image as itself, a PDF
    figure as its first page, anything else as a line saying what it is. */
 #preview {
@@ -305,13 +332,24 @@ main {
 #outlinePane .outline-head { font-size: 12px; color: var(--ink-2); padding: 6px 12px 2px; }
 #outline { overflow: auto; padding: 2px 0 8px; min-height: 0; }
 #outline .empty { padding: 4px 12px; color: var(--ink-3); font-size: 12px; }
-#outline button {
-  display: block; width: 100%; text-align: left; background: none; border: none; border-radius: 0;
-  padding: 2px 8px; padding-left: calc(10px + var(--depth, 0) * 12px); font-size: 12px; color: var(--ink-2);
-  white-space: nowrap; overflow: hidden; text-overflow: ellipsis; cursor: pointer;
+#outline .outline-row {
+  display: flex; align-items: center; padding-left: calc(6px + var(--depth, 0) * 12px);
 }
-#outline button:hover { background: var(--surface-2); color: var(--ink); }
-#outline button.on { color: var(--accent); background: var(--accent-soft); }
+#outline button {
+  background: none; border: none; border-radius: 0; padding: 2px 4px;
+  font-size: 12px; color: var(--ink-2); cursor: pointer;
+}
+#outline button:hover { color: var(--ink); }
+#outline .outline-toggle {
+  width: 16px; flex: none; padding: 2px 0; color: var(--ink-3); font-size: 10px; text-align: center;
+}
+#outline .outline-toggle.leaf { visibility: hidden; }
+#outline .outline-entry {
+  display: block; flex: 1; min-width: 0; text-align: left; padding: 2px 8px 2px 2px;
+  white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+}
+#outline .outline-entry:hover { background: var(--surface-2); }
+#outline .outline-entry.on { color: var(--accent); background: var(--accent-soft); }
 #sidebar.collapsed #outlinePane { display: none; }
 .toggle { color: var(--ink-3); font-size: 11px; display: flex; align-items: center; gap: 3px; }
 .toggle input { margin: 0; }
@@ -357,14 +395,20 @@ button.small { padding: 2px 8px; font-size: 12px; }
 .hist-diff .row .n { color: var(--ink-3); text-align: right; padding-right: 6px; user-select: none; }
 .hist-diff .row.add { background: var(--accent-soft); }
 .hist-diff .row.del { background: var(--crit-soft); }
-#wordDialog {
+#wordDialog, #keysDialog {
   border: 1px solid var(--rule); border-radius: 6px; background: var(--surface); color: var(--ink);
   padding: 14px 18px; min-width: 300px; font-size: 13px;
 }
-#wordDialog::backdrop { background: rgba(0,0,0,.25); }
-#wordDialog h3 { margin: 0 0 10px; font-size: 14px; }
-#wordDialog table { border-collapse: collapse; width: 100%; margin-bottom: 8px; }
-#wordDialog td { padding: 2px 6px; border-bottom: 1px solid var(--rule-soft); }
+#wordDialog::backdrop, #keysDialog::backdrop { background: rgba(0,0,0,.25); }
+#wordDialog h3, #keysDialog h3 { margin: 0 0 10px; font-size: 14px; }
+#wordDialog table, #keysDialog table { border-collapse: collapse; width: 100%; margin-bottom: 8px; }
+#wordDialog td, #keysDialog td { padding: 2px 6px; border-bottom: 1px solid var(--rule-soft); }
+#keysDialog td:first-child { white-space: nowrap; }
+#keysDialog kbd {
+  font-family: inherit; font-size: 11.5px; padding: 0 4px; border: 1px solid var(--rule);
+  border-bottom-width: 2px; border-radius: 3px; background: var(--bg);
+}
+#keysDialog form { text-align: right; margin-top: 8px; }
 #wordDialog td.n { text-align: right; font-variant-numeric: tabular-nums; }
 #wordDialog .files { font-size: 12px; color: var(--ink-2); }
 #wordDialog form { text-align: right; margin-top: 8px; }
@@ -383,6 +427,16 @@ button.small { padding: 2px 8px; font-size: 12px; }
    on screen after a compile that wrote none. */
 #pdfnotice { padding: 5px 10px; font-size: 12px; background: var(--warn-soft); color: var(--warn); border-bottom: 1px solid var(--rule-soft); }
 #pdfnotice[hidden] { display: none; }
+/* Edits an earlier session of this browser made that never reached the
+   branch (src/tex/journal.js), offered above the editor until answered. */
+#recoverbar {
+  display: flex; flex-wrap: wrap; align-items: center; gap: 8px;
+  padding: 6px 10px; font-size: 12px; background: var(--warn-soft); color: var(--warn);
+  border-bottom: 1px solid var(--rule-soft);
+}
+#recoverbar[hidden] { display: none; }
+#recoverbar span { flex: 1; min-width: 12em; }
+#recoverbar button { padding: 2px 8px; font-size: 12px; }
 /* The viewer: every page in one column, each absolutely placed at the top
    the layout gives it (src/tex/viewer.js), drawn only near the viewport. A
    page is white whatever the theme, as paper is. */
@@ -397,11 +451,14 @@ button.small { padding: 2px 8px; font-size: 12px; }
 .pdftools .find { display: flex; align-items: center; gap: 6px; margin-left: auto; }
 .pdftools .sep { width: 1px; height: 16px; background: var(--rule-soft); margin: 0 4px; }
 .pdftools button { padding: 2px 8px; }
-#pageLabel { min-width: 56px; text-align: center; }
+#pageLabel { min-width: 32px; }
+#pageInput { width: 42px; padding: 2px 4px; font-size: 12px; text-align: right; }
+#compilestate { cursor: pointer; }
+#compilestate:hover { color: var(--ink-2) !important; text-decoration: underline; }
 #zoomLabel { min-width: 40px; text-align: center; }
 #pdfSearch { width: 140px; padding: 3px 6px; font-size: 12px; }
 #searchCount { min-width: 48px; color: var(--ink-3); white-space: nowrap; }
-#pdfwrap { flex: 1; min-height: 0; overflow: auto; background: var(--surface-2); outline: none; }
+#pdfwrap { flex: 1; min-height: 0; overflow: auto; scrollbar-gutter: stable; background: var(--surface-2); outline: none; }
 #pdfpages { position: relative; margin: 0 auto; }
 .pdfpage {
   position: absolute; background: #fff; box-shadow: 0 1px 6px rgba(0,0,0,.25);
@@ -457,10 +514,13 @@ pre.term {
   white-space: pre-wrap; word-break: break-all;
 }
 pre.term .cur { background: var(--accent); color: var(--bg); }
-#bootlog {
+#bootlog, #rawlog {
   margin: 0; padding: 8px 10px; flex: 1; min-height: 0; overflow: auto;
   font-size: 12px; line-height: 1.4; white-space: pre-wrap; word-break: break-all;
 }
+#rawlog { position: relative; }
+#rawlog .err { color: var(--crit); font-weight: 500; }
+#rawlog .warn { color: var(--warn); }
 #termrow {
   display: flex; gap: 6px; align-items: center; flex-shrink: 0;
   border-top: 1px solid var(--rule-soft); padding: 5px 10px;
@@ -498,7 +558,9 @@ pre.term .cur { background: var(--accent); color: var(--bg); }
   <button id="boot">Boot</button>
   <button id="provision" disabled title="Puts Alpine and the TeX distribution on the disk. Once per machine; every later session restores it from the branch.">Install TeX</button>
   <button id="sync" disabled>Sync</button>
+  <span id="syncstate" class="syncstate"></span>
   <button id="history" disabled title="The document's versions on this branch: what each save changed, and a way back to any of them. A restore is a new change, synced like an edit; history itself is never rewritten.">History</button>
+  <button id="zipProject" disabled title="The project's files as one .zip, build outputs and the compiled PDF left out: for Overleaf, a journal's upload, or a copy of your own.">Download .zip</button>
   <button id="switch" disabled title="Closes this machine and returns to the boot form, where another branch can be entered. Unsaved work is synced first; the question is only asked when something cannot be.">Switch branch</button>
   <div id="status" class="status">Connect to a repository, then boot a machine.</div>
 </div>
@@ -510,7 +572,9 @@ pre.term .cur { background: var(--accent); color: var(--bg); }
       <span id="sidebarTitle">files</span>
       <span class="spacer"></span>
       <button id="newFile" disabled title="Create an empty file. A path with folders (chapters/intro.tex) creates them too.">New</button>
-      <button id="addFiles" disabled title="Add a folder of sources to the project: the tree is kept, so a paper's includes and figures arrive with their paths.">Add files</button>
+      <button id="uploadFiles" disabled title="Upload files into the project's root; a .zip (an Overleaf project, a template) can be unpacked. Files or folders dropped on this list land where they are dropped -- on a folder, inside it.">Upload</button>
+      <input type="file" id="uploadFilesInput" multiple hidden>
+      <button id="addFiles" disabled title="Add a folder of sources to the project: the tree is kept, so a paper's includes and figures arrive with their paths.">Folder</button>
       <input type="file" id="addFilesInput" webkitdirectory multiple hidden>
     </div>
     <div id="filetree"></div>
@@ -526,10 +590,22 @@ pre.term .cur { background: var(--accent); color: var(--bg); }
       <span>editor</span>
       <span class="spacer"></span>
       <span id="savestate" style="color:var(--ink-3)"></span>
+      <label for="lint" class="toggle" title="Check the open .tex file with the machine's chktex after each save: environment mismatches, quote and spacing slips. Marks show in the gutter; they are suggestions, not errors.">
+        <input type="checkbox" id="lint" disabled>lint
+      </label>
       <label for="spellcheck" class="toggle" title="The browser's own spellchecker over the prose. Commands, labels, citation keys, math and comments are left out of it.">
         <input type="checkbox" id="spellcheck">spell
       </label>
+      <label for="wrap" class="toggle" title="Wrap long lines at the pane's edge: a paragraph of LaTeX is usually one long line. Off, long lines scroll sideways.">
+        <input type="checkbox" id="wrap">wrap
+      </label>
       <button id="wordCount" class="small" disabled title="Count the words of the main document and the files it includes, the way texcount reports them">Words</button>
+      <button id="keysHelp" class="small" title="The editor's keyboard shortcuts">Keys</button>
+    </div>
+    <div id="recoverbar" hidden>
+      <span id="recoverText"></span>
+      <button id="recoverRestore" class="primary" title="Write these edits back to the machine's disk and sync them, as if they had just been saved. The branch's copies stay in its history.">Restore</button>
+      <button id="recoverDiscard" title="Forget these edits. The disk and the branch keep what they have.">Discard</button>
     </div>
     <div id="editor"></div>
     <div id="preview" hidden></div>
@@ -540,8 +616,14 @@ pre.term .cur { background: var(--accent); color: var(--bg); }
   <section class="pane" id="pdfpane">
     <div class="head">
       <button id="compile" class="primary" disabled title="Ctrl+Enter in the editor">Compile</button>
+      <button id="cleanCompile" disabled title="Delete the main document's auxiliary files (.aux, .toc, .bbl and the rest), then compile it from scratch: the way out when an old .aux keeps a compile failing. From scratch takes about three passes where a recompile takes one.">Clean</button>
       <label for="mainDoc" style="color:var(--ink-3);font-size:11px">main</label>
       <select id="mainDoc" disabled title="The main document: what Compile builds, whichever file is open. Only .tex files at the project root can be one; the choice is kept per branch in this browser."></select>
+      <label for="engineKind" style="color:var(--ink-3);font-size:11px">engine</label>
+      <select id="engineKind" disabled title="Where the compile runs: the machine's own LaTeX over the guest, or a WASM engine in this tab. Under WASM, pdfLaTeX runs BusyTeX (about 340 MB the first time, loaded in the background after boot) and XeLaTeX runs Tectonic; the machine's disk still holds the project either way.">
+        <option value="machine" selected>machine</option>
+        <option value="wasm">WASM</option>
+      </select>
       <label for="compiler" style="color:var(--ink-3);font-size:11px">compiler</label>
       <select id="compiler" disabled title="The engine the compile runs, under the names Overleaf offers. LaTeX writes a DVI (turned into a PDF when the machine can); XeLaTeX and LuaLaTeX are greyed out when this machine does not carry them.">
         <option value="pdflatex" selected>pdfLaTeX</option>
@@ -549,10 +631,11 @@ pre.term .cur { background: var(--accent); color: var(--bg); }
         <option value="xelatex">XeLaTeX</option>
         <option value="lualatex">LuaLaTeX</option>
       </select>
+      <button id="tryWasm" class="hint" hidden title="Compile this document with BusyTeX: TeX Live 2026's own pdfTeX and XeTeX as WebAssembly, in this tab, many times faster than the machine's emulated processor on a heavy document. Its first use downloads about 340 MB, which the browser keeps. It has no shell escape and no cross-document references; the engine menu goes back to the machine.">Compile in the tab</button>
       <label for="autoCompile" style="color:var(--ink-3);font-size:11px;display:flex;align-items:center;gap:3px" title="Compile by itself after each pause in typing, once the edit is saved. Off by default: a compile here takes tens of seconds and holds the machine while it runs.">
         <input type="checkbox" id="autoCompile" disabled style="margin:0">auto
       </label>
-      <span id="compilestate" style="color:var(--ink-3)"></span>
+      <span id="compilestate" style="color:var(--ink-3)" title="Click for the last compile's full log"></span>
       <span class="spacer"></span>
       <button id="showInPdf" disabled title="Jump to this line's place in the PDF">In PDF</button>
       <button id="downloadPdf" disabled title="Save the compiled PDF to this machine — or the DVI, when the LaTeX compiler ran without a converter">Download PDF</button>
@@ -560,6 +643,7 @@ pre.term .cur { background: var(--accent); color: var(--bg); }
     </div>
     <div class="pdftools">
       <button id="prevPage" disabled title="Previous page">&larr;</button>
+      <input id="pageInput" type="text" inputmode="numeric" disabled title="The page in view: type a number and press Enter to go there">
       <span id="pageLabel"></span>
       <button id="nextPage" disabled title="Next page">&rarr;</button>
       <span class="sep"></span>
@@ -599,6 +683,26 @@ pre.term .cur { background: var(--accent); color: var(--bg); }
   </div>
 </dialog>
 
+<dialog id="keysDialog">
+  <h3>Keyboard shortcuts</h3>
+  <table>
+    <tr><td><kbd>Ctrl</kbd>+<kbd>Enter</kbd></td><td>Compile (Stop while one runs: the button)</td></tr>
+    <tr><td><kbd>Ctrl</kbd>+<kbd>S</kbd></td><td>Save to the machine's disk now (it saves by itself two seconds after typing stops)</td></tr>
+    <tr><td><kbd>Ctrl</kbd>+<kbd>B</kbd> / <kbd>Ctrl</kbd>+<kbd>I</kbd></td><td>Wrap the selection in \textbf / \textit, or unwrap it</td></tr>
+    <tr><td><kbd>Ctrl</kbd>+<kbd>/</kbd></td><td>Comment or uncomment the selected lines with %</td></tr>
+    <tr><td><kbd>Ctrl</kbd>+<kbd>F</kbd></td><td>Find and replace in the open file</td></tr>
+    <tr><td><kbd>Ctrl</kbd>+<kbd>Alt</kbd>+<kbd>G</kbd></td><td>Go to a line</td></tr>
+    <tr><td><kbd>Ctrl</kbd>+<kbd>Space</kbd></td><td>Complete a command, environment, \ref label or \cite key</td></tr>
+    <tr><td><kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>[</kbd> / <kbd>]</kbd></td><td>Fold / unfold the environment or section at the cursor</td></tr>
+    <tr><td><kbd>F8</kbd></td><td>Next problem from the last compile</td></tr>
+    <tr><td><kbd>Tab</kbd> / <kbd>Shift</kbd>+<kbd>Tab</kbd></td><td>Indent / outdent the selected lines</td></tr>
+    <tr><td><kbd>Ctrl</kbd>+<kbd>Z</kbd> / <kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>Z</kbd></td><td>Undo / redo</td></tr>
+    <tr><td>Click in the PDF</td><td>Jump to that place in the source (In PDF goes the other way)</td></tr>
+    <tr><td><kbd>Ctrl</kbd>+wheel over the PDF</td><td>Zoom the PDF</td></tr>
+  </table>
+  <p style="color:var(--ink-3);font-size:12px;margin:0">On a Mac, <kbd>Cmd</kbd> for <kbd>Ctrl</kbd>, except <kbd>Ctrl</kbd>+<kbd>Space</kbd>.</p>
+  <form method="dialog"><button>Close</button></form>
+</dialog>
 <dialog id="wordDialog">
   <h3>Word count</h3>
   <div id="wordBody"></div>
@@ -610,6 +714,7 @@ pre.term .cur { background: var(--accent); color: var(--bg); }
   <div class="tabs">
     <button class="tab active" data-pane="term" title="A shell inside the machine's TeX chroot at the project directory: ls lists the paper, pdflatex the-file.tex runs it.">Terminal</button>
     <button class="tab" data-pane="console" title="What the app is doing with the guest: boot progress, compile passes, syncs.">Console</button>
+    <button class="tab" data-pane="log" title="The last compile's log, as the engine wrote it: errors in red, warnings in amber, the first error brought into view.">Log</button>
     <button class="tab" data-pane="boot" title="Kernel and init messages, captured from power-on to the shell prompt.">Boot log</button>
     <span class="spacer"></span>
     <button class="ghost" id="panelClear" title="Clear the active tab">Clear</button>
@@ -625,6 +730,7 @@ pre.term .cur { background: var(--accent); color: var(--bg); }
       </div>
     </div>
     <div class="tabpane" id="pane-console"><div id="log"></div></div>
+    <div class="tabpane" id="pane-log"><pre id="rawlog">No compile yet: the last compile's log shows here.</pre></div>
     <div class="tabpane" id="pane-boot"><pre id="bootlog"></pre></div>
   </div>
 </section>

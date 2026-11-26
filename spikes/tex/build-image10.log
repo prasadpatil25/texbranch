@@ -1,0 +1,219 @@
+building a 2560 MiB TeX image
+prepared set: 91 packages (382.9 MB compressed)
+TeX Live:     1548 packages (1060.3 MB compressed, 490 in-repository dependencies)
+  tlpdb 19.9 MB, local 14597 B, owner map 4.3 MB
+
+booting the guest
+  format ... ok
+  stage rootfs, 91 prepared, 1548 TeX Live containers, indexes ... ok
+  unpack Alpine ... ok
+  silence apk's repository line ... ok
+  apk install (the prepared set; this is the long part)
+    apk: 20 s  cp /mnt/libjpeg-turbo-3.1.3-r0.apk /disk/var/cache/pac
+    apk: 40 s  i5moi0/texmf-dist-fontsrecommended-2026.0-r0.apk 2>&1; echo rc=$?
+    apk: 60 s  /texmf-dist-latexextra-2026.0-r0.apk 2>&1; echo rc=$?
+    apk: 80 s  ckages/mvi5moi0/*.apk' </dev/null 2>&1; echo rc=$?
+    apk: 100 s    5% ##                                          
+    apk: 120 s   16% #######                                     
+    apk: 140 s   32% ##############                              
+    apk: 160 s   42% ##################                          
+    apk: 180 s   57% #########################                   
+    apk: 200 s   69% ##############################              
+    apk: 220 s   76% #################################           
+    apk: 240 s   82% ####################################        
+    apk: 260 s   89% #######################################     
+    apk: 280 s   98% ########################################### 
+    apk: 300 s  *  --> mktexlsr                                     [OK]
+    apk: 320 s  *  --> mktexlsr                                     [OK]
+    apk: 340 s  *  --> updmap-sys --syncwithtrees                   [OK]
+    apk: 360 s  *  --> updmap-sys --syncwithtrees                   [OK]
+    apk: 380 s  *       to generate.
+    apk: 400 s  *       to generate.
+    apk: 420 s  *       to generate.
+    apk: 440 s  *       to generate.
+    apk: 460 s  *       to generate.
+    apk: 480 s  *       to generate.
+    apk: 500 s  *       to generate.
+    apk: 520 s  *       to generate.
+    apk: 540 s  *       to generate.
+    apk: 560 s  *       to generate.
+    apk: 580 s  *       to generate.
+    apk: 600 s  *       to generate.
+    apk: 620 s  *       to generate.
+    apk: 640 s  *       to generate.
+    apk: 660 s  *       to generate.
+    apk: 680 s  *       to generate.
+    apk: 700 s  *       to generate.
+    apk: 720 s  *       to generate.
+    apk: 740 s  *       to generate.
+    apk: 760 s  *       to generate.
+    apk: 780 s  *       to generate.
+    apk: 800 s  *       to generate.
+    apk: 820 s  *       to generate.
+    apk: 840 s  *       to generate.
+    apk: 860 s  *       to generate.
+    apk: 880 s  *       to generate.
+    apk: 900 s  *       to generate.
+    apk: 920 s  *       to generate.
+    apk: 940 s  *       to generate.
+    apk: 960 s  *       to generate.
+    apk: 980 s  *       to generate.
+    apk: 1000 s  *       to generate.
+    apk: 1020 s  *       to generate.
+    apk: 1040 s  *       to generate.
+    apk: 1060 s  *       to generate.
+    apk: 1080 s  *       to generate.
+    apk: 1100 s  *       to generate.
+    apk: 1120 s  *       to generate.
+    apk: 1140 s  *       to generate.
+    apk: 1160 s  *       to generate.
+    apk: 1180 s  *       to generate.
+    apk: 1200 s  *       to generate.
+    apk: 1220 s  *       to generate.
+    apk: 1240 s  *       to generate.
+    apk: 1260 s  *       to generate.
+    apk: 1280 s  *       to generate.
+    apk: 1300 s  *       to generate.
+    apk: 1320 s  *       to generate.
+    apk: 1340 s  *       to generate.
+    apk: 1360 s  *       to generate.
+    apk: 1380 s  *       to generate.
+    apk: 1400 s  *       to generate.
+    apk: 1420 s  *       to generate.
+    apk: 1440 s  *       to generate.
+    apk: 1460 s  *       to generate.
+    apk: 1480 s  *       to generate.
+    apk: 1500 s  *       to generate.
+    apk: 1520 s  *       to generate.
+    apk: 1540 s  *       to generate.
+    apk: 1560 s  *       to generate.
+    apk: 1580 s  *       to generate.
+    apk: 1600 s  *       to generate.
+    apk: 1620 s  *       to generate.
+    apk: 1640 s  *       to generate.
+    apk: 1660 s  *       to generate.
+    apk: 1680 s  *       to generate.
+    apk: 1700 s  *       to generate.
+    apk: 1720 s  *       to generate.
+    apk: 1740 s  *       to generate.
+    apk: 1760 s  *       to generate.
+    apk: 1780 s  *       to generate.
+    apk: 1800 s  *       to generate.
+    apk: 1820 s  *       to generate.
+    apk: 1840 s  *       to generate.
+    apk: 1860 s  *       to generate.
+    apk: 1880 s  *       to generate.
+    apk: 1900 s  *       to generate.
+    apk: 1920 s  *       to generate.
+    apk: 1940 s  *       to generate.
+    apk: 1960 s  *       to generate.
+    apk: 1980 s  *       to generate.
+    apk: 2000 s  *       to generate.
+    apk: 2020 s  *       to generate.
+    apk: 2040 s  *       to generate.
+    apk: 2060 s  *       to generate.
+    apk: 2080 s  *       to generate.
+    apk: 2100 s  *       to generate.
+    apk: 2120 s  *       to generate.
+    apk: 2140 s  *       to generate.
+    apk: 2160 s  *       to generate.
+    apk: 2180 s  *       to generate.
+    apk: 2200 s  *       to generate.
+    apk: 2220 s  *       to generate.
+    apk: 2240 s  *       to generate.
+    apk: 2260 s  *       to generate.
+    apk: 2280 s  *       to generate.
+    apk: 2300 s  *       to generate.
+    apk: 2320 s  *       to generate.
+    apk: 2340 s  *       to generate.
+    apk: 2360 s  *       to generate.
+    apk: 2380 s  *       to generate.
+    apk: 2400 s  *       to generate.
+    apk: 2420 s  *       to generate.
+    apk: 2440 s  *       to generate.
+    apk: 2460 s  *       to generate.
+    apk: 2480 s  *       to generate.
+    apk: 2500 s  *       to generate.
+    apk: 2520 s  *       to generate.
+    apk: 2540 s  *       to generate.
+    apk: 2560 s  *       to generate.
+    apk: 2580 s  *       to generate.
+    apk: 2600 s  *       to generate.
+    apk: 2620 s  *       to generate.
+    apk: 2640 s  *       to generate.
+    apk: 2660 s  *       to generate.
+    apk: 2680 s  *       to generate.
+    apk: 2700 s  *       to generate.
+    apk: 2720 s  *       to generate.
+    apk: 2740 s  *       to generate.
+    apk: 2760 s  *       to generate.
+    apk: 2780 s  *       to generate.
+    apk: 2800 s  *       to generate.
+    apk: 2820 s  *       to generate.
+    apk: 2840 s  *       to generate.
+    apk: 2860 s  *       to generate.
+    apk: 2880 s  *       to generate.
+    apk: 2900 s  *       to generate.
+    apk: 2920 s  *       to generate.
+    apk: 2940 s  *       to generate.
+    apk: 2960 s  *       to generate.
+    apk: 2980 s  *       to generate.
+    apk: 3000 s  *       to generate.
+    apk: 3020 s  *       to generate.
+    apk: 3040 s  *       to generate.
+    apk: 3060 s  *       to generate.
+    apk: 3080 s  *       to generate.
+    apk: 3100 s  *       to generate.
+    apk: 3120 s  *       to generate.
+    apk: 3140 s  *       to generate.
+    apk: 3160 s  *       to generate.
+    apk: 3180 s  *       to generate.
+    apk: 3200 s  *       to generate.
+    apk: 3220 s  *       to generate.
+    apk: 3240 s  *       to generate.
+    apk: 3260 s  *       to generate.
+    apk: 3280 s  *       to generate.
+    apk: 3300 s  *       to generate.
+    apk: 3320 s  *       to generate.
+    apk: 3340 s  *       to generate.
+    apk: 3360 s  *       to generate.
+    apk: 3380 s  *       to generate.
+    apk: 3400 s  *       to generate.
+    apk: 3420 s  *       to generate.
+    apk: 3440 s  *       to generate.
+    apk: 3460 s  *       to generate.
+    apk: 3480 s  *       to generate.
+    apk: 3500 s  *       to generate.
+    apk: 3520 s  *       to generate.
+    apk: 3540 s  *       to generate.
+    apk: 3560 s  *       to generate.
+    apk: 3580 s  *       to generate.
+    apk: 3600 s  P:libgd
+    83 packages on disk
+  register the TeX font tree with fontconfig ... ok
+  smoke-compile one document per engine ...    pdflatex: 3.4 s
+    latex: 2.1 s
+    xelatex: 9.1 s
+    lualatex: 41.9 s
+    dvipdfmx: 2.5 s
+ ok
+  stage the TeX Live mirror (1060.3 MB) into /var/cache/tlnet/archive ... 25/1548  stage the TeX Live mirror 50/1548  stage the TeX Live mirror 75/1548  stage the TeX Live mirror 100/1548  stage the TeX Live mirror 125/1548  stage the TeX Live mirror 150/1548  stage the TeX Live mirror 175/1548  stage the TeX Live mirror 200/1548  stage the TeX Live mirror 225/1548  stage the TeX Live mirror 250/1548  stage the TeX Live mirror 275/1548  stage the TeX Live mirror 300/1548  stage the TeX Live mirror 325/1548  stage the TeX Live mirror 350/1548  stage the TeX Live mirror 375/1548  stage the TeX Live mirror 400/1548  stage the TeX Live mirror 425/1548  stage the TeX Live mirror 450/1548  stage the TeX Live mirror 475/1548  stage the TeX Live mirror 500/1548  stage the TeX Live mirror 525/1548  stage the TeX Live mirror 550/1548  stage the TeX Live mirror 575/1548  stage the TeX Live mirror 600/1548  stage the TeX Live mirror 625/1548  stage the TeX Live mirror 650/1548  stage the TeX Live mirror 675/1548  stage the TeX Live mirror 700/1548  stage the TeX Live mirror 725/1548  stage the TeX Live mirror 750/1548  stage the TeX Live mirror 775/1548  stage the TeX Live mirror 800/1548  stage the TeX Live mirror 825/1548  stage the TeX Live mirror 850/1548  stage the TeX Live mirror 875/1548  stage the TeX Live mirror 900/1548  stage the TeX Live mirror 925/1548  stage the TeX Live mirror 950/1548  stage the TeX Live mirror 975/1548  stage the TeX Live mirror 1000/1548  stage the TeX Live mirror 1025/1548  stage the TeX Live mirror 1050/1548  stage the TeX Live mirror 1075/1548  stage the TeX Live mirror 1100/1548  stage the TeX Live mirror 1125/1548  stage the TeX Live mirror 1150/1548  stage the TeX Live mirror 1175/1548  stage the TeX Live mirror 1200/1548  stage the TeX Live mirror 1225/1548  stage the TeX Live mirror 1250/1548  stage the TeX Live mirror 1275/1548  stage the TeX Live mirror 1300/1548  stage the TeX Live mirror 1325/1548  stage the TeX Live mirror 1350/1548  stage the TeX Live mirror 1375/1548  stage the TeX Live mirror 1400/1548  stage the TeX Live mirror 1425/1548  stage the TeX Live mirror 1450/1548  stage the TeX Live mirror 1475/1548  stage the TeX Live mirror 1500/1548  stage the TeX Live mirror 1525/1548  stage the TeX Live mirror 1548/1548  stage the TeX Live mirror ok
+  install tlmgr's symlink farm and local database ... ok
+  validate tlmgr and the mirror ... ok (tlmgr installs from the local mirror)
+  cache the font tree for fontconfig ... ok
+  sync and unmount ... ok
+  dump the image ... ok (2560.0 MB, 75.8 min in the guest)
+wrote spikes/tex/image/tex-disk.img (sha256 bcc68db8513f5c60...)
+wrote spikes/tex/image/image.json
+  record what a boot and a first compile read ...
+    mount: 0 requests, 0.2 s
+    chroot: 41 requests, 2.1 s
+    pdflatex --version: 32 requests, 1.0 s
+    engine probe: 0 requests, 0.1 s
+    starter document: 11 requests, 0.5 s
+    scan: 0 requests, 0.3 s
+    engine warm-up: 53 requests, 6.8 s
+    first compile: 0 requests, 3.9 s
+    scan: 0 requests, 0.1 s
+  145 chunks (36.3 MB) in 138 requests, in image.json
+exit 0

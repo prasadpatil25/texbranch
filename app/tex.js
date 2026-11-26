@@ -15,41 +15,53 @@
 
 import { createHost } from "../src/host/index.js";
 import { Machine, ConflictError } from "../src/core/machine.js";
-import { Lease, holderName } from "../src/core/lease.js";
+import { ObjectCache, idbStore } from "../src/core/objectcache.js";
+import { Lease, LeaseKeeper, uniqueHolderName } from "../src/core/lease.js";
 import { V86Device, runnerFlush } from "../src/device/v86.js";
+import { prefetchRanges, prefetch } from "../src/device/prefetch.js";
 import { Governor } from "../src/core/governor.js";
 import { Terminal } from "../src/ui/terminal.js";
 import * as fsModule from "../src/guest/fs.js";
 import * as alpineModule from "../src/guest/alpine.js";
 import { makeRunner, serialize, exclusive, cancellable, CancelledError, MAX_LINE_BYTES } from "../src/guest/runner.js";
 import { bootOptions } from "./guest-image.js";
-import { publish } from "../src/core/publish.js";
-import { PROFILE, ROOTFS_URL, ROOTFS_NAME, IMAGE, baseGeometry, COMPILERS, DEFAULT_COMPILER, checkJob } from "../src/tex/profile.js";
+import { publish, escapeHtml } from "../src/core/publish.js";
+import { PROFILE, ROOTFS_URL, ROOTFS_NAME, IMAGE, baseGeometry, bootState, COMPILERS, DEFAULT_COMPILER, checkJob } from "../src/tex/profile.js";
 import * as texFiles from "../src/tex/files.js";
 import * as projectModule from "../src/tex/project.js";
-import { compile } from "../src/tex/compile.js";
-import { parseOwnerMap, mergeInstallIndex, packagesToFetch } from "../src/tex/packages.js";
+import { compile, upToDate, DIGEST_AFTER_MS } from "../src/tex/compile.js";
+import * as preambleModule from "../src/tex/preamble.js";
+import { EditJournal, idbJournalStore } from "../src/tex/journal.js";
+import { busytexCompiler, driverFor, ASSETS as BUSYTEX_ASSETS } from "../src/tex/busytex.js";
+import { BiberRunner } from "../src/tex/biber.js";
+import { parseOwnerMap, mergeInstallIndex, planInstall, fontPackageFiles, familyFiles } from "../src/tex/packages.js";
 import * as manifestModule from "../src/core/manifest.js";
-import { toPdfPoint, fromPdfPoint, toPoints, SP_PER_POINT, tagForFile } from "../src/tex/synctex.js";
+import { toPdfPoint, fromPdfPoint, toPoints, SP_PER_POINT, tagForFile, parseBytes as parseSynctex } from "../src/tex/synctex.js";
 import {
-  completionContext, labelsIn, bibEntries, definitionsIn, outline, sectionAt, includesOf,
-  countWords, nonProse, COMMANDS, ENVIRONMENTS
+  completionContext, labelsIn, bibEntries, definitionsIn, outline, outlineTree, sectionAt, includesOf,
+  countWords, nonProse, foldEnd, toggleWrap, COMMANDS, ENVIRONMENTS
 } from "../src/tex/assist.js";
+import { zip, unzip, projectEntries } from "../src/tex/zip.js";
+import { readAuth } from "../src/tex/projects.js";
+import { idbSeedStore, takeSeed, dropSeed } from "../src/tex/seed.js";
 import { labelsFromAux } from "../src/tex/xref.js";
+import { shellEscapeNotes, machineReason, engineMismatch, collapseRepeats } from "../src/tex/log.js";
+import { chktexCommand, parseChktex, REPORT_ON_DISK } from "../src/tex/lint.js";
+import { SyncPlanner } from "../src/tex/syncplan.js";
 import {
-  isProjectVersion, versionChanges, lineDiff, hunks, diffStat
+  isProjectVersion, versionChanges, lineDiff, hunks, diffStat, readBlobs
 } from "../src/tex/history.js";
 import {
   clampZoom, stepZoom, fitWidth, layout, currentPage, anchorAt, scrollFor, pagesNear,
   searchPages, COLUMN_PADDING
 } from "../src/tex/viewer.js";
 import {
-  SaveGate, DirtyPaths, Buffers, isBinary, projectFile, placeDiagnostics,
+  SaveGate, DirtyPaths, Buffers, FileCopies, PendingSaves, isBinary, projectFile, placeDiagnostics,
   previewKind, guestChanges, renames, filesUnder, checkNewPath
 } from "../src/tex/editing.js";
 import { candidates as mainCandidates, chooseMain, needsSources, isDocument, jobOf } from "../src/tex/maindoc.js";
 
-import { Compartment, EditorState, RangeSetBuilder } from "@codemirror/state";
+import { Compartment, EditorState, EditorSelection, RangeSetBuilder } from "@codemirror/state";
 import {
   EditorView, keymap, lineNumbers, highlightActiveLine, drawSelection, placeholder,
   ViewPlugin, Decoration
@@ -57,8 +69,10 @@ import {
 import { defaultKeymap, history, historyKeymap, indentWithTab } from "@codemirror/commands";
 import { searchKeymap, highlightSelectionMatches } from "@codemirror/search";
 import { closeBrackets, closeBracketsKeymap, autocompletion, completionKeymap } from "@codemirror/autocomplete";
-import { lintGutter, setDiagnostics } from "@codemirror/lint";
-import { StreamLanguage, syntaxHighlighting, HighlightStyle } from "@codemirror/language";
+import { lintGutter, lintKeymap, setDiagnostics } from "@codemirror/lint";
+import {
+  StreamLanguage, syntaxHighlighting, HighlightStyle, bracketMatching, foldGutter, foldService, foldKeymap
+} from "@codemirror/language";
 import { stex } from "@codemirror/legacy-modes/mode/stex";
 import { tags } from "@lezer/highlight";
 
@@ -69,7 +83,7 @@ pdfjs.GlobalWorkerOptions.workerSrc =
 
 /** After this long of quiet, the buffer is written to the disk. */
 const SAVE_DEBOUNCE_MS = 2000;
-/** And after this long of further quiet, the disk is committed to the branch. */
+/** And after this long of further quiet, the project lane commits (src/tex/syncplan.js). */
 const SYNC_DEBOUNCE_MS = 15000;
 
 /** TeX points per PDF big point. The two units differ by a factor of 72.27/72. */
@@ -79,22 +93,73 @@ const $ = (id) => document.getElementById(id);
 
 /** Editor text and fetch bodies turn into file bytes as UTF-8, newlines intact. */
 const toBytes = (text) => new TextEncoder().encode(text);
+// This browser's copy of chunk objects, kept between sessions so a boot
+// downloads only what changed since this browser last had the branch
+// (src/core/objectcache.js). A quarter of what the browser offers this
+// origin, at most 2 GiB; without IndexedDB, no cache and boots as before.
+const objectStore = idbStore();
+const objectCache = objectStore ? new ObjectCache({ store: objectStore }) : null;
+if (objectCache && navigator.storage && navigator.storage.estimate) {
+  navigator.storage.estimate().then(({ quota }) => {
+    if (quota) objectCache.maxBytes = Math.min(2 * 1024 ** 3, Math.floor(quota / 4));
+  }, () => { /* the default budget stands */ });
+}
+// Preamble formats worth bringing back, kept between sessions so a session's
+// first compile skips the preamble too (src/tex/preamble.js formatStore).
+const formatStore = preambleModule.idbFormatStore();
+// Edits saved and not yet on the branch, kept by this browser so a crashed
+// or killed tab can offer them back at the next boot (src/tex/journal.js).
+// A hint like the stores above: no IndexedDB is a page without it.
+const journalStore = idbJournalStore();
+const journal = journalStore ? new EditJournal(journalStore) : null;
+// A dump quicker than this is redone rather than kept: bringing one back
+// costs a few seconds (a signature over everything it read, its gzip through
+// the share, the inflate), and the preamble it spares is most of the dump.
+const KEEP_FORMAT_MS = 8000;
+
 const state = {
   host: null, device: null, machine: null, emulator: null, terminal: null,
-  governor: null, lease: null, renewing: null, bootFailed: false,
-  booted: false, chrootReady: false, provisioned: false,
+  governor: null, lease: null, keeper: null, bootFailed: false,
+  booted: false, chrootReady: false, chrootChecked: false, provisioned: false,
   files: [], currentFile: null, dirty: false, compiling: false,
   saveTimer: null, syncTimer: null, syncQueue: Promise.resolve(),
   lastResult: null, synctexDoc: null,
-  imagePackages: undefined, engines: null, fontconfigReady: false,
+  journalScope: null, journaled: new Set(), recoverable: [],
+  imagePackages: undefined, imageMeta: null, warmToken: null,
+  // The preamble format the machine holds for one job (src/tex/preamble.js),
+  // and the preambles a dump or a pass refused, by compiler and text; and the
+  // stock formats' uncompressed copies, by compiler (plainBase()).
+  preamble: null, preambleRefused: new Set(), baseFormats: new Map(), engines: null, fontconfigReady: false,
   project: null, syncable: false,
   // The last workspace scan (path -> size and mtime), the main document, and
   // whether the editor pane is showing a binary file's preview.
   scan: null, mainDoc: null, previewing: false,
+  // chktex's last report per file, and whether the machine has chktex at all.
+  lint: new Map(), chktex: undefined,
   // The running compile's stop token, a compile asked for while one ran, and
   // the last compile that wrote a PDF (shown when a later one writes none).
-  compileToken: null, compileAgain: false, lastGood: null
+  compileToken: null, compileBackend: null, compileAgain: false, lastGood: null,
+  // Whether boot has finished, and BusyTeX's background pack load: its
+  // pending start and, once started, its promise.
+  bootDone: false, busytexTimer: null, busytexPreload: null,
+  // The kernel's ring buffer, not yet in the Boot log (captureDmesgOnce()).
+  dmesgOwed: false,
+  // The distribution's release, as boot read it with the mount (null: none
+  // on the disk), for the chroot's first preparation (ensureChroot()).
+  release: undefined,
+  // A sync is under way, and the page is leaving on purpose (the sync
+  // indicator and the unload guard read them).
+  syncing: false, leaving: false
 };
+
+// The machine's TeX image has no biber. Either compile lane that reaches a
+// .bcf runs BusyTeX's biber WASM in a worker instead (src/tex/biber.js); it is
+// created on that first need, so its 31 MB of assets are not fetched for
+// documents that never ask for a bibliography.
+let pageBiber = null;
+function biberRunner() {
+  return pageBiber ??= new BiberRunner();
+}
 
 // --- small comforts -----------------------------------------------------------
 
@@ -115,6 +180,75 @@ function status(text, kind = "idle") {
 
 function enable(ids, on) { for (const id of ids) $(id).disabled = !on; }
 
+/**
+ * Where a boot spends its time, one step after another, logged as one line
+ * once it is running: the steps a boot change is judged by. A step that
+ * runs beside the others (the lease) is noted by itself with `aside`.
+ */
+function stepTimes() {
+  const started = performance.now();
+  let last = started;
+  const steps = [];
+  const seconds = (ms) => (ms / 1000).toFixed(1);
+  return {
+    mark(label) { const now = performance.now(); steps.push(`${label} ${seconds(now - last)}`); last = now; },
+    aside(label, ms) { steps.push(`(${label} ${seconds(ms)})`); },
+    line(what) { return `${what} in ${seconds(performance.now() - started)} s: ${steps.join(", ")}`; }
+  };
+}
+
+// The compiler menu has two shapes: the machine's four Overleaf names, and the
+// two engines the tab can run for WASM (BusyTeX's pdfLaTeX and XeLaTeX).
+// They are separate settings, so switching engines does not overwrite the
+// other lane's choice.
+const MACHINE_COMPILERS = Object.keys(COMPILERS).map((value) => ({
+  value,
+  label: { pdflatex: "pdfLaTeX", latex: "LaTeX (DVI)", xelatex: "XeLaTeX", lualatex: "LuaLaTeX" }[value] || value
+}));
+const WASM_COMPILERS = [
+  { value: "pdflatex", label: "pdfLaTeX (BusyTeX)" },
+  { value: "xelatex", label: "XeLaTeX (BusyTeX)" }
+];
+const compilerChoices = (kind) => kind === "wasm" ? WASM_COMPILERS : MACHINE_COMPILERS;
+const compilerKey = (kind) => kind === "wasm" ? "tex.compilerWasm" : "tex.compiler";
+let compilerLane = null;
+
+function storedCompiler(kind) {
+  const fallback = kind === "wasm" ? "pdflatex" : DEFAULT_COMPILER;
+  try {
+    const value = localStorage.getItem(compilerKey(kind));
+    return compilerChoices(kind).some((choice) => choice.value === value) ? value : fallback;
+  } catch {
+    return fallback;
+  }
+}
+
+/** Rebuild the menu for one lane, keeping its own remembered choice. */
+function showCompiler(kind) {
+  const select = $("compiler");
+  const choices = compilerChoices(kind);
+  const value = compilerLane === kind && choices.some((choice) => choice.value === select.value)
+    ? select.value
+    : storedCompiler(kind);
+  select.replaceChildren(...choices.map(({ value, label }) => {
+    const option = document.createElement("option");
+    option.value = value;
+    option.textContent = label;
+    return option;
+  }));
+  select.value = value;
+  // The machine probe knows which of its four engines exist; rebuilding the
+  // menu for a lane must not forget that and re-enable a missing one.
+  if (kind === "machine" && state.engines) {
+    for (const option of select.options) {
+      option.disabled = !state.engines.has(option.value);
+      option.title = option.disabled ? `${option.value} is not installed on this machine` : "";
+    }
+    if (select.selectedOptions[0]?.disabled) select.value = DEFAULT_COMPILER;
+  }
+  compilerLane = kind;
+}
+
 // --- connection ----------------------------------------------------------------
 
 try {
@@ -126,6 +260,7 @@ try {
   if (savedBranch) $("branch").value = savedBranch;
   const savedCompiler = localStorage.getItem("tex.compiler");
   if (savedCompiler && COMPILERS[savedCompiler]) $("compiler").value = savedCompiler;
+  if (localStorage.getItem("tex.engineKind") === "wasm") $("engineKind").value = "wasm";
 } catch { /* storage may be unavailable */ }
 
 // The compiler is a setting, persisted the way the branch is, and read fresh
@@ -133,10 +268,91 @@ try {
 // to the default for anything outside its safe list.
 $("compiler").addEventListener("change", () => {
   const value = $("compiler").value;
-  try { localStorage.setItem("tex.compiler", value); } catch { /* ignore */ }
+  try { localStorage.setItem(compilerKey(engineKind()), value); } catch { /* ignore */ }
   const label = $("compiler").selectedOptions[0].textContent;
   log(`compiler set to ${label}; the next compile uses it`);
   status(`Compiler: ${label}.`, "idle");
+  preloadBusytex();
+});
+
+// Where the compile runs, per browser like the compiler: the machine's own
+// LaTeX over the guest, or a WASM engine in this tab. WASM is BusyTeX, TeX
+// Live 2026 like the machine, its driver chosen by the compiler menu:
+// pdfTeX (microtype expansion included) or XeTeX. XeLaTeX ran on Tectonic
+// until a side-by-side measurement (src/tex/busytex.js): faster, but its
+// \XeTeXglyphname traps the engine and its packages were other releases.
+// The menu is rebuilt per lane so neither choice overwrites the other.
+function engineKind() {
+  return $("engineKind").value === "wasm" ? "wasm" : "machine";
+}
+
+function applyEngineKind() {
+  if (!state.booted) return;
+  const wasm = engineKind() === "wasm";
+  showCompiler(wasm ? "wasm" : "machine");
+  $("compiler").disabled = false;
+  $("compiler").title = wasm
+    ? "pdfLaTeX and XeLaTeX run BusyTeX, which downloads about 340 MB the first time it is chosen (later sessions read it from the browser's cache). DVI and LuaLaTeX are machine-only for now."
+    : "The engine the compile runs, under the names Overleaf offers. LaTeX writes a DVI (turned into a PDF when the machine can); XeLaTeX and LuaLaTeX are greyed out when this machine does not carry them.";
+}
+
+/**
+ * BusyTeX's progress while its packs load. The load is shared by whoever
+ * starts it -- the background preload or a compile -- and only the first
+ * caller's handler sees it, so both pass this one: the console always hears,
+ * and the compile line only while a compile is waiting on it.
+ */
+function busytexAssetStep(e) {
+  // Where BusyTeX came from, and whether this browser keeps it (src/tex/busytex-cache.js).
+  if (e.type === "ready") { log(e.summary, e.load.persisted === false ? "warn" : "ok"); return; }
+  const mb = (bytes) => `${(bytes / 1048576).toFixed(0)} MB`;
+  if (state.compiling) $("compilestate").textContent = `BusyTeX ${e.percent}%.`;
+  log(`BusyTeX assets: ${e.percent}% (${mb(e.loaded)} of ${mb(e.total)})`);
+}
+
+/**
+ * Load BusyTeX's packs before the first compile asks for them, when this tab
+ * is set to compile with it. The first time that is about 340 MB from the
+ * app's origin; later sessions read the packs back from the IndexedDB cache
+ * their loaders keep, which still takes seconds and the memory they occupy.
+ * Either way it used to sit inside the first compile. Started only after
+ * boot, so it never competes with the image's prefetch, and only for a WASM
+ * choice -- pdfLaTeX and XeLaTeX share the packs: nobody on the machine lane
+ * pays for it. The choice is read again after a short wait, so a passing
+ * switch of the menu starts nothing. A failure here is only a warning -- the
+ * compile loads again and reports properly.
+ */
+function preloadBusytex() {
+  clearTimeout(state.busytexTimer);
+  state.busytexTimer = setTimeout(startBusytexPreload, 2000);
+}
+
+function startBusytexPreload() {
+  if (!state.bootDone || state.busytexPreload || state.compiling || busytexCompiler.started) return;
+  if (engineKind() !== "wasm" || !driverFor($("compiler").value)) return;
+  const started = Date.now();
+  log("loading BusyTeX's packs in the background, so the first compile does not wait for them");
+  state.busytexPreload = busytexCompiler.load(busytexAssetStep).then(
+    () => log(`BusyTeX's packs are loaded (${((Date.now() - started) / 1000).toFixed(1)} s)`, "ok"),
+    (err) => {
+      state.busytexPreload = null;
+      if (!err.cancelled) log(`BusyTeX's packs did not load in the background: ${err.message}`, "warn");
+    }
+  );
+}
+
+$("engineKind").addEventListener("change", () => {
+  // The offer of the tab's engine is answered, whichever way (offerTab()).
+  $("tryWasm").hidden = true;
+  try { localStorage.setItem("tex.engineKind", engineKind()); } catch { /* ignore */ }
+  applyEngineKind();
+  preloadBusytex();
+  if (engineKind() === "wasm") {
+    log("engine set to WASM: pdfLaTeX and XeLaTeX run BusyTeX in this tab; the machine's compilers are not used");
+  } else {
+    log(`engine set to the machine: compiles run ${$("compiler").value} inside the guest`);
+  }
+  status(`Engine: ${$("engineKind").selectedOptions[0].textContent}.`, "idle");
 });
 
 async function connectRepository() {
@@ -145,7 +361,7 @@ async function connectRepository() {
   const kind = $("hostKind").value;
   if (!token || !owner || !repo) {
     status("Enter a token and owner/repo.", "bad");
-    return;
+    return false;
   }
 
   state.governor = new Governor({ ratePerMin: 150, concurrency: 8 });
@@ -160,12 +376,41 @@ async function connectRepository() {
       localStorage.setItem("machine.hostKind", kind);
     } catch { /* ignore */ }
     enable(["boot"], true);
+    return true;
   } catch (err) {
     status(err.message, "bad");
+    return false;
   }
 }
 
 $("connect").addEventListener("click", connectRepository);
+
+/**
+ * Opened from the projects page (app/projects.html): the URL names the
+ * project -- `?host=github&repo=owner/repo&branch=x` -- and the sign-in that
+ * page kept (src/tex/projects.js readAuth; never in the URL) carries the
+ * token, so the page connects and boots with nothing to type. A URL whose
+ * host has no sign-in fills the form and waits for a token.
+ */
+async function openFromUrl() {
+  const params = new URLSearchParams(location.search);
+  const branch = params.get("branch");
+  if (!branch) return;
+  let auth = null;
+  try { auth = readAuth({ session: sessionStorage, local: localStorage }); } catch { /* no storage */ }
+  const kind = params.get("host") || (auth && auth.kind) || $("hostKind").value;
+  const repo = params.get("repo") || (auth && auth.repo) || "";
+  $("hostKind").value = kind;
+  $("repo").value = repo;
+  $("branch").value = branch;
+  if (!auth || auth.kind !== kind) {
+    status(`Enter a token for ${repo}, then Connect and Boot to open ${branch}.`, "idle");
+    return;
+  }
+  $("token").value = auth.token;
+  status(`Opening ${branch}…`, "idle");
+  if (await connectRepository()) $("boot").click();
+}
 
 // --- boot ----------------------------------------------------------------------
 
@@ -178,19 +423,25 @@ $("connect").addEventListener("click", connectRepository);
  */
 $("boot").addEventListener("click", async () => {
   if (!state.host) { status("Connect first.", "bad"); return; }
-  enable(["boot", "connect"], false);
+  // The branch field names the machine from here on; it unlocks if boot fails.
+  enable(["boot", "connect", "branch"], false);
   const branch = $("branch").value.trim() || `tex-${Date.now().toString(36)}`;
   $("branch").value = branch;
   try { localStorage.setItem("tex.branch", branch); } catch { /* ignore */ }
 
   let bootHold = null;
+  const steps = stepTimes();
   try {
     state.imagePackages = undefined;
+    state.imageMeta = null;
     // The branch's readable copy of the sources: `index` is what the branch's
     // project/ tree held at the last pull or commit, `dirty` the workspace
     // paths this session has saved and not yet pushed.
     // `note` labels the next project commit (a restore says it is one).
-    state.project = { index: new Map(), dirty: new DirtyPaths(), note: null };
+    // `known`: `index` is the branch's (a pull or a commit set it), not the
+    // empty map a failed pull leaves; `recorded` is the text of the disk's
+    // record of it (src/tex/project.js BASE_PATH), as last read or written.
+    state.project = { index: new Map(), dirty: new DirtyPaths(), note: null, known: false, recorded: null };
     state.syncable = false;
 
     // The branch's manifest decides the geometry when the branch exists; for
@@ -198,12 +449,34 @@ $("boot").addEventListener("click", async () => {
     // Either way the disk's origin is settled before the emulator is built:
     // a machine cannot change its base later without its chunks hydrating
     // onto the wrong disk.
+    //
+    // The image's length and record are asked for at once with the branch,
+    // not after it: three round trips that each waited on the one before, and
+    // a branch on the image needs all three.
+    const imageHead = headLength(IMAGE.url);
+    const imageRecord = servedImageMeta();
+    // So are the v86 build and the machine saved at its prompt, which an
+    // image boot restores (bootState() below). The state is ~24 MB, and v86
+    // started its download only once the emulator was built, after the
+    // branch's reads; it is fetched here when the image's record names one,
+    // and dropped if this boot does not restore it. And this tab's holder
+    // name for the lease, which waits a quarter of a second for another tab
+    // to object (uniqueHolderName()): it held up the restore by that much.
+    const v86Version = servedV86Version();
+    const stateFetch = new AbortController();
+    const savedState = imageRecord.then((meta) => (meta && meta.state ? fetchSavedState(stateFetch.signal) : null));
+    const holderName = uniqueHolderName();
     const peeked = await peekManifest(branch);
+    steps.mark("branch");
     const existingManifest = peeked ? peeked.manifest : null;
     let imageBytes = null;
     let imageId = null;
+    let imageMeta = null;
     if (existingManifest) {
-      if (!existingManifest.baseIsBlank && (await headLength(existingManifest.base)) === null) {
+      const reachable = existingManifest.base === IMAGE.url
+        ? await imageHead
+        : existingManifest.baseIsBlank ? 0 : await headLength(existingManifest.base);
+      if (!existingManifest.baseIsBlank && reachable === null) {
         throw new Error(
           `this machine is built on ${existingManifest.base}, which is not ` +
           `reachable from here; without it the disk would boot with holes.`
@@ -215,18 +488,21 @@ $("boot").addEventListener("click", async () => {
       // branch, and an unread served identity refuses -- so the same build
       // could never be booted twice.
       if (!existingManifest.baseIsBlank && existingManifest.base === IMAGE.url) {
-        imageId = await servedImageId();
+        imageMeta = await imageRecord;
+        imageId = imageMeta ? imageMeta.sha256 : null;
       }
     } else {
-      imageBytes = await headLength(IMAGE.url);
+      imageBytes = await imageHead;
       if (imageBytes === null) {
         log(`no prebuilt TeX image at ${IMAGE.url}; booting a blank disk, and ` +
             `Install TeX will be needed`, "warn");
       } else {
-        imageId = await servedImageId();
+        imageMeta = await imageRecord;
+        imageId = imageMeta ? imageMeta.sha256 : null;
       }
     }
     const geometry = baseGeometry({ existing: existingManifest, imageBytes, imageId });
+    steps.mark("image");
     const diskSize = geometry.diskSize;
     log(`booting a ${(diskSize / 1048576).toFixed(0)} MB machine on ${branch}` +
         (geometry.baseIsBlank ? "" : " from the prebuilt TeX image"));
@@ -254,14 +530,63 @@ $("boot").addEventListener("click", async () => {
         url: geometry.base, size: diskSize,
         async: true, fixed_chunk_size: PROFILE.chunkSize
       };
+      // The same image as zstd parts, when pack-image.mjs packed them from
+      // this very build (the record names the digest it read): the TeX tree
+      // a boot and a compile read compresses ~2-3x over the wire. The base
+      // the branch records stays the image itself -- parts are a transport,
+      // not a different disk -- and a part-file buffer is read through
+      // guardPartReads (src/device/v86.js), which keeps writes visible.
+      //
+      // v86 names each part by splitting this URL at the first dot that
+      // reaches the end (its pattern is /\.[^\.]+(\.zst)?$/, and the leftmost
+      // match wins), so "../spikes/..." became ".-0-262144./spikes/...zst" and
+      // every part 404'd -- which v86 retries forever, and the BIOS's first
+      // read of the disk never returned. A dotted host does the same. So the
+      // URL handed over is path-absolute, and parts are used only when
+      // ".zst" is the only dot in it.
+      const parts = imageMeta && imageMeta.parts;
+      const partsPath = new URL(IMAGE.parts, location.href).pathname;
+      if (geometry.base === IMAGE.url && parts && parts.sha256 === imageMeta.sha256 &&
+          parts.bytes === diskSize && Number.isInteger(parts.chunkSize) && parts.chunkSize > 0 &&
+          partsPath.indexOf(".") === partsPath.length - ".zst".length) {
+        hda = {
+          url: partsPath, size: diskSize,
+          async: true, use_parts: true, fixed_chunk_size: parts.chunkSize
+        };
+      }
     }
 
-    state.emulator = new V86({
-      ...bootOptions({}),
-      memory_size: PROFILE.ramMb * 1024 * 1024,
-      hda
+    // A machine saved at its prompt, restored in place of the kernel's boot
+    // (spikes/tex/boot-state.mjs; 0.7 s to a working prompt against 7.8 s
+    // booting, measured in Node) when its record is this page's: same v86,
+    // memory and disk, on the served image. The kernel and initramfs are not
+    // fetched then; the state carries them. v86 restores inside its own init,
+    // in the same turn that builds the disk, so the device -- and with it
+    // hydration and the prefetch below -- only appears after the restore,
+    // which would otherwise reset the blocks they wrote.
+    const stateBytes = imageMeta && imageMeta.state ? await savedState : null;
+    const fromState = bootState(imageMeta && imageMeta.state, {
+      version: imageMeta && imageMeta.state ? await v86Version : null,
+      ramMb: PROFILE.ramMb, diskBytes: diskSize,
+      onImage: !geometry.baseIsBlank && geometry.base === IMAGE.url,
+      servedBytes: stateBytes ? stateBytes.byteLength : null
     });
+    if (!fromState) stateFetch.abort();
+    steps.mark("state");
+    const options = { ...bootOptions({}), memory_size: PROFILE.ramMb * 1024 * 1024, hda };
+    if (fromState) {
+      // The bytes in hand: v86's loader hands a buffer to the same restore
+      // as the download of a URL (raw zstd either way), and a buffer of the
+      // recorded size cannot be the missing file v86 would retry forever.
+      options.initial_state = { buffer: stateBytes };
+      delete options.bzimage;
+      delete options.initrd;
+    }
+    state.emulator = new V86(options);
     wireSerial();
+    // The restored shell printed its prompt before it was saved; a newline
+    // asks it for a fresh one, which is what waitForPrompt watches for.
+    if (fromState) state.emulator.add_listener("emulator-loaded", () => state.emulator.serial0_send("\n"));
     // From here to the shell prompt, completed console lines are also kept as
     // the boot log, so the kernel's story survives the shell's noise.
     startBootLog();
@@ -275,12 +600,55 @@ $("boot").addEventListener("click", async () => {
       onEvent: (e) => log(`device ${e.type}: ${e.path}`)
     });
     await state.device.waitForDevice(30000);
+    steps.mark("emulator");
 
-    state.lease = new Lease({ host: state.host, branch, holder: holderName() });
+    // What a boot and a first compile read from the image, fetched now, in
+    // parallel, while the kernel boots without touching the disk -- rather
+    // than one chunk at a time with the guest waiting on each
+    // (src/device/prefetch.js). A hint from the image's record; without one,
+    // or on a disk not streamed from the image, v86 fetches on demand as ever.
+    if (!geometry.baseIsBlank && geometry.base === IMAGE.url && imageMeta && imageMeta.warm) {
+      const { chunks, chunkSize } = imageMeta.warm;
+      // Not the chunks this branch has rewritten: hydration brings those from
+      // the host and its writes win, so the image's copy would be read only
+      // to be overwritten. The peek already holds the manifest that says so.
+      const skip = existingManifest
+        ? { chunks: Object.keys(existingManifest.chunks || {}), chunkSize: existingManifest.chunkSize }
+        : null;
+      const warm = Array.isArray(chunks) ? chunks : [];
+      const ranges = prefetchRanges(warm, chunkSize, { size: diskSize, skip });
+      const total = (list) => list.reduce((n, r) => n + r.length, 0);
+      const spared = skip ? total(prefetchRanges(warm, chunkSize, { size: diskSize })) - total(ranges) : 0;
+      if (spared) {
+        log(`${(spared / 1048576).toFixed(1)} MB of the image's warm set is this branch's own, ` +
+            "so the restore brings it and the prefetch does not");
+      }
+      const started = performance.now();
+      // Four streams: a browser keeps six connections per origin, and v86's
+      // own fetches -- the guest waiting on a chunk this set lacks -- must
+      // not queue behind the prefetch.
+      prefetch(state.device.buffer, ranges, { concurrency: 4 }).then(
+        ({ bytes }) => {
+          if (bytes) {
+            log(`read ${(bytes / 1048576).toFixed(1)} MB of the image ahead of the guest ` +
+                `in ${((performance.now() - started) / 1000).toFixed(1)} s` +
+                (hda.use_parts ? " (as zstd parts)" : ""));
+          }
+        },
+        () => { /* a hint; v86 fetches whatever this did not */ }
+      );
+    }
+
+    // A duplicated tab inherits its original's stored holder name; asking the
+    // other tabs first is what keeps the two from both "holding" the lease.
+    const lease = new Lease({ host: state.host, branch, holder: await holderName });
+    state.lease = lease;
     state.machine = new Machine({
       host: state.host, device: state.device, branch,
-      cipher: null, governor: state.governor, lease: state.lease
+      cipher: null, governor: state.governor, lease,
+      cache: objectCache
     });
+    steps.mark("holder");
     const { existing } = await state.machine.load({
       diskSize, chunkSize: PROFILE.chunkSize,
       base: geometry.base, baseIsBlank: geometry.baseIsBlank,
@@ -311,25 +679,55 @@ $("boot").addEventListener("click", async () => {
         );
       }
     }
+    // The record of the image this disk is, once that is settled; the install
+    // index trusts the files served beside the image only on its say-so.
+    state.imageMeta = !geometry.baseIsBlank && geometry.base === IMAGE.url && imageId ? imageMeta : null;
 
     // The lease is one write on the branch; the restore is many reads of it.
     // Neither waits on the other, so both start now. The restore is the long
     // one, and running them in sequence added the lease's round trips to it.
     state.bootFailed = false;
+    steps.mark("load");
     const leasing = (async () => {
+      const leaseStarted = performance.now();
       try {
         await state.lease.acquire();
+        steps.aside("lease", performance.now() - leaseStarted);
         // The boot may have given up while this was in flight. A lease on a
         // machine that did not come up is not kept and not renewed; the next
         // attempt, here or elsewhere, is not met with a lock on nothing.
         if (state.bootFailed) {
-          await state.lease.release().catch(() => {});
+          await lease.release().catch(() => {});
           return;
         }
-        state.renewing = setInterval(() => state.lease.renew().catch(() => {}), 4 * 60 * 1000);
+        state.keeper = new LeaseKeeper({
+          lease,
+          onTrouble: (err, { expired }) => {
+            log(`lease renewal failed (${err.message}); retrying every 30 s` +
+                (expired ? " — the lease may have lapsed, so syncs are refused until it renews" : ""), "warn");
+            if (expired) status(`${branch}: the lease could not be renewed and may have lapsed. Retrying.`, "warn");
+          },
+          onRecovered: () => {
+            log("lease renewed again", "ok");
+            status(`Running, attached to ${branch}.`, "ok");
+          },
+          onLost: (err) => {
+            // Somebody else has the branch now. This tab keeps its machine
+            // running, but writing to the branch would be a second writer.
+            state.syncable = false;
+            clearTimeout(state.syncTimer);
+            log(`${err.message} — this tab no longer syncs; its edits stay on this machine only`, "bad");
+            status(`${branch} is held by ${err.holder || "another tab"} now. This tab no longer syncs. ` +
+                   "Switch branch, or reload once it is free, to work on it again.", "bad");
+          }
+        });
+        state.keeper.start();
         state.syncable = true;
         addEventListener("pagehide", () => {
-          if (state.lease) state.lease.release().catch(() => {});
+          // Only the lease this boot took: a failed boot releases its own and
+          // sets state.lease aside, and a later boot's lease must not be
+          // released by this old listener.
+          if (state.lease === lease) lease.release().catch(() => {});
         }, { once: true });
       } catch (err) {
         log(err.message + " — this tab can run the machine but cannot sync it", "warn");
@@ -339,56 +737,94 @@ $("boot").addEventListener("click", async () => {
     const restoring = [];
     if (existing) {
       log(`restoring ${branch} onto the disk`);
+      const hydrating = performance.now();
       restoring.push(state.machine.hydrate({
-        onProgress: ({ applied, total }) => {
+        onProgress: ({ applied, total, cached }) => {
           if (applied === total || applied % 25 === 0) {
-            status(`Restoring ${applied} of ${total} chunks.`, "idle");
+            status(`Restoring ${applied} of ${total} chunks` +
+                   (cached ? `, ${cached} from this browser.` : "."), "idle");
           }
         }
+      }).then((result) => {
+        log(`restored ${result.chunks} chunks in ${((performance.now() - hydrating) / 1000).toFixed(1)} s: ` +
+            `${result.cached} from this browser's copy, ${result.fetched} downloaded`, "ok");
+        return result;
       }));
     }
 
-    await Promise.all([leasing, ...restoring]);
+    // The guest waits for the restore, whose chunks must be on the device
+    // before it reads them, and not for the lease, which only a commit
+    // needs. It used to wait for both: on github.com a lease is about eight
+    // requests in a row, and on a new branch, or a restore from this
+    // browser's copy, those were the longest wait of the boot. The adoption
+    // below is the first step that writes to the branch; it waits there.
+    await Promise.all(restoring);
+    steps.mark("restore");
 
     state.device.start();
     await waitForPrompt(180000);
-    log("shell is up");
+    steps.mark("prompt");
+    log(fromState ? "shell is up, restored from the image's saved machine" : "shell is up");
     stopBootLog();
-    await captureDmesg();
+    // The kernel's ring buffer joins the Boot log when that tab is opened
+    // (captureDmesgOnce()): it was two commands and a read of tens of
+    // kilobytes on every boot's path, for a tab most boots never show.
+    state.dmesgOwed = true;
 
-    const empty = Object.keys(state.machine.manifest.chunks).length === 0;
-    await fsModule.open(guestRun, { allowFormat: empty, binds: [] });
+    // A restored machine's clock reads the moment it was saved -- \today and
+    // a PDF's dates would come from it -- and its random pool is the same in
+    // every session. Both are put right before anything else runs, in the
+    // command that mounts the disk and reads its release (openDisk()): just
+    // after a restore every guest command is slow, and these were five.
+    const clock = fromState
+      ? `date -s @${Math.floor(Date.now() / 1000)} >/dev/null 2>&1; printf '%s' ` +
+        `${[...crypto.getRandomValues(new Uint8Array(32))].map((b) => b.toString(16).padStart(2, "0")).join("")} > /dev/urandom`
+      : "";
+    const opened = await alpineModule.openDisk(guestRun, { before: clock });
+    let installed = opened.release;
+    if (!opened.mounted) {
+      // A disk that would not mount that way -- blank and owed a format,
+      // mounted already -- goes the careful way, which tells those apart.
+      const empty = Object.keys(state.machine.manifest.chunks).length === 0;
+      await fsModule.open(guestRun, { allowFormat: empty, binds: [] });
+      installed = await alpineModule.release(guestRun);
+    }
     log("disk mounted");
+    steps.mark("mount");
 
     // The buttons come on here, but the pull, the adoption and the first open
     // below are still talking to the guest: a compile or a sync pressed now
     // waits for them rather than running between their commands.
     bootHold = await guestLock.acquire();
     state.booted = true;
-    enable(["sync", "compile", "addFiles", "newFile", "mainDoc", "compiler", "autoCompile", "wordCount", "history", "switch"], true);
+    enable(["sync", "compile", "cleanCompile", "addFiles", "uploadFiles", "newFile", "mainDoc", "engineKind", "compiler",
+      "autoCompile", "wordCount", "history", "zipProject", "lint", "switch"], true);
+    applyEngineKind();
     $("termInput").disabled = false;
     termPlaceholder();
 
     // A distribution on the disk means the chroot can be prepared, which is
-    // what every later step -- install, compile, sync -- needs.
-    if (await alpineModule.isInstalled(guestRun)) {
-      await ensureChroot();
-      state.provisioned = await hasTexlive();
-      if (state.provisioned) {
-        log("this machine already carries TeX", "ok");
-        await probeCompilers();
-      } else enable(["provision"], true);
-    } else {
-      enable(["provision"], true);
-    }
+    // what every later step -- install, compile, the terminal -- needs; the
+    // release was asked with the mount. Neither the chroot's mounts nor what
+    // it can run (apk, TeX, which engines) is asked here: the pull, the scan
+    // and the first open below all work outside the chroot. Both happen once
+    // the boot is done (probeMachine()), and anything that runs in the chroot
+    // before then puts the mounts up itself, as it does after every sync
+    // took them down (ensureChroot()). apk and pdflatex starting for the
+    // first time in a session were 2.8 s of a 5.5 s boot in the smoke test;
+    // the mounts, one command, still 1.1-1.5 s just after a restore, every
+    // guest program running cold.
+    state.release = installed;
+    if (installed === null) enable(["provision"], true);
 
     // The branch's readable copy of the sources comes down before the first
     // listing: after a restore it is what makes the workspace exactly the
     // branch's, and for a branch whose files so far only lived in disk chunks
     // it finds nothing and changes nothing.
+    let pulled = null;
     if (existing) {
       try {
-        const pulled = await projectModule.pull(guestRun, state.emulator, state.host, {
+        pulled = await projectModule.pull(guestRun, state.emulator, state.host, {
           branch,
           // Boot's peek read this branch's ref and tree to find the manifest.
           // Handing them over is the difference between one read of the tree
@@ -396,17 +832,63 @@ $("boot").addEventListener("click", async () => {
           attached: peeked
         });
         state.project.index = pulled.index;
+        state.project.known = true;
+        state.project.recorded = pulled.base ? projectModule.baseText(pulled.base) : null;
+        // The bytes the pull read anyway, so a file opens while the guest is busy.
+        for (const [path, bytes] of pulled.copies) copies.put(path, bytes);
         if (pulled.applied.length || pulled.removed.length) {
           log(`project: ${pulled.applied.length} file${pulled.applied.length === 1 ? "" : "s"} ` +
               `pulled from the branch` +
               (pulled.removed.length ? `, ${pulled.removed.length} removed` : ""), "ok");
         }
+        // Changed on this disk since it last matched the branch, so newer
+        // than project/ (src/tex/project.js pull()): kept, and owed to the
+        // project lane, which the next sync brings up to them.
+        if (pulled.kept.length) {
+          for (const path of pulled.kept) state.project.dirty.mark(path);
+          const newer = pulled.kept.filter((path) => !pulled.conflicts.includes(path));
+          if (newer.length) {
+            log(`project: ${newer.join(", ")} ${newer.length === 1 ? "is" : "are"} newer on the disk ` +
+                "than the branch's project files (a project commit did not land, or the terminal changed them); " +
+                "kept as the disk has them, and committed with the next sync", "warn");
+          }
+          if (pulled.conflicts.length) {
+            log(`project: ${pulled.conflicts.join(", ")} changed both on the branch and on this disk since they ` +
+                `last matched; the disk's copies are kept and committed with the next sync, and the branch's ` +
+                `stay in its history at ${pulled.head.slice(0, 8)}`, "warn");
+          }
+          scheduleSync();
+        }
       } catch (err) {
-        log("project: pull failed — " + err.message, "warn");
+        // The index stays unknown, and with it the project lane stays off
+        // (commitProject): from an empty index a commit sends the workspace
+        // as the whole project, which on GitHub replaces project/ with it.
+        pulled = null;
+        log(`project: pull failed — ${err.message}. This session does not commit the project's files, ` +
+            "since the branch's are not known; the machine still syncs, and a reload tries again", "warn");
       }
+    } else {
+      // A branch that does not exist yet has no project files to lose.
+      state.project.known = true;
     }
 
+    steps.mark("pull");
     await refreshFiles();
+    steps.mark("scan");
+    // Files made on this disk since it last matched the branch -- saved
+    // before a project commit that never landed, or made behind the editor:
+    // the first scan is a baseline and marks none of them, so they are owed
+    // here (src/tex/project.js newOnDisk()).
+    if (pulled) {
+      const tracked = guestChanges(new Map(), state.scan, { index: state.project.index }).changed;
+      const added = projectModule.newOnDisk(pulled, tracked);
+      if (added.length) {
+        for (const path of added) state.project.dirty.mark(path);
+        log(`project: ${added.join(", ")} ${added.length === 1 ? "is" : "are"} on the disk but not on the branch ` +
+            "(made since the disk last matched it); added with the next sync", "warn");
+        scheduleSync();
+      }
+    }
     // A branch that exists but whose files have only ever lived in disk chunks
     // becomes readable on its next boot: with no project/ tree there is no
     // index, the first commit sends the whole workspace, and the user does not
@@ -414,29 +896,92 @@ $("boot").addEventListener("click", async () => {
     // fresh name the machine has not committed yet, and a project commit here
     // would create the branch without a manifest, which the machine's first
     // sync cannot then establish on. A new branch adopts on its first sync.
-    if (existing && state.syncable && !state.project.index.size && state.files.length) {
-      await commitProject({ message: "project: initial import from the machine" });
+    // And only after a pull that succeeded: one that failed leaves the index
+    // empty too, and adopting then replaced the branch's project/ with the disk.
+    // Edits an earlier session of this browser saved here and lost with its
+    // tab, offered back (offerJournal()); read beside the copies the pull
+    // made, so usually no guest command at all.
+    await offerJournal();
+    await leasing;
+    steps.mark("lease");
+    if (existing && state.syncable && state.project.known && !state.project.index.size && state.files.length) {
+      if (!await commitProject({ message: "project: initial import from the machine" })) planner.projectFailed();
     }
-    if (!state.files.length) await starterDocument();
+    if (!state.files.length) {
+      // A new project made from a template or a .zip starts with those files.
+      const seeded = !existing && await seedProject(branch);
+      if (!seeded) await starterDocument();
+    }
     // The main document first; the first file in sorted order can be a figure.
-    await openFile(state.mainDoc ?? state.files.find((f) => /\.tex$/i.test(f)) ?? state.files[0]);
+    // From the page's copy when it has one: the pull read it and the starter
+    // wrote it with the guest held since, so the disk is not asked again --
+    // a command on the boot's path, or behind it as the copy's check.
+    await openFile(state.mainDoc ?? state.files.find((f) => /\.tex$/i.test(f)) ?? state.files[0],
+      { refresh: false, trusted: true });
+    steps.mark("open");
+    log(steps.line("booted"));
     bootHold();
     bootHold = null;
     status(existing
       ? `Running, attached to ${branch}.`
       : `Running. ${branch} is created by the first sync.`, "ok");
+    // What the machine can run, now that nobody waits on it (probeMachine()).
+    // Then, on a machine with TeX, the install index loads, not inside the
+    // first compile: on the image it is two fetches and a parse, otherwise
+    // its reads queue behind nothing, the guest being idle once boot is done.
+    // It never rejects. Then the engine's first run, which the first compile
+    // would otherwise pay for.
+    if (installed !== null) {
+      probeMachine().then(async () => {
+        if (state.provisioned) {
+          autoInstaller();
+          // The PDF the disk already holds, before the warm-up takes the
+          // guest: a session's first sight of its document should not wait
+          // for a click (showLastPdf()).
+          await showLastPdf().catch(() => {});
+          warmEngine();
+        }
+      });
+    }
+    // The WASM pdfLaTeX lane's packs, when that is what this tab compiles with.
+    state.bootDone = true;
+    preloadBusytex();
+    if (panel.tab === "boot") captureDmesgOnce();
   } catch (err) {
     bootHold?.();
+    state.bootFailed = true;
     log("ERROR: " + err.message, "bad");
     status(err.message, "bad");
-    enable(["boot", "connect"], true);
     // A boot that failed is not a machine, so it must not keep renewing the
     // lease as if it were. Left alone, a failed tab holds the branch for as
     // long as it stays open, and the next attempt -- here, after a reload, or
     // in another tab -- is refused by a lock on a machine nobody is running.
-    state.bootFailed = true;
-    if (state.renewing) { clearInterval(state.renewing); state.renewing = null; }
-    if (state.lease) state.lease.release().catch(() => {});
+    if (state.keeper) { state.keeper.stop(); state.keeper = null; }
+    // Release this boot's lease before Boot is enabled again, so the release
+    // cannot land on a lease a retry has just taken.
+    const staleLease = state.lease;
+    state.lease = null;
+    // The emulator autostarts in its constructor (app/guest-image.js), and its
+    // serial output is wired into the one Terminal before any of the steps
+    // that can throw. Left running, a retry starts a second machine whose
+    // output lands in the same tail the runner reads command completion from,
+    // and whose disk is never synced.
+    stopBootLog();
+    try { state.emulator?.destroy?.(); } catch { /* already gone */ }
+    planner.stop();
+    clearTimeout(state.saveTimer);
+    clearTimeout(state.syncTimer);
+    state.emulator = null;
+    state.device = null;
+    state.machine = null;
+    state.terminal = null;
+    state.booted = false;
+    state.syncable = false;
+    state.chrootReady = false;
+    state.chrootChecked = false;
+    state.provisioned = false;
+    await staleLease?.release().catch(() => {});
+    enable(["boot", "connect", "branch"], true);
   }
 });
 
@@ -483,7 +1028,12 @@ $("switch").addEventListener("click", async () => {
   }
 
   await state.lease?.release().catch(() => {});
-  location.reload();
+  // Asked and answered above; the unload guard does not ask again.
+  state.leaving = true;
+  // Opened from the projects page, the URL names this branch, and a reload
+  // would boot it again: go back to the list instead.
+  if (new URLSearchParams(location.search).has("branch")) location.href = "./projects.html";
+  else location.reload();
 });
 
 /**
@@ -530,18 +1080,37 @@ async function headLength(url) {
 }
 
 /**
- * The identity of the served image, from the record build-image.mjs writes
- * beside it. The length says a disk is there; the digest says which disk,
- * which is the part hydration needs: chunks belong to the build they were
- * written against. Null when the record cannot be read, which the caller
- * treats as "cannot verify" rather than "matches".
+ * The record build-image.mjs writes beside the served image, whose sha256 is
+ * the image's identity. The length says a disk is there; the digest says
+ * which disk, which is the part hydration needs: chunks belong to the build
+ * they were written against. Null when the record cannot be read or names no
+ * digest, which the caller treats as "cannot verify" rather than "matches".
  */
-async function servedImageId() {
+/**
+ * The image's saved machine (IMAGE.state) as bytes, or null when it cannot
+ * be fetched -- which a boot takes as no saved machine, and boots the kernel.
+ */
+async function fetchSavedState(signal) {
+  try {
+    const response = await fetch(new URL(IMAGE.state, location.href), { signal });
+    return response.ok ? await response.arrayBuffer() : null;
+  } catch { return null; }
+}
+
+/** The v86 build this page runs (vendor/v86/VERSION), or null. */
+async function servedV86Version() {
+  try {
+    const response = await fetch(new URL(IMAGE.v86Version, location.href));
+    return response.ok ? (await response.text()).trim() : null;
+  } catch { return null; }
+}
+
+async function servedImageMeta() {
   try {
     const response = await fetch(new URL(IMAGE.meta, location.href));
     if (!response.ok) return null;
     const meta = await response.json();
-    return typeof meta.sha256 === "string" && meta.sha256 ? meta.sha256 : null;
+    return typeof meta.sha256 === "string" && meta.sha256 ? meta : null;
   } catch { return null; }
 }
 
@@ -552,7 +1121,12 @@ function wireSerial() {
   // The Boot log tab is a second reader on the same byte stream: the terminal
   // resolves the escapes and hands over each completed line.
   state.terminal.onLine = (text) => { if (panel.bootCapturing) appendBootLog(text); };
-  state.emulator.add_listener("serial0-output-byte", (byte) => state.terminal.writeByte(byte));
+  state.emulator.add_listener("serial0-output-byte", (byte) => {
+    // A failed boot destroys its emulator and clears the terminal; a byte
+    // that still arrives from it must not throw in this listener.
+    if (state.terminal) state.terminal.writeByte(byte);
+    for (const wake of consoleWatchers) wake();
+  });
 }
 
 function waitForPrompt(timeoutMs) {
@@ -561,15 +1135,20 @@ function waitForPrompt(timeoutMs) {
     (function poll() {
       if (state.terminal && fsModule.atPrompt(state.terminal.tail)) return resolve();
       if (Date.now() > deadline) return reject(new Error("no shell prompt appeared"));
-      setTimeout(poll, 150);
+      setTimeout(poll, 50);
     })();
   });
 }
+
+// Who wants to hear that the console moved: the runner, which otherwise
+// sleeps out its poll interval after a command has already finished.
+const consoleWatchers = new Set();
 
 // One command at a time: a debounced save and a compile both wait on markers
 // from the same console, and two runs in flight would each be satisfied by the
 // other's marker.
 const guestRun = serialize(makeRunner({
+  onOutput: (wake) => { consoleWatchers.add(wake); return () => consoleWatchers.delete(wake); },
   send: (text) => {
     if (!state.emulator || !state.terminal) throw new Error("no guest is running");
     state.emulator.serial0_send(text);
@@ -588,10 +1167,274 @@ const guestLock = exclusive();
  * The chroot mounts (proc, sys, dev) are kernel state, not disk state. Sync
  * takes them down, and the next compile needs them back; this puts them back,
  * idempotently, and is also what a fresh session calls before its first use.
+ *
+ * The first call is the whole bootstrap: is a distribution there, which, does
+ * apk run inside it. Later ones only remount -- a sync took the mounts down,
+ * not the distribution -- which spared every compile after a sync the release
+ * check and a chroot spawn for an `apk --version` nobody reads. The release
+ * boot read with the mount (`state.release`) answers the first two for any
+ * first caller; probeMachine() asks the third with its other questions.
  */
-async function ensureChroot() {
-  await alpineModule.bootstrap(guestRun, { name: ROOTFS_NAME });
+async function ensureChroot({ installed = typeof state.release === "string" ? state.release : undefined } = {}) {
+  if (state.chrootChecked) await alpineModule.prepare(guestRun);
+  // Boot hands over the release it read, and asks whether apk runs later,
+  // with its other questions (probeMachine()); anyone else gets the whole
+  // bootstrap, apk check included.
+  else await alpineModule.bootstrap(guestRun, { name: ROOTFS_NAME, installed, verify: installed === undefined });
+  state.chrootChecked = true;
   state.chrootReady = true;
+}
+
+/**
+ * The engine's first run in this machine, spent while nobody waits on it
+ * (alpineModule.warmEngine: a cold pass was 2-2.5 times a warm one, and the
+ * difference is execution, not the disk). Once per boot, with the compiler
+ * the menu names. It holds the guest like any operation, so a sync cannot
+ * take the chroot's mounts down under it; and a compile or a terminal command
+ * asked for meanwhile stops it rather than waiting it out (stopWarmup): the
+ * stop lands as Ctrl+C, the tmpfs comes down, and what had warmed by then
+ * stays warm.
+ */
+async function warmEngine() {
+  if (engineKind() === "wasm" || !state.provisioned) return;
+  const token = { requested: false };
+  state.warmToken = token;
+  let release = null;
+  try {
+    release = await guestLock.acquire();
+    if (token.requested) return;
+    if (!state.chrootReady) await ensureChroot();
+    const compiler = COMPILERS[$("compiler").value] ? $("compiler").value : DEFAULT_COMPILER;
+    if (state.engines && !state.engines.has(compiler)) return;
+    const { ran, code, ms } = await alpineModule.warmEngine(cancellable(guestRun, token), {
+      command: COMPILERS[compiler].command, cleanup: guestRun
+    });
+    if (ran && code === 0) log(`${compiler} warmed up in ${(ms / 1000).toFixed(1)} s; the first compile runs warm`);
+    await ensureBase(compiler, cancellable(guestRun, token));
+  } catch (err) {
+    if (!err.cancelled) log(`the engine warm-up did not run: ${err.message}`, "warn");
+  } finally {
+    release?.();
+    if (state.warmToken === token) state.warmToken = null;
+  }
+}
+
+/**
+ * The stock format for a compiler, copied uncompressed into memory once a
+ * session (src/tex/preamble.js plainBase(): a third of every pass's start-up
+ * was inflating it). Background work, run with the warm-up's token.
+ */
+async function ensureBase(compiler, run) {
+  if (state.baseFormats.has(compiler) || !Object.hasOwn(preambleModule.FORMAT_ENGINES, compiler)) return;
+  const base = await preambleModule.plainBase(run, { compiler });
+  if (base) state.baseFormats.set(compiler, base);
+}
+
+/** The uncompressed stock format a compile can load, or null. Called with the guest held. */
+async function usableBase(compiler) {
+  const base = state.baseFormats.get(compiler);
+  if (!base) return null;
+  try {
+    if (await preambleModule.baseUsable(guestRun, base)) return base.path;
+  } catch { /* the stock format, compressed, as before */ }
+  state.baseFormats.delete(compiler);
+  return null;
+}
+
+/**
+ * A user is waiting for the guest: background work -- the engine warm-up,
+ * a preamble dump -- gives way. Both share the one token.
+ */
+function stopWarmup() {
+  if (state.warmToken) state.warmToken.requested = true;
+}
+
+/**
+ * Dump a job's preamble into a format, in the background after a compile
+ * (src/tex/preamble.js): on fqdoa the preamble was 32 s of a 121 s pass, and
+ * every pass that loads the format skips it. Like the warm-up it holds the
+ * guest, so no save or sync changes a source between the dump reading it and
+ * the signature recording it, and a compile or a terminal command stops it.
+ * A preamble that cannot be dumped is not tried again this session.
+ */
+async function buildPreamble({ job, compiler }) {
+  if (engineKind() === "wasm" || !preambleModule.formatEligible({ job, compiler })) return;
+  const token = { requested: false };
+  state.warmToken = token;
+  let release = null;
+  try {
+    release = await guestLock.acquire();
+    if (token.requested) return;
+    if (!state.chrootReady) await ensureChroot();
+    await ensureBase(compiler, cancellable(guestRun, token));
+    const source = await readProjectFile(`${job}.tex`);
+    const text = preambleModule.preambleOf(new TextDecoder().decode(source));
+    const key = `${compiler}\n${text}`;
+    if (!text || state.preambleRefused.has(key)) return;
+    // A preamble whose format failed a pass in an earlier session fails the
+    // same way now (src/tex/preamble.js): not dumped again.
+    const kept = formatStore ? await formatStore.get(formatKey(job, compiler)).catch(() => null) : null;
+    if (kept && kept.refused && kept.text === text) {
+      state.preambleRefused.add(key);
+      return;
+    }
+    const held = state.preamble;
+    // Held and still good: nothing to do. A file the preamble reads that
+    // changed since (a macros file, the project's own class) is a new dump.
+    if (held && held.job === job && held.compiler === compiler && held.text === text &&
+        await preambleModule.inputSignature(guestRun, held.inputs) === held.signature) return;
+    // One format at a time: the tmpfs is memory, and a changed preamble's old
+    // dump is never loaded again.
+    if (held) {
+      state.preamble = null;
+      await alpineModule.inside(guestRun, `rm -f ${held.path}.*`).catch(() => {});
+    }
+    const name = `pre-${Date.now().toString(36)}`;
+    const built = await preambleModule.buildFormat(cancellable(guestRun, token), state.emulator, {
+      job, compiler, name, cleanup: guestRun
+    });
+    if (!built.ok) {
+      state.preambleRefused.add(key);
+      log(`the preamble of ${job}.tex could not be dumped as a format; compiles read it as before`, "warn");
+      return;
+    }
+    const signature = await preambleModule.inputSignature(guestRun, built.inputs);
+    if (!signature) return;
+    // `kept`: whether the browser has it, which waits for a compile to have
+    // loaded it cleanly (keepPreamble()).
+    state.preamble = {
+      job, compiler, text, path: built.path, inputs: built.inputs, signature,
+      files: built.files, ms: built.ms, kept: false
+    };
+    log(`the preamble of ${job}.tex is a format now (${(built.ms / 1000).toFixed(1)} s); ` +
+        "later passes load it instead of reading the preamble", "ok");
+  } catch (err) {
+    if (!err.cancelled) log(`the preamble dump did not run: ${err.message}`, "warn");
+  } finally {
+    release?.();
+    if (state.warmToken === token) state.warmToken = null;
+  }
+}
+
+/**
+ * The format a compile of this job can load, or null. Only the one built from
+ * this job's present preamble, for this compiler, with every project file the
+ * dump read unchanged, and still in its tmpfs -- or, when this session has
+ * none, one this browser kept from an earlier session (restorePreamble()).
+ * Called with the guest held.
+ */
+async function usablePreamble(job, compiler) {
+  try {
+    const source = await readProjectFile(`${job}.tex`);
+    const text = preambleModule.preambleOf(new TextDecoder().decode(source));
+    if (!text || state.preambleRefused.has(`${compiler}\n${text}`)) return null;
+    const held = state.preamble;
+    if (held && held.job === job && held.compiler === compiler && held.text === text &&
+        await preambleModule.formatPresent(guestRun, held.path)) {
+      return await preambleModule.inputSignature(guestRun, held.inputs) === held.signature ? held.path : null;
+    }
+    const restored = await restorePreamble(job, compiler, text);
+    return restored ? restored.path : null;
+  } catch {
+    return null;
+  }
+}
+
+/** A document's key among the kept formats: host, repository, branch, job and compiler. */
+function formatKey(job, compiler) {
+  const host = state.host;
+  return `${host.endpoint}/${host.owner}/${host.repo}#${state.machine.branch}\n${job}\n${compiler}`;
+}
+
+/**
+ * The digest each document's last digested machine compile left
+ * (src/tex/compile.js upToDate()), kept by this browser under its format
+ * key, the newest UP_TO_DATE_KEEP. A digest only names what the disk must
+ * match: one from another session or tab costs a question, and never shows
+ * a PDF the files do not match.
+ */
+const UP_TO_DATE_KEY = "tex.upToDate";
+const UP_TO_DATE_KEEP = 32;
+
+function keptDigest(key) {
+  try { return (JSON.parse(localStorage.getItem(UP_TO_DATE_KEY)) || {})[key]?.digest || null; } catch { return null; }
+}
+
+function keepDigest(key, digest) {
+  try {
+    const records = JSON.parse(localStorage.getItem(UP_TO_DATE_KEY)) || {};
+    if (!digest && !records[key]) return;
+    if (digest) records[key] = { digest, at: Date.now() };
+    else delete records[key];
+    const newest = Object.entries(records).sort((a, b) => b[1].at - a[1].at).slice(0, UP_TO_DATE_KEEP);
+    localStorage.setItem(UP_TO_DATE_KEY, JSON.stringify(Object.fromEntries(newest)));
+  } catch { /* ignore */ }
+}
+
+/**
+ * Bring back the format an earlier session dumped for this preamble, when
+ * this browser kept it and everything its dump read is unchanged on this
+ * machine (src/tex/preamble.js restoreFormat()). It then is this session's.
+ */
+async function restorePreamble(job, compiler, text) {
+  if (!formatStore || !state.host || !state.machine) return null;
+  const key = formatKey(job, compiler);
+  let record = null;
+  try { record = await formatStore.get(key); } catch { return null; }
+  if (!record || record.refused || record.text !== text) return null;
+  const name = `pre-${Date.now().toString(36)}`;
+  const restored = await preambleModule.restoreFormat(guestRun, state.emulator, record, { name });
+  if (!restored.ok) {
+    if (restored.stale) {
+      formatStore.delete(key).catch(() => {});
+      log(`the preamble format this browser kept for ${job}.tex no longer matches the files it was built from; ` +
+          "it is dumped again after this compile");
+    }
+    return null;
+  }
+  const signature = await preambleModule.inputSignature(guestRun, record.inputs);
+  if (!signature) return null;
+  if (state.preamble) await alpineModule.inside(guestRun, `rm -f ${state.preamble.path}.*`).catch(() => {});
+  state.preamble = {
+    job, compiler, text, path: restored.path, inputs: record.inputs, signature,
+    files: record.files, ms: record.ms, kept: true
+  };
+  log(`the preamble format of ${job}.tex is back from an earlier session (${(restored.ms / 1000).toFixed(1)} s); ` +
+      "this compile loads it", "ok");
+  return state.preamble;
+}
+
+/**
+ * Keep this session's format in the browser for later ones, once a compile
+ * has loaded it cleanly -- a format kept before that could be one that fails
+ * every pass, brought back to fail again -- and when its dump took long
+ * enough to be worth bringing back (KEEP_FORMAT_MS). Either way its gzip
+ * leaves the tmpfs. In the background after the compile, holding the guest
+ * for the second or so the gzip takes to cross the share.
+ */
+async function keepPreamble({ job, compiler }) {
+  const held = state.preamble;
+  if (!held || held.kept || held.job !== job || held.compiler !== compiler) return;
+  let release = null;
+  try {
+    release = await guestLock.acquire();
+    if (state.preamble !== held || held.kept) return;
+    held.kept = true;
+    const bytes = await preambleModule.compressedFormat(guestRun, state.emulator, held.path.split("/").pop());
+    if (!formatStore || !bytes || held.ms < KEEP_FORMAT_MS) return;
+    const signature = await preambleModule.filesSignature(guestRun, state.emulator, held.files);
+    if (!signature) return;
+    // The browser's store needs no guest: a compile asked for meanwhile does not wait on it.
+    release();
+    await formatStore.put({
+      key: formatKey(job, compiler), text: held.text, inputs: held.inputs, files: held.files,
+      signature, bytes, ms: held.ms, savedAt: Date.now()
+    });
+    log(`the preamble format of ${job}.tex is kept in this browser (${(bytes.length / 1048576).toFixed(1)} MB), ` +
+        "so a later session's first compile loads it too");
+  } catch { /* a hint: the next session dumps again */ } finally {
+    release?.();
+  }
 }
 
 async function hasTexlive() {
@@ -612,29 +1455,94 @@ async function hasTexlive() {
  * falls back to the default, the way Overleaf's server falls back for a
  * compiler outside its safe list.
  */
+/** The engine programs the compiler menu names, from COMPILERS: the one list. */
+const ENGINE_PROGRAMS = [...new Set(Object.values(COMPILERS).map((spec) => spec.command.split(" ")[0]))].join(" ");
+
+/** The menu's names whose engine program a probe found. */
+function enginesFound(programs) {
+  return new Set(Object.entries(COMPILERS)
+    .filter(([, spec]) => programs.has(spec.command.split(" ")[0])).map(([name]) => name));
+}
+
 async function probeCompilers() {
   try {
     const { output } = await alpineModule.inside(
       guestRun,
-      "for e in pdflatex latex xelatex lualatex; do command -v $e >/dev/null 2>&1 && echo $e; done"
+      `for e in ${ENGINE_PROGRAMS}; do command -v $e >/dev/null 2>&1 && echo $e; done`
     );
-    const engines = new Set(output.split(/\r?\n/).map((line) => line.trim()).filter(Boolean));
-    state.engines = engines;
-    for (const option of $("compiler").options) {
-      option.disabled = !engines.has(option.value);
-      option.title = engines.has(option.value)
-        ? ""
-        : `${option.value} is not installed on this machine`;
-    }
-    const selected = $("compiler").value;
-    if (COMPILERS[selected] && !engines.has(selected)) {
-      $("compiler").value = DEFAULT_COMPILER;
-      try { localStorage.setItem("tex.compiler", DEFAULT_COMPILER); } catch { /* ignore */ }
-      log(`this machine has no ${selected} engine; the compiler is back to pdfLaTeX`, "warn");
-    }
+    applyEngines(enginesFound(new Set(output.split(/\r?\n/).map((line) => line.trim()).filter(Boolean))));
   } catch {
     // A hint for the menu, not a promise: a failed probe leaves every option
     // selectable, and a compile's own "not installed" error does the talking.
+  }
+}
+
+/**
+ * The compiler menu, told which engines the machine carries. Only while it
+ * shows the machine's names: the probe answers after boot, when the menu may
+ * be the WASM lane's, whose BusyTeX engines have nothing to do with what the
+ * machine has installed -- they were greyed out by it, and a machine without
+ * XeTeX set the WASM choice back to pdfLaTeX. showCompiler() applies the
+ * answer when the machine's menu comes back.
+ */
+function applyEngines(engines) {
+  state.engines = engines;
+  if (compilerLane !== "machine") return;
+  for (const option of $("compiler").options) {
+    option.disabled = !engines.has(option.value);
+    option.title = engines.has(option.value)
+      ? ""
+      : `${option.value} is not installed on this machine`;
+  }
+  const selected = $("compiler").value;
+  if (COMPILERS[selected] && !engines.has(selected)) {
+    $("compiler").value = DEFAULT_COMPILER;
+    try { localStorage.setItem("tex.compiler", DEFAULT_COMPILER); } catch { /* ignore */ }
+    log(`this machine has no ${selected} engine; the compiler is back to pdfLaTeX`, "warn");
+  }
+}
+
+/**
+ * What the machine can run, asked once a session after its boot, in one
+ * chroot: whether apk runs inside the distribution (bootstrap()'s closing
+ * check, which the boot leaves out), whether TeX does (hasTexlive()), and
+ * which of the four engines it carries (probeCompilers()). They were three
+ * chroots, each a program's first start in the session, on the boot's path:
+ * 2.8 s of a 5.5 s boot in the smoke test. Nothing before a compile needs
+ * the answers, and a compile that comes first asks its own (runCompile()).
+ * The answers' words sit in variables, so the echoed command cannot read as
+ * one. A disk whose apk will not run boots and says so; it used to fail the
+ * boot, though only an install needs apk.
+ */
+async function probeMachine() {
+  let release = null;
+  try {
+    release = await guestLock.acquire();
+    // The chroot's mounts, which boot leaves to here (and which a compile
+    // clicked first, waiting on this lock, then finds up).
+    if (!state.chrootReady) await ensureChroot();
+    const started = performance.now();
+    const { output } = await alpineModule.inside(
+      guestRun,
+      'a=apk t=tex; apk --version >/dev/null 2>&1 && echo "$a:ok"; pdflatex --version >/dev/null 2>&1 && echo "$t:ok"; ' +
+      `for e in ${ENGINE_PROGRAMS}; do command -v $e >/dev/null 2>&1 && echo "engine:$e"; done`
+    );
+    const answers = output.split(/\r?\n/).map((line) => line.trim());
+    const seconds = ((performance.now() - started) / 1000).toFixed(1);
+    if (!answers.includes("apk:ok")) {
+      log("apk does not run inside the distribution on this disk; installing a package will fail", "warn");
+    }
+    state.provisioned = answers.includes("tex:ok");
+    if (state.provisioned) {
+      log(`this machine already carries TeX (asked in ${seconds} s, after the boot)`, "ok");
+      applyEngines(enginesFound(new Set(answers.filter((line) => /^engine:\w+$/.test(line)).map((line) => line.slice("engine:".length)))));
+    } else {
+      enable(["provision"], true);
+    }
+  } catch (err) {
+    log(`what this machine can run could not be asked (${err.message}); a compile asks again`, "warn");
+  } finally {
+    release?.();
   }
 }
 
@@ -648,73 +1556,89 @@ async function probeCompilers() {
  */
 $("provision").addEventListener("click", async () => {
   enable(["provision"], false);
-  try {
-    status("Fetching the rootfs…", "idle");
-    const rootfs = await fetchArrayBuffer(ROOTFS_URL);
-    await state.emulator.create_file(ROOTFS_NAME, new Uint8Array(rootfs));
-    log("rootfs staged into the share");
+  // The install is many guest commands, and a sync between them would take
+  // the chroot's mounts down (releaseChrootMounts) or capture a half-installed
+  // disk. It holds the guest like every other multi-command operation; a
+  // compile or sync asked for meanwhile waits its turn.
+  stopWarmup();
+  await guestLock.run(async () => {
+    try {
+      status("Fetching the rootfs…", "idle");
+      const rootfs = await fetchArrayBuffer(ROOTFS_URL);
+      await state.emulator.create_file(ROOTFS_NAME, new Uint8Array(rootfs));
+      log("rootfs staged into the share");
 
-    await alpineModule.bootstrap(guestRun, {
-      name: ROOTFS_NAME,
-      onStep: (s) => {
-        if (s.type === "unpacking") log("unpacking Alpine onto the disk");
-        if (s.type === "retrying") log("the first extraction failed; unpacking again from the start", "warn");
-        if (s.type === "ready") log(`apk is up (${s.apk})`, "ok");
+      const unpacked = await alpineModule.bootstrap(guestRun, {
+        name: ROOTFS_NAME,
+        onStep: (s) => {
+          if (s.type === "unpacking") log("unpacking Alpine onto the disk");
+          if (s.type === "retrying") log("the first extraction failed; unpacking again from the start", "warn");
+          if (s.type === "ready") log(`apk is up (${s.apk})`, "ok");
+        }
+      });
+      // The disk has a distribution now, its chroot prepared.
+      state.release = unpacked.release;
+      state.chrootChecked = true;
+      state.chrootReady = true;
+
+      status("Fetching the TeX packages…", "idle");
+      const manifest = await (await fetch(PROFILE.manifestUrl)).json();
+      const files = manifest.packages.map((p) => p.file);
+      let fetched = 0;
+      for (const pkg of manifest.packages) {
+        const bytes = await fetchArrayBuffer(PROFILE.packagesUrl + pkg.file);
+        await state.emulator.create_file(pkg.file, new Uint8Array(bytes));
+        if (++fetched % 10 === 0) status(`Fetched ${fetched} of ${files.length} packages.`, "idle");
       }
-    });
+      log(`${files.length} packages staged (${(manifest.compressedBytes / 1048576).toFixed(0)} MB)`);
 
-    status("Fetching the TeX packages…", "idle");
-    const manifest = await (await fetch(PROFILE.manifestUrl)).json();
-    const files = manifest.packages.map((p) => p.file);
-    let fetched = 0;
-    for (const pkg of manifest.packages) {
-      const bytes = await fetchArrayBuffer(PROFILE.packagesUrl + pkg.file);
-      await state.emulator.create_file(pkg.file, new Uint8Array(bytes));
-      if (++fetched % 10 === 0) status(`Fetched ${fetched} of ${files.length} packages.`, "idle");
+      status("Installing TeX — the first install takes about 45 minutes.", "warn");
+      await alpineModule.installPackages(guestRun, {
+        names: files,
+        onStep: (s) => {
+          if (s.type === "installing") log(`apk is installing ${s.count} packages; this is the long part`, "warn");
+          if (s.type === "installed") log(`${s.added.length} packages installed`, "ok");
+        },
+        // The trigger scripts that generate the formats take the better part of
+        // an hour on their own and end by exiting 41; the spike established that
+        // the formats are there anyway and apk itself succeeds. The engine set
+        // lengthens the install, so the budget is generous.
+        timeoutMs: 120 * 60 * 1000
+      });
+
+      state.provisioned = await hasTexlive();
+      if (!state.provisioned) throw new Error("apk finished but pdflatex will not run");
+      log("TeX is ready", "ok");
+      await probeCompilers();
+      status("TeX installed. Compile when you like.", "ok");
+    } catch (err) {
+      log("provisioning failed: " + err.message, "bad");
+      // The message is a summary; what the guest actually printed is where the
+      // reason is, and it is the difference between a guess and a fix.
+      const detail = String(err.output || "").trim().split(/\r?\n/).filter(Boolean).slice(-8);
+      for (const line of detail) log(`  ${line}`, "bad");
+      status(err.message, "bad");
+      enable(["provision"], true);
     }
-    log(`${files.length} packages staged (${(manifest.compressedBytes / 1048576).toFixed(0)} MB)`);
-
-    status("Installing TeX — the first install takes about 45 minutes.", "warn");
-    await alpineModule.installPackages(guestRun, {
-      names: files,
-      onStep: (s) => {
-        if (s.type === "installing") log(`apk is installing ${s.count} packages; this is the long part`, "warn");
-        if (s.type === "installed") log(`${s.added.length} packages installed`, "ok");
-      },
-      // The trigger scripts that generate the formats take the better part of
-      // an hour on their own and end by exiting 41; the spike established that
-      // the formats are there anyway and apk itself succeeds. The engine set
-      // lengthens the install, so the budget is generous.
-      timeoutMs: 120 * 60 * 1000
-    });
-
-    state.provisioned = await hasTexlive();
-    if (!state.provisioned) throw new Error("apk finished but pdflatex will not run");
-    log("TeX is ready", "ok");
-    await probeCompilers();
-    status("TeX installed. Compile when you like.", "ok");
-  } catch (err) {
-    log("provisioning failed: " + err.message, "bad");
-    // The message is a summary; what the guest actually printed is where the
-    // reason is, and it is the difference between a guess and a fix.
-    const detail = String(err.output || "").trim().split(/\r?\n/).filter(Boolean).slice(-8);
-    for (const line of detail) log(`  ${line}`, "bad");
-    status(err.message, "bad");
+  }).catch((err) => {
+    // The lock itself failed (it does not reject for the work above, which
+    // catches its own errors). Say so rather than leaving Install disabled.
+    report(err);
     enable(["provision"], true);
-  }
+  });
 });
 
 async function fetchArrayBuffer(url) {
   const response = await fetch(url);
   if (!response.ok) {
     const hint =
-      /spikes\/tex\/extras\//.test(url)
-        ? "That archive is built, not committed as such: run node spikes/tex/make-apk.mjs " +
-          "and then node spikes/tex/refresh-repo.mjs."
-        : /spikes\/tex\/repo\//.test(url)
-          ? "The served repository index is generated: run node spikes/tex/refresh-repo.mjs."
+      /spikes\/tex\/tlnet\/archive\//.test(url)
+        ? "The TeX Live archive cache is generated: run node spikes/tex/tlnet.mjs."
+        : /spikes\/tex\/tlnet\//.test(url)
+          ? "The TeX Live index and archive cache are generated: run node spikes/tex/tlnet.mjs."
           : /spikes\/tex/.test(url)
-            ? "The TeX packages live in spikes/tex, which is generated: run node spikes/tex/prepare.mjs."
+            ? "The TeX packages live in spikes/tex, which is generated: run node spikes/tex/prepare.mjs " +
+              "or node spikes/tex/tlnet.mjs."
             : "";
     throw new Error(`${url} came back as HTTP ${response.status}. ` + hint);
   }
@@ -808,6 +1732,16 @@ const saveGate = new SaveGate();
  * than swapping text keeps Ctrl+Z inside the file it was typed in.
  */
 const buffers = new Buffers({ textOf: (s) => s.doc.toString() });
+// What the page last read or wrote of each file, for opening one while the
+// guest is busy (editing.js FileCopies).
+const copies = new FileCopies();
+// Edits a queued save could not put on the disk, kept until a later save or
+// the project lane carries them (editing.js PendingSaves).
+const pendingSaves = new PendingSaves();
+// Files an edit is queued behind the guest lock for (a leave taken while the
+// machine was busy), waiting to be written. Tracked so the close-tab guard
+// knows an unsaved write is owed even though the editor's dirty flag is clear.
+const queuedLeaveWrites = new Set();
 
 /**
  * Spellchecking is the browser's: there is no dictionary on the disk or in
@@ -845,23 +1779,71 @@ const spellExtension = () => spellOn
   ? [EditorView.contentAttributes.of({ spellcheck: "true", autocorrect: "off", autocapitalize: "off" }), nonProsePlugin]
   : [EditorView.contentAttributes.of({ spellcheck: "false" })];
 
+/**
+ * Long lines wrap at the pane's edge, as Overleaf's do: a paragraph of LaTeX
+ * is one line, and unwrapped it ran off the side of a half-width pane. On by
+ * default and kept per browser, like spellcheck.
+ */
+const wrapCompartment = new Compartment();
+let wrapOn = true;
+try { wrapOn = localStorage.getItem("tex.wrap") !== "0"; } catch { /* ignore */ }
+const wrapExtension = () => (wrapOn ? EditorView.lineWrapping : []);
+
+/**
+ * What the fold gutter folds: an environment from its \begin to its \end, a
+ * section to the next heading of its level (src/tex/assist.js foldEnd()).
+ * The legacy stex mode knows no structure of its own to fold by.
+ */
+const latexFolding = foldService.of((state, lineStart) => {
+  const line = state.doc.lineAt(lineStart);
+  const end = foldEnd((n) => state.doc.line(n).text, state.doc.lines, line.number);
+  return end === null ? null : { from: line.to, to: state.doc.line(end).to };
+});
+
+/**
+ * Ctrl+B and Ctrl+I, as Overleaf binds them: each selection wrapped in
+ * \textbf or \textit, or unwrapped when it already is (assist.js
+ * toggleWrap()). Bound ahead of the default keymap, where Mod-i selects the
+ * enclosing syntax node -- of little use in a language with no syntax tree.
+ */
+function wrapSelection(command) {
+  return (target) => {
+    const { state: st } = target;
+    if (st.readOnly) return false;
+    const slice = (a, b) => st.sliceDoc(a, b);
+    target.dispatch(st.update(st.changeByRange((range) => {
+      const answer = toggleWrap(slice, st.doc.length, range.from, range.to, command);
+      const changes = st.changes(answer.changes);
+      return { changes, range: EditorSelection.range(answer.anchor, answer.head) };
+    }), { scrollIntoView: true, userEvent: "input" }));
+    return true;
+  };
+}
+
 const editorExtensions = [
-  lineNumbers(), drawSelection(), history(), highlightActiveLine(),
-  highlightSelectionMatches(), closeBrackets(),
+  lineNumbers(), foldGutter({ openText: "▾", closedText: "▸" }), latexFolding,
+  drawSelection(), history(), highlightActiveLine(),
+  highlightSelectionMatches(), closeBrackets(), bracketMatching(),
   autocompletion({ override: [texCompletions], icons: false }),
   keymap.of([
     { key: "Mod-Enter", run: () => { runCompile(); return true; } },
     { key: "Mod-s", run: () => { guestLock.run(saveNow).catch(report); return true; } },
-    ...closeBracketsKeymap, ...completionKeymap, ...defaultKeymap, ...historyKeymap, ...searchKeymap, indentWithTab
+    { key: "Mod-b", run: wrapSelection("textbf") },
+    { key: "Mod-i", run: wrapSelection("textit") },
+    ...closeBracketsKeymap, ...completionKeymap, ...defaultKeymap, ...historyKeymap, ...searchKeymap,
+    // Ctrl+Shift+[ and ] fold and unfold; F8 steps through the compile's problems.
+    ...foldKeymap, ...lintKeymap, indentWithTab
   ]),
   texLanguage, syntaxHighlighting(texHighlight),
   lintGutter(),
   themeCompartment.of(editorTheme()),
   spellCompartment.of(spellExtension()),
+  wrapCompartment.of(wrapExtension()),
   placeholder("Connect, boot, and the project appears here."),
   EditorView.updateListener.of((update) => {
     if (update.docChanged) {
       saveGate.edit();
+      planner.activity();
       state.dirty = true;
       $("savestate").textContent = "editing…";
       scheduleSave();
@@ -880,7 +1862,8 @@ const editorExtensions = [
 function reconfigureEditor() {
   view.dispatch({ effects: [
     themeCompartment.reconfigure(editorTheme()),
-    spellCompartment.reconfigure(spellExtension())
+    spellCompartment.reconfigure(spellExtension()),
+    wrapCompartment.reconfigure(wrapExtension())
   ] });
 }
 
@@ -914,7 +1897,12 @@ applyTheme();
 function scheduleSave() {
   clearTimeout(state.saveTimer);
   state.saveTimer = setTimeout(() => {
-    guestLock.run(saveNow).then((wrote) => { if (wrote) autoCompileAfterSave(); }).catch(report);
+    guestLock.run(async () => {
+      const wrote = await saveNow();
+      // The check reads what was just written, in the same hold of the guest.
+      if (wrote && lintOn()) await lintFile(state.currentFile).catch(() => {});
+      return wrote;
+    }).then((wrote) => { if (wrote) autoCompileAfterSave(); }).catch(report);
   }, SAVE_DEBOUNCE_MS);
 }
 
@@ -932,7 +1920,12 @@ async function saveNow() {
   const file = state.currentFile;
   const token = saveGate.begin();
   const bytes = toBytes(view.state.doc.toString());
+  journalRecord(file, bytes);
   await texFiles.write(guestRun, state.emulator, { path: file, bytes });
+  copies.put(file, bytes);
+  // This write is the newest text for the file, so an earlier queued save
+  // that never landed is superseded.
+  pendingSaves.drop(file);
   if (state.project) state.project.dirty.mark(file);
   if (state.currentFile === file && saveGate.clean(token)) {
     state.dirty = false;
@@ -944,12 +1937,156 @@ async function saveNow() {
   return true;
 }
 
+/**
+ * Something changed on the disk. The planner (src/tex/syncplan.js) commits
+ * the project lane after the short debounce and the machine lane once the
+ * page has been idle, or when the tab is hidden -- not both lanes after every
+ * pause in typing, which was two commits and a chroot remount each time.
+ */
 function scheduleSync() {
-  clearTimeout(state.syncTimer);
-  state.syncTimer = setTimeout(() => { doSync({ autosave: true }).catch(report); }, SYNC_DEBOUNCE_MS);
+  planner.changed();
 }
 
+const planner = new SyncPlanner({
+  projectDelayMs: SYNC_DEBOUNCE_MS,
+  // A tab that no longer holds the lease starts no syncs of its own; the
+  // Sync button still says why if pressed.
+  run: (kind) => {
+    if (!state.syncable) return;
+    // A background sync that fails has lost nothing -- the dirty set is
+    // kept -- and the planner tries again after the next idle stretch, so it
+    // is a warning, not an ERROR the user must act on. Sync still reports.
+    doSync({ autosave: true, lane: kind }).catch((err) => {
+      planner.failed();
+      log(`autosave did not reach the branch: ${err.message}. Nothing is lost; ` +
+          "it is tried again after the next idle stretch, or press Sync", "warn");
+      status("Autosave did not reach the branch; it will try again.", "warn");
+    });
+  },
+  branchExists: () => !!(state.machine && state.machine.head),
+  leaseVouched: () => !!(state.keeper && state.keeper.holds())
+});
+
+// The moment a tab is likeliest to be closed: settle the machine lane now.
+document.addEventListener("visibilitychange", () => {
+  if (document.visibilityState === "hidden" && state.syncable) planner.hidden();
+});
+
 function report(err) { log("ERROR: " + err.message, "bad"); status(err.message, "bad"); }
+
+// --- the browser's copy of unsynced edits ------------------------------------------
+
+/**
+ * Where this session's edits are journaled: the branch, on its host and
+ * repository. Null when there is no journal or no branch.
+ */
+function journalScope() {
+  if (!journal || !state.host || !state.machine) return null;
+  const host = state.host;
+  return `${host.endpoint}/${host.owner}/${host.repo}#${state.machine.branch}`;
+}
+
+/**
+ * A save's bytes, kept until a project commit carries them. Not for a tab
+ * without the lease: its edits never reach the branch, and offering them to
+ * the tab that holds it would hand one tab's work to another.
+ */
+function journalRecord(path, bytes) {
+  if (!journal || !state.journalScope || !state.syncable) return;
+  state.journaled.add(path);
+  journal.record(state.journalScope, path, bytes).catch(() => {});
+}
+
+function journalDrop(path) {
+  if (!journal || !state.journalScope) return;
+  state.journaled.add(path);
+  journal.drop(state.journalScope, path).catch(() => {});
+}
+
+/** A rename moves an entry: the bytes are owed under the new name now. */
+function journalMove(from, to) {
+  if (!journal || !state.journalScope) return;
+  journalDrop(from);
+  const bytes = pendingSaves.get(to) ?? copies.get(to);
+  if (bytes) journalRecord(to, bytes);
+}
+
+/**
+ * At boot, once the pull and the first scan are done: the edits an earlier
+ * session of this browser saved on this branch that the disk does not hold
+ * now -- the tab closed, crashed or was killed before either lane carried
+ * them. They are offered, not applied (src/tex/journal.js says why). Called
+ * with the guest held by the boot.
+ */
+async function offerJournal() {
+  state.journalScope = journalScope();
+  state.journaled = new Set();
+  state.recoverable = [];
+  $("recoverbar").hidden = true;
+  if (!state.journalScope) return;
+  try {
+    const entries = await journal.entries(state.journalScope);
+    if (!entries.length) return;
+    const disk = new Map();
+    const unknown = [];
+    for (const { path } of entries) {
+      const copy = copies.get(path);
+      if (copy) disk.set(path, copy);
+      else unknown.push(path);
+    }
+    if (unknown.length) {
+      for (const [path, bytes] of await texFiles.readMany(guestRun, state.emulator, unknown)) disk.set(path, bytes);
+    }
+    const offered = await journal.recover(state.journalScope, disk);
+    if (!offered.length) return;
+    state.recoverable = offered;
+    const names = offered.map((entry) => entry.path);
+    const when = new Date(Math.max(...offered.map((entry) => entry.at))).toLocaleString();
+    $("recoverText").textContent =
+      `${names.length === 1 ? "An edit" : `Edits to ${names.length} files`} this browser saved on this branch ` +
+      `(last at ${when}) never reached it: ${names.join(", ")}. The tab closed before a sync carried ` +
+      `${names.length === 1 ? "it" : "them"}.`;
+    $("recoverbar").hidden = false;
+    log(`project: ${names.join(", ")} ${names.length === 1 ? "has an edit" : "have edits"} this browser kept ` +
+        "that neither the disk nor the branch has; Restore above the editor writes them back", "warn");
+  } catch (err) {
+    log(`the browser's copy of unsynced edits could not be read (${err.message})`, "warn");
+  }
+}
+
+/** The offered entries still worth offering: a path saved since is newer. */
+function takeRecoverable() {
+  const offered = (state.recoverable || []).filter((entry) => !state.journaled.has(entry.path));
+  $("recoverbar").hidden = true;
+  state.recoverable = [];
+  return offered;
+}
+
+$("recoverRestore").addEventListener("click", () => {
+  const offered = takeRecoverable();
+  if (!offered.length || !state.booted) return;
+  fileOp(async () => {
+    // As one archive (files.js apply()), the way an upload reaches the disk.
+    await texFiles.apply(guestRun, state.emulator, {
+      writes: offered.map((entry) => ({ path: entry.path, bytes: entry.bytes }))
+    });
+    for (const entry of offered) {
+      if (state.project) state.project.dirty.mark(entry.path);
+    }
+    // The open file, if restored, reloads like one a compile rewrote; the
+    // entries stay journaled until a project commit carries them.
+    await reconcileOpenFile(await refreshFiles());
+    scheduleSync();
+    log(`restored ${offered.map((entry) => entry.path).join(", ")} from this browser's copy; ` +
+        "the next sync carries them", "ok");
+  });
+});
+
+$("recoverDiscard").addEventListener("click", () => {
+  const offered = takeRecoverable();
+  for (const entry of offered) journal?.drop(state.journalScope, entry.path).catch(() => {});
+  if (offered.length) log(`discarded this browser's copy of ${offered.map((entry) => entry.path).join(", ")}`);
+});
 
 /**
  * Re-read the project's file list, and with it what changed since the last
@@ -969,7 +2106,9 @@ async function refreshFiles() {
     for (const path of [...changes.changed, ...changes.removed]) state.project.dirty.mark(path);
   }
   state.scan = now;
+  copies.scanned(now);
   state.files = [...now.keys()].sort();
+  noteOffBranch(state.files.filter((path) => !projectModule.isTreePath(path)));
   await resolveMain();
   renderTree();
   // Completion's index catches up in the background; nothing waits for it.
@@ -1026,9 +2165,9 @@ async function resolveMain() {
   let documents = null;
   if (needsSources({ files: state.files, saved })) {
     documents = new Set();
-    for (const file of mainCandidates(state.files)) {
-      const bytes = await texFiles.maybeRead(guestRun, state.emulator, { path: file });
-      if (bytes && isDocument(new TextDecoder().decode(bytes))) documents.add(file);
+    // Every candidate in one command (files.js readMany()), not two each.
+    for (const [file, bytes] of await texFiles.readMany(guestRun, state.emulator, mainCandidates(state.files))) {
+      if (isDocument(new TextDecoder().decode(bytes))) documents.add(file);
     }
   }
   state.mainDoc = chooseMain({ files: state.files, saved, documents });
@@ -1122,6 +2261,9 @@ async function renamePath(path, { folder = false } = {}) {
     try { remembered = localStorage.getItem(mainKey()); } catch { /* ignore */ }
     for (const [from, next] of moves) {
       buffers.move(from, next);
+      copies.move(from, next);
+      pendingSaves.move(from, next);
+      journalMove(from, next);
       if (state.project) { state.project.dirty.mark(from); state.project.dirty.mark(next); }
       if (state.currentFile === from) state.currentFile = next;
       if (state.mainDoc === from) setMain(next, { remember: remembered === from });
@@ -1146,6 +2288,9 @@ async function deletePath(path, { folder = false } = {}) {
     else await texFiles.remove(guestRun, { path });
     for (const file of affected) {
       buffers.drop(file);
+      copies.drop(file);
+      pendingSaves.drop(file);
+      journalDrop(file);
       if (state.project) state.project.dirty.mark(file);
     }
     const closing = affected.includes(state.currentFile);
@@ -1226,11 +2371,14 @@ function renderLevel(node, prefix, depth, box) {
       applySidebar();
       renderTree();
     });
-    box.appendChild(treeRow(head, [
+    const row = treeRow(head, [
       ["+", `New file in ${path}/`, () => newFile(path)],
       ["✎", `Rename ${path}/`, () => renamePath(path, { folder: true })],
       ["✕", `Delete ${path}/ and everything in it`, () => deletePath(path, { folder: true }), "del"]
-    ]));
+    ]);
+    // Files dropped on this row land in this folder.
+    row.dataset.folder = path;
+    box.appendChild(row);
     if (open) renderLevel(node.dirs.get(name), path, depth + 1, box);
   }
   for (const name of [...node.files].sort()) {
@@ -1243,6 +2391,7 @@ function renderLevel(node, prefix, depth, box) {
     file.textContent = name;
     file.addEventListener("click", () => openFile(path).catch(report));
     box.appendChild(treeRow(file, [
+      ["⤓", `Download ${path}`, () => downloadFile(path)],
       ["✎", `Rename ${path}`, () => renamePath(path)],
       ["✕", `Delete ${path}`, () => deletePath(path), "del"]
     ]));
@@ -1358,10 +2507,51 @@ applySidebar();
 async function starterDocument() {
   const starter =
     "\\documentclass{article}\n\\begin{document}\nHello, paper.\n\\end{document}\n";
-  await texFiles.write(guestRun, state.emulator, {
-    path: "main.tex", bytes: toBytes(starter)
-  });
+  const bytes = toBytes(starter);
+  await texFiles.write(guestRun, state.emulator, { path: "main.tex", bytes });
+  // The page's copy, which the scan below vouches for: boot opens it from here.
+  copies.put("main.tex", bytes);
   await refreshFiles();
+}
+
+/**
+ * A new project's first files, when the projects page made it from a
+ * template or a .zip: they wait in this browser under the URL's `seed=` id
+ * (src/tex/seed.js), and are written in place of the starter, as one archive
+ * the way an upload is. Marked owed like an upload, they reach the branch
+ * with the first sync. False when the URL names no seed or none is left for
+ * this branch -- a reload after the first boot finds it used -- and the
+ * starter is written as before.
+ */
+async function seedProject(branch) {
+  const id = new URLSearchParams(location.search).get("seed");
+  if (!id) return false;
+  const store = idbSeedStore();
+  let seed = null;
+  try { seed = await takeSeed(store, id, branch); } catch (err) { log(`the new project's files could not be read: ${err.message}`, "warn"); }
+  if (!seed) return false;
+  for (const { path } of seed.files) texFiles.safePath(path);
+  let batch = [];
+  let size = 0;
+  for (const file of seed.files) {
+    if (batch.length && size + file.bytes.length > UPLOAD_BATCH_BYTES) {
+      await texFiles.apply(guestRun, state.emulator, { writes: batch });
+      batch = [];
+      size = 0;
+    }
+    batch.push(file);
+    size += file.bytes.length;
+  }
+  if (batch.length) await texFiles.apply(guestRun, state.emulator, { writes: batch });
+  for (const { path, bytes } of seed.files) {
+    copies.put(path, bytes);
+    state.project.dirty.mark(path);
+  }
+  await refreshFiles();
+  if (seed.main && state.files.includes(seed.main)) setMain(seed.main);
+  await dropSeed(store, id).catch(() => {});
+  log(`the new project starts with ${seed.files.length} file${seed.files.length === 1 ? "" : "s"}`, "ok");
+  return true;
 }
 
 /**
@@ -1370,13 +2560,36 @@ async function starterDocument() {
  * -- and never reaches the editor: decoded, an image becomes replacement
  * characters, and the next keystroke would save them over it.
  */
-async function openFile(name) {
-  if (state.currentFile && state.dirty) await saveNow();
-  const bytes = await texFiles.read(guestRun, state.emulator, { path: name });
+async function openFile(name, { refresh = true, trusted = false } = {}) {
+  // The latest click wins: a read that waited out a busy guest must not
+  // replace a file opened after it was asked for.
+  const seq = ++openSeq;
+  // Every read goes through the console, one command at a time, and a
+  // compile's pass is one command: a file clicked during a compile did not
+  // open until the pass ended. While anything holds the guest, the page's
+  // copy of the file opens at once (editing.js FileCopies) and the disk is
+  // read again after (checkOpened()), and the file being left is saved
+  // behind the holder instead of waited on. A caller that holds the guest
+  // itself and has just read or written the file says it is `trusted`: its
+  // copy is the disk's, and needs no second look.
+  const busy = guestLock.busy;
+  await leaveFile(busy);
+  // An edit a queued save could not put on the disk is newer than both the
+  // page's read copy and the disk. It opens as dirty, and the next save tries
+  // again.
+  const pending = pendingSaves.get(name);
+  const copy = pending ?? (busy || trusted ? copies.get(name) : undefined);
+  let bytes = copy;
+  const hadPending = !!pending;
+  if (!bytes) {
+    if (busy) $("savestate").textContent = `opening ${name} — waiting for the machine…`;
+    bytes = await readProjectFile(name);
+    if (seq !== openSeq) return false;
+  }
   // Typing can continue while the read is in flight; what was typed belongs
   // to the file being left, so it is written before that file's state is put
   // away.
-  if (state.currentFile && state.dirty) await saveNow();
+  await leaveFile(guestLock.busy);
   if (state.currentFile && !state.previewing) buffers.put(state.currentFile, view.state);
 
   if (isBinary(name, bytes)) {
@@ -1393,14 +2606,124 @@ async function openFile(name) {
     // A kept state remembers the theme and spellcheck it was made under.
     reconfigureEditor();
     state.currentFile = name;
-    state.dirty = false;
-    $("savestate").textContent = name;
+    state.dirty = hadPending;
+    $("savestate").textContent = hadPending ? `${name} — unsaved` : name;
     applyDiagnostics();
+    if (lintOn() && !state.lint.has(name)) guestLock.run(() => lintFile(name)).catch(() => {});
   }
   renderOutline();
   termPlaceholder();
-  await refreshFiles();
+  if (copy && !hadPending && !trusted) checkOpened(name, copy);
+  // The queued save's failure is what put these bytes here; try the write
+  // again after the usual quiet period.
+  if (hadPending) scheduleSave();
+  // A caller that has just scanned says so: boot's own scan ran a moment
+  // before, and the second cost two round trips of every boot. Neither is
+  // owed while the guest is held: its holder rescans when it is done (a
+  // compile, a file operation), and this one would wait it out.
+  if (refresh && !busy) await refreshFiles();
   return true;
+}
+
+let openSeq = 0;
+
+/**
+ * The open file's unsaved text, written before the editor shows another.
+ * With the guest free the write is awaited (saveNow()); while it is held the
+ * write queues behind the holder, the way the debounced save does, and the
+ * copy takes the text now, so reopening the file before the write lands
+ * shows the edits rather than the disk's older bytes.
+ */
+async function leaveFile(busy) {
+  if (!state.currentFile || !state.dirty || state.previewing) return;
+  if (!busy) { await saveNow(); return; }
+  const file = state.currentFile;
+  const bytes = toBytes(view.state.doc.toString());
+  copies.put(file, bytes);
+  journalRecord(file, bytes);
+  state.dirty = false;
+  clearTimeout(state.saveTimer);
+  queuedLeaveWrites.add(file);
+  guestLock.run(async () => {
+    await texFiles.write(guestRun, state.emulator, { path: file, bytes });
+    copies.put(file, bytes);
+    // A retry that landed supersedes bytes an earlier queued save kept.
+    pendingSaves.drop(file);
+    if (state.project) state.project.dirty.mark(file);
+    scheduleSync();
+  }).then(() => queuedLeaveWrites.delete(file)).catch((err) => {
+    // The write did not land. The bytes stay here, not only in the editor:
+    // the editor may be showing another file by now, and reopening this one
+    // would read the disk's older text and discard the modified buffer
+    // (editing.js Buffers.take). The next open shows these bytes and marks
+    // the buffer dirty, and readProjectChanges() hands them to the project
+    // lane even if it is never opened again.
+    queuedLeaveWrites.delete(file);
+    pendingSaves.put(file, bytes);
+    if (state.project) state.project.dirty.mark(file);
+    if (state.currentFile === file) state.dirty = true;
+    log(`${file} could not be saved after the machine was free: ${err.message}; ` +
+        "its edits are kept and the next save or sync will write them", "bad");
+  });
+}
+
+/**
+ * Put the edits queued saves could not land onto the disk, with the guest
+ * held: a sync does this first, so what it captures and records has them.
+ * One that lands is dropped and its copy is the disk's; one that fails again
+ * stays, still carried by the project lane (readProjectChanges()), and the
+ * disk's record names what the disk really holds (recordProjectBase()).
+ */
+async function writePendingSaves() {
+  for (const [path, bytes] of pendingSaves.snapshot()) {
+    try {
+      await texFiles.write(guestRun, state.emulator, { path, bytes });
+      // A newer failed save of the same file, queued meanwhile, stays.
+      if (pendingSaves.get(path) === bytes) pendingSaves.drop(path);
+      copies.put(path, bytes);
+      if (state.project) state.project.dirty.mark(path);
+    } catch (err) {
+      log(`${path}: the edits a save could not write are still held (${err.message}); ` +
+          "the next sync writes them again", "warn");
+    }
+  }
+}
+
+/**
+ * A file opened from the page's copy, compared with the disk once the guest
+ * is free -- after the holder, and after any save queued before -- since a
+ * compile or a terminal command may have rewritten it since the copy was
+ * taken. The editor follows the disk when the file is still open and has no
+ * edits of its own; with edits it says so, as reconcileOpenFile() does.
+ */
+function checkOpened(name, shown) {
+  guestLock.run(() => readProjectFile(name)).then(async (bytes) => {
+    if (state.currentFile !== name || sameBytes(bytes, shown)) return;
+    if (!state.previewing && new TextDecoder().decode(bytes) === view.state.doc.toString()) return;
+    if (state.dirty) {
+      log(`${name} changed on the machine while it was open from the page's copy; ` +
+          "saving will replace the machine's version", "warn");
+      return;
+    }
+    await openFile(name, { refresh: false });
+  }).catch(() => { /* the next open or scan reads it again */ });
+}
+
+function sameBytes(a, b) {
+  if (a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i++) if (a[i] !== b[i]) return false;
+  return true;
+}
+
+/**
+ * A project file's bytes in one guest command (files.js readMany()), where
+ * read() is two: a test -f, then the cp. Missing is the same MountError.
+ */
+async function readProjectFile(path) {
+  const bytes = (await texFiles.readMany(guestRun, state.emulator, [path])).get(path);
+  if (!bytes) throw new fsModule.MountError(fsModule.MISSING, `${path} is not in the project.`);
+  copies.put(path, bytes);
+  return bytes;
 }
 
 // --- previews ------------------------------------------------------------------------
@@ -1600,10 +2923,19 @@ function applyBegin(name) {
 /** The outline of the open file, in the sidebar; refreshed after typing stops. */
 let outlineTimer = null;
 let outlineEntries = [];
+/** Collapsed sections, keyed by file and the titles of the path down to one. */
+const collapsedOutline = new Set();
 
 function scheduleOutline() {
   clearTimeout(outlineTimer);
   outlineTimer = setTimeout(renderOutline, 400);
+}
+
+/** A key that survives a re-render while the text around a section changes. */
+function outlineSectionKey(entries, parent, index) {
+  const path = [];
+  for (let at = index; at >= 0; at = parent[at]) path.unshift(`${entries[at].kind}\u0001${entries[at].title}`);
+  return `${state.currentFile || ""}\u0000${path.join("\u0000")}`;
 }
 
 function renderOutline() {
@@ -1618,13 +2950,54 @@ function renderOutline() {
     return;
   }
   const top = Math.min(...outlineEntries.map((e) => e.level));
-  outlineEntries.forEach((entry) => {
-    const button = document.createElement("button");
-    button.style.setProperty("--depth", entry.level - top);
-    button.textContent = entry.title || `(${entry.kind})`;
-    button.title = `${entry.kind}${entry.starred ? "*" : ""}, line ${entry.line}`;
-    button.addEventListener("click", () => gotoLine(entry.line));
-    box.appendChild(button);
+  const { parent, children } = outlineTree(outlineEntries);
+  const hidden = new Set();
+  outlineEntries.forEach((entry, index) => {
+    if (hidden.has(index)) return;
+    const own = children[index];
+    const key = outlineSectionKey(outlineEntries, parent, index);
+    const collapsed = own.length > 0 && collapsedOutline.has(key);
+    if (collapsed) {
+      const collapse = (at) => {
+        for (const child of children[at]) { hidden.add(child); collapse(child); }
+      };
+      collapse(index);
+    }
+
+    const row = document.createElement("div");
+    row.className = "outline-row";
+    row.style.setProperty("--depth", entry.level - top);
+
+    const toggle = document.createElement("button");
+    toggle.type = "button";
+    toggle.className = "outline-toggle";
+    toggle.dataset.entry = String(index);
+    if (own.length) {
+      toggle.textContent = collapsed ? "\u25b8" : "\u25be";
+      toggle.title = collapsed ? "Expand section" : "Collapse section";
+      toggle.setAttribute("aria-expanded", String(!collapsed));
+      toggle.setAttribute("aria-label", `${collapsed ? "Expand" : "Collapse"} ${entry.title || entry.kind}`);
+      toggle.addEventListener("click", () => {
+        if (collapsed) collapsedOutline.delete(key); else collapsedOutline.add(key);
+        renderOutline();
+        $("outline").querySelector(`.outline-toggle[data-entry="${index}"]`)?.focus();
+      });
+    } else {
+      toggle.classList.add("leaf");
+      toggle.tabIndex = -1;
+      toggle.setAttribute("aria-hidden", "true");
+    }
+
+    const link = document.createElement("button");
+    link.type = "button";
+    link.className = "outline-entry";
+    link.dataset.entry = String(index);
+    link.textContent = entry.title || `(${entry.kind})`;
+    link.title = `${entry.kind}${entry.starred ? "*" : ""}, line ${entry.line}`;
+    link.addEventListener("click", () => gotoLine(entry.line));
+
+    row.append(toggle, link);
+    box.appendChild(row);
   });
   markCurrentSection();
 }
@@ -1633,7 +3006,9 @@ function markCurrentSection() {
   if (!outlineEntries.length) return;
   const line = view.state.doc.lineAt(view.state.selection.main.head).number;
   const current = sectionAt(outlineEntries, line);
-  [...$("outline").children].forEach((el, i) => el.classList.toggle("on", i === current));
+  [...$("outline").querySelectorAll(".outline-entry")].forEach((el) => {
+    el.classList.toggle("on", Number(el.dataset.entry) === current);
+  });
 }
 
 /**
@@ -1703,11 +3078,67 @@ function showWordCount(totals, counted, missing) {
 }
 
 $("wordCount").addEventListener("click", () => { countProjectWords(); });
+$("keysHelp").addEventListener("click", () => { $("keysDialog").showModal(); });
+
+// --- lint ------------------------------------------------------------------------
+
+/**
+ * chktex over the open file (src/tex/lint.js), opt-in like auto-compile: it
+ * is a guest command per save. Unlocked, like saveNow: callers hold the
+ * guest. The report is written in the chroot's /tmp and read off the disk,
+ * because the console's 400-character tail cannot carry it.
+ */
+let lintEnabled = false;
+try { lintEnabled = localStorage.getItem("tex.lint") === "1"; } catch { /* ignore */ }
+$("lint").checked = lintEnabled;
+function lintOn() { return lintEnabled && state.chktex !== false; }
+
+async function lintFile(path) {
+  if (!lintOn() || !path || !/\.tex$/i.test(path) || !state.booted) return;
+  if (!state.chrootReady) await ensureChroot();
+  if (state.chktex === undefined) {
+    const { ok } = await alpineModule.inside(guestRun, "command -v chktex >/dev/null");
+    state.chktex = ok;
+    if (!ok) {
+      $("lint").disabled = true;
+      $("lint").title = "This machine has no chktex.";
+      log("lint: this machine has no chktex, so there is nothing to check with", "warn");
+      return;
+    }
+  }
+  await alpineModule.inside(guestRun, `cd ${texFiles.PROJECT_IN_CHROOT} && ${chktexCommand(path)}`);
+  let items = [];
+  try {
+    items = parseChktex(new TextDecoder().decode(
+      await texFiles.readDiskFile(guestRun, state.emulator, { path: REPORT_ON_DISK })));
+  } catch { /* no report is no marks */ }
+  state.lint.set(path, items);
+  if (state.currentFile === path && !state.previewing) applyDiagnostics();
+}
+
+$("lint").addEventListener("change", () => {
+  lintEnabled = $("lint").checked;
+  try { localStorage.setItem("tex.lint", lintEnabled ? "1" : ""); } catch { /* ignore */ }
+  if (lintEnabled && state.currentFile) {
+    const file = state.currentFile;
+    guestLock.run(() => lintFile(file)).catch(report);
+  } else {
+    state.lint.clear();
+    applyDiagnostics();
+  }
+});
 
 $("spellcheck").checked = spellOn;
 $("spellcheck").addEventListener("change", () => {
   spellOn = $("spellcheck").checked;
   try { localStorage.setItem("tex.spellcheck", spellOn ? "1" : ""); } catch { /* ignore */ }
+  reconfigureEditor();
+});
+
+$("wrap").checked = wrapOn;
+$("wrap").addEventListener("change", () => {
+  wrapOn = $("wrap").checked;
+  try { localStorage.setItem("tex.wrap", wrapOn ? "1" : "0"); } catch { /* ignore */ }
   reconfigureEditor();
 });
 
@@ -1751,9 +3182,7 @@ function renderVersions() {
   box.innerHTML = "";
   const all = $("histAll").checked;
   const list = historyView.entries.filter((e) => all || isProjectVersion(e));
-  const owed = state.project
-    ? [...state.project.dirty].filter((p) => !projectModule.isBuildOutput(p)).length
-    : 0;
+  const owed = owedPaths().length;
   histStatus(`${list.length} version${list.length === 1 ? "" : "s"}` +
              (historyView.entries.length >= HISTORY_LIMIT ? ` (the latest ${HISTORY_LIMIT} commits)` : "") +
              (owed ? ` · ${owed} change${owed === 1 ? "" : "s"} not synced yet, so not here` : ""));
@@ -1937,17 +3366,31 @@ async function restoreProject(version) {
   if (!writes.length && !removes.length) { histStatus("The project already matches this version."); return; }
   if (!confirm(`Restore the project to ${sha}? ${writes.length} file${writes.length === 1 ? "" : "s"} rewritten, ` +
                `${removes.length} removed. Unsaved edits to them are replaced; the current version stays in the history.`)) return;
+  // The bytes first, eight reads at a time and outside the guest lock: a
+  // compile or a sync need not wait on the network, and blobs never change.
+  // Then every write and removal in one guest command (texFiles.apply). Each
+  // path is marked before it is touched, so a restore that fails partway
+  // still leaves what it did change for the next commit, as the per-file
+  // loop did.
+  histStatus(`reading ${writes.length} file${writes.length === 1 ? "" : "s"} from ${sha}…`);
+  let bytes;
+  try {
+    bytes = await readBlobs(writes.map(([, id]) => id), (id) => state.host.readObject(id), { cache: historyView.blobs });
+  } catch (err) {
+    report(err);
+    histStatus(`could not read ${sha}'s files: ${err.message}`);
+    return;
+  }
   await fileOp(async () => {
     histStatus(`restoring ${writes.length + removes.length} files…`);
-    for (const [path, id] of writes) {
-      await texFiles.write(guestRun, state.emulator, { path, bytes: await blob(id) });
-      state.project.dirty.mark(path);
-    }
-    for (const path of removes) {
-      await texFiles.remove(guestRun, { path });
-      state.project.dirty.mark(path);
-      buffers.drop(path);
-    }
+    for (const [path] of writes) { state.project.dirty.mark(path); pendingSaves.drop(path); }
+    for (const path of removes) { state.project.dirty.mark(path); pendingSaves.drop(path); }
+    await texFiles.apply(guestRun, state.emulator, {
+      writes: writes.map(([path, id]) => ({ path, bytes: bytes.get(id) })),
+      removes
+    });
+    for (const path of removes) { buffers.drop(path); copies.drop(path); }
+    for (const [path, id] of writes) copies.put(path, bytes.get(id));
     state.project.note = `restore project to ${sha}`;
     const open = state.currentFile;
     if (open && (writes.some(([p]) => p === open) || removes.includes(open))) state.dirty = false;
@@ -1976,39 +3419,90 @@ $("histAll").addEventListener("change", renderVersions);
  */
 $("addFiles").addEventListener("click", () => $("addFilesInput").click());
 
-$("addFilesInput").addEventListener("change", async (event) => {
-  const files = [...event.target.files];
+$("addFilesInput").addEventListener("change", (event) => {
+  // The picker prefixes the chosen folder's own name; the project is the
+  // folder's contents, not the folder.
+  const entries = [...event.target.files].map((file) => {
+    const relative = (file.webkitRelativePath || file.name).split("/").slice(1).join("/");
+    return { path: relative || file.name, file };
+  });
   event.target.value = "";
-  if (!files.length) return;
+  uploadEntries(entries);
+});
+
+// Single files, into the project's root: a figure or a .bib, where the
+// folder picker made adding one file mean choosing a folder for it.
+$("uploadFiles").addEventListener("click", () => $("uploadFilesInput").click());
+$("uploadFilesInput").addEventListener("change", (event) => {
+  const entries = [...event.target.files].map((file) => ({ path: file.name, file }));
+  event.target.value = "";
+  uploadEntries(entries);
+});
+
+/** An upload's files are written in archives of at most this many bytes. */
+const UPLOAD_BATCH_BYTES = 32 * 1048576;
+
+/**
+ * Files onto the disk, each at its project path: the folder picker's, the
+ * file picker's and a drop's. They travel as archives (texFiles.apply(), one
+ * guest command for many files: thirty small files took 2.7-5.0 s written
+ * one at a time and 0.1-0.45 s as one archive, measured on the guest), a
+ * batch at a time so a folder of figures is not held in memory twice over.
+ * Every path is checked before any lands.
+ */
+async function uploadEntries(entries) {
+  if (!entries.length) return;
   if (!state.booted) { status("Boot a machine first.", "bad"); return; }
-  enable(["addFiles"], false);
+  enable(["addFiles", "uploadFiles"], false);
   let release = null;
   try {
+    // A lone .zip is most often a project on its way in -- Overleaf's
+    // Download > Source, a journal's template -- so it is offered unpacked,
+    // where it was dropped (zip.js unzip(), projectEntries()); declined, it is
+    // uploaded as the file it is.
+    if (entries.length === 1 && /\.zip$/i.test(entries[0].path) &&
+        confirm(`Unpack ${entries[0].path} into the project?\n\n` +
+                "OK unpacks its files (a file already in the project with the same name is replaced). " +
+                "Cancel adds the .zip itself.")) {
+      const at = entries[0].path.includes("/") ? entries[0].path.slice(0, entries[0].path.lastIndexOf("/") + 1) : "";
+      const unpacked = projectEntries(await unzip(new Uint8Array(await entries[0].file.arrayBuffer())));
+      if (!unpacked.length) throw new Error(`${entries[0].path} holds no files`);
+      log(`unpacking ${entries[0].path}: ${unpacked.length} file${unpacked.length === 1 ? "" : "s"}`);
+      entries = unpacked.map(({ path, bytes }) => ({ path: at + path, file: new Blob([bytes]) }));
+    }
+    for (const { path } of entries) texFiles.safePath(path);
     // An upload is many writes; a sync landing among them would commit half.
     release = await guestLock.acquire();
     let done = 0;
     const uploaded = new Set();
-    for (const file of files) {
-      // The picker prefixes the chosen folder's own name; the project is the
-      // folder's contents, not the folder.
-      const relative = (file.webkitRelativePath || file.name).split("/").slice(1).join("/");
-      const path = relative || file.name;
-      await texFiles.write(guestRun, state.emulator, {
-        path,
-        bytes: new Uint8Array(await file.arrayBuffer())
-      });
-      if (state.project) state.project.dirty.mark(path);
-      uploaded.add(path);
-      if (++done % 5 === 0 || done === files.length) {
-        status(`Added ${done} of ${files.length} files.`, "idle");
+    let batch = [];
+    let size = 0;
+    const flush = async () => {
+      if (!batch.length) return;
+      await texFiles.apply(guestRun, state.emulator, { writes: batch });
+      for (const { path } of batch) {
+        pendingSaves.drop(path);
+        if (state.project) state.project.dirty.mark(path);
+        uploaded.add(path);
       }
+      done += batch.length;
+      status(`Added ${done} of ${entries.length} files.`, "idle");
+      batch = [];
+      size = 0;
+    };
+    for (const { path, file } of entries) {
+      const bytes = new Uint8Array(await file.arrayBuffer());
+      if (batch.length && size + bytes.length > UPLOAD_BATCH_BYTES) await flush();
+      batch.push({ path, bytes });
+      size += bytes.length;
     }
+    await flush();
     // The bytes are on the disk now; putting them on the branch takes a sync
     // of its own. Nothing later in this handler schedules one, so a session
     // that only added files and closed the tab would lose them at the next
     // boot, which puts the branch's state back onto the disk.
     scheduleSync();
-    log(`${done} files added to the project`, "ok");
+    log(`${done} file${done === 1 ? "" : "s"} added to the project`, "ok");
     await refreshFiles();
     // The editor may hold the previous session's text for the file that was
     // just replaced; reload whatever it was showing so nothing stale can be
@@ -2019,21 +3513,95 @@ $("addFilesInput").addEventListener("change", async (event) => {
       if (uploaded.has(state.currentFile)) state.dirty = false;
       await openFile(state.currentFile);
     }
-    status(`Added ${done} files. Compile when ready.`, "ok");
+    status(`Added ${done} file${done === 1 ? "" : "s"}. Compile when ready.`, "ok");
   } catch (err) {
     report(err);
   } finally {
     release?.();
-    enable(["addFiles"], true);
+    enable(["addFiles", "uploadFiles"], state.booted);
   }
-});
+}
+
+/**
+ * Files and folders dragged onto the file list, as uploads: dropped on a
+ * folder's row they land inside it, anywhere else at the project's root,
+ * and a dropped folder keeps its own name and tree -- what is dropped is
+ * what appears where it was dropped. Folders are read through the entries
+ * API (webkitGetAsEntry), which every current browser has.
+ */
+{
+  const sidebarEl = $("sidebar");
+  let depth = 0;
+  const target = (event) => event.target.closest && event.target.closest(".tree-row[data-folder]");
+  const clearTarget = () => { for (const el of sidebarEl.querySelectorAll(".drop-target")) el.classList.remove("drop-target"); };
+  const carriesFiles = (event) => [...(event.dataTransfer?.types || [])].includes("Files");
+  sidebarEl.addEventListener("dragenter", (event) => {
+    if (!carriesFiles(event)) return;
+    depth++;
+    sidebarEl.classList.add("dropping");
+  });
+  sidebarEl.addEventListener("dragover", (event) => {
+    if (!carriesFiles(event)) return;
+    event.preventDefault();
+    event.dataTransfer.dropEffect = state.booted ? "copy" : "none";
+    clearTarget();
+    target(event)?.classList.add("drop-target");
+  });
+  sidebarEl.addEventListener("dragleave", (event) => {
+    if (!carriesFiles(event)) return;
+    if (--depth <= 0) { depth = 0; sidebarEl.classList.remove("dropping"); clearTarget(); }
+  });
+  sidebarEl.addEventListener("drop", async (event) => {
+    if (!carriesFiles(event)) return;
+    event.preventDefault();
+    depth = 0;
+    sidebarEl.classList.remove("dropping");
+    const folder = target(event)?.dataset.folder || "";
+    clearTarget();
+    try {
+      const entries = await droppedEntries(event.dataTransfer);
+      uploadEntries(entries.map(({ path, file }) => ({ path: folder ? `${folder}/${path}` : path, file })));
+    } catch (err) {
+      report(err);
+    }
+  });
+}
+
+/** Every file a drop carries, folders walked, as {path, file}. */
+async function droppedEntries(transfer) {
+  const roots = [...transfer.items]
+    .filter((item) => item.kind === "file")
+    .map((item) => (item.webkitGetAsEntry ? item.webkitGetAsEntry() : null));
+  if (!roots.some(Boolean)) return [...transfer.files].map((file) => ({ path: file.name, file }));
+  const out = [];
+  const walk = async (entry, prefix) => {
+    if (!entry) return;
+    if (entry.isFile) {
+      const file = await new Promise((resolve, reject) => entry.file(resolve, reject));
+      out.push({ path: `${prefix}${entry.name}`, file });
+      return;
+    }
+    if (!entry.isDirectory) return;
+    const reader = entry.createReader();
+    // readEntries answers a batch at a time (a hundred in Chrome) until empty.
+    for (;;) {
+      const batch = await new Promise((resolve, reject) => reader.readEntries(resolve, reject));
+      if (!batch.length) break;
+      for (const child of batch) await walk(child, `${prefix}${entry.name}/`);
+    }
+  };
+  for (const root of roots) await walk(root, "");
+  return out;
+}
 
 // --- compiling --------------------------------------------------------------------
 
 // While a compile runs, the Compile button is its Stop: Overleaf keeps the two
 // in one place, and a second compile cannot start anyway.
 $("compile").addEventListener("click", () => {
-  if (state.compiling) stopCompile();
+  // The boot's quiet look (showLastPdf()) is not a compile to stop: the click
+  // is the compile, run when the look ends.
+  if (state.compiling && !state.compileQuiet) stopCompile();
   else runCompile();
 });
 
@@ -2049,10 +3617,121 @@ function stopCompile() {
   if (!token || token.requested) return;
   token.requested = true;
   state.compileAgain = false;
+  // BusyTeX is one synchronous call inside its worker: the token cannot reach
+  // it, so stopping means terminating the worker (the next compile reloads it
+  // from the HTTP cache). The backend is the one this compile started with;
+  // changing the menus mid-compile must not point Stop at another engine.
+  if (state.compileBackend === "busytex") busytexCompiler.stop();
+  // A compile's biber is another worker the token cannot reach; stop rejects
+  // the wait and the compile ends without writing a .bbl.
+  pageBiber?.stop();
   $("compile").disabled = true;
   $("compile").textContent = "Stopping…";
   $("compilestate").textContent = "stopping…";
 }
+
+/**
+ * Compile from scratch -- Overleaf's "Recompile from scratch": the main
+ * document's auxiliary files go first (project.js cleanable() says which;
+ * its PDF and a hand-made .bbl stay), so nothing an earlier compile left in
+ * them can be what breaks this one.
+ *
+ * Not its preamble format. A format that makes a pass fail is already found
+ * out and dropped by the pass itself (compile.js: the pass runs again
+ * without it), and one that works holds the preamble, not anything a compile
+ * wrote: removing it bought nothing and cost every pass of the compile from
+ * scratch its preamble -- 377 s for the ETSII template's first pass without
+ * it, 335 s with it, measured on a user's machine.
+ *
+ * From scratch a document with contents lists and a bibliography takes three
+ * passes where a recompile takes one, so when the last compile was long the
+ * reader is told what is about to be spent and can say no.
+ */
+$("cleanCompile").addEventListener("click", () => { cleanCompile().catch(report); });
+
+async function cleanCompile() {
+  if (!state.booted || state.compiling) return;
+  const job = jobName();
+  const last = state.lastResult && state.lastResult.job === job ? state.lastResult : null;
+  const passMs = last && last.passes && last.passes.length ? Math.max(...last.passes.map((p) => p.ms)) : 0;
+  if (passMs > CLEAN_ASK_MS && !confirm(
+    `Compile ${job}.tex from scratch? Its last pass took ${Math.round(passMs / 1000)} s, and from scratch ` +
+    `a document with a table of contents or a bibliography takes about three passes. ` +
+    `Compile recompiles in one pass.`)) return;
+  stopWarmup();
+  $("cleanCompile").disabled = true;
+  try {
+    const removed = await guestLock.run(async () => {
+      if (state.dirty) await saveNow();
+      const removes = projectModule.cleanable(state.files, job);
+      if (removes.length) await texFiles.apply(guestRun, state.emulator, { removes });
+      for (const path of removes) copies.drop(path);
+      await refreshFiles();
+      return removes;
+    });
+    // The tab's engine keeps its own copies of what the last compile wrote
+    // (src/tex/busytex.js), and the page the machine compile's digest; from
+    // scratch is from scratch there too.
+    busytexCompiler.forget(job);
+    keepDigest(formatKey(job, $("compiler").value), null);
+    log(removed.length
+      ? `removed ${removed.length} auxiliary file${removed.length === 1 ? "" : "s"} of ${job}.tex ` +
+        `(${removed.join(", ")}); compiling it from scratch`
+      : `${job}.tex has no auxiliary files to remove; compiling it from scratch`);
+  } finally {
+    $("cleanCompile").disabled = !state.booted;
+  }
+  await runCompile();
+}
+
+/** A last pass longer than this makes Clean ask before it starts. */
+const CLEAN_ASK_MS = 30000;
+
+/**
+ * A machine compile this slow is the guest's emulated x86 running pdfTeX.
+ * BusyTeX runs the same TeX Live 2026 engines as WebAssembly in the tab:
+ * the ETSII thesis template (38 pages, TikZ, pgfplots, biblatex) compiled
+ * there in 45 s from scratch and 15 s again (busytex.js carries what a pass
+ * reads back), where the machine took 4-6 minutes a pass and three passes
+ * from scratch, measured on a user's machine and in the smoke test. So after a machine compile longer than this, the PDF pane offers
+ * the switch -- once a session, and only when nothing in the compile needs
+ * the machine: an engine BusyTeX has, no program run through shell escape,
+ * no cross-document xref (the WASM lane builds none), and BusyTeX's assets
+ * served. Taking it is the engine menu's own WASM setting, kept per browser.
+ */
+const SLOW_MACHINE_MS = 60000;
+const tabOffer = { made: false, served: null };
+
+function busytexServed() {
+  return tabOffer.served ??= fetch(new URL("busytex.wasm", BUSYTEX_ASSETS), { method: "HEAD" })
+    .then((response) => response.ok, () => false);
+}
+
+async function offerTab(result, compiler) {
+  if (tabOffer.made || engineKind() !== "machine" || !driverFor(compiler) || !(result.totalMs > SLOW_MACHINE_MS)) return;
+  const shelled = (result.log.shell || []).some((entry) => entry.status === "executed" || entry.status === "allowed");
+  const xref = (result.xrefs || []).length > 0 || state.files.some((path) => /^xref-[^/]*\.tex$/.test(path));
+  if (shelled || xref || !await busytexServed()) return;
+  tabOffer.made = true;
+  $("tryWasm").hidden = false;
+  log(`${result.job}.tex took ${Math.round(result.totalMs / 1000)} s on the machine, whose pdfTeX runs on an ` +
+      "emulated x86 processor. \"Compile in the tab\" compiles it with BusyTeX, the same TeX Live as " +
+      "WebAssembly in this tab, many times faster on a document like this (its first use downloads about " +
+      "340 MB, which the browser keeps)", "warn");
+}
+
+$("tryWasm").addEventListener("click", () => {
+  $("tryWasm").hidden = true;
+  const compiler = $("compiler").value;
+  $("engineKind").value = "wasm";
+  $("engineKind").dispatchEvent(new Event("change"));
+  // The same engine, where the tab has it (pdfLaTeX, XeLaTeX).
+  if (WASM_COMPILERS.some((choice) => choice.value === compiler) && $("compiler").value !== compiler) {
+    $("compiler").value = compiler;
+    $("compiler").dispatchEvent(new Event("change"));
+  }
+  runCompile();
+});
 
 function compileButton(running) {
   const button = $("compile");
@@ -2082,131 +3761,337 @@ function autoCompileAfterSave() {
   runCompile();
 }
 
-async function runCompile() {
+async function runCompile({ onlyIfCurrent = false } = {}) {
   if (!state.booted) { status("Boot a machine first.", "bad"); return; }
-  if (state.compiling) return;
+  if (state.compiling) {
+    // The boot's own look for a PDF that is still current (showLastPdf())
+    // takes a fraction of a second; a click that lands inside it is a compile
+    // asked for, not one already running, and it runs once that look is done.
+    if (state.compileQuiet && !onlyIfCurrent) state.compileAfterCheck = true;
+    return;
+  }
   state.compiling = true;
+  state.compileQuiet = onlyIfCurrent;
   const token = { requested: false };
   state.compileToken = token;
-  compileButton(true);
+  if (!onlyIfCurrent) compileButton(true);
   let release = null;
+  // The job a preamble dump is owed for, once this compile lets go; or the
+  // job whose format this compile loaded cleanly, for the browser to keep.
+  let dumpAfter = null;
+  let keepAfter = null;
   try {
     // A sync or a terminal command may hold the guest; the compile waits its
-    // turn rather than running passes between their commands.
-    if (guestLock.busy) $("compilestate").textContent = "waiting for the machine…";
+    // turn rather than running passes between their commands. The warm-up
+    // is not worth a wait: it stops.
+    stopWarmup();
+    if (guestLock.busy && !onlyIfCurrent) $("compilestate").textContent = "waiting for the machine…";
     release = await guestLock.acquire();
     if (token.requested) throw new CancelledError("compile");
-    $("compilestate").textContent = "compiling…";
-    if (state.dirty) await saveNow();
-    if (!state.chrootReady) await ensureChroot();
-    if (!state.provisioned) {
-      const ready = await hasTexlive();
-      if (!ready) throw new Error("this machine has no TeX yet — press Install TeX");
-      state.provisioned = true;
+    if (!onlyIfCurrent) {
+      $("compilestate").textContent = "compiling…";
+      // A compile is work: the idle machine sync waits for it to finish.
+      planner.activity();
     }
-    if (!state.engines) await probeCompilers();
-
-    clearTimeout(state.syncTimer);
-
+    if (state.dirty) await saveNow();
+    const wasm = engineKind() === "wasm";
     const compiler = $("compiler").value;
+    if (onlyIfCurrent && wasm) return;
+    // The WASM engine needs the project, not the guest's tools: no chroot, no
+    // distribution probe, no fontconfig. The machine still holds the files, so
+    // the boot above and the save stay. A compile the in-browser engine fails
+    // on comes here too, and runs on the machine instead (below).
+    const prepareMachine = async () => {
+      if (!state.chrootReady) await ensureChroot();
+      if (!state.provisioned) {
+        const ready = await hasTexlive();
+        if (!ready) throw new Error("this machine has no TeX yet — press Install TeX");
+        state.provisioned = true;
+      }
+      if (!state.engines) await probeCompilers();
+      // XeTeX finds a font a document names through fontconfig, and fontconfig
+      // has to be told where the TeX tree keeps fonts. Once per session is
+      // enough; the write is idempotent either way. It is written for lualatex
+      // too: luaotfload keeps its own database of what was on disk at bake
+      // time, and the registration is what its fontconfig-backed lookups read.
+      if ((compiler === "xelatex" || compiler === "lualatex") && !state.fontconfigReady) {
+        try {
+          await alpineModule.ensureTexmfFontconfig(guestRun);
+          state.fontconfigReady = true;
+        } catch (err) {
+          log("could not register the TeX font tree with fontconfig: " + err.message, "warn");
+        }
+      }
+    };
+    if (!wasm) await prepareMachine();
+
+    // The look at boot changes nothing, so it leaves a sync that is due alone.
+    if (!onlyIfCurrent) clearTimeout(state.syncTimer);
+
+    let backend = wasm ? (driverFor(compiler) ? "busytex" : null) : "machine";
+    if (wasm && !backend) throw new Error(
+      `the WASM engine does not run ${compiler}; choose pdfLaTeX or XeLaTeX (BusyTeX)`
+    );
+    state.compileBackend = backend;
     const job = jobName();
-    if (job !== "main") log(`compiling ${job}.tex, the main document`, "ok");
-    if (compiler !== DEFAULT_COMPILER) {
+    if (job !== "main" && !onlyIfCurrent) log(`compiling ${job}.tex, the main document`, "ok");
+    if (!wasm && compiler !== DEFAULT_COMPILER && !onlyIfCurrent) {
       log(`the compiler menu selects ${compiler}; it runs instead of pdflatex`);
     }
 
-    // XeTeX finds a font a document names through fontconfig, and fontconfig
-    // has to be told where the TeX tree keeps fonts. Once per session is
-    // enough; the write is idempotent either way. It is written for lualatex
-    // too: luaotfload keeps its own database of what was on disk at bake
-    // time, and the registration is what its fontconfig-backed lookups read.
-    if ((compiler === "xelatex" || compiler === "lualatex") && !state.fontconfigReady) {
+    // The compile's own runner: a Stop reaches its commands and nobody else's.
+    // The WASM engine gets the same runner and emulator, so a Stop lands
+    // between the share's file reads even though the engine run itself is one
+    // synchronous call it cannot interrupt.
+    let result;
+    if (wasm) {
       try {
-        await alpineModule.ensureTexmfFontconfig(guestRun);
-        state.fontconfigReady = true;
+        result = await busytexCompiler.compile(cancellable(guestRun, token), state.emulator, {
+          job,
+          compiler,
+          // Looked up as the engine running would: XeTeX-only files sit
+          // under tex/xelatex/ (files.js treeFiles()).
+          tree: machineTree(token, { progname: compiler }),
+          // A .bcf makes BusyTeX's compile hand the job to the page's biber;
+          // the engine's own biber flattens nested .bib paths.
+          biber: { run: (request) => biberRunner().run(request) },
+          onStep: (e) => {
+            if (e.type === "asset" || e.type === "ready") busytexAssetStep(e);
+            if (e.type === "engine") {
+              $("compilestate").textContent = "compiling.";
+              log(`BusyTeX ready: ${e.driver}, ${e.files} project files`);
+            }
+            if (e.type === "tree" && e.files.length) {
+              // A font package is hundreds of files: the sources are named, the rest counted.
+              const named = e.files.filter((name) => /\.(?:sty|cls|bst|bib|tex|def|cfg)$/i.test(name));
+              const rest = e.files.length - named.length;
+              log(`BusyTeX takes ${named.join(", ") || "files"}${rest ? ` and ${rest} font and support files` : ""} ` +
+                  "from the machine -- its TeX tree, or a mirror container unpacked in its memory -- which its packs lack" +
+                  (e.missing ? `; the log named ${e.missing.join(", ")} missing, so it compiles again` : ""));
+            }
+            if (e.type === "fonts" || (e.type === "tree" && e.families && e.families.length)) {
+              for (const { family, files } of e.families) log(`BusyTeX sets ${family} from its files: ${files.join(", ")}`);
+            }
+            if (e.type === "pass") {
+              // The engine runs BusyTeX made, and those its worker left out
+              // as repeats of the run before (src/tex/busytex-runs.js).
+              const runs = e.runs == null ? "" : `; ${e.runs} engine run${e.runs === 1 ? "" : "s"}` +
+                (e.skipped ? `, ${e.skipped} left out (${e.skipped === 1 ? "it" : "each"} would have repeated the one before)` : "");
+              log(`compile: ${e.ms} ms, ${e.errors
+                ? `${e.errors} error${e.errors > 1 ? "s" : ""}`
+                : "no errors"}${runs}`);
+            }
+          }
+        });
       } catch (err) {
-        log("could not register the TeX font tree with fontconfig: " + err.message, "warn");
+        // The engine failing -- its worker crashing, throwing, or going
+        // silent -- is not the document's fault, so the machine's own
+        // compiler compiles the document instead, whatever it uses. A
+        // machine without that compiler leaves the failure as the answer.
+        if (!err.engineCrashed || err.cancelled) throw err;
+        await prepareMachine();
+        if (state.engines && !state.engines.has(compiler)) throw err;
+        log(`BusyTeX failed on this document (${err.reason}), a fault inside the engine: ` +
+            `compiling it with the machine's ${compiler} instead`, "warn");
+        backend = "machine";
+        state.compileBackend = "machine";
+        result = await machineCompile();
       }
+    } else result = await machineCompile();
+    if (!result) return;
+
+    // The machine's chain: the menu's choice, or the fallback for a document
+    // the in-browser engine failed on. First, whether its last compile is
+    // still the answer: nothing changed since one that ended with nothing
+    // owed, and its PDF on the disk is what the passes would write again --
+    // no pass, no format restored (compile.js upToDate()). A digest the disk
+    // no longer matches is dropped, so the compiles after it do not ask.
+    // Then a preamble format this job can load, checked against the sources
+    // now; without one, the stock format's uncompressed copy.
+    async function machineCompile() {
+      const key = formatKey(job, compiler);
+      const digest = keptDigest(key);
+      if (digest) {
+        const kept = await upToDate(cancellable(guestRun, token), state.emulator, { job, compiler, digest });
+        if (kept) return kept;
+        keepDigest(key, null);
+      }
+      // The look at boot answers only from the disk; anything else is a
+      // compile nobody asked for.
+      if (onlyIfCurrent) return null;
+      const format = await usablePreamble(job, compiler);
+      const baseFormat = format ? null : await usableBase(compiler);
+      return compile(cancellable(guestRun, token), state.emulator, {
+        job,
+        compiler,
+        autoInstall: await autoInstaller(),
+        // The machine has no biber; the page runs BusyTeX's for a .bcf.
+        biber: { run: (request) => biberRunner().run(request) },
+        format,
+        baseFormat,
+        // A compile this long that ends with nothing owed is digested for
+        // the next one (above); the smoke test lowers it for the starter.
+        digestAfterMs: state.digestAfterMs ?? DIGEST_AFTER_MS,
+        onStep: (e) => {
+          // Steps of a nested compile -- the other document of a cross-reference
+          // pair -- name that document on every line, so the console never
+          // reads as if this document's own passes ran twice.
+          const dep = e.dependency ? `${e.dependency}: ` : "";
+          if (e.type === "pass") {
+            log(`${dep}pass ${e.pass}: ${e.ms} ms, exit ${e.code}` +
+                (e.errors ? `, ${e.errors} error${e.errors > 1 ? "s" : ""}` : "") +
+                (e.attempts > 1 ? ` (${e.attempts} attempts)` : ""));
+          }
+          if (e.type === "bibtex") log(`${dep}bibtex${e.name ? ` ${e.name}` : ""}: ${e.ms} ms, exit ${e.code}`);
+          if (e.type === "xref-build") {
+            log(`compiling ${e.job}.tex first — ${e.file} is missing or out of date`);
+          }
+          if (e.type === "xref") {
+            log(`${e.file}: ${e.labels} labels from ${e.from}.aux for ${e.reader}.tex`, "ok");
+          }
+          if (e.type === "xref-failed") {
+            log(`${e.file} could not be built from ${e.job}.tex — ` +
+                `pointers into it print ?? until it compiles` +
+                (e.message ? ` (${e.message})` : ""), "warn");
+          }
+          if (e.type === "convert") {
+            log(`${e.engine}: ${e.ms} ms, exit ${e.code}` +
+                (e.code === 0 ? " — the DVI became a PDF" : ""), e.code === 0 ? "" : "warn");
+          }
+          if (e.type === "installed") {
+            const what = e.added.length
+              ? `${e.added.length} installed`
+              : "already on the disk";
+            log(`${e.packages.join(", ")} for ${e.files.join(", ")} — ${what}`,
+                e.added.length ? "ok" : "");
+          }
+          if (e.type === "missing") {
+            log(`nothing in this image provides ${e.files.join(", ")}`, "warn");
+          }
+          if (e.type === "install-failed") {
+            log(`installing ${e.packages.join(", ")} failed: ${e.message}`, "bad");
+          }
+          if (e.type === "biber-browser") {
+            log(`${dep}biber: running BusyTeX's WASM copy in this browser ` +
+                "(its module is fetched once and kept by the browser)");
+          }
+          if (e.type === "biber-browser-failed") {
+            const hint = /404|failed to load|NetworkError|importScripts|biber\.js/i.test(e.message)
+              ? " (node spikes/tex/busytex.mjs installs BusyTeX's biber; then reload)"
+              : "";
+            log(`${dep}biber could not run in this browser: ${e.message}${hint}` +
+                (e.output ? `\n${e.output}` : ""), "warn");
+          }
+          if (e.type === "tool") {
+            log(`${dep}${e.tool}${e.browser ? " (in this browser)" : ""}: ` +
+                `${e.ms} ms, exit ${e.code}`, e.code === 0 ? "" : "warn");
+          }
+          // Any between-passes tool the shell could not find, with what the
+          // machine has of it; a command that is there and still exited 127
+          // could not find a program of its own.
+          if (e.type === "tool-missing") {
+            const reason = machineReason(e.program, e.found) || (e.found && e.found.path
+              ? `${e.program} exited 127: a program it runs is not on the machine`
+              : `the machine has no ${e.program}`);
+            log(`${dep}this document needs ${e.tool}, and ${reason}`, "warn");
+          }
+          if (e.type === "tool-unchanged") {
+            log(`${dep}${e.tools.join(", ")} wrote the same ${e.outputs.map((x) => `.${x}`).join(", ")} ` +
+                "the last compile left, so no pass is owed for it");
+          }
+          if (e.type === "tool-rerun") {
+            log(`${dep}pass ${e.pass} changed the ${e.inputs.map((x) => `.${x}`).join(", ")} ` +
+                "the tools read, so they run again and one more pass follows");
+          }
+          if (e.type === "read-back") {
+            log(`${dep}pass ${e.pass} rewrote ${e.files.join(", ")}, which the next pass typesets ` +
+                "(LaTeX does not say so), so one more pass follows");
+          }
+          if (e.type === "stale") {
+            log(`${dep}${e.file} was not rewritten by this compile, so it is not shown as this compile's`, "warn");
+          }
+          if (e.type === "unresolved") {
+            const names = [...e.references, ...e.citations];
+            log(`${dep}pass ${e.pass} left ${names.length} undefined (${names.slice(0, 5).join(", ")}` +
+                `${names.length > 5 ? ", …" : ""}) and changed nothing a further pass would read, ` +
+                "so none was run: the labels or keys are missing from the sources", "warn");
+          }
+        }
+      });
     }
 
-    // The compile's own runner: a Stop reaches its commands and nobody else's.
-    const result = await compile(cancellable(guestRun, token), state.emulator, {
-      job,
-      compiler,
-      autoInstall: await autoInstaller(),
-      onStep: (e) => {
-        // Steps of a nested compile -- the other document of a cross-reference
-        // pair -- name that document on every line, so the console never
-        // reads as if this document's own passes ran twice.
-        const dep = e.dependency ? `${e.dependency}: ` : "";
-        if (e.type === "pass") {
-          log(`${dep}pass ${e.pass}: ${e.ms} ms, exit ${e.code}` +
-              (e.errors ? `, ${e.errors} error${e.errors > 1 ? "s" : ""}` : "") +
-              (e.attempts > 1 ? ` (${e.attempts} attempts)` : ""));
-        }
-        if (e.type === "bibtex") log(`${dep}bibtex: ${e.ms} ms, exit ${e.code}`);
-        if (e.type === "xref-build") {
-          log(`compiling ${e.job}.tex first — ${e.file} is missing or out of date`);
-        }
-        if (e.type === "xref") {
-          log(`${e.file}: ${e.labels} labels from ${e.from}.aux for ${e.reader}.tex`, "ok");
-        }
-        if (e.type === "xref-failed") {
-          log(`${e.file} could not be built from ${e.job}.tex — ` +
-              `pointers into it print ?? until it compiles` +
-              (e.message ? ` (${e.message})` : ""), "warn");
-        }
-        if (e.type === "convert") {
-          log(`${e.engine}: ${e.ms} ms, exit ${e.code}` +
-              (e.code === 0 ? " — the DVI became a PDF" : ""), e.code === 0 ? "" : "warn");
-        }
-        if (e.type === "installed") {
-          const what = e.added.length
-            ? `${e.added.length} installed`
-            : "already on the disk";
-          log(`${e.packages.join(", ")} for ${e.files.join(", ")} — ${what}`,
-              e.added.length ? "ok" : "");
-        }
-        if (e.type === "missing") {
-          log(`nothing in this image provides ${e.files.join(", ")}`, "warn");
-        }
-        if (e.type === "install-failed") {
-          log(`installing ${e.packages.join(", ")} failed: ${e.message}`, "bad");
-        }
-        if (e.type === "tool") {
-          log(`${dep}${e.tool}: ${e.ms} ms, exit ${e.code}`, e.code === 0 ? "" : "warn");
-        }
-        if (e.type === "tool-missing" && e.tool === "biber") {
-          log(`${dep}this document uses biblatex with biber, and this machine has no biber, ` +
-              "so its citations stay undefined. bibtex is here: " +
-              "\\usepackage[backend=bibtex]{biblatex} compiles with it.", "warn");
-        }
-        if (e.type === "stale") {
-          log(`${dep}${e.file} was not rewritten by this compile, so it is not shown as this compile's`, "warn");
-        }
-      }
-    });
-
     state.lastResult = result;
+    if (panel.tab === "log") renderRawLog();
+
+    // What the next machine compile of this document compares against: this
+    // one's digest, or none once its outputs moved without one.
+    if (result.upToDate) {
+      log(`nothing in the project or the machine's TeX tree changed since ${result.job}.tex's last compile, ` +
+          `which ended with nothing owed: its PDF on the disk is this compile's (checked in ` +
+          `${(result.totalMs / 1000).toFixed(1)} s, no pass run; Clean compiles it from scratch)`, "ok");
+    } else if (backend === "machine") {
+      keepDigest(formatKey(job, compiler), result.digest || null);
+    }
+
+    // The preamble format, judged by this compile: one that made a pass fail
+    // is dropped and its preamble not dumped again; a clean compile that did
+    // not have one asks for it, for next time.
+    if (result.format && result.format.rejected) {
+      state.preambleRefused.add(`${compiler}\n${state.preamble?.text ?? ""}`);
+      // Remembered past this session: the same preamble fails the same way.
+      if (formatStore) {
+        formatStore.put({ key: formatKey(job, compiler), text: state.preamble?.text ?? "", refused: true, savedAt: Date.now() })
+          .catch(() => {});
+      }
+      state.preamble = null;
+      log("the preamble format made a pass fail and was dropped; compiles read the preamble as before", "warn");
+    } else if (result.format?.used) {
+      if (!result.log.errors.length) keepAfter = { job, compiler };
+    } else if (backend === "machine" && !result.upToDate && !result.log.errors.length &&
+               preambleModule.formatEligible({ job, compiler })) {
+      dumpAfter = { job, compiler };
+    }
     showDiagnostics(result.log, result.job);
     showPasses(result);
+    // The panel leaves rerun requests out -- the chain acts on them -- but one
+    // the last pass still made means the pass ceiling came first, and the
+    // PDF may be a pass behind (a longtable's widths, a biblatex label).
+    const pending = backend === "machine" && !result.log.errors.length &&
+      result.log.warnings.find((w) => w.kind === "rerun");
+    if (pending) {
+      log(`the last of ${result.passes.length} passes still asked for another (${pending.message}); ` +
+          "the chain stops at its ceiling, so compile again for one more", "warn");
+    }
 
-    // Some failures are not about the machine. fontspec cannot run under
-    // pdflatex at all and no install changes that, so the console says what
-    // the fix is instead of leaving the fatal error as the last word.
-    if (result.log.errors.some((e) => /requires either XeTeX/.test(e.message))) {
-      log("fontspec needs XeLaTeX or LuaLaTeX, not pdfLaTeX — the compiler menu " +
-          "offers those engines where the machine carries them, and mathptmx " +
-          "gives a Times look under pdflatex", "warn");
+    // Some failures are not about the machine. A package that needs XeTeX or
+    // LuaTeX cannot run under pdflatex at all and no install changes that, so
+    // the console says what the fix is instead of leaving the fatal error as
+    // the last word (log.js engineMismatch(): any package, by its own error).
+    const unicodeOnly = engineMismatch(result.log);
+    if (unicodeOnly.length) {
+      log(`${unicodeOnly.join(", ")} need${unicodeOnly.length > 1 ? "" : "s"} XeLaTeX or LuaLaTeX, not pdfLaTeX — ` +
+          "the compiler menu offers those engines where the machine carries them", "warn");
+    }
+    // A program the document runs through shell escape that did not run: the
+    // console shows only the shell's "not found", so the log's runsystem
+    // lines and what the machine has of them (result.programs) name it, and why.
+    if (result.log.errors.length || !(result.pdf || result.dvi)) {
+      for (const note of shellEscapeNotes(result.log, result.programs)) log(note, "warn");
     }
 
     // A DVI engine converts through dvipdfmx when the machine carries it --
     // the same move as Overleaf's LaTeX option, whose latexmk rule is -pdfdvi.
-    // Without a converter there is no PDF to show, and the DVI itself is what
-    // Download hands over.
+    // Without a PDF the DVI itself is what Download hands over. The exit code
+    // says why there is none: 127 is the shell finding no such program, and
+    // anything else the converter's own failure, in its own words.
     if (result.dvi && !result.pdf) {
-      log("latex wrote a DVI and this machine cannot turn it into a PDF — " +
-          "dvipdfmx is not installed; Download saves the DVI", "warn");
+      const convert = result.convert || {};
+      const converter = convert.engine || "the converter";
+      log(convert.code === 127
+        ? `latex wrote a DVI and the machine has no ${converter} to turn it into a PDF; Download saves the DVI`
+        : `latex wrote a DVI and ${converter} could not turn it into a PDF` +
+          (convert.code != null ? ` (exit ${convert.code}${convert.output ? `: ${convert.output}` : ""})` : "") +
+          "; Download saves the DVI", "warn");
     }
 
     // A compile that wrote no PDF leaves the last good one on screen, said to
@@ -2233,24 +4118,33 @@ async function runCompile() {
     const cites = result.log.citations.length;
     $("compilestate").textContent = errors
       ? `${errors} error${errors > 1 ? "s" : ""}`
-      : `${pages} in ${(result.totalMs / 1000).toFixed(1)} s`;
+      : result.upToDate ? `${pages}, up to date` : `${pages} in ${(result.totalMs / 1000).toFixed(1)} s`;
     status(errors
       ? `Compiled with ${errors} error${errors > 1 ? "s" : ""}.`
-      : `Compiled: ${pages}, ${(result.totalMs / 1000).toFixed(1)} s.` +
+      : (result.upToDate ? `Up to date: ${pages}, nothing changed since the last compile.`
+        : `Compiled: ${pages}, ${(result.totalMs / 1000).toFixed(1)} s.`) +
         (cites ? ` ${cites} citation${cites > 1 ? "s" : ""} still undefined.` : ""),
       errors ? "bad" : cites ? "warn" : "ok");
     enable(["publish"], !!result.pdf);
     enable(["downloadPdf"], !!result.pdf || !!result.dvi);
     enable(["showInPdf"], !!state.synctexDoc);
+    // A slow machine compile is offered the tab's engine (offerTab()).
+    if (backend === "machine") offerTab(result, compiler).catch(() => {});
 
-    // What the compile wrote besides its build outputs -- xref-*.tex,
-    // pdfa.xmpi -- joins the project lane, and the tree shows it.
-    await reconcileOpenFile(await refreshFiles());
+    // An up-to-date answer wrote nothing: no file to show, nothing to sync.
+    if (!result.upToDate) {
+      // What the compile wrote besides its build outputs -- xref-*.tex,
+      // pdfa.xmpi -- joins the project lane, and the tree shows it.
+      await reconcileOpenFile(await refreshFiles());
 
-    // The disk just changed under the compile's feet; put the result on the branch.
-    scheduleSync();
+      // The disk just changed under the compile's feet; put the result on the branch.
+      scheduleSync();
+    }
   } catch (err) {
-    if (err.cancelled) {
+    if (onlyIfCurrent) {
+      // Only a look: the click compiles, and says what went wrong then.
+      if (!err.cancelled) log(`could not tell whether the last PDF is current (${err.message})`, "warn");
+    } else if (err.cancelled) {
       log("compile stopped", "warn");
       status("Compile stopped.", "warn");
       $("compilestate").textContent = "stopped";
@@ -2265,16 +4159,144 @@ async function runCompile() {
     release?.();
     state.compiling = false;
     state.compileToken = null;
+    state.compileBackend = null;
+    state.compileQuiet = false;
     compileButton(false);
-    // Edits saved while this compile ran asked for one more.
-    if (state.compileAgain) {
+    // A click that came during the boot's look compiles now.
+    if (state.compileAfterCheck) {
+      state.compileAfterCheck = false;
+      setTimeout(() => runCompile(), 0);
+    } else if (state.compileAgain) {
+      // Edits saved while this compile ran asked for one more.
       state.compileAgain = false;
       if ($("autoCompile").checked) setTimeout(() => runCompile(), 0);
+    } else if (dumpAfter) {
+      // The next compile's preamble, dumped while nobody waits on it.
+      buildPreamble(dumpAfter);
+    } else if (keepAfter) {
+      keepPreamble(keepAfter);
     }
   }
 }
 
+/**
+ * The machine's own TeX tree, for the files BusyTeX's packs lack
+ * (src/tex/busytex.js; files.js treeFiles()), looked up as the engine asking
+ * would (`progname`: pdflatex or xelatex). Called with the guest held by the
+ * compile; the chroot's mounts come back first if a sync took them down.
+ *
+ * A file that belongs to a font package the machine has installed brings the
+ * rest of that package (fontPackageFiles()): its .fd, metrics, fonts and
+ * maps, which no source names. A file the machine does not have, from a TeX
+ * Live package its index names (planInstall()), comes with the whole package
+ * from the mirror's container, unpacked in memory on the machine
+ * (files.js containerFiles()) and never installed: installing Lato for the
+ * resume wrote 117.5 MB to the branch on the next sync, for a compile that
+ * needed the files and not the install. A pack of tracked copies used to
+ * carry Lato.
+ *
+ * `fonts(families)` is the same for a font family a XeLaTeX source names
+ * (\setmainfont{Inria Sans}): the family's OpenType and TrueType files, by
+ * the owner map (familyFiles()), and nothing more -- the rest of a font
+ * package is pdfTeX's metrics and maps.
+ *
+ * A machine with no distribution or no TeX has nothing to give, and a
+ * failure to ask is the same: the compile then reports the missing file, as
+ * before. A Stop is a Stop.
+ */
+function machineTree(token, { progname = "pdflatex", engine = "BusyTeX" } = {}) {
+  const run = cancellable(guestRun, token);
+  const read = (names) => texFiles.treeFiles(run, state.emulator, names, { progname });
+  const find = async (names, { whole = true } = {}) => {
+    try {
+      if (!state.chrootReady) await ensureChroot();
+      const found = await read(names);
+      const installer = await autoInstaller();
+      if (!installer) return found;
+      const companions = whole ? fontPackageFiles(installer.map, installer.fontPackage, found.keys())
+        .filter((name) => !found.has(name)) : [];
+      if (companions.length) for (const [name, bytes] of await read(companions)) found.set(name, bytes);
+      const absent = names.filter((name) => !found.has(name));
+      const plan = absent.length
+        ? planInstall({ map: installer.map, missingFiles: absent, installable: installer.installable })
+        : { packages: [], reasons: new Map() };
+      for (const pkg of plan.packages) {
+        // An APK entry is on the disk by definition; only a TeX Live
+        // package has a container to unpack.
+        const entry = installer.entry(pkg);
+        if (!entry || !entry.tl || !entry.file) continue;
+        try {
+          if (!await preambleModule.ensureFormatDir(run)) throw new Error("no tmpfs over the chroot's /run");
+          const onDisk = (await alpineModule.archivesPresent(run, [entry.file])).has(entry.file);
+          const bytes = onDisk ? null : new Uint8Array(await fetchArrayBuffer(PROFILE.tlnetPackagesUrl + entry.file));
+          const started = performance.now();
+          const unpacked = await texFiles.containerFiles(run, state.emulator, { file: entry.file, bytes });
+          for (const [name, data] of unpacked) if (!found.has(name) && (whole || names.includes(name))) found.set(name, data);
+          log(`${engine} unpacked ${entry.file} (${unpacked.size} files) in memory for ` +
+              `${(plan.reasons.get(pkg) || []).join(", ")}, without installing it ` +
+              `(${((performance.now() - started) / 1000).toFixed(1)} s)`);
+        } catch (err) {
+          // What was found still goes to the engine; the log names the rest.
+          if (err.cancelled) throw err;
+          log(`unpacking ${entry.file} for ${engine} failed: ${err.message}`, "bad");
+        }
+      }
+      return found;
+    } catch (err) {
+      if (err.cancelled) throw err;
+      log(`the machine's TeX tree could not be asked for ${names.join(", ")} (${err.message})`, "warn");
+      return new Map();
+    }
+  };
+  return {
+    find,
+    fonts: async (families) => {
+      const installer = await autoInstaller();
+      const names = installer ? [...new Set(families.flatMap((family) => familyFiles(installer.map, family)))] : [];
+      return names.length ? find(names, { whole: false }) : new Map();
+    }
+  };
+}
+
 /** A line above the PDF saying what it is, or nothing. */
+/**
+ * The main document's PDF as the disk holds it, shown once a boot is done,
+ * the way an editor reopens a project with its last preview -- without a
+ * click, and without a pass.
+ *
+ * When this browser kept the digest of that document's last machine compile
+ * (upToDate() in src/tex/compile.js) and the disk still matches it, this is
+ * that compile's answer, as a click would give it: Download and Publish follow
+ * it, the console says so. Otherwise the disk's PDF is shown as what it is,
+ * the last compile's, which edits since may have outdated; nothing hands it
+ * on (Download and Publish wait for a compile) and the viewer says so. A
+ * compile clicked meanwhile wins: its PDF replaces this one, and a click
+ * during the look runs as soon as the look ends (runCompile()).
+ */
+async function showLastPdf() {
+  if (!state.booted || state.compiling || state.lastResult || viewer.doc) return;
+  let job;
+  try { job = jobName(); } catch { return; }
+  if (engineKind() === "machine" && keptDigest(formatKey(job, $("compiler").value))) {
+    await runCompile({ onlyIfCurrent: true });
+    if (state.lastResult || viewer.doc) return;
+  }
+  if (state.compiling) return;
+  const outputs = await guestLock.run(() =>
+    texFiles.readMany(guestRun, state.emulator, [`${job}.pdf`, `${job}.synctex.gz`]));
+  const pdf = outputs.get(`${job}.pdf`);
+  // A compile clicked while the files were read is the answer now.
+  if (!pdf || state.compiling || state.lastResult || viewer.doc) return;
+  const synctexBytes = outputs.get(`${job}.synctex.gz`);
+  const synctex = synctexBytes ? await parseSynctex(synctexBytes).catch(() => null) : null;
+  if (state.compiling || state.lastResult || viewer.doc) return;
+  state.synctexDoc = synctex;
+  pdfNotice(`The PDF of ${job}.tex as the machine's last compile left it; edits since then show once you compile.`);
+  await showPdf(pdf);
+  enable(["showInPdf"], !!state.synctexDoc);
+  log(`showing ${job}.pdf from the disk, as the last compile wrote it`);
+}
+
 function pdfNotice(text) {
   const el = $("pdfnotice");
   el.textContent = text || "";
@@ -2299,8 +4321,13 @@ $("downloadPdf").addEventListener("click", () => {
   // can have moved on, and the extension is the artifact's, not a default.
   const ext = result.pdf ? "pdf" : "dvi";
   const name = `${result.job || jobName()}.${ext}`;
-  const blob = new Blob([bytes], { type: result.pdf ? "application/pdf" : "application/x-dvi" });
-  const url = URL.createObjectURL(blob);
+  saveBytes(bytes, name, result.pdf ? "application/pdf" : "application/x-dvi");
+  status(`Downloading ${name}.`, "ok");
+});
+
+/** Bytes the page holds, handed to the browser as a download. */
+function saveBytes(bytes, name, type = "application/octet-stream") {
+  const url = URL.createObjectURL(new Blob([bytes], { type }));
   const anchor = document.createElement("a");
   anchor.href = url;
   anchor.download = name;
@@ -2308,7 +4335,57 @@ $("downloadPdf").addEventListener("click", () => {
   anchor.click();
   anchor.remove();
   setTimeout(() => URL.revokeObjectURL(url), 30000);
-  status(`Downloading ${name}.`, "ok");
+}
+
+/**
+ * One project file, downloaded: the editor's text when it is the open file
+ * with edits not yet saved, otherwise the disk's bytes, read with the guest
+ * held -- a copy the page kept may be one a compile has since rewritten.
+ */
+async function downloadFile(path) {
+  try {
+    const name = path.split("/").pop();
+    if (path === state.currentFile && state.dirty && !state.previewing) {
+      saveBytes(toBytes(view.state.doc.toString()), name);
+    } else {
+      saveBytes(await guestLock.run(() => readProjectFile(path)), name);
+    }
+    status(`Downloading ${name}.`, "ok");
+  } catch (err) {
+    report(err);
+  }
+}
+
+/**
+ * The whole project as one .zip (src/tex/zip.js): what Overleaf imports, a
+ * journal's upload takes, and a copy kept elsewhere is. The sources only --
+ * build outputs, the main document's compiled PDF, and paths no git tree
+ * holds (a .git/) are left out, as the branch's project/ leaves them -- read
+ * off the disk in one guest command, after the open file's edits are saved.
+ */
+$("zipProject").addEventListener("click", async () => {
+  if (!state.booted) return;
+  $("zipProject").disabled = true;
+  try {
+    status("Reading the project's files…", "idle");
+    const artifact = state.mainDoc ? `${jobOf(state.mainDoc)}.pdf` : null;
+    const found = await guestLock.run(async () => {
+      if (state.dirty) await saveNow();
+      const paths = state.files.filter((path) => projectModule.isTreePath(path) &&
+        !projectModule.isBuildOutput(path) && path !== artifact);
+      return texFiles.readMany(guestRun, state.emulator, paths);
+    });
+    const files = [...found].sort(([a], [b]) => (a < b ? -1 : 1)).map(([path, bytes]) => ({ path, bytes }));
+    const archive = await zip(files);
+    const name = `${state.host.repo}-${state.machine.branch}.zip`.replace(/[^A-Za-z0-9._-]+/g, "-");
+    saveBytes(archive, name, "application/zip");
+    log(`${name}: ${files.length} file${files.length === 1 ? "" : "s"}, ${(archive.length / 1048576).toFixed(2)} MB`, "ok");
+    status(`Downloading ${name}.`, "ok");
+  } catch (err) {
+    report(err);
+  } finally {
+    $("zipProject").disabled = !state.booted;
+  }
 });
 
 /**
@@ -2317,88 +4394,173 @@ $("downloadPdf").addEventListener("click", () => {
  * Two files bake this in beside the machine's package repository: owner.map
  * says which package ships which resource file, and repo.json says each
  * package's file name and the packages here it depends on. Both are written
- * by the image builder, so installing from the repository needs no network.
- * The page also fetches the repository index served beside it -- spikes/tex/
- * repo/, refresh-repo.mjs -- and merges it over the baked one: a package
- * added to extras/ after the image was built (a font make-apk.mjs packed) is
- * then installable too, its archive fetched from the same static origin and
- * staged onto the disk before apk runs. A machine built the old way -- a
- * blank disk, or one provisioned before images existed -- has no baked index
- * and the served one alone is enough; when there is neither, a missing file
- * is the error it always was.
+ * by the image builder, which also bakes the TeX Live 2026 containers, so
+ * installing a missing TL package needs no network. The page also fetches the
+ * TeX Live index served beside it (spikes/tex/tlnet/, written by tlnet.mjs)
+ * and merges it over the baked one: a package added to the served index after
+ * the image was built is still installable, its container fetched from the
+ * same static origin and staged onto the disk before tlmgr runs. A machine
+ * built before the mirror has an APK index instead; those entries install
+ * through apk, and their files are already on its disk. When there is no
+ * index at all, a missing file is the error it always was.
+ *
+ * Loading it used to be most of a first compile's overhead: 4.7 s before the
+ * first pass, measured in the smoke run, to copy the 4.5 MB owner map off the
+ * disk through the share and then fetch and parse the served copy -- which
+ * was the same bytes. Now the baked copy comes from beside the image when
+ * image.json vouches for it (diskIndex), an identical served index is not
+ * parsed a second time, and boot starts the load as soon as the machine is
+ * up, so a compile usually finds it done.
  */
-async function autoInstaller() {
-  if (state.imagePackages !== undefined) return state.imagePackages;
-  state.imagePackages = null;
+function autoInstaller() {
+  // The promise, not its value: a compile that starts while boot's load is in
+  // flight waits for it, where a flag set at the start would have handed that
+  // compile no installer at all.
+  state.imagePackages ??= loadInstaller();
+  return state.imagePackages;
+}
+
+async function loadInstaller() {
   try {
-    const dir = alpineModule.CACHE.replace(/^\//, "");
-    const read = async (name) =>
-      new TextDecoder().decode(await texFiles.readDiskFile(guestRun, state.emulator, { path: `${dir}/${name}` }));
-    let disk = null;
-    try {
-      disk = {
-        map: parseOwnerMap(await read("owner.map")),
-        repo: new Map(Object.entries(JSON.parse(await read("repo.json"))))
-      };
-    } catch {
-      // Nothing baked beside this machine's image; the served index may still
-      // carry everything.
-    }
-    const served = await servedIndex();
+    const [diskText, servedText] = await Promise.all([diskIndex(), servedIndex()]);
+    const parse = (text) => {
+      if (!text) return null;
+      try {
+        return { map: parseOwnerMap(text.owner), repo: new Map(Object.entries(JSON.parse(text.repo))) };
+      } catch { return null; }
+    };
+    // Nothing baked beside this machine's image leaves disk null; the served
+    // TeX Live index may still carry everything. A served index that is the
+    // baked one adds nothing to the merge.
+    const disk = parse(diskText);
+    const same = !!disk && !!servedText &&
+      servedText.owner === diskText.owner && servedText.repo === diskText.repo;
+    const served = same ? null : parse(servedText);
     const { map, repo, staged } = mergeInstallIndex(disk, served);
     if (map.size && repo.size) {
       log(`the machine carries ${repo.size} installable packages and ${map.size} package-file mappings`);
       const beyond = [...repo.keys()].filter((name) => !staged.has(name));
       if (beyond.length) {
-        log(`the served repository adds ${beyond.length === 1 ? "a package" : "packages"} ` +
+        log(`the served TeX Live index adds ${beyond.length === 1 ? "a package" : "packages"} ` +
             `the machine does not carry yet: ${beyond.join(", ")}`);
       }
-      state.imagePackages = {
+      // Containers known to be on the disk: learned from the guest, never
+      // assumed from the index, which lists what can be installed.
+      const onDisk = new Set();
+      return {
         map,
         maxRounds: 3,
         installable: new Set(repo.keys()),
+        // A TeX Live package that brings map files: its fonts travel with it
+        // when BusyTeX takes it from the machine (packages.js fontPackageFiles()).
+        fontPackage: (name) => { const entry = repo.get(name); return !!(entry && entry.tl && entry.maps); },
+        // A package's index entry ({file, tl, ...}): BusyTeX unpacks a TeX
+        // Live package's container itself rather than install it (machineTree()).
+        entry: (name) => repo.get(name) || null,
         install: async (names) => {
-          // The bytes a staged install lacks: fetched from the app's own
-          // origin, written into the 9p share, and copied onto the disk the
-          // same way provisioning stages its packages. A staged package stays
-          // staged: the file is on the disk from here on, whether or not the
-          // apk run after it succeeds.
-          for (const name of packagesToFetch(names, repo, staged)) {
-            const entry = repo.get(name);
-            const bytes = await fetchArrayBuffer(PROFILE.repoPackagesUrl + entry.file);
-            await state.emulator.create_file(entry.file, new Uint8Array(bytes));
-            await alpineModule.stage(guestRun, { name: entry.file });
-            staged.add(name);
-            log(`fetched ${entry.file} from the served repository (${(bytes.byteLength / 1048576).toFixed(1)} MB)`);
+          // The containers tlmgr is about to need, once the installed packages
+          // are known (installFromTl's beforeInstall): what the disk already
+          // has is used, the rest fetched from the app's own origin, written
+          // into the 9p share and copied onto the disk, where it stays. The
+          // image carries no containers since the mirror came off it (1.1 GB
+          // of a disk with ~300 MB free); a machine built before that has
+          // them all, and the check finds them. A machine's baked APK entries
+          // are on its disk by definition and are never fetched.
+          const fetchMissing = async (missing) => {
+            const wanted = missing.filter((name) => !onDisk.has(name));
+            const present = await alpineModule.archivesPresent(guestRun, wanted.map((name) => repo.get(name).file));
+            for (const name of wanted) {
+              const entry = repo.get(name);
+              if (present.has(entry.file)) { onDisk.add(name); continue; }
+              const bytes = await fetchArrayBuffer(PROFILE.tlnetPackagesUrl + entry.file);
+              await state.emulator.create_file(entry.file, new Uint8Array(bytes));
+              await alpineModule.stage(guestRun, { name: entry.file, dir: alpineModule.TL_ARCHIVE });
+              onDisk.add(name);
+              log(`fetched ${entry.file} from the TeX Live mirror (${(bytes.byteLength / 1048576).toFixed(1)} MB)`);
+            }
+          };
+          const tl = names.filter((name) => repo.get(name)?.tl);
+          const apk = names.filter((name) => !repo.get(name)?.tl);
+          const added = [];
+          let output = "";
+          if (tl.length) {
+            const result = await alpineModule.installFromTl(guestRun, { names: tl, repo, beforeInstall: fetchMissing });
+            added.push(...result.added);
+            output += result.output;
           }
-          return alpineModule.installFromRepo(guestRun, { names, repo });
+          if (apk.length) {
+            const result = await alpineModule.installFromRepo(guestRun, { names: apk, repo });
+            added.push(...result.added);
+            output += result.output;
+          }
+          return { added, output };
         }
       };
     }
   } catch {
     // No repository to install from; compile exactly as before.
   }
-  return state.imagePackages;
+  return null;
 }
 
 /**
- * The repository index served beside the app, or null where there is none.
- * Missing files are not an error: a deployment without the spike's artifacts
- * compiles exactly as it did before this existed.
+ * The install index baked onto this machine's disk, as text: owner.map and
+ * repo.json from /var/cache/packages, or null for a machine without them.
+ *
+ * A machine running on the served image carries the copies the builder wrote
+ * beside that image, byte for byte, and image.json records their digests. A
+ * fetch that matches them is the disk's index without the guest -- 4.5 MB
+ * through the share is seconds of a first compile. Anything else -- an image
+ * built before the digests, a copy beside the image that a half-finished
+ * rebuild replaced, a page without SubtleCrypto -- reads the disk, as before.
+ */
+async function diskIndex() {
+  const baked = state.imageMeta && state.imageMeta.index;
+  if (baked) {
+    try {
+      const [owner, repo] = await Promise.all([
+        verifiedText(IMAGE.ownerMap, baked.ownerMap), verifiedText(IMAGE.repo, baked.repo)
+      ]);
+      if (owner !== null && repo !== null) return { owner, repo };
+    } catch { /* read the disk instead */ }
+  }
+  try {
+    const dir = alpineModule.CACHE.replace(/^\//, "");
+    const read = async (name) =>
+      new TextDecoder().decode(await texFiles.readDiskFile(guestRun, state.emulator, { path: `${dir}/${name}` }));
+    return { owner: await read("owner.map"), repo: await read("repo.json") };
+  } catch {
+    return null;
+  }
+}
+
+/** A served file's text when its SHA-256 is the one given, else null. */
+async function verifiedText(url, sha256) {
+  if (typeof sha256 !== "string" || !sha256) return null;
+  const response = await fetch(new URL(url, location.href));
+  if (!response.ok) return null;
+  const bytes = new Uint8Array(await response.arrayBuffer());
+  const digest = new Uint8Array(await crypto.subtle.digest("SHA-256", bytes));
+  const hex = [...digest].map((b) => b.toString(16).padStart(2, "0")).join("");
+  return hex === sha256 ? new TextDecoder().decode(bytes) : null;
+}
+
+/**
+ * The TeX Live index served beside the app, as text, or null where there is
+ * none. Missing files are not an error: a deployment without the spike's
+ * artifacts compiles exactly as it did before this existed. Text, so the
+ * caller can tell an index identical to the baked one before parsing it.
  */
 async function servedIndex() {
   try {
     const get = async (name) => {
-      const response = await fetch(PROFILE.repoIndexUrl + name);
+      const response = await fetch(PROFILE.tlnetIndexUrl + name);
       if (!response.ok) return null;
       return await response.text();
     };
     const [ownerText, repoText] = await Promise.all([get("owner.map"), get("repo.json")]);
     if (!ownerText || !repoText) return null;
-    return {
-      map: parseOwnerMap(ownerText),
-      repo: new Map(Object.entries(JSON.parse(repoText)))
-    };
+    return { owner: ownerText, repo: repoText };
   } catch {
     return null;
   }
@@ -2435,6 +4597,13 @@ async function releaseChrootMounts() {
 function showPasses(result) {
   const el = $("passes");
   el.innerHTML = "";
+  if (result.upToDate) {
+    const row = document.createElement("div");
+    row.className = "p";
+    row.title = "Nothing changed since the last compile: its PDF is shown. Clean compiles from scratch.";
+    row.innerHTML = `<span>up to date</span><b>${(result.totalMs / 1000).toFixed(1)} s</b><span>no pass</span>`;
+    el.appendChild(row);
+  }
   for (const p of result.passes) {
     const row = document.createElement("div");
     row.className = "p";
@@ -2453,7 +4622,8 @@ function showPasses(result) {
     const row = document.createElement("div");
     row.className = "p";
     const name = document.createElement("span");
-    name.textContent = tool.tool;
+    name.textContent = tool.browser ? `${tool.tool} (browser)` : tool.tool;
+    if (tool.browser) row.title = "Run in this tab with BusyTeX's biber";
     const took = document.createElement("b");
     took.textContent = tool.ran ? `${(tool.ms / 1000).toFixed(1)} s` : "not run";
     const exit = document.createElement("span");
@@ -2516,9 +4686,18 @@ function applyDiagnostics() {
         open: state.currentFile, main: diagnosticsState.main, files: state.files
       })
     : [];
-  view.dispatch(setDiagnostics(view.state, placed.map((d) => ({
-    ...rangeFor(d.line), severity: d.severity, message: d.message
-  }))));
+  // chktex's marks for this file, on the exact text they point at.
+  const lint = (lintOn() && state.lint.get(state.currentFile)) || [];
+  const doc = view.state.doc;
+  const lintRanges = lint.filter((d) => d.line <= doc.lines).map((d) => {
+    const line = doc.line(d.line);
+    const from = Math.min(line.from + d.column - 1, line.to);
+    return { from, to: Math.min(Math.max(from + d.length, from), line.to), severity: d.severity, message: d.message, source: "chktex" };
+  });
+  view.dispatch(setDiagnostics(view.state, [
+    ...placed.map((d) => ({ ...rangeFor(d.line), severity: d.severity, message: d.message })),
+    ...lintRanges
+  ]));
 }
 
 function showDiagnostics(logResult, job) {
@@ -2527,23 +4706,27 @@ function showDiagnostics(logResult, job) {
     items.push({ severity: "error", line: error.line, file: error.file, message: error.message });
   }
   for (const warning of logResult.warnings) {
-    if (warning.kind === "rerun") continue;
+    // A rerun request is the chain's business, and the undefined summary
+    // repeats the warnings that name each reference.
+    if (warning.kind === "rerun" || warning.kind === "undefined") continue;
     items.push({ severity: "warning", line: warning.line, file: warning.file, message: warning.message });
   }
-  diagnosticsState.items = items;
+  // A cascade -- an error a character at a time -- is one row with a count.
+  const shown = collapseRepeats(items);
+  diagnosticsState.items = shown;
   diagnosticsState.main = `${job}.tex`;
   applyDiagnostics();
 
   const el = $("diagnostics");
   el.innerHTML = "";
-  if (!items.length) {
+  if (!shown.length) {
     const empty = document.createElement("div");
     empty.className = "d";
     empty.textContent = "No problems reported.";
     el.appendChild(empty);
     return;
   }
-  for (const item of items) {
+  for (const item of shown) {
     const row = document.createElement("div");
     row.className = `d ${item.severity}`;
     const where = document.createElement("span");
@@ -2554,7 +4737,7 @@ function showDiagnostics(logResult, job) {
     where.textContent = (item.line ? `line ${item.line}` : "—") +
                         (item.file ? ` · ${item.file}` : "");
     const message = document.createElement("span");
-    message.textContent = item.message;
+    message.textContent = item.count > 1 ? `${item.message} ×${item.count}` : item.message;
     row.append(where, message);
     row.addEventListener("click", async () => {
       // Same placement as the gutter: a project file opens at its line, a
@@ -2626,7 +4809,7 @@ const pdfWrap = $("pdfwrap");
 function destroyPdf(doc) {
   try { doc.loadingTask.destroy().catch(() => {}); } catch { /* already gone */ }
 }
-const VIEWER_CONTROLS = ["prevPage", "nextPage", "zoomOut", "zoomIn", "zoomFit", "pdfSearch", "searchPrev", "searchNext"];
+const VIEWER_CONTROLS = ["prevPage", "pageInput", "nextPage", "zoomOut", "zoomIn", "zoomFit", "pdfSearch", "searchPrev", "searchNext"];
 
 /**
  * Show a compiled PDF, or nothing. A new document goes where the reader was
@@ -2644,14 +4827,22 @@ async function showPdf(bytes) {
   // pdf.js takes ownership of the buffer it is given, so hand it a copy: the
   // bytes also belong to the compile result, which the publish button reuses.
   const doc = await pdfjs.getDocument({ data: bytes.slice() }).promise;
-  const pdfPages = [];
-  const sizes = [];
-  for (let i = 1; i <= doc.numPages; i++) {
-    const page = await doc.getPage(i);
-    const vp = page.getViewport({ scale: 1 });
-    pdfPages.push(page);
-    sizes.push({ width: vp.width, height: vp.height });
+  // Every page's size is needed before the first is placed, and pdf.js answers
+  // getPage() from its worker: asked one at a time, a long document waited a
+  // worker round trip a page before the viewer appeared. Asked together, the
+  // worker answers them as a batch.
+  if (gen !== viewer.gen) { destroyPdf(doc); return; }
+  let pdfPages;
+  try {
+    pdfPages = await Promise.all(Array.from({ length: doc.numPages }, (_, i) => doc.getPage(i + 1)));
+  } catch (err) {
+    destroyPdf(doc);
+    throw err;
   }
+  const sizes = pdfPages.map((page) => {
+    const vp = page.getViewport({ scale: 1 });
+    return { width: vp.width, height: vp.height };
+  });
   if (gen !== viewer.gen) { destroyPdf(doc); return; }
 
   for (const p of viewer.pages) if (p.task) p.task.cancel();
@@ -2674,6 +4865,7 @@ function clearViewer() {
   $("pdfpages").innerHTML = "";
   $("pdfpages").style.height = "0px";
   $("pageLabel").textContent = "";
+  $("pageInput").value = "";
   $("zoomLabel").textContent = "";
   $("searchCount").textContent = "";
   enable(VIEWER_CONTROLS, false);
@@ -2749,7 +4941,9 @@ function scheduleDraw() {
       }
     });
     const current = currentPage(pdfWrap.scrollTop, pdfWrap.clientHeight, viewer.geometry);
-    $("pageLabel").textContent = `${current + 1} / ${viewer.pages.length}`;
+    $("pageLabel").textContent = `/ ${viewer.pages.length}`;
+    // Not under a reader typing a page number into it.
+    if (document.activeElement !== $("pageInput")) $("pageInput").value = String(current + 1);
   });
 }
 
@@ -2785,12 +4979,24 @@ async function drawPage(index) {
 pdfWrap.addEventListener("scroll", scheduleDraw, { passive: true });
 
 // Fit-width follows the pane: a dragged split or a resized window refits.
+// In the next frame, once per frame, not inside the callback: refitting
+// resizes the pages inside the pane it observes, and doing that in the
+// callback is a resize the browser must deliver in the same frame -- a
+// panel drag reported "ResizeObserver loop completed with undelivered
+// notifications" in the status bar as a script error. The pane reserves its
+// scrollbar's gutter (tex.html), so a refit that makes the scrollbar come or
+// go no longer changes the width it was fitted to.
+let refitFrame = 0;
 new ResizeObserver(() => {
-  if (viewer.doc && viewer.fit) {
-    const scale = fitWidth(viewer.sizes.map((s) => s.width), pdfWrap.clientWidth);
-    if (Math.abs(scale - viewer.scale) > 0.005) setScale(scale, { fit: true });
-  }
-  scheduleDraw();
+  if (refitFrame) return;
+  refitFrame = requestAnimationFrame(() => {
+    refitFrame = 0;
+    if (viewer.doc && viewer.fit) {
+      const scale = fitWidth(viewer.sizes.map((s) => s.width), pdfWrap.clientWidth);
+      if (Math.abs(scale - viewer.scale) > 0.005) setScale(scale, { fit: true });
+    }
+    scheduleDraw();
+  });
 }).observe(pdfWrap);
 
 $("zoomIn").addEventListener("click", () => setScale(stepZoom(viewer.scale, 1)));
@@ -2814,6 +5020,17 @@ $("prevPage").addEventListener("click", () => {
 $("nextPage").addEventListener("click", () => {
   if (viewer.geometry) scrollToPage(currentPage(pdfWrap.scrollTop, pdfWrap.clientHeight, viewer.geometry) + 1);
 });
+// A page by number: Enter goes there, Escape gives the box back to the page in view.
+$("pageInput").addEventListener("focus", () => $("pageInput").select());
+$("pageInput").addEventListener("keydown", (event) => {
+  if (event.key === "Escape") { $("pageInput").blur(); return; }
+  if (event.key !== "Enter") return;
+  event.preventDefault();
+  const page = Number.parseInt($("pageInput").value, 10);
+  if (Number.isInteger(page) && viewer.geometry) scrollToPage(page - 1);
+  $("pageInput").blur();
+});
+$("pageInput").addEventListener("blur", scheduleDraw);
 
 // --- searching the PDF ----------------------------------------------------------------
 
@@ -3015,36 +5232,113 @@ $("showInPdf").addEventListener("click", () => {
  * costs the requests for one file and not for the project.
  *
  * A failure is not fatal: the dirty set survives it, the next sync retries,
- * and it must never break the machine sync that ran before it.
+ * and it must never break the machine sync that ran before it. So it is
+ * returned, not thrown: false when a push was tried and did not land, which
+ * the caller hands to the planner (planner.projectFailed()). True otherwise,
+ * including the cases where the lane is off -- retrying those changes nothing.
+ *
+ * It is two halves, so a sync can let the guest go between them
+ * (syncHeld()): readProjectChanges() reads the files from the guest, and
+ * pushProject() commits them, which is all network.
+ *
+ * @returns {Promise<boolean>}
  */
 async function commitProject({ message } = {}) {
-  if (!state.project || !state.host || !state.machine) return;
+  return pushProject(await readProjectChanges(), { message });
+}
+
+/**
+ * What the project lane owes, read off the disk: the frozen dirty set and
+ * the bytes of every path in it. Null when the lane is off or owes nothing.
+ * Called with the guest held.
+ */
+async function readProjectChanges() {
+  if (!state.project || !state.host || !state.machine) return null;
   // No lease means another tab owns the branch; this one runs the machine
   // but does not write it, and that includes the project lane.
-  if (!state.syncable) return;
+  if (!state.syncable) return null;
+  // A boot whose pull failed does not know the branch's project files, and
+  // an empty index would make this commit the workspace as the whole
+  // project. The machine lane still carries the edits; the next boot's pull
+  // finds them newer on the disk and owes them here.
+  if (!state.project.known) return null;
 
   const index = state.project.index;
   const dirty = state.project.dirty;
   // Frozen before the reads: a path saved again while this push is out stays
   // owed afterwards, which clearing the whole set on success used to forget.
   const carried = dirty.snapshot();
+  // Edits a queued save could not land (PendingSaves) are owed like any other
+  // dirty path, even if the user never opens the file again. They are newer
+  // than both the disk and the page's read copy, so they win when read below.
+  const pending = pendingSaves.snapshot();
   const adopting = index.size === 0;
   const paths = new Set(carried.keys());
+  for (const path of pending.keys()) paths.add(path);
   if (adopting) {
     for (const path of state.files) paths.add(path);
   }
-  if (!paths.size) return;
+  if (!paths.size) return null;
 
   const writes = [];
   const removes = [];
-  for (const path of paths) {
-    if (projectModule.isBuildOutput(path)) continue;
-    // An artifact, not a source: publishing is the lane that carries PDFs.
-    if (adopting && path.toLowerCase().endsWith(".pdf")) continue;
-    const bytes = await texFiles.maybeRead(guestRun, state.emulator, { path });
+  // A path no git tree can hold (a cloned repository's .git/) stays on the
+  // disk and off project/: GitHub refused the whole commit for it, on every
+  // retry (project.js isTreePath()).
+  noteOffBranch([...paths].filter((path) => !projectModule.isTreePath(path)));
+  // An artifact, not a source: publishing is the lane that carries PDFs.
+  const sent = [...paths].filter((path) => projectModule.isTreePath(path) &&
+    !projectModule.isBuildOutput(path) &&
+    !(adopting && path.toLowerCase().endsWith(".pdf")));
+  // Every path in one command (files.js readMany()): two round trips a file,
+  // read one by one, made the adoption of a whole workspace seconds of boot.
+  // A path the archive lacks is asked about once more on its own before it
+  // counts as a removal: the archive leaves out whatever tar could not read,
+  // for any reason, and a removal deletes the file from the branch -- only
+  // maybeRead() tells a missing file from a failed read (it throws on one).
+  const found = await texFiles.readMany(guestRun, state.emulator, sent);
+  for (const [path, bytes] of found) copies.put(path, bytes);
+  for (const path of sent) {
+    // A queued save that failed is the newest copy of the path; the archive
+    // may hold the older disk bytes or nothing at all.
+    const held = pending.get(path);
+    const bytes = held ?? found.get(path) ?? await texFiles.maybeRead(guestRun, state.emulator, { path });
     if (bytes === null) removes.push(path);
     else writes.push({ path, bytes });
   }
+  return { index, carried, writes, removes };
+}
+
+/**
+ * Say once a session which folders the project lane leaves off the branch
+ * because no git tree can hold their paths: each one's leading part up to
+ * the component that cannot be in a tree ("sub/.git/"), with a file count.
+ */
+const offBranchNoted = new Set();
+function noteOffBranch(paths) {
+  const groups = new Map();
+  for (const path of paths) {
+    const parts = path.split("/");
+    const bad = parts.findIndex((part) => !projectModule.isTreePath(part || "."));
+    const head = parts.slice(0, bad + 1).join("/") + (bad < parts.length - 1 ? "/" : "");
+    groups.set(head, (groups.get(head) || 0) + 1);
+  }
+  const fresh = [...groups].filter(([head]) => !offBranchNoted.has(head));
+  if (!fresh.length) return;
+  for (const [head] of fresh) offBranchNoted.add(head);
+  log(`project: ${fresh.map(([head, n]) => `${head} (${n} file${n === 1 ? "" : "s"})`).join(", ")} ` +
+      "stays on the machine's disk and off project/ on the branch: a git tree cannot hold a .git, " +
+      "\".\" or \"..\" path component, and GitHub refuses the whole commit for one", "warn");
+}
+
+/**
+ * Commit what readProjectChanges() read; needs no guest. A path saved again
+ * while the push is out stays owed (the dirty set was frozen at the read).
+ */
+async function pushProject(prepared, { message } = {}) {
+  if (!prepared) return true;
+  const { index, carried, writes, removes } = prepared;
+  const dirty = state.project.dirty;
   try {
     const note = state.project.note;
     const result = await projectModule.commit(state.host, {
@@ -3053,53 +5347,193 @@ async function commitProject({ message } = {}) {
     });
     if (note === state.project.note) state.project.note = null;
     state.project.index = result.index;
+    state.project.known = true;
     dirty.settle(carried);
+    // What the commit carried is on the branch; the browser's copy of it is
+    // no longer the only one.
+    if (journal && state.journalScope) journal.settle(state.journalScope, result.index).catch(() => {});
+    // Pending bytes the push carried stay pending: they are on the branch now,
+    // not on the disk, and only a write that lands drops them (saveNow(),
+    // writePendingSaves()). Dropped here, the editor reopened the disk's
+    // older text and the next boot pushed it back over the branch's.
     if (result.commit) {
       log(`project: ${result.files} file${result.files === 1 ? "" : "s"} ` +
           `-> ${result.commit.slice(0, 8)}`, "ok");
     }
+    return true;
   } catch (err) {
-    log("project: push failed — " + err.message + "; the next sync retries it", "warn");
+    log("project: push failed — " + err.message + "; it is tried again after the next idle stretch", "warn");
+    return false;
+  }
+}
+
+/**
+ * Write the disk's record of the project files it matches -- the branch's
+ * project/ as this session last knew it -- just before a machine sync
+ * captures the disk, so the machine commit carries a record that describes
+ * it (src/tex/project.js BASE_PATH, recordBase()). The next boot reads it
+ * to tell an edit made on this disk from one made on the branch. No write
+ * when it already says the same, and none from an index a failed pull left
+ * empty. A failure costs the next boot precision, not the sync.
+ */
+async function recordProjectBase() {
+  if (!state.project || !state.project.known) return;
+  try {
+    // A path whose newest bytes are still only in the page (a save that did
+    // not land) is recorded as the disk holds it, not as the index names it
+    // (project.js diskIndex()). maybeRead() for one the archive lacks: its
+    // absence alone does not prove the file is gone.
+    let index = state.project.index;
+    if (pendingSaves.size) {
+      const paths = [...pendingSaves.snapshot().keys()];
+      const found = await texFiles.readMany(guestRun, state.emulator, paths);
+      const onDisk = new Map();
+      for (const path of paths) {
+        onDisk.set(path, found.get(path) ?? await texFiles.maybeRead(guestRun, state.emulator, { path }));
+      }
+      index = await projectModule.diskIndex(index, onDisk);
+    }
+    state.project.recorded = await projectModule.recordBase(guestRun, state.emulator, index, {
+      previous: state.project.recorded
+    });
+  } catch (err) {
+    log(`project: the disk's record of its project files was not updated (${err.message}); ` +
+        "the next boot may name conflicts that are not", "warn");
   }
 }
 
 $("sync").addEventListener("click", () => doSync({}).catch(report));
 
-async function doSync({ autosave = false } = {}) {
+async function doSync({ autosave = false, lane = "full" } = {}) {
   // One sync at a time: the debounced autosave can be in flight when the Sync
   // button is pressed, and two syncs racing on one branch spend their conflict
   // replays on each other. Every caller joins the same queue, and the button
   // answers for the whole wait, not just for its own turn.
   if (!autosave) $("sync").disabled = true;
   const run = state.syncQueue.then(
-    () => doSyncOnce({ autosave }),
-    () => doSyncOnce({ autosave })
+    () => doSyncOnce({ autosave, lane }),
+    () => doSyncOnce({ autosave, lane })
   );
   state.syncQueue = run.catch(() => {});
   return run.finally(() => { if (!autosave) $("sync").disabled = false; });
 }
 
-async function doSyncOnce({ autosave = false } = {}) {
+async function doSyncOnce({ autosave = false, lane = "full" } = {}) {
   if (!state.machine) return;
-  // The whole sync holds the guest: the unmount, the flush and the snapshot
-  // must not have a compile pass or a terminal command between them.
+  // The sync holds the guest while it reads it: the unmount, the flush and
+  // the snapshot must not have a compile pass or a terminal command between
+  // them. It lets go once the disk and the project files are read
+  // (syncHeld()), not when the commits land: the uploads, ref updates and
+  // conflict replays are network, and holding the guest through them kept a
+  // compile clicked after one at "waiting for the machine…" for as long as
+  // the host took. The release is idempotent; this one covers every
+  // early return and throw.
   const release = await guestLock.acquire();
+  state.syncing = true;
   try {
-    return await syncHeld({ autosave });
+    return await syncHeld({ autosave, lane, release });
   } finally {
+    state.syncing = false;
     release();
   }
 }
 
-async function syncHeld({ autosave }) {
+/** The document's paths this tab changed that the branch's project/ lacks. */
+function owedPaths() {
+  if (!state.project) return [];
+  return [...state.project.dirty].filter((path) => !projectModule.isBuildOutput(path) && projectModule.isTreePath(path));
+}
+
+/**
+ * What this tab has not put on the branch, beside the Sync button: text not
+ * yet saved, files the project lane owes, a sync under way. Read once a
+ * second -- a keystroke, a save, a scan, a compile and a sync each change
+ * it, and a timer costs less than telling it from every one of them.
+ */
+function renderSyncState() {
+  const el = $("syncstate");
+  if (!state.booted || !state.project) {
+    el.textContent = "";
+    return;
+  }
+  const owed = state.project.known ? owedPaths() : [];
+  let text = "synced";
+  let owing = false;
+  let title = "Everything this tab changed is on the branch.";
+  if (state.syncing) {
+    text = "syncing…";
+    title = "Putting this machine's changes on the branch.";
+  } else if (state.dirty || pendingSaves.size) {
+    text = "unsaved";
+    owing = true;
+    title = "Edits not on the machine's disk yet: they are saved two seconds after typing stops (Ctrl+S saves now).";
+  } else if (!state.syncable) {
+    text = "not syncing";
+    owing = owed.length > 0;
+    title = "This tab does not hold the branch's lease (yet), so it writes nothing to the branch.";
+  } else if (owed.length) {
+    text = `${owed.length} to sync`;
+    owing = true;
+    title = `${owed.slice(0, 8).join(", ")}${owed.length > 8 ? ", …" : ""}: committed to the branch ` +
+      "fifteen seconds after the last edit, or press Sync.";
+  } else if (planner.machineOwed) {
+    title = "The document's files are on the branch. The machine's disk -- build files, installed " +
+      "packages -- follows after two idle minutes, when the tab is hidden, or on Sync.";
+  }
+  if (el.textContent !== text) el.textContent = text;
+  el.title = title;
+  el.className = `syncstate${owing ? " owed" : ""}`;
+}
+setInterval(renderSyncState, 1000);
+
+/**
+ * Leaving with work only this tab holds: the browser's own "Leave site?"
+ * question. Unsaved text and files the project lane owes go with the tab
+ * (AGENTS.md: closing it before syncing loses the dirty set). The machine
+ * lane's own changes are not asked about -- hiding the tab already syncs
+ * them, and the document's files are what a writer loses. Switch branch
+ * syncs first and asks its own question.
+ */
+addEventListener("beforeunload", (event) => {
+  if (state.leaving || !state.booted || !state.project) return;
+  // A leave taken while the machine was busy writes behind the guest lock and
+  // clears the editor's dirty flag to do it; that queued write is owed too, and
+  // has to ask before the tab goes.
+  if (!state.dirty && !pendingSaves.size && !queuedLeaveWrites.size &&
+      !(state.project.known && owedPaths().length)) return;
+  event.preventDefault();
+  event.returnValue = "";
+});
+
+async function syncHeld({ autosave, lane, release = () => {} }) {
   if (state.dirty) await saveNow();
+  await writePendingSaves();
   clearTimeout(state.syncTimer);
+  // The fast lane: the document's files only. The planner chose it, but the
+  // guards are read again here -- the branch must exist (a project-only
+  // first commit has no manifest) and the lease must be vouched for (this
+  // lane does not read it). Either missing, it is a full sync after all.
+  if (lane === "project" && state.machine.head && state.keeper && state.keeper.holds()) {
+    const prepared = await readProjectChanges();
+    release();
+    if (!await pushProject(prepared)) planner.projectFailed();
+    return { project: true };
+  }
   let result;
   try {
+    await recordProjectBase();
+    // The project's files are read with the guest still held, beside the
+    // disk the machine commit captures -- the same bytes as reading them
+    // after it, which is when they used to be read, still holding the guest.
+    const project = await readProjectChanges();
     await releaseChrootMounts();
     state.chrootReady = false;
+    // What the planner had heard of when the disk was read: a compile or a
+    // save that lands while the commits are out is still owed afterwards.
+    let mark;
     result = await state.machine.sync({
-      message: autosave ? "autosave" : undefined
+      message: autosave ? "autosave" : undefined,
+      onCaptured: () => { mark = planner.captured(); release(); }
     });
     if (result.skipped) {
       if (!autosave) status("Nothing to sync.", "idle");
@@ -3110,7 +5544,12 @@ async function syncHeld({ autosave }) {
       if (!autosave) status(`Synced to ${result.commit.slice(0, 8)}.`, "ok");
     }
     // The machine is on the branch; put its document there too, as files.
-    await commitProject();
+    // A project commit that did not land is still owed: synced() would
+    // otherwise clear every timer, and the branch's project/ waited for the
+    // next edit to be tried again.
+    const landed = await pushProject(project);
+    planner.synced(mark);
+    if (!landed) planner.projectFailed();
   } catch (err) {
     if (err instanceof ConflictError) {
       log("another writer moved the branch first; reload and reapply your edits", "bad");
@@ -3139,21 +5578,28 @@ $("publish").addEventListener("click", async () => {
   if (!state.lastResult || !state.lastResult.pdf) { status("Compile first.", "bad"); return; }
   $("publish").disabled = true;
   try {
-    const [owner, repo] = $("repo").value.trim().split("/");
-    const siteBranch = `${$("branch").value.trim()}-site`;
+    // The machine's branch, not the form's: the field stays editable after
+    // boot, and a site named from it would land beside some other branch.
+    const owner = state.host.owner;
+    const repo = state.host.repo;
+    const siteBranch = `${state.machine.branch}-site`;
     const job = state.lastResult.job || jobName();
+    // Everything interpolated is escaped: a job name may hold <, & or quotes.
     const index =
       "<!doctype html><meta charset=utf-8>" +
-      `<title>${job}</title>` +
+      `<title>${escapeHtml(job)}</title>` +
       "<body style=\"font:15px ui-monospace,monospace;max-width:64ch;margin:40px auto\">" +
-      `<h1>${job}</h1>` +
+      `<h1>${escapeHtml(job)}</h1>` +
       `<p><a href="./paper.pdf\">The compiled paper (PDF)</a></p>` +
-      `<p>Published from <code>${owner}/${repo}</code>, branch <code>${siteBranch}</code>.</p>` +
+      `<p>Published from <code>${escapeHtml(owner)}/${escapeHtml(repo)}</code>, ` +
+      `branch <code>${escapeHtml(siteBranch)}</code>.</p>` +
       "</body>";
+    const orphan = !!(state.host.constructor.capabilities &&
+                      state.host.constructor.capabilities.orphanCommit);
     const result = await publish({
       host: state.host,
       branch: siteBranch,
-      orphan: true,
+      orphan,
       message: `publish ${job}`,
       files: [
         { path: "index.html", bytes: toBytes(index) },
@@ -3161,6 +5607,12 @@ $("publish").addEventListener("click", async () => {
       ]
     });
     log(`published ${result.files} files to ${siteBranch} at ${result.commit.slice(0, 8)}`, "ok");
+    if (!orphan) {
+      // GitLab and Forgejo have no parentless commit; the site branch keeps a
+      // history instead of being replaced each time.
+      log(`${state.host.constructor.name} cannot replace a branch's history, so this ` +
+          "publish is a new commit on the site branch", "warn");
+    }
     status(`Published to ${siteBranch}.`, "ok");
   } catch (err) {
     report(err);
@@ -3226,7 +5678,51 @@ function showPanel(tab) {
   panel.collapsed = false;
   applyPanel();
   if (tab === "term" && state.booted) $("termInput").focus();
+  if (tab === "boot") captureDmesgOnce();
+  if (tab === "log") renderRawLog();
 }
+
+/**
+ * The last compile's log in the Log tab, as the engine wrote it -- BusyTeX's
+ * record of every run for the WASM lane, bibtex's and xdvipdfmx's included
+ * -- with error lines and warnings marked and the first error in view. The
+ * diagnostics list is what the parser made of it; this is the transcript
+ * itself, for what the parser does not read. Drawn when the tab is shown and
+ * when a compile lands while it is, once a result.
+ */
+let rawLogShown;
+function renderRawLog() {
+  const result = state.lastResult;
+  if (rawLogShown === result) return;
+  rawLogShown = result;
+  const pre = $("rawlog");
+  pre.textContent = "";
+  const text = result ? String(result.rawLog || result.logText || "") : "";
+  if (!text) {
+    pre.textContent = result ? "This compile left no log." : "No compile yet: the last compile's log shows here.";
+    return;
+  }
+  // Marked a line at a time; a log of megabytes is shown as it is.
+  if (text.length > 4 * 1048576) { pre.textContent = text; return; }
+  const out = document.createDocumentFragment();
+  let plain = [];
+  const flush = () => { if (plain.length) { out.append(plain.join("\n") + "\n"); plain = []; } };
+  for (const line of text.split(/\r?\n/)) {
+    const kind = line.startsWith("! ") ? "err" : /Warning:|^Overfull |^Underfull /.test(line) ? "warn" : null;
+    if (!kind) { plain.push(line); continue; }
+    flush();
+    const mark = document.createElement("span");
+    mark.className = kind;
+    mark.textContent = line + "\n";
+    out.append(mark);
+  }
+  flush();
+  pre.append(out);
+  const first = pre.querySelector(".err");
+  pre.scrollTop = first ? Math.max(0, first.offsetTop - pre.clientHeight / 3) : 0;
+}
+
+$("compilestate").addEventListener("click", () => showPanel("log"));
 
 for (const tab of document.querySelectorAll("#panel .tab")) {
   tab.addEventListener("click", () => showPanel(tab.dataset.pane));
@@ -3240,6 +5736,9 @@ $("panelClear").addEventListener("click", () => {
     if (state.terminal) state.terminal.clear();
   } else if (panel.tab === "console") {
     $("log").innerHTML = "";
+  } else if (panel.tab === "log") {
+    // Until the next compile, which draws its own.
+    $("rawlog").textContent = "";
   } else {
     $("bootlog").textContent = "";
     panel.bootLines = 0;
@@ -3298,7 +5797,7 @@ async function captureDmesg() {
   const name = `dmesg-${Date.now().toString(36)}.txt`;
   try {
     await guestRun(`dmesg > /mnt/${name} 2>&1; echo rc=$?`,
-      { until: (tail) => /rc=\d/.test(tail), timeoutMs: 30000 });
+      { until: fsModule.ended, timeoutMs: 30000 });
     const bytes = await state.emulator.read_file(name);
     const text = new TextDecoder().decode(bytes).trimEnd();
     if (text) {
@@ -3307,8 +5806,20 @@ async function captureDmesg() {
       for (const line of text.split(/\r?\n/)) appendBootLog(line);
     }
     await guestRun(`rm -f /mnt/${name}; echo rc=$?`,
-      { until: (tail) => /rc=\d/.test(tail), timeoutMs: 30000 });
+      { until: fsModule.ended, timeoutMs: 30000 });
   } catch { /* a convenience, not a promise */ }
+}
+
+/**
+ * The ring buffer into the Boot log, once, when that tab is first shown
+ * after a boot -- or at the end of the boot, if it is showing then. It holds
+ * the guest like any operation, so it never lands between another one's
+ * commands.
+ */
+function captureDmesgOnce() {
+  if (!state.dmesgOwed || !state.bootDone) return;
+  state.dmesgOwed = false;
+  guestLock.run(captureDmesg).catch(() => {});
 }
 
 /** One completed console line, straight from the terminal's own reader. */
@@ -3382,6 +5893,7 @@ async function runTerminalCommand(line) {
   try {
     // A compile or a sync may hold the guest. Until this command has the
     // turn, Ctrl+C must not go down the console: it would interrupt theirs.
+    stopWarmup();
     if (guestLock.busy) $("termInput").placeholder = "waiting for the machine…";
     release = await guestLock.acquire();
     termRunning = true;
@@ -3394,7 +5906,7 @@ async function runTerminalCommand(line) {
     // So completion is the marker or, only after an interrupt, the prompt.
     const output = await guestRun(wire, {
       timeoutMs: 10 * 60 * 1000,
-      until: (tail) => /rc=\d/.test(tail) || (termInterrupted && fsModule.atPrompt(tail))
+      until: (tail) => fsModule.ended(tail) || (termInterrupted && fsModule.atPrompt(tail))
     });
     const exits = output.match(/rc=(\d+)/g);
     const code = exits ? Number(exits[exits.length - 1].slice(3)) : null;
@@ -3465,3 +5977,7 @@ $("termInput").addEventListener("keydown", (event) => {
 $("termrow").addEventListener("click", (event) => {
   if (event.target !== $("termInput")) $("termInput").focus();
 });
+
+// Last, once every listener above is in place: a project named in the URL
+// opens by itself.
+openFromUrl();

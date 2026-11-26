@@ -1,47 +1,39 @@
-// Build the prebuilt TeX disk image: Alpine, the prepared package set, and the
-// rest of the distribution as a local apk repository, on one ext2 disk.
+// Build the prebuilt TeX disk image: Alpine 3.24, the prepared package set,
+// and the index of the TeX Live mirror tlmgr installs from, on one ext2 disk
+// (the mirror's containers are served beside the app and fetched on use).
 //
 // This is the page's provisioning done once, headless, and made permanent. It
 // boots the same emulator through the same guest helpers (format, unpack, apk
 // install, all through the 9p share), so what it produces is the disk a user
-// would have built by pressing Install TeX -- plus the repository and owner map
-// that let a later compile install what a document imports without a network.
-// The dump is what the page streams as the machine's base image; branches built
-// on it hold only their own writes.
+// would have built by pressing Install TeX -- plus the tlmgr repository, its
+// local database, and the owner map that let a later compile install what a
+// document imports without a network. The dump is what the page streams as the
+// machine's base image; branches built on it hold only their own writes.
 //
-// The repository is every texmf-dist-* package a compile can need: the family
-// minus -doc and -examples (source and prose for reading, gigabytes of it),
-// minus -dbg, and minus binextra (a symlink farm for tools no compile in this
-// app runs: latexmk, texdoc and friends). The engines are the prepared set's
-// job now -- it installs texlive-xetex, texlive-luatex and texlive-dvi, since
-// the editor's compiler menu offers all four Overleaf names -- so their trees
-// are installed content, not repository members. The one exclusion that is
-// about size rather than need is fontsextra: 897 MB compressed and 2070 MB
-// installed, which cannot fit a disk a browser will hand back. What a document
-// actually names instead arrives as a synthetic package: fontawesome5 and lato
-// are packed from their CTAN archives by make-apk.mjs, checked into extras/,
-// and join the repository as ordinary members. The owner map is built from the
-// archives' own file lists, so what it says a package provides is what the
-// package actually contains. There is no APKINDEX: apk index drops any package
-// whose dependencies it cannot see, and this repository is partial by design
-// (its members lean on the installed database), so instead repo.json names
-// every package's file and the packages here it depends on, and installs hand
-// apk the files by path.
+// The prepared set is Alpine's: 91 packages, the texmf collections the paper
+// opens and the engines the compiler menu offers, with their apk dependency
+// closure. Everything else a compile can ask for comes from tlnet.mjs's
+// mirror: every TeX Live package that ships a resource file the prepared set
+// does not, plus its dependency closure, 1548 packages as of the 2026
+// snapshot. Those are official tlpkg containers, not Alpine apks, and tlmgr
+// installs them; the local tlpdb tlnet.mjs generates is what makes Alpine's
+// texlive package look like an installation to tlmgr. There is deliberately no
+// install-tl run here: it rewrites Alpine's texmf.cnf, updmap.cfg and
+// fmtutil.cnf, and the machine needs those as the packages wrote them.
 //
 // Run from anywhere:  node spikes/tex/build-image.mjs
-// Needs manifest.json, packages/ and index/ from prepare.mjs. Takes one to
-// two hours; most of it is the same apk install the spike measured at 2243 s,
-// plus the format triggers and, at the end, a smoke compile per engine -- the
-// four compilers and dvipdfmx -- so the image is not shipped on "installed"
-// alone.
+// Needs manifest.json and packages/ from prepare.mjs, and tlnet/ from
+// tlnet.mjs (local.tlpdb, repo.json, owner.map, tlpkg/texlive.tlpdb and its
+// checksum, and every archive). Takes one to two hours; most of it is the apk
+// install, the format triggers, and the smoke compile per engine -- the four
+// compilers and dvipdfmx -- so the image is not shipped on "installed" alone.
 //
 // The output is spikes/tex/image/tex-disk.img and image.json beside it, both
 // gitignored: 2.5 GB of build product, regenerable by rerunning this.
 
 import { createRequire } from "node:module";
-import { readFileSync, writeFileSync, readdirSync, openSync, writeSync, closeSync, existsSync, mkdirSync, statSync } from "node:fs";
+import { readFileSync, writeFileSync, openSync, writeSync, closeSync, existsSync, mkdirSync, statSync } from "node:fs";
 import { createHash } from "node:crypto";
-import { gunzipSync } from "node:zlib";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -50,8 +42,9 @@ import { makeRunner } from "../../src/guest/runner.js";
 import * as guestFs from "../../src/guest/fs.js";
 import * as alpine from "../../src/guest/alpine.js";
 import { CMDLINE } from "../../app/guest-image.js";
-import { parseIndex, resolve, tarFileText, fetchAll } from "./prepare.mjs";
-import { ownerMap, repoIndexFrom } from "./repo-index.mjs";
+import { recordWarm } from "./warm-image.mjs";
+import { packImage } from "./pack-image.mjs";
+import { writeBootState } from "./boot-state.mjs";
 
 const require = createRequire(import.meta.url);
 const { V86 } = require("../../vendor/v86/libv86.js");
@@ -59,14 +52,21 @@ const { V86 } = require("../../vendor/v86/libv86.js");
 const HERE = dirname(fileURLToPath(import.meta.url));
 const ROOT = join(HERE, "..", "..");
 const PACKAGE_DIR = join(HERE, "packages");
-const EXTRA_DIR = join(HERE, "extras");
+const TL_DIR = join(HERE, "tlnet");
+const TL_ARCHIVE_DIR = join(TL_DIR, "archive");
+const TL_REPO_PATH = join(TL_DIR, "repo.json");
+const TL_OWNER_PATH = join(TL_DIR, "owner.map");
+const TL_TLPDB_PATH = join(TL_DIR, "tlpkg", "texlive.tlpdb");
+const TL_TLPDB_SHA_PATH = join(TL_DIR, "tlpkg", "texlive.tlpdb.sha512");
+const TL_LOCAL_PATH = join(TL_DIR, "local.tlpdb");
+const TL_META_PATH = join(TL_DIR, "tlnet.json");
 const IMAGE_DIR = join(HERE, "image");
 const IMAGE_PATH = join(IMAGE_DIR, "tex-disk.img");
 const META_PATH = join(IMAGE_DIR, "image.json");
 const OWNER_MAP_PATH = join(IMAGE_DIR, "owner.map");
 const REPO_JSON_PATH = join(IMAGE_DIR, "repo.json");
 
-const ROOTFS_NAME = "alpine-minirootfs-3.20.10-x86.tar.gz";
+const ROOTFS_NAME = "alpine-minirootfs-3.24.0-x86.tar.gz";
 const ROOTFS = join(ROOT, "vendor", "alpine", ROOTFS_NAME);
 
 // 2560 MiB, not the page's 1792: an image-backed machine reaches its disk
@@ -85,27 +85,6 @@ const FORMAT_TIMEOUT_MS = 1200000;     // mke2fs on 2.5 GiB writes ~100 MB of me
 // hour mark died with the disk in memory, so it is set well past anything
 // observed.
 const INSTALL_TIMEOUT_MS = 9000000;    // 2.5 h
-
-// Family members the repository does not carry: the documentation and example
-// packages, the meta-packages -- the repository names its members explicitly,
-// so a meta that only pulls others would be one line of indirection for
-// nothing -- and binextra, whose symlink farm exposes tools the compile chain
-// does not run. The engine packages are not here because the prepared set
-// installs them; a machine whose seeds change would see them reappear in the
-// repository through this list alone.
-const EXCLUDE = new Set([
-  "texlive", "texlive-binextra", "texlive-context", "texlive-dbg", "texlive-dev",
-  "texlive-doc", "texlive-full", "texlive-langextra",
-  "texlive-most",
-  "texmf-dist", "texmf-dist-binextra", "texmf-dist-binextra-doc", "texmf-dist-binextra-examples",
-  "texmf-dist-context", "texmf-dist-context-doc", "texmf-dist-context-examples",
-  "texmf-dist-doc", "texmf-dist-examples", "texmf-dist-full", "texmf-dist-full-examples",
-  "texmf-dist-fontsextra", "texmf-dist-fontsextra-doc", "texmf-dist-fontsextra-examples",
-  "texmf-dist-lang", "texmf-dist-luatex-doc", "texmf-dist-luatex-examples",
-  "texmf-dist-most", "texmf-dist-most-examples",
-  "texmf-dist-xetex-doc", "texmf-dist-xetex-examples"
-]);
-const EXCLUDE_SUFFIX = /-(doc|examples|dbg)$/;
 
 const sleep = (ms) => new Promise((resolve_) => setTimeout(resolve_, ms));
 const mb = (bytes) => (bytes / 1048576).toFixed(1);
@@ -170,7 +149,7 @@ async function boot() {
 
 // ------------------------------------------------------------ what goes in
 
-/** The 62 prepared packages, from the manifest prepare.mjs wrote. */
+/** The 91 prepared packages, from the manifest prepare.mjs wrote. */
 function preparedSet() {
   const path = join(HERE, "manifest.json");
   if (!existsSync(path)) {
@@ -180,43 +159,52 @@ function preparedSet() {
 }
 
 /**
- * The extra packages: the texmf-dist family minus what is installed, what a
- * compile cannot need, and what cannot fit -- resolved to a closure against
- * the same indexes prepare.mjs used, with the minirootfs and the prepared set
- * as the satisfied base.
+ * The TeX Live repository tlnet.mjs built.
+ *
+ * Everything the image needs comes from there: repo.json names the 1548
+ * containers and the in-repository dependencies, owner.map maps resource
+ * files to them, tlpkg/texlive.tlpdb and its checksum are what tlmgr reads,
+ * and local.tlpdb is the generated installation database. A missing piece is
+ * a build error, not a silent fallback to an image with no repository.
  */
-async function extraSet(index, manifest) {
-  const installedNames = new Set(manifest.packages.map((p) => p.name));
-
-  const rootfsPath = join(ROOT, "vendor", "alpine", ROOTFS_NAME);
-  const provided = (pkg) => (pkg.p || "").split(/\s+/)
-    .map((t) => t.replace(/=.*$/, "")).filter(Boolean);
-
-  const base = { names: new Map(), provides: new Set() };
-  const installedDb = parseIndex(await tarFileText(rootfsPath, "lib/apk/db/installed"), "base");
-  for (const pkg of installedDb) {
-    base.names.set(pkg.P, pkg);
-    for (const token of provided(pkg)) base.provides.add(token);
+function tlnetSet() {
+  const required = [
+    ["repo.json", TL_REPO_PATH], ["owner.map", TL_OWNER_PATH],
+    ["tlpkg/texlive.tlpdb", TL_TLPDB_PATH], ["tlpkg/texlive.tlpdb.sha512", TL_TLPDB_SHA_PATH],
+    ["local.tlpdb", TL_LOCAL_PATH], ["tlnet.json", TL_META_PATH]
+  ];
+  for (const [name, path] of required) {
+    if (!existsSync(path)) {
+      throw new Error(`no spikes/tex/tlnet/${name}; run node spikes/tex/tlnet.mjs first`);
+    }
   }
-  const byName = new Map();
-  for (const pkg of index) if (!byName.has(pkg.P)) byName.set(pkg.P, pkg);
-  for (const name of installedNames) {
-    const pkg = byName.get(name);
-    if (!pkg) continue;
-    base.names.set(pkg.P, pkg);
-    for (const token of provided(pkg)) base.provides.add(token);
+  const meta = JSON.parse(readFileSync(TL_META_PATH, "utf8"));
+  const repo = JSON.parse(readFileSync(TL_REPO_PATH, "utf8"));
+  const names = Object.keys(repo).sort();
+  const files = names.map((name) => repo[name].file);
+  const missing = files.filter((file) => !existsSync(join(TL_ARCHIVE_DIR, file)));
+  if (missing.length) {
+    throw new Error(`${missing.length} TeX Live containers are missing from ` +
+      `spikes/tex/tlnet/archive (first: ${missing[0]}); run node spikes/tex/tlnet.mjs`);
+  }
+  if (meta.packages !== names.length) {
+    throw new Error(`tlnet.json says ${meta.packages} packages but repo.json names ${names.length}; ` +
+      "rerun node spikes/tex/tlnet.mjs");
   }
 
-  const family = index.filter((p) => p.P.startsWith("texmf-dist") || p.P.startsWith("texlive"));
-  const seeds = family
-    .filter((p) => !installedNames.has(p.P) && !EXCLUDE.has(p.P) && !EXCLUDE_SUFFIX.test(p.P))
-    .map((p) => p.P);
-
-  const { chosen, unresolved } = resolve(seeds, index, base);
-  if (unresolved.length) {
-    throw new Error(`unresolved dependencies in the repository set: ${unresolved.join(", ")}`);
+  const tlpdb = readFileSync(TL_TLPDB_PATH);
+  const sha = createHash("sha512").update(tlpdb).digest("hex");
+  if (meta.tlpdb && meta.tlpdb.sha512 && sha !== meta.tlpdb.sha512) {
+    throw new Error("spikes/tex/tlnet/tlpkg/texlive.tlpdb does not match tlnet.json; rerun tlnet.mjs");
   }
-  return chosen.filter((p) => !installedNames.has(p.P));
+  return {
+    meta, repo, names, files,
+    archiveBytes: files.reduce((sum, file) => sum + statSync(join(TL_ARCHIVE_DIR, file)).size, 0),
+    tlpdb, tlpdbSha: readFileSync(TL_TLPDB_SHA_PATH),
+    local: readFileSync(TL_LOCAL_PATH),
+    owner: readFileSync(TL_OWNER_PATH),
+    repoBytes: readFileSync(TL_REPO_PATH)
+  };
 }
 
 // ------------------------------------------------------------------- main
@@ -224,65 +212,19 @@ async function extraSet(index, manifest) {
 async function main() {
   console.log(`building a ${DISK_MB} MiB TeX image`);
 
-  // The indexes, exactly as prepare.mjs fetched them.
-  const index = [];
-  for (const repo of ["main", "community"]) {
-    const gz = readFileSync(join(HERE, "index", `APKINDEX.${repo}.tar.gz`));
-    index.push(...parseIndex(gunzipSync(gz).toString("utf8"), repo));
-  }
-
   const manifest = preparedSet();
-  const extras = await extraSet(index, manifest);
-
-  // Packages built here rather than fetched, as the header says. They are
-  // already in extras/ (checked in, or rebuilt with make-apk.mjs), so they
-  // skip the fetch that would ask the CDN for a file it does not have. Both
-  // name the fonts from texmf-dist-fontsextra the repository cannot carry.
-  const SYNTHETIC = [
-    { P: "texmf-dist-fontawesome5", V: "2024.0-r0", I: "1266361" },
-    { P: "texmf-dist-lato", V: "2024.0-r0", I: "44433732" }
-  ];
-  for (const pkg of SYNTHETIC) {
-    const file = `${pkg.P}-${pkg.V}.apk`;
-    const path = join(EXTRA_DIR, file);
-    if (!existsSync(path)) {
-      throw new Error(`${file} is missing from spikes/tex/extras; ` +
-        `build it with: node spikes/tex/make-apk.mjs`);
-    }
-    extras.push({ ...pkg, D: "", S: String(statSync(path).size), synthetic: true });
-  }
-  extras.sort((a, b) => a.P.localeCompare(b.P));
-  const extraBytes = extras.reduce((sum, p) => sum + Number(p.S || 0), 0);
+  const tlnet = tlnetSet();
+  const repoEdges = tlnet.names.reduce((n, name) => n + (tlnet.repo[name].deps || []).length, 0);
   console.log(`prepared set: ${manifest.packages.length} packages (${mb(manifest.compressedBytes)} MB compressed)`);
-  console.log(`repository:   ${extras.length} packages (${mb(extraBytes)} MB compressed, ` +
-    `${mb(extras.reduce((sum, p) => sum + Number(p.I || 0), 0))} MB installed)`);
-
-  if (!existsSync(EXTRA_DIR)) mkdirSync(EXTRA_DIR, { recursive: true });
-  console.log(`fetching the repository set into spikes/tex/extras`);
-  const { fetched, reused } = await fetchAll(extras.filter((p) => !p.synthetic), EXTRA_DIR);
-  console.log(`  ${fetched} fetched, ${reused} already present`);
-
-  console.log(`building the owner map from the archives' file lists`);
-  const { text: mapText, maps, mapFiles } = await ownerMap(manifest.packages, extras, {
-    packageDir: PACKAGE_DIR,
-    extraDir: EXTRA_DIR
-  });
-  const mapBytes = new TextEncoder().encode(mapText);
-  console.log(`  ${mapText.split("\n").length - 1} files, ${mb(mapBytes.length)} MB, ` +
-    `${maps.size} packages with font maps`);
-
-  // The repository index a later compile reads, repo.json beside owner.map;
-  // refresh-repo.mjs serves the same shape at runtime. The construction lives
-  // in repo-index.mjs so the image's copy and the served copy cannot drift.
-  const repoIndex = repoIndexFrom(extras, maps, mapFiles);
-  const repoBytes = new TextEncoder().encode(JSON.stringify(repoIndex, null, 2) + "\n");
-  const repoEdges = extras.reduce((n, pkg) => n + repoIndex[pkg.P].deps.length, 0);
-  console.log(`  repository index: ${extras.length} packages, ${repoEdges} in-repository dependencies`);
+  console.log(`TeX Live:     ${tlnet.names.length} packages (${mb(tlnet.archiveBytes)} MB compressed, ` +
+    `${repoEdges} in-repository dependencies)`);
+  console.log(`  tlpdb ${mb(tlnet.tlpdb.length)} MB, local ${tlnet.local.length} B, ` +
+    `owner map ${mb(tlnet.owner.length)} MB`);
 
   // ------------------------------------------------------------- the guest
   if (!existsSync(IMAGE_DIR)) mkdirSync(IMAGE_DIR, { recursive: true });
-  writeFileSync(OWNER_MAP_PATH, mapBytes);
-  writeFileSync(REPO_JSON_PATH, repoBytes);
+  writeFileSync(OWNER_MAP_PATH, tlnet.owner);
+  writeFileSync(REPO_JSON_PATH, tlnet.repoBytes);
 
   console.log(`\nbooting the guest`);
   const { emulator, run, term, diskBuffer } = await boot();
@@ -295,17 +237,40 @@ async function main() {
   await guestFs.open(run, { allowFormat: false });
   console.log(" ok");
 
-  step(`stage rootfs, ${manifest.packages.length} prepared, ${extras.length} repository packages, owner map`);
+  // The mirror's containers are not baked any more: they were 1.1 GB of a
+  // 2.5 GB disk and left about 300 MB free for everything a user installs,
+  // and they are already-compressed .tar.xz, so carrying them saved nothing
+  // a fetch costs. The page fetches a container from the app's own origin
+  // (spikes/tex/tlnet/archive/) the first time a package needs it, and it
+  // stays on that machine's disk. What is baked is the index -- tlpdb, local
+  // tlpdb, owner map, repo.json -- and the containers the validation below
+  // installs, so tlmgr is proven against the mirror before the image ships.
+  const VALIDATION_PACKAGE = "cabin";
+  const validation = (() => {
+    const seen = new Set();
+    const queue = [VALIDATION_PACKAGE];
+    while (queue.length) {
+      const name = queue.shift();
+      if (seen.has(name) || !tlnet.repo[name]) continue;
+      seen.add(name);
+      queue.push(...(tlnet.repo[name].deps || []));
+    }
+    return [...seen].map((name) => tlnet.repo[name].file);
+  })();
+
+  step(`stage rootfs, ${manifest.packages.length} prepared, ${validation.length} TeX Live containers, indexes`);
   await emulator.create_file(ROOTFS_NAME, new Uint8Array(readFileSync(ROOTFS)));
   for (const pkg of manifest.packages) {
     await emulator.create_file(pkg.file, new Uint8Array(readFileSync(join(PACKAGE_DIR, pkg.file))));
   }
-  for (const pkg of extras) {
-    const file = `${pkg.P}-${pkg.V}.apk`;
-    await emulator.create_file(file, new Uint8Array(readFileSync(join(EXTRA_DIR, file))));
+  for (const file of validation) {
+    await emulator.create_file(file, new Uint8Array(readFileSync(join(TL_ARCHIVE_DIR, file))));
   }
-  await emulator.create_file("owner.map", mapBytes);
-  await emulator.create_file("repo.json", repoBytes);
+  await emulator.create_file("texlive.tlpdb", new Uint8Array(tlnet.tlpdb));
+  await emulator.create_file("texlive.tlpdb.sha512", new Uint8Array(tlnet.tlpdbSha));
+  await emulator.create_file("local.tlpdb", new Uint8Array(tlnet.local));
+  await emulator.create_file("owner.map", new Uint8Array(tlnet.owner));
+  await emulator.create_file("repo.json", new Uint8Array(tlnet.repoBytes));
   console.log(" ok");
 
   step("unpack Alpine");
@@ -354,6 +319,14 @@ async function main() {
   // build here -- an hour in -- rather than on a user's first compile. The
   // lualatex pass also generates LuaTeX's font cache once, at build time,
   // instead of leaving it to the first LuaLaTeX compile in someone's browser.
+  // XeTeX and LuaTeX find a font a document names through fontconfig, which
+  // does not look inside a TeX tree unless told to. The page writes this file
+  // before a session's first OpenType compile; baked here, the smoke compiles
+  // below run as a user's would, and fc-cache at the end can cache the tree.
+  step("register the TeX font tree with fontconfig");
+  await alpine.ensureTexmfFontconfig(run);
+  console.log(" ok");
+
   step("smoke-compile one document per engine");
   // printf, not echo: the document's backslashes are not for the shell. Each
   // run wipes the directory first, so the artifact checked is the one the run
@@ -398,35 +371,72 @@ async function main() {
   await alpine.inside(run, "rm -rf /tmp/smoke");
   console.log(" ok");
 
-  step(`stage the repository (${mb(extraBytes)} MB) into ${alpine.CACHE}`);
-  let staged = 0;
-  for (const pkg of extras) {
-    await alpine.stage(run, { name: `${pkg.P}-${pkg.V}.apk` });
-    staged++;
-    if (staged % 10 === 0 || staged === extras.length) {
-      process.stdout.write(` ${staged}/${extras.length}\r  stage the repository`);
-    }
+  step(`stage the TeX Live index and ${validation.length} validation container(s) into ${alpine.TL_CACHE}`);
+  await alpine.inside(run, `mkdir -p ${alpine.TL_ARCHIVE}`);
+  for (const file of validation) {
+    await alpine.stage(run, { name: file, dir: alpine.TL_ARCHIVE });
   }
+  await alpine.stage(run, { name: "texlive.tlpdb", dir: `${alpine.TL_CACHE}/tlpkg` });
+  await alpine.stage(run, { name: "texlive.tlpdb.sha512", dir: `${alpine.TL_CACHE}/tlpkg` });
   await alpine.stage(run, { name: "owner.map" });
   await alpine.stage(run, { name: "repo.json" });
+  await alpine.stage(run, { name: "local.tlpdb" });
   console.log(" ok");
 
-  step("validate the repository");
-  // The runtime call shape, exactly: file paths, in-repository dependencies in
-  // the same invocation, everything else resolved against the installed
-  // database. Every file is simulated, not just a sample, so a dependency the
-  // index above missed cannot hide until a user's compile meets it.
-  const due = (name) => [repoIndex[name], ...repoIndex[name].deps.map((dep) => repoIndex[dep])];
-  for (let at = 0; at < extras.length; at += 10) {
-    const chunk = extras.slice(at, at + 10).map((pkg) => pkg.P);
-    const files = [...new Set(chunk.flatMap(due))].map((entry) => `${alpine.CACHE}/${entry.file}`).join(" ");
-    const simulated = await alpine.inside(run, `apk add --allow-untrusted --no-network --simulate ${files} 2>&1`);
-    if (!simulated.ok) {
-      throw new Error(`the repository does not resolve ${chunk.join(", ")}: ` +
-        simulated.output.trim().slice(-400));
-    }
+  step("install tlmgr's symlink farm and local database");
+  // Alpine's texlive package carries tlmgr but not the installer's
+  // config.guess, which tlmgr runs to name the platform before an action. On
+  // a normal TL install that file comes from install-tl; here it is one line,
+  // because this machine has exactly one platform and the local tlpdb already
+  // names it. Without it tlmgr refuses every install with "config.guess
+  // script does not exist".
+  await alpine.inside(run,
+    "mkdir -p /usr/share/bin/i386-linux /usr/share/tlpkg/installer && " +
+    "printf '#!/bin/sh\\necho i386-pc-linux-gnu\\n' > /usr/share/tlpkg/installer/config.guess && " +
+    "chmod +x /usr/share/tlpkg/installer/config.guess && " +
+    "ln -sf ../../texmf-dist/scripts/texlive/tlmgr.pl /usr/share/bin/i386-linux/tlmgr && " +
+    "ln -sf /usr/bin/kpsewhich /usr/share/bin/i386-linux/kpsewhich && " +
+    "ln -sf /usr/bin/mktexlsr /usr/share/bin/i386-linux/mktexlsr && " +
+    "ln -sf /usr/bin/updmap-sys /usr/share/bin/i386-linux/updmap-sys && " +
+    "ln -sf /usr/bin/fmtutil-sys /usr/share/bin/i386-linux/fmtutil-sys && " +
+    "cp /var/cache/packages/local.tlpdb /usr/share/tlpkg/texlive.tlpdb");
+  console.log(" ok");
+
+  step("validate tlmgr and the mirror");
+  const version = await alpine.inside(
+    run, "export PATH=/usr/share/bin/i386-linux:/usr/bin:/bin; tlmgr --version");
+  if (!version.ok || !/tlmgr revision \d+/.test(version.output) ||
+      !/using installation: \/usr\/share/.test(version.output)) {
+    throw new Error(`tlmgr did not start against the generated local database: ` +
+      version.output.trim().slice(-400));
   }
-  console.log(" ok (every package resolves, dependencies here and installed alike)");
+  // cabin is deliberately not in the prepared set: installing it exercises
+  // the container, tlmgr's unpack, the mktexlsr the installFromTl path runs,
+  // and the map registration a font package needs. A package only listed as
+  // installed would not test any of that. (paracol is in texmf-dist-latexextra
+  // on 3.24, so it is not a valid probe: the mirror deliberately omits what
+  // the prepared set already carries.)
+  const installed = await alpine.installFromTl(run, {
+    names: [VALIDATION_PACKAGE], repo: new Map(Object.entries(tlnet.repo)), timeoutMs: 900000
+  });
+  const found = await alpine.inside(
+    run, "export PATH=/usr/share/bin/i386-linux:/usr/bin:/bin; kpsewhich cabin.sty");
+  if (!found.ok || !/cabin\.sty/.test(found.output)) {
+    throw new Error(`tlmgr installed cabin but kpsewhich cannot find it: ` +
+      `${installed.output.trim().slice(-200)} / ${found.output.trim().slice(-200)}`);
+  }
+  console.log(" ok (tlmgr installs from the local mirror)");
+
+  // fontconfig scans a directory it has no cache for on the first lookup that
+  // needs it, and writes the cache it built. Left to the page, that was the
+  // TeX tree's ~20 MB of OpenType fonts scanned inside a user's first XeLaTeX
+  // or LuaLaTeX compile, and the caches written onto their disk, a sync's
+  // worth of chunks. Built here, after the last font package landed, the
+  // first lookup finds them.
+  step("cache the font tree for fontconfig");
+  const cached = await alpine.inside(run, "fc-cache -s 2>&1", { timeoutMs: 1800000 });
+  if (!cached.ok) throw new Error(`fc-cache failed: ${cached.output.trim().slice(-400)}`);
+  console.log(" ok");
 
   step("sync and unmount");
   await guestFs.rc(run, "sync", 300000);
@@ -464,18 +474,51 @@ async function main() {
     diskMb: DISK_MB,
     bytes: bytes.length,
     sha256,
-    alpine: { release: "3.20.10", rootfs: ROOTFS_NAME },
+    alpine: { release: "3.24.0", rootfs: ROOTFS_NAME },
     installedPackages: manifest.packages.length,
-    repository: {
-      packages: extras.length,
-      compressedBytes: extraBytes,
-      files: extras.map((p) => `${p.P}-${p.V}.apk`).sort(),
-      repoIndex: { bytes: repoBytes.length, dependencies: repoEdges }
+    tlnet: {
+      packages: tlnet.names.length,
+      compressedBytes: tlnet.archiveBytes,
+      // Served beside the app (spikes/tex/tlnet/archive/) and fetched on
+      // first use; only the validation install's containers are on the disk.
+      archives: { baked: validation.length, served: tlnet.names.length },
+      repoIndex: { bytes: tlnet.repoBytes.length, dependencies: repoEdges },
+      tlpdb: { bytes: tlnet.tlpdb.length, sha512: tlnet.meta.tlpdb?.sha512 || "" }
     },
-    ownerMap: { files: mapText.split("\n").length - 1, bytes: mapBytes.length }
+    ownerMap: { files: tlnet.meta.ownerMap?.files || 0, bytes: tlnet.owner.length },
+    // The install index baked onto the disk is also written beside the image
+    // (owner.map, repo.json); with these digests a page takes those copies
+    // instead of reading the disk's through the share (diskIndex, app/tex.js).
+    index: {
+      ownerMap: createHash("sha256").update(tlnet.owner).digest("hex"),
+      repo: createHash("sha256").update(tlnet.repoBytes).digest("hex")
+    }
   }, null, 2) + "\n");
   console.log(`wrote spikes/tex/image/tex-disk.img (sha256 ${sha256.slice(0, 16)}...)`);
   console.log(`wrote spikes/tex/image/image.json`);
+
+  // What a boot and a first compile read, for the page to fetch ahead of need
+  // (warm-image.mjs). From the dumped file, as the page streams it.
+  step("record what a boot and a first compile read");
+  console.log("");
+  const warm = await recordWarm({ bytes: bytes.length, log: (line) => console.log(line) });
+  const meta = JSON.parse(readFileSync(META_PATH, "utf8"));
+  meta.warm = warm;
+  writeFileSync(META_PATH, JSON.stringify(meta, null, 2) + "\n");
+  console.log(`  ${warm.chunks.length} chunks (${mb(warm.bytes)} MB) in ${warm.requests} requests, in image.json`);
+
+  // The machine at its prompt, saved and proven to restore, for the page to
+  // restore in place of the kernel's boot (boot-state.mjs).
+  step("save a machine at its prompt");
+  console.log("");
+  const saved = await writeBootState({ log: (line) => console.log(line) });
+  console.log(`  ${mb(saved.bytes)} MB, for ${saved.v86}`);
+
+  // The same disk as zstd parts, which the page boots from when image.json
+  // says they were cut from this build (pack-image.mjs).
+  step("pack the image into zstd parts");
+  const packed = packImage({ source: IMAGE_PATH, outDir: join(IMAGE_DIR, "parts"), metaPath: META_PATH });
+  console.log(` ok (${packed.files} parts, ${mb(packed.bytes)} MB -> ${mb(packed.compressedBytes)} MB)`);
 }
 
 await main();

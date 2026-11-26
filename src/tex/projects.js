@@ -1,0 +1,261 @@
+// Projects: what the projects page (app/projects.html) makes of a repository.
+//
+// One project is one branch. The branch holds the whole thing -- the paper's
+// files under project/ and the machine's disk (manifest.json and objects/)
+// that compiles it -- so a project carries its own TeX installation, and
+// opening one boots that branch's machine. A branch is not only projects,
+// though: the repository's default branch is the repository's own, and each
+// project grows helper refs beside it, `<branch>-lease` (who holds the
+// machine, src/core/lease.js) and `<branch>-site` (the publish lane,
+// src/core/publish.js). Those are left out of the list, and a project's
+// delete takes them with it.
+//
+// Nothing here writes a project lane or a machine lane. Copying a project
+// points a new branch at the same commit, which carries both lanes whole: the
+// manifest names the image it was built on, never its branch, so the copy's
+// machine is the original's at that commit. Deleting removes refs only.
+//
+// A title here is the branch name with its dashes read as spaces: a branch
+// can hold no metadata file of its own, because GitHub replaces a commit's
+// tree with the files the commit lists and neither lane would carry a third
+// writer's file (AGENTS.md, "two lanes, one branch"). A title the user chose
+// is kept on a branch of its own, with tags and bins (src/tex/meta.js), and
+// laid over these rows by withMeta().
+
+import { TTL_MS } from "../core/lease.js";
+import { PROJECT_PREFIX, isBuildOutput, isTreePath } from "./project.js";
+import { META_REF } from "./meta.js";
+
+const HELPER = /^(.+)-(lease|site)$/;
+/** The lease's own commit messages (Lease._write). */
+const LEASE_MESSAGE = /^(held|released) by /;
+/** The publish lane's default message (src/core/publish.js). */
+const SITE_MESSAGE = /^publish \d+ files/;
+
+/**
+ * The projects in a branch listing, most recently changed first.
+ *
+ * @param {{defaultBranch: string|null, branches: Array<{name: string, commit: string,
+ *   when: string|null, message: string, author: string}>}} listing
+ * @param {Object} [options]
+ * @param {number} [options.now]
+ * @param {number} [options.ttlMs] a lease renewed longer ago than this is lapsed
+ */
+export function projectsOf(listing, { now = Date.now(), ttlMs = TTL_MS } = {}) {
+  const branches = listing.branches || [];
+  const byName = new Map(branches.map((b) => [b.name, b]));
+  const rows = [];
+  for (const b of branches) {
+    if (b.name === listing.defaultBranch || b.name === META_REF) continue;
+    if (isHelper(b, byName)) continue;
+    const lease = byName.get(`${b.name}-lease`) || null;
+    const site = byName.get(`${b.name}-site`) || null;
+    const when = b.when ? Date.parse(b.when) : NaN;
+    rows.push({
+      branch: b.name,
+      title: titleOf(b.name),
+      commit: b.commit,
+      when: Number.isFinite(when) ? when : null,
+      message: b.message || "",
+      author: b.author || "",
+      open: leaseOpen(lease, now, ttlMs),
+      lease: lease ? lease.name : null,
+      site: site ? site.name : null
+    });
+  }
+  rows.sort((a, b) => (b.when ?? -Infinity) - (a.when ?? -Infinity) || a.branch.localeCompare(b.branch));
+  return rows;
+}
+
+/**
+ * A `-lease` or `-site` ref is a helper when the branch it names exists, or
+ * when its head is in its own lane's words (one whose project was deleted
+ * some other way). A project of the user's that happens to end in "-site"
+ * still lists, unless a branch of the shorter name exists too.
+ */
+function isHelper(b, byName) {
+  const m = HELPER.exec(b.name);
+  if (!m) return false;
+  if (byName.has(m[1])) return true;
+  const message = b.message || "";
+  return m[2] === "lease" ? LEASE_MESSAGE.test(message) : SITE_MESSAGE.test(message);
+}
+
+/**
+ * Whether a tab holds the project's machine now: the lease's last commit says
+ * "held by" and is younger than a lease lives. A lease commit's time is its
+ * renewal's (tabs renew every 4 minutes), so this reads the listing alone and
+ * never the lease file. Without a time, it cannot say, and says not.
+ */
+export function leaseOpen(lease, now = Date.now(), ttlMs = TTL_MS) {
+  if (!lease || !/^held by /.test(lease.message || "") || !lease.when) return false;
+  const when = Date.parse(lease.when);
+  return Number.isFinite(when) && now - when < ttlMs;
+}
+
+/** A branch name as a title: dashes and underscores read as spaces. */
+export function titleOf(branch) {
+  return String(branch).replace(/[-_]+/g, " ").trim() || String(branch);
+}
+
+/**
+ * A title as a branch name: what git refuses (spaces, ~^:?*[\, "..", "@{", a
+ * leading dash or dot, a trailing dot or ".lock") becomes a dash, and what
+ * the hosts' URLs would need encoding -- anything outside ASCII letters,
+ * digits, dot, dash and underscore -- too. Case is kept, so the title reads
+ * back as it was typed, near enough.
+ */
+export function slugify(title) {
+  return String(title)
+    .normalize("NFKD").replace(/[̀-ͯ]/g, "")
+    .replace(/[^A-Za-z0-9._-]+/g, "-")
+    .replace(/\.{2,}/g, ".")
+    .replace(/-{2,}/g, "-")
+    .replace(/^[-.]+|[-.]+$/g, "")
+    .replace(/\.lock$/i, "-lock")
+    .slice(0, 80)
+    .replace(/[-.]+$/, "");
+}
+
+/**
+ * Why `name` cannot be a new project's branch, or null when it can. `taken`
+ * is every branch name in the repository, helpers included.
+ */
+export function branchProblem(name, taken) {
+  if (!name) return "Give the project a name with at least one letter or digit.";
+  if (HELPER.test(name)) return `A name ending in -lease or -site is kept for a project's own helper branches.`;
+  if (name === META_REF) return `${META_REF} is where the projects page keeps titles and tags.`;
+  const set = taken instanceof Set ? taken : new Set(taken);
+  if (set.has(name)) return `There is already a branch named ${name}.`;
+  for (const t of set) {
+    // git cannot hold both a/b and a/b/c; slugify never makes a slash, but
+    // an existing branch may have one.
+    if (t.startsWith(`${name}/`)) return `${name} is a folder of branches (${t}).`;
+  }
+  return null;
+}
+
+/** A name for a copy of `branch` that is not taken: "x-copy", then "x-copy-2"... */
+export function copyName(branch, taken) {
+  const set = taken instanceof Set ? taken : new Set(taken);
+  const base = `${branch}-copy`;
+  if (!branchProblem(base, set)) return base;
+  for (let n = 2; ; n++) if (!branchProblem(`${base}-${n}`, set)) return `${base}-${n}`;
+}
+
+/** "just now", "5 minutes ago", "3 months ago": Overleaf's column, in its words. */
+export function relativeTime(when, now = Date.now()) {
+  if (when == null) return "";
+  const s = Math.max(0, Math.round((now - when) / 1000));
+  if (s < 45) return "just now";
+  const units = [["minute", 60], ["hour", 3600], ["day", 86400], ["month", 2592000], ["year", 31536000]];
+  let pick = units[0];
+  for (const u of units) if (s >= u[1] * 0.9) pick = u;
+  const n = Math.max(1, Math.round(s / pick[1]));
+  return n === 1 ? `${pick[0] === "hour" ? "an" : "a"} ${pick[0]} ago` : `${n} ${pick[0]}s ago`;
+}
+
+/**
+ * The refs a project's delete removes: the branch, then its helpers. The
+ * branch goes first, so a delete stopped half way leaves helpers, which
+ * the list hides by their own messages, not a project with no lease.
+ */
+export function refsOf(project) {
+  return [project.branch, project.lease, project.site].filter(Boolean);
+}
+
+/**
+ * Copy a project: a new branch at the original's head. One read and one
+ * write; no object moves.
+ */
+export async function copyProject(host, from, to) {
+  const ref = await host.resolveRef(from);
+  if (!ref) throw new Error(`${from} is not on the host any more`);
+  await host.createBranch(to, ref.commit);
+  return { branch: to, commit: ref.commit };
+}
+
+/**
+ * Delete a project's refs. One already gone is not a failure: a delete
+ * retried after a half-finished one finds the branch gone and the helpers
+ * still there. Refuses a project a tab holds, since that tab would recreate
+ * the branch on its next sync.
+ */
+export async function deleteProject(host, project) {
+  if (project.open) throw new Error(`${project.title} is open in a tab. Close it there first, or wait for its lease to lapse.`);
+  const deleted = [];
+  for (const ref of refsOf(project)) {
+    try {
+      await host.deleteBranch(ref);
+      deleted.push(ref);
+    } catch (err) {
+      if (err.status !== 404 && err.status !== 422) throw err;
+    }
+  }
+  return deleted;
+}
+
+/**
+ * The files a project's .zip holds, read from the branch: project/ less its
+ * prefix, build outputs and paths no tree holds left out (none should be
+ * there; a branch edited on the web might). Read eight at a time.
+ * @returns {Promise<Array<{path: string, bytes: Uint8Array}>>}
+ */
+export async function projectFiles(host, branch, { concurrency = 8 } = {}) {
+  const ref = await host.resolveRef(branch);
+  if (!ref) throw new Error(`${branch} is not on the host any more`);
+  const entries = (await host.readTree(ref.tree))
+    .filter((e) => e.path.startsWith(PROJECT_PREFIX))
+    .map((e) => ({ ...e, path: e.path.slice(PROJECT_PREFIX.length) }))
+    .filter((e) => e.path && isTreePath(e.path) && !isBuildOutput(e.path));
+  const out = new Array(entries.length);
+  let next = 0;
+  async function worker() {
+    while (next < entries.length) {
+      const i = next++;
+      out[i] = { path: entries[i].path, bytes: await host.readObject(entries[i].id) };
+    }
+  }
+  await Promise.all(Array.from({ length: Math.min(concurrency, entries.length) }, worker));
+  return out;
+}
+
+// --- the token, between the projects page and the editor ---------------------
+
+/** Where the sign-in lives. The token never travels in a URL. */
+export const AUTH_KEY = "rrd.auth";
+
+/**
+ * The sign-in, from whichever store holds it: this tab's session first (a
+ * sign-in without "remember me"), then the browser's. Null when neither does
+ * or what is there is not a sign-in.
+ * @param {{session?: Storage, local?: Storage}} stores
+ */
+export function readAuth({ session, local } = {}) {
+  for (const store of [session, local]) {
+    try {
+      const text = store && store.getItem(AUTH_KEY);
+      if (!text) continue;
+      const auth = JSON.parse(text);
+      if (auth && typeof auth.token === "string" && auth.token && typeof auth.kind === "string") {
+        return { kind: auth.kind, token: auth.token, repo: auth.repo || "", login: auth.login || "",
+                 remember: store === local };
+      }
+    } catch { /* unreadable: as if absent */ }
+  }
+  return null;
+}
+
+/** Keep the sign-in in one store and take it out of the other. */
+export function writeAuth({ session, local } = {}, auth) {
+  const record = JSON.stringify({ kind: auth.kind, token: auth.token, repo: auth.repo || "", login: auth.login || "" });
+  const [keep, drop] = auth.remember ? [local, session] : [session, local];
+  try { drop && drop.removeItem(AUTH_KEY); } catch { /* ignore */ }
+  keep.setItem(AUTH_KEY, record);
+}
+
+export function clearAuth({ session, local } = {}) {
+  for (const store of [session, local]) {
+    try { store && store.removeItem(AUTH_KEY); } catch { /* ignore */ }
+  }
+}

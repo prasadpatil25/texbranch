@@ -81,7 +81,7 @@ export class GitHubHost extends Host {
     try {
       const ref = await this.request("GET", this.base(`/git/ref/heads/${GitHubHost.refPath(branch)}`));
       const commit = await this.request("GET", this.base(`/git/commits/${ref.object.sha}`));
-      return { commit: ref.object.sha, tree: commit.tree.sha };
+      return { commit: ref.object.sha, tree: commit.tree.sha, message: commit.message };
     } catch (err) {
       // A branch that is not there is a 404. A repository with nothing in it at
       // all is a 409, "Git Repository is empty" -- which is the state every
@@ -148,6 +148,99 @@ export class GitHubHost extends Host {
     return branch;
   }
 
+  /** The GraphQL endpoint beside this REST one (an Enterprise server's /api/v3 is /api/graphql). */
+  get graphqlUrl() {
+    return `${this.endpoint.replace(/\/v3\/?$/, "")}/graphql`;
+  }
+
+  /**
+   * The REST branch list carries each head's sha and nothing about it, so a
+   * list with times was a request a branch. GraphQL answers a hundred refs
+   * with their head commits in one. A token GraphQL refuses (or a server
+   * without it) falls back to the REST list, without times.
+   */
+  async listBranches() {
+    try {
+      return await this._listBranchesGraphql();
+    } catch (err) {
+      if (err.status !== 401 && err.status !== 403 && err.status !== 404 && !err.graphql) throw err;
+    }
+    const repo = await this.request("GET", this.base());
+    const branches = [];
+    for (let page = 1; page <= 20; page++) {
+      const list = await this.request("GET", this.base(`/branches?per_page=100&page=${page}`));
+      for (const b of list || []) {
+        branches.push({ name: b.name, commit: b.commit && b.commit.sha, when: null, message: "", author: "" });
+      }
+      if (!list || list.length < 100) break;
+    }
+    return { defaultBranch: repo.default_branch || null, branches };
+  }
+
+  async _listBranchesGraphql() {
+    const query = `query($owner: String!, $name: String!, $after: String) {
+      repository(owner: $owner, name: $name) {
+        defaultBranchRef { name }
+        refs(refPrefix: "refs/heads/", first: 100, after: $after) {
+          pageInfo { hasNextPage endCursor }
+          nodes { name target { oid ... on Commit { committedDate messageHeadline author { name user { login } } } } }
+        }
+      }
+    }`;
+    let defaultBranch = null;
+    const branches = [];
+    let after = null;
+    for (let page = 0; page < 20; page++) {
+      const answer = await this.request("POST", this.graphqlUrl, {
+        body: { query, variables: { owner: this.owner, name: this.repo, after } }
+      });
+      // GraphQL answers its own errors with a 200.
+      if (!answer || answer.errors || !answer.data || !answer.data.repository) {
+        const err = new Error(`GraphQL: ${answer && answer.errors ? answer.errors.map((e) => e.message).join("; ") : "no repository in the answer"}`);
+        err.graphql = true;
+        throw err;
+      }
+      const repository = answer.data.repository;
+      defaultBranch = repository.defaultBranchRef ? repository.defaultBranchRef.name : null;
+      for (const node of repository.refs.nodes) {
+        const t = node.target || {};
+        const author = t.author || {};
+        branches.push({
+          name: node.name,
+          commit: t.oid,
+          when: t.committedDate || null,
+          message: t.messageHeadline || "",
+          author: (author.user && author.user.login) || author.name || ""
+        });
+      }
+      if (!repository.refs.pageInfo.hasNextPage) break;
+      after = repository.refs.pageInfo.endCursor;
+    }
+    return { defaultBranch, branches };
+  }
+
+  async account() {
+    const user = await this.request("GET", "/user");
+    return { login: user.login };
+  }
+
+  async repositories({ limit = 300 } = {}) {
+    const out = [];
+    for (let page = 1; out.length < limit; page++) {
+      const list = await this.request("GET", `/user/repos?per_page=100&sort=pushed&page=${page}`);
+      for (const r of list || []) {
+        out.push({
+          fullName: r.full_name,
+          private: !!r.private,
+          canWrite: !!(r.permissions && r.permissions.push),
+          when: r.pushed_at || r.updated_at || null
+        });
+      }
+      if (!list || list.length < 100) break;
+    }
+    return out.slice(0, limit);
+  }
+
   async readTree(treeSha) {
     const tree = await this.request("GET", this.base(`/git/trees/${treeSha}?recursive=1`));
     // The endpoint caps a recursive listing at 100,000 entries or 7 MB and
@@ -206,8 +299,12 @@ export class GitHubHost extends Host {
 
   /** One file, through the API that works on a repository with no commits. */
   async _seed(branch, file, message) {
+    // One encode per path segment: encodeURI leaves "#" and "?" alone, and the
+    // contents API reads those as fragment and query -- a first file named
+    // "#notes" would land somewhere else entirely.
+    const encodedPath = file.path.split("/").map(encodeURIComponent).join("/");
     await this.governed(() =>
-      this.request("PUT", this.base(`/contents/${encodeURI(file.path)}`), {
+      this.request("PUT", this.base(`/contents/${encodedPath}`), {
         body: {
           message: `${message || "publish"} (first commit)`,
           content: toBase64(file.bytes),

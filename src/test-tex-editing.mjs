@@ -4,13 +4,14 @@
 // typed during a save marked as saved, a path saved during a project push
 // forgotten when the push cleared the set, undo carried from one file into
 // the next, an image opened as text and saved back as replacement
-// characters, and a chapter's error drawn on the main file's gutter. The
+// characters, a chapter's error drawn on the main file's gutter, and a
+// file clicked during a compile that did not open until the pass ended. The
 // page's own wiring is a browser; the decisions it now delegates are here.
 //
 // Run with: node src/test-tex-editing.mjs
 
 import {
-  SaveGate, DirtyPaths, Buffers, isBinary, projectFile, placeDiagnostics,
+  SaveGate, DirtyPaths, Buffers, FileCopies, PendingSaves, isBinary, projectFile, placeDiagnostics,
   previewKind, guestChanges, renames, filesUnder, checkNewPath
 } from "./tex/editing.js";
 import { candidates as mainCandidates, chooseMain, needsSources, isDocument, jobOf } from "./tex/maindoc.js";
@@ -93,6 +94,34 @@ console.log("\npaths owed to the branch across a push");
   eq("iteration yields paths, as a Set did", [...new Set(dirty)], ["a.tex"]);
 }
 
+// ------------------------------------------------------------ PendingSaves
+
+console.log("\nbytes a queued save could not put on the disk");
+{
+  const pending = new PendingSaves();
+  const a = bytes("an edit that never landed");
+  pending.put("main.tex", a);
+  eq("the bytes are kept",
+     new TextDecoder().decode(pending.get("main.tex")), "an edit that never landed");
+  check("and the file is known to owe them", pending.has("main.tex"));
+  eq("size counts the files", pending.size, 1);
+
+  const frozen = pending.snapshot();
+  pending.put("intro.tex", bytes("saved again while the push was out"));
+  eq("a push's snapshot does not see a later save", [...frozen.keys()], ["main.tex"]);
+  eq("while the live set does", pending.size, 2);
+
+  pending.move("main.tex", "chapter.tex");
+  check("a rename carries the unsaved bytes", pending.has("chapter.tex") && !pending.has("main.tex"));
+  pending.drop("chapter.tex");
+  check("a landed write drops them", !pending.has("chapter.tex"));
+  pending.clear();
+  eq("clear forgets everything", pending.size, 0);
+  let refused = null;
+  try { pending.put("x.tex", "text"); } catch (err) { refused = err; }
+  check("only bytes can be pending", !!refused);
+}
+
 // --------------------------------------------------------------- Buffers
 
 console.log("\none editor state per file");
@@ -122,6 +151,58 @@ console.log("\none editor state per file");
   buffers.put("b.tex", make("b"));
   buffers.clear();
   check("clear forgets every file", buffers.take("b.tex", "b") === null);
+}
+
+// ------------------------------------------------------------ FileCopies
+
+console.log("\na file opens from the page's copy while the guest is busy");
+{
+  // A compile's pass is one console command, and every read waits for the
+  // command before it: a file clicked mid-compile opened when the pass ended.
+  // The copy is what opens instead; these are the rules that keep it honest.
+  const copies = new FileCopies();
+  copies.put("main.tex", bytes("read at boot"));
+  copies.put("refs.bib", bytes("@book{x}"), "10 t1");
+  eq("a copy is what was read", new TextDecoder().decode(copies.get("main.tex")), "read at boot");
+  check("a file never read has none", copies.get("intro.tex") === undefined);
+
+  // The scan after: the boot's copy takes its signature, refs.bib's matches.
+  copies.scanned(new Map([["main.tex", "12 t1"], ["refs.bib", "10 t1"]]));
+  check("a copy read before the scan takes the scan's signature", !!copies.get("main.tex"));
+  check("one the scan vouches for is kept", !!copies.get("refs.bib"));
+
+  // A compile or the terminal rewrites refs.bib; the next scan says so.
+  copies.scanned(new Map([["main.tex", "12 t1"], ["refs.bib", "11 t2"]]));
+  check("a copy whose file the scan shows changed is dropped", copies.get("refs.bib") === undefined);
+  check("and the unchanged one stays", !!copies.get("main.tex"));
+
+  // The page's own save between two scans: the copy is the saved text, and
+  // the scan that shows the save adopts it rather than dropping it.
+  copies.put("main.tex", bytes("saved text"));
+  copies.scanned(new Map([["main.tex", "10 t3"]]));
+  eq("a save's copy survives the scan that sees the save",
+     new TextDecoder().decode(copies.get("main.tex") || new Uint8Array()), "saved text");
+
+  copies.put("ch1.tex", bytes("chapter"), "7 t1");
+  copies.scanned(new Map([["main.tex", "10 t3"]]));
+  check("a copy of a file the scan no longer lists is dropped", copies.get("ch1.tex") === undefined);
+
+  copies.put("old.tex", bytes("moved"), "5 t1");
+  copies.move("old.tex", "new.tex");
+  check("a rename moves the copy", copies.get("old.tex") === undefined && !!copies.get("new.tex"));
+  copies.drop("new.tex");
+  check("a delete drops it", copies.get("new.tex") === undefined);
+
+  // Bounded: the least recently used goes first.
+  const small = new FileCopies({ limit: 10 });
+  small.put("a", bytes("aaaa"));
+  small.put("b", bytes("bbbb"));
+  small.get("a");
+  small.put("c", bytes("cccc"));
+  check("over the limit, the least recently used copy goes", small.get("b") === undefined);
+  check("and the recently used ones stay", !!small.get("a") && !!small.get("c"));
+  small.put("huge", bytes("x".repeat(11)));
+  check("a file larger than the whole limit is not kept", small.get("huge") === undefined && small.size === 2);
 }
 
 // --------------------------------------------------------------- isBinary

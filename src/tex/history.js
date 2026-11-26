@@ -17,6 +17,10 @@
 
 import { PROJECT_PREFIX } from "./project.js";
 
+// Read here by the history panel's restore; it lives with pull(), which reads
+// the same way.
+export { readBlobs } from "./project.js";
+
 /**
  * Whether a commit is a version of the document: the project lane's commits
  * say "project: ..." (saves, the first import, restores). The machine lane's
@@ -91,17 +95,33 @@ export async function versionChanges(host, commit, cache) {
 export const MAX_DIFF_EDITS = 4000;
 
 /**
+ * A ceiling on the memory Myers may use. The edit ceiling alone does not bound
+ * it: `trace` keeps one copy of the V array per edit depth, and that array is
+ * proportional to the number of lines. At 12,000 lines and 4,000 edits it was
+ * 733 MB before returning null. The effective ceiling is therefore the smaller
+ * of MAX_DIFF_EDITS and what this budget affords for the file's length: a
+ * 20,000-line file with one edit still diffs (about 400 edits fit), while the
+ * same file rewritten line by line is refused after 64 MB rather than
+ * hundreds.
+ */
+export const MAX_DIFF_BYTES = 64 * 1024 * 1024;
+
+/**
  * A line diff, as the operations that turn `a` into `b`: lines kept, lines
  * removed from a, lines added from b, each with its line numbers. Myers'
  * O((N+M)D) algorithm, so a small edit to a long file is cheap; a diff with
- * more than MAX_DIFF_EDITS edits returns null instead of a picture nobody
- * can read (and memory nobody should spend).
+ * more than MAX_DIFF_EDITS edits -- or one whose edit depth would cost more
+ * than MAX_DIFF_BYTES -- returns null instead of a picture nobody can read
+ * (and memory nobody should spend).
  *
  * @param {string} a
  * @param {string} b
+ * @param {Object} [options]
+ * @param {number} [options.maxEdits] the edit-depth ceiling (MAX_DIFF_EDITS)
+ * @param {number} [options.maxBytes] the trace's memory ceiling (MAX_DIFF_BYTES)
  * @returns {Array<{op: "same"|"del"|"add", text: string, aLine: number|null, bLine: number|null}>|null}
  */
-export function lineDiff(a, b, { maxEdits = MAX_DIFF_EDITS } = {}) {
+export function lineDiff(a, b, { maxEdits = MAX_DIFF_EDITS, maxBytes = MAX_DIFF_BYTES } = {}) {
   const A = splitLines(a);
   const B = splitLines(b);
   // Common head and tail first: most versions change a few lines in the middle.
@@ -112,7 +132,17 @@ export function lineDiff(a, b, { maxEdits = MAX_DIFF_EDITS } = {}) {
          A[A.length - 1 - tail] === B[B.length - 1 - tail]) tail++;
   const a2 = A.slice(head, A.length - tail);
   const b2 = B.slice(head, B.length - tail);
-  const middle = myers(a2, b2, maxEdits);
+  // Each depth costs one Int32 copy of the 2*(n+m)+3 diagonal array. Bound
+  // that before the first copy, not after the cap has already been passed.
+  const max = a2.length + b2.length;
+  const affordable = maxBytes > 0
+    ? Math.floor(maxBytes / (8 * Math.max(1, max))) - 1
+    : 0;
+  const budget = Math.max(0, Math.min(maxEdits, affordable));
+  // One V array is itself 8*max bytes; a budget that affords none of it must
+  // refuse before myers() allocates the array.
+  if (max > 0 && budget < 1) return null;
+  const middle = myers(a2, b2, budget);
   if (!middle) return null;
 
   const ops = [];

@@ -57,15 +57,27 @@ export function atPrompt(tail, { prompt = /[#$%>]\s*$/, maxLength = 24 } = {}) {
   return last.length <= maxLength && prompt.test(last);
 }
 
+/**
+ * Whether a command that ends in `echo <marker>=$?` has finished: the marker's
+ * whole line has arrived, and the shell's prompt after it.
+ *
+ * The marker alone is not enough once output is read the moment it arrives
+ * (makeRunner's onOutput). `rc=1` is a complete match while `27` of rc=127 is
+ * still on the wire, and the prompt that follows the marker, read after the
+ * next command's reset, lands in front of that command's echo -- where
+ * stripEcho no longer recognises it and leaves the echo in the output.
+ */
+export function ended(tail, marker = "rc") {
+  return new RegExp(`${marker}=\\d+\\r?\\n`).test(tail) && atPrompt(tail);
+}
+
 export async function rc(run, command, timeoutMs) {
   const sent = `${command}; echo rc=$?`;
-  // Wait for the marker itself rather than for a prompt. The command carries
-  // `rc=$?` and only the output can carry `rc=` followed by a number, so this
-  // cannot fire early no matter how the echo is wrapped or timed.
-  const output = await run(sent, {
-    timeoutMs,
-    until: (tail) => /rc=\d/.test(tail)
-  });
+  // Wait for the marker itself rather than for a bare prompt. The command
+  // carries `rc=$?` and only the output can carry `rc=` followed by a number,
+  // so this cannot fire early no matter how the echo is wrapped or timed; the
+  // prompt after the marker is waited for too (ended, above).
+  const output = await run(sent, { timeoutMs, until: ended });
   const matches = [...output.matchAll(/rc=(\d+)/g)];
   if (!matches.length) {
     throw new MountError(UNKNOWN, `no exit status came back from: ${command}`, output);
@@ -142,8 +154,13 @@ export async function isMounted(run, { mountpoint = MOUNTPOINT } = {}) {
  *   when the disk genuinely has no filesystem.
  */
 export async function mount(run, { device = DEVICE, mountpoint = MOUNTPOINT } = {}) {
+  // noatime: under the kernel's default relatime the first read of a file
+  // more than a day after its last access rewrites its inode, so every
+  // session on an image older than a day dirtied an inode block per file a
+  // compile opened -- hundreds of them, each a chunk the next sync uploads
+  // for a timestamp nothing reads.
   await rc(run, `mkdir -p ${mountpoint}`);
-  const { ok, output: out } = await rc(run, `mount ${device} ${mountpoint} 2>&1`);
+  const { ok, output: out } = await rc(run, `mount -o noatime ${device} ${mountpoint} 2>&1`);
   if (ok) return { mountpoint, device };
 
   const reason = classify(out);

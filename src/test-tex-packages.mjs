@@ -8,8 +8,8 @@
 //
 // Run with: node src/test-tex-packages.mjs
 
-import { parseOwnerMap, texImports, texFonts, planInstall, mergeInstallIndex, packagesToFetch } from "./tex/packages.js";
-import { baseGeometry, IMAGE, PROFILE } from "./tex/profile.js";
+import { parseOwnerMap, texImports, texFonts, planInstall, mergeInstallIndex, packagesToFetch, fontPackageFiles, familyFiles, texBiblatexStyles, texBabelLanguages } from "./tex/packages.js";
+import { baseGeometry, bootState, IMAGE, PROFILE } from "./tex/profile.js";
 
 let passed = 0, failed = 0;
 const failures = [];
@@ -185,6 +185,85 @@ console.log("\nthe fonts a document names are read from it, before the pass");
   eq("with both reasons recorded", Object.fromEntries(both.reasons),
      { "texmf-dist-lato": ["lato", "Lato"] });
 }
+{
+  // A family's spaces are not in its files' names. The Inria poster names
+  // "Inria Sans" and "Fira Mono"; their files are InriaSans-*.otf and
+  // FiraMono-*.otf, and matched with the spaces neither was ever installed.
+  const map = parseOwnerMap([
+    "FiraMono-Bold-sup-lgr--base.tfm fira",
+    "FiraMono-Regular.otf fira",
+    "InriaSans-Regular.otf inriafonts",
+    "texgyretermes-regular.otf tex-gyre",
+    "inria.sty notafont"
+  ].join("\n"));
+  const plan = planInstall({ map, fonts: ["Inria Sans", "Fira Mono", "TeX Gyre Termes"] });
+  eq("a family with spaces resolves to the files that drop them",
+     plan.packages, ["inriafonts", "fira", "tex-gyre"]);
+  eq("and the reason is the family as the document spelled it",
+     Object.fromEntries(plan.reasons),
+     { inriafonts: ["Inria Sans"], fira: ["Fira Mono"], "tex-gyre": ["TeX Gyre Termes"] });
+  const logged = planInstall({ map, missingFiles: ["Inria Sans"] });
+  eq("the same for a family the log names", logged.packages, ["inriafonts"]);
+  eq("a family no font file spells stays quiet",
+     planInstall({ map, fonts: ["Inria Serif Display"] }).packages, []);
+}
+{
+  // The files a family's faces could be in: its OpenType and TrueType files
+  // alone, by the same stem match; metrics and virtual fonts are pdfTeX's.
+  const map = parseOwnerMap([
+    "FiraMono-Bold-sup-lgr--base.tfm fira",
+    "FiraMono-Bold.otf fira",
+    "FiraMono-Regular.otf fira",
+    "FiraMonoX-Regular.otf other",
+    "FiraSans-Regular.otf fira",
+    "InriaSans-Regular.otf inriafonts",
+    "InriaSans-Regular.ttf inriafonts",
+    "InriaSerif-Regular.otf inriafonts"
+  ].join("\n"));
+  eq("a family's font files, by its name with or without spaces",
+     familyFiles(map, "Fira Mono"), ["FiraMono-Bold.otf", "FiraMono-Regular.otf"]);
+  eq("both formats where a package ships both", familyFiles(map, "Inria Sans"), ["InriaSans-Regular.otf", "InriaSans-Regular.ttf"]);
+  eq("and none for a family it does not list", familyFiles(map, "Lato"), []);
+}
+
+console.log("\na biblatex style is its files");
+{
+  // The Inria poster's style=apa stopped on biblatex's "Style 'apa' not
+  // found", with biblatex-apa installable from the mirror all along.
+  eq("style= is the pair, bibstyle= and citestyle= one each",
+     texBiblatexStyles("\\usepackage[backend=biber, style=apa, citestyle={authoryear-comp}]{biblatex}\n" +
+                       "\\ExecuteBibliographyOptions{bibstyle=ieee}\n"),
+     ["apa.bbx", "apa.cbx", "authoryear-comp.cbx", "ieee.bbx"]);
+  eq("only biblatex's options count", texBiblatexStyles("\\usepackage[style=fancy]{caption}\n"), []);
+  eq("and a commented line does not", texBiblatexStyles("% \\usepackage[style=apa]{biblatex}\n"), []);
+  const map = parseOwnerMap(["apa.bbx biblatex-apa", "apa.cbx biblatex-apa"].join("\n"));
+  const plan = planInstall({ map, files: texBiblatexStyles("\\usepackage[style=apa]{biblatex}") });
+  eq("the planner installs the style's package", plan.packages, ["biblatex-apa"]);
+  eq("and a style the machine already has stays quiet",
+     planInstall({ map, files: ["numeric.bbx", "numeric.cbx"] }), { packages: [], reasons: new Map(), unresolved: [] });
+}
+
+console.log("\na babel language is its .ldf");
+{
+  // The ETSII thesis template: \usepackage[spanish,es-tabla]{babel} under
+  // \documentclass[a4paper, 11pt, spanish, twoside]{article}. spanish.ldf is
+  // babel-spanish, which neither BusyTeX's packs nor the image carries.
+  const etsii = "\\documentclass[a4paper, 11pt, spanish, twoside]{article}\n" +
+    "\\usepackage[utf8]{inputenc}\n\\usepackage[spanish,es-tabla]{babel}\n";
+  eq("the language, once, without the class's own options or the modifier",
+     texBabelLanguages(etsii), ["spanish.ldf"]);
+  eq("main= names a language, babel's keys do not",
+     texBabelLanguages("\\usepackage[english, main=ngerman, shorthands=off, KeepShorthandsActive]{babel}"),
+     ["english.ldf", "ngerman.ldf"]);
+  eq("a class's languages count only where babel is loaded",
+     texBabelLanguages("\\documentclass[spanish]{article}\n\\usepackage{geometry}\n"), []);
+  eq("and babel loaded beside other packages still is",
+     texBabelLanguages("\\documentclass[french]{article}\n\\usepackage{amsmath,babel}\n"), ["french.ldf"]);
+  eq("a commented babel is not", texBabelLanguages("% \\usepackage[spanish]{babel}\n"), []);
+  const map = parseOwnerMap(["spanish.ldf babel-spanish"].join("\n"));
+  const plan = planInstall({ map, files: texBabelLanguages(etsii) });
+  eq("the planner installs the language's package", plan.packages, ["babel-spanish"]);
+}
 
 console.log("\nwhen only some owners are installable, the repository decides");
 {
@@ -310,6 +389,45 @@ console.log("\nthe disk's origin is decided once and then remembered");
      baseGeometry({ imageBytes: 2684354560, imageId: "sha-b" }).baseId, "sha-b");
   eq("an unreadable identity is unknown, not matching",
      baseGeometry({ imageBytes: 2684354560 }).baseId, null);
+}
+
+console.log("\nrestoring the image's saved machine instead of booting");
+{
+  // A saved machine is the whole machine: it has to be restored by the v86
+  // build that saved it (a mismatch is fatal inside v86's init), into the
+  // same memory and disk geometry, and only over the served image.
+  const record = { v86: "v86 version: 0.5.445+gb0d8f2c", memoryMb: PROFILE.ramMb, diskBytes: 2684354560, bytes: 24054491 };
+  const here = { version: record.v86, ramMb: PROFILE.ramMb, diskBytes: 2684354560, onImage: true, servedBytes: 24054491 };
+  check("a record that is this page's is restored", bootState(record, here));
+  check("not by another v86 build", !bootState(record, { ...here, version: "v86 version: 0.5.400" }));
+  check("nor when the build cannot be read", !bootState(record, { ...here, version: null }));
+  check("not into other memory", !bootState(record, { ...here, ramMb: 512 }));
+  check("not over another disk geometry", !bootState(record, { ...here, diskBytes: 1792 * 1048576 }));
+  check("not on a blank disk or another base", !bootState(record, { ...here, onImage: false }));
+  // v86 retries a missing file forever, so a state not served whole is not tried.
+  check("not when the file is not served", !bootState(record, { ...here, servedBytes: null }));
+  check("nor served at another size", !bootState(record, { ...here, servedBytes: 1000 }));
+  check("and never without a record", !bootState(null, here) && !bootState(undefined, here));
+}
+
+console.log("\na font package's other files, from the owner map");
+{
+  // BusyTeX takes a font package whole from the machine (app/tex.js
+  // machineTree()): its .fd, metrics, fonts and map are named by no source.
+  const map = parseOwnerMap([
+    "lato.sty lato", "T1LatoLight-TLF.fd lato", "LatoLight-tlf-t1.tfm lato", "Lato-Light.pfb lato", "lato.map lato",
+    "algorithm.sty texmf-dist-mathscience", "algorithmic.sty texmf-dist-mathscience",
+    "shared.enc lato other", "other.sty other"
+  ].join("\n"));
+  const font = (pkg) => pkg === "lato";
+  eq("a file of a font package brings the whole package",
+     fontPackageFiles(map, font, ["lato.sty"]),
+     ["Lato-Light.pfb", "LatoLight-tlf-t1.tfm", "T1LatoLight-TLF.fd", "lato.map", "lato.sty", "shared.enc"]);
+  eq("a file of any other package brings nothing more", fontPackageFiles(map, font, ["algorithm.sty"]), []);
+  eq("nor does a file the map does not know", fontPackageFiles(map, font, ["unknown.sty"]), []);
+  check("a file two packages share is the font package's too, not the other's whole",
+        !fontPackageFiles(map, font, ["shared.enc"]).includes("other.sty"));
+  eq("no map, nothing", fontPackageFiles(null, font, ["lato.sty"]), []);
 }
 
 console.log(`\n${passed} passed, ${failed} failed`);

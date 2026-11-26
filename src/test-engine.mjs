@@ -3,9 +3,10 @@
 //
 // Run with: node src/test-engine.mjs
 
-import { Machine, restore, ConflictError } from "./core/machine.js";
+import { Machine, restore, ConflictError, isZeroChunk } from "./core/machine.js";
 import { MemoryDevice } from "./device/memory.js";
 import { blobId } from "./core/objectid.js";
+import { ObjectCache, memoryStore } from "./core/objectcache.js";
 import { deriveCipher, randomSaltHex } from "./core/crypto.js";
 import { Governor } from "./core/governor.js";
 import * as manifestModule from "./core/manifest.js";
@@ -193,6 +194,115 @@ console.log("\nthe flush is a correctness requirement");
   const restored = await restore({ host, branch: "machine" });
   const text = new TextDecoder().decode(restored.disk.subarray(0, 27));
   eq("the unflushed write survived the sync", text, "the user's most recent work");
+}
+
+// --------------------------------------- a failure after the epoch is sealed
+
+console.log("\na sync that fails after sealing keeps its epoch");
+{
+  // Sealing takes the ranges away from the device. Everything between that
+  // and the commit -- reading a chunk, hashing it, encrypting it -- can
+  // throw, and a failure must not make the next sync see "nothing dirty":
+  // the writes would never reach the branch.
+  const host = new FakeHost();
+  const device = new MemoryDevice({ diskSize: DISK });
+  const machine = newMachine(host, device);
+  await machine.load({ diskSize: DISK, chunkSize: CHUNK, base: "base.img", baseIsBlank: true });
+  device.write(0, enc.encode("first"));
+  await machine.sync({});
+
+  const text = "survives a device read failure";
+  device.write(5 * CHUNK, enc.encode(text));
+  const realRead = device.readChunk.bind(device);
+  let failedOnce = false;
+  device.readChunk = async (...args) => {
+    if (!failedOnce) { failedOnce = true; throw new Error("device read failed"); }
+    return realRead(...args);
+  };
+  let failed = null;
+  try { await machine.sync({}); } catch (err) { failed = err; }
+  check("the sync failed as arranged", !!failed && /device read failed/.test(failed.message),
+        failed && failed.message);
+
+  const second = await machine.sync({});
+  eq("the next sync carries the epoch the failed one sealed", second.chunks, 1);
+  const restored = await restore({ host, branch: "machine" });
+  eq("and its bytes are on the branch",
+     new TextDecoder().decode(restored.disk.subarray(5 * CHUNK, 5 * CHUNK + text.length)), text);
+}
+
+// ------------------------------------------------------- the guest let go early
+
+console.log("\nthe device is free once the sync has read it (onCaptured)");
+{
+  // The page held its guest through the whole sync, uploads and ref update
+  // included, and a compile clicked meanwhile waited at "waiting for the
+  // machine" for as long as the network took. onCaptured is where it lets
+  // go; what the guest writes from then on must be the next sync's, and the
+  // sync in flight must commit what it read, not what is there by the time
+  // its uploads go out.
+  const host = new FakeHost();
+  const device = new MemoryDevice({ diskSize: DISK });
+  const machine = newMachine(host, device);
+  await machine.load({ diskSize: DISK, chunkSize: CHUNK, base: "base.img", baseIsBlank: true });
+
+  device.write(0, enc.encode("before the capture"));
+  let calls = 0, uploadsAtCapture = null, requestsAtCapture = null;
+  const requestsBefore = host.requestCount;
+  const first = await machine.sync({
+    onCaptured: () => {
+      calls++;
+      uploadsAtCapture = host.uploads.length;
+      requestsAtCapture = host.requestCount - requestsBefore;
+      // A compile running while the commit is out: one chunk the sync read,
+      // one it did not, both flushed to the device at once.
+      device.write(0, enc.encode("after the capture!"));
+      device.write(5 * CHUNK, enc.encode("a compile's output"));
+      device.flush();
+    }
+  });
+  eq("onCaptured is called once", calls, 1);
+  eq("before anything is uploaded", uploadsAtCapture, 0);
+  eq("and before any request at all", requestsAtCapture, 0);
+  eq("the sync commits the one chunk it read", first.chunks, 1);
+  const between = await restore({ host, branch: "machine" });
+  eq("with the bytes it read, not the ones written under its uploads",
+     new TextDecoder().decode(between.disk.subarray(0, 18)), "before the capture");
+
+  const second = await machine.sync({});
+  eq("the writes made after the capture are the next sync's", second.chunks, 2);
+  const after = await restore({ host, branch: "machine" });
+  check("and nothing written under the first sync is lost", bytesEqual(after.disk, device.snapshot()));
+
+  let skippedCalls = 0;
+  const skipped = await machine.sync({ onCaptured: () => { skippedCalls++; } });
+  check("a sync with nothing dirty is skipped", skipped.skipped);
+  eq("and still says the device is free", skippedCalls, 1);
+}
+{
+  // A lost race replays from what was read: the rebase must not ask for
+  // the device again, so the guest is never needed past the capture.
+  const host = new FakeHost();
+  const deviceA = new MemoryDevice({ diskSize: DISK });
+  const machineA = newMachine(host, deviceA);
+  await machineA.load({ diskSize: DISK, chunkSize: CHUNK, base: "base.img", baseIsBlank: true });
+  deviceA.write(0, enc.encode("seed"));
+  await machineA.sync({});
+  const deviceB = new MemoryDevice({ diskSize: DISK });
+  const machineB = newMachine(host, deviceB);
+  await machineB.load();
+  await machineB.hydrate();
+  deviceB.write(5 * CHUNK, enc.encode("B owns chunk five"));
+  await machineB.sync({});
+
+  deviceA.write(9 * CHUNK, enc.encode("A owns chunk nine"));
+  let calls = 0, readsAfter = 0;
+  const realRead = deviceA.readChunk.bind(deviceA);
+  deviceA.readChunk = (index, size) => { if (calls) readsAfter++; return realRead(index, size); };
+  const rebased = await machineA.sync({ onCaptured: () => { calls++; } });
+  eq("a sync that lost its race rebased", rebased.rebased, 1);
+  eq("onCaptured is still called once", calls, 1);
+  eq("and the replay never read the device after it", readsAfter, 0);
 }
 
 // ------------------------------------------------------------- incremental
@@ -1095,9 +1205,18 @@ class LockingHost extends FakeHost {
         throw err;
       }
     }
-    // No parent check: this host accepts a stale parent, as measured.
+    // No parent check: this host accepts a stale parent, as measured. Its
+    // commit merges into the branch's tree, as GitLab's and Forgejo's do, so
+    // the paths this commit does not name stay.
     const current = this.branches.get(branch) || null;
-    const result = await super.commit({ branch, message, files, parent: current });
+    const inherited = current
+      ? this.trees.get(this.commits.get(current).tree)
+        .filter((entry) => !files.some((file) => file.path === entry.path))
+        .map((entry) => ({
+          path: entry.path, bytes: new Uint8Array(0), id: entry.id, skipUpload: true
+        }))
+      : [];
+    const result = await super.commit({ branch, message, files: [...inherited, ...files], parent: current });
     for (const file of files) if (!file.skipUpload) this.lastTouched.set(file.path, result.commit);
     return result;
   }
@@ -1169,6 +1288,50 @@ console.log("\nconcurrent writers on a host with a per-file lock, not a referenc
   eq("nothing was lost: all three chunks are in the merged manifest",
      manifestModule.indices(merged.manifest).length, 3);
 }
+
+console.log("\na boot at a project commit keeps the manifest's own last commit");
+{
+  // GitLab's lock is the commit that last touched the file, not the branch
+  // head. A project commit carries the manifest without writing it, so a boot
+  // that attaches at that head must not send it as the manifest's last commit:
+  // GitLab refuses ("The file has changed") and the replay sends it again.
+  const host = new LockingHost();
+  const device = new MemoryDevice({ diskSize: DISK });
+  const machine = newMachine(host, device);
+  await machine.load({ diskSize: DISK, chunkSize: CHUNK, base: "base.img", baseIsBlank: true });
+  device.write(0, enc.encode("from the machine"));
+  await machine.sync({});
+
+  const head = await host.resolveRef("machine");
+  const entries = await host.readTree(head.tree);
+  const files = entries.map((entry) => ({
+    path: entry.path, bytes: new Uint8Array(0), id: entry.id, skipUpload: true
+  }));
+  const tex = enc.encode("\\documentclass{book}\n");
+  files.push({ path: "project/paper.tex", bytes: tex, id: await blobId(tex) });
+  await host.commit({
+    branch: "machine", message: "project: 1 file changed", parent: head.commit,
+    branchExists: true, files
+  });
+
+  // A later boot attaches at the project commit and writes one chunk.
+  const later = new MemoryDevice({ diskSize: DISK });
+  const booted = newMachine(host, later);
+  await booted.load();
+  booted.markHydrated();
+  later.write(1 * CHUNK, enc.encode("an edit after a reboot"));
+  let failed = null;
+  try { await booted.sync({}); } catch (err) { failed = err; }
+  check("the machine syncs after a boot at a project commit", !failed,
+        failed && failed.message);
+  const merged = await restore({ host, branch: "machine" });
+  eq("with both the machine's chunks and the project file",
+     manifestModule.indices(merged.manifest).length, 2);
+  check("and the project file still on the branch",
+        (await host.readTree((await host.resolveRef("machine")).tree))
+          .some((entry) => entry.path === "project/paper.tex"));
+}
+
 {
   // Overlapping chunks: refused, not silently clobbered.
   const host = new LockingHost();
@@ -1787,6 +1950,124 @@ console.log("\nan encrypted machine's manifest is authenticated");
   check("accepted, its next sync adds the MAC", /^[0-9a-f]{64}$/.test(legacy.manifest.mac));
   const after = await restore({ host, branch: "machine", cipher });
   check("and the machine restores authenticated", after.disk[CHUNK] === "m".charCodeAt(0));
+}
+
+console.log("\na browser's own copy of the chunk objects");
+{
+  // The cache's bookkeeping is not awaited by hydrate() or sync(); a turn of
+  // the event loop lets it land before the next machine looks.
+  const settle = () => new Promise((resolve) => setTimeout(resolve, 0));
+  const objectsRead = (host, fn) => async () => {
+    let reads = 0;
+    const real = host.readObject.bind(host);
+    host.readObject = async (id) => { reads++; return real(id); };
+    try { return { value: await fn(), reads }; } finally { host.readObject = real; }
+  };
+
+  const host = new FakeHost();
+  const device = new MemoryDevice({ diskSize: DISK });
+  const cache = new ObjectCache({ store: memoryStore() });
+  const writer = newMachine(host, device, { cache });
+  await writer.load({ diskSize: DISK, chunkSize: CHUNK, base: "base.img", baseIsBlank: true });
+  for (const i of [1, 4, 6, 7]) device.write(i * CHUNK, enc.encode(`chunk ${i} from the writer`));
+  await writer.sync({});
+  await settle();
+  eq("a sync keeps the chunks it committed", cache.store.meta.size, 4);
+
+  // A cold browser: nothing cached, so everything comes from the host, and
+  // what came is kept.
+  const coldCache = new ObjectCache({ store: memoryStore() });
+  const cold = newMachine(host, new MemoryDevice({ diskSize: DISK }), { cache: coldCache });
+  await cold.load();
+  const first = await objectsRead(host, () => cold.hydrate())();
+  await settle();
+  eq("a cold cache downloads every chunk", [first.reads, first.value.fetched, first.value.cached], [4, 4, 0]);
+  eq("and keeps each of them", coldCache.store.meta.size, 4);
+
+  // The same browser again: every chunk is its own.
+  const warmDevice = new MemoryDevice({ diskSize: DISK });
+  const warm = newMachine(host, warmDevice, { cache: coldCache });
+  await warm.load();
+  const progress = [];
+  const second = await objectsRead(host, () => warm.hydrate({ onProgress: (p) => progress.push(p.cached) }))();
+  eq("a warm cache downloads nothing", second.reads, 0);
+  eq("and says where the chunks came from", [second.value.chunks, second.value.cached, second.value.fetched], [4, 4, 0]);
+  eq("progress counts them as they come", progress.at(-1), 4);
+  check("and the disk is the branch's", bytesEqual(warmDevice.snapshot(), device.snapshot()));
+
+  // A damaged entry is caught by its own id and fetched again -- once.
+  const [damagedId] = coldCache.store.bytes.keys();
+  coldCache.store.bytes.set(damagedId, enc.encode("not what this id names"));
+  const repairedDevice = new MemoryDevice({ diskSize: DISK });
+  const repairing = newMachine(host, repairedDevice, { cache: coldCache });
+  await repairing.load();
+  const third = await objectsRead(host, () => repairing.hydrate())();
+  await settle();
+  eq("a damaged copy costs exactly its own download", [third.reads, third.value.cached, third.value.fetched], [1, 3, 1]);
+  check("and never reaches the disk", bytesEqual(repairedDevice.snapshot(), device.snapshot()));
+  eq("the cache saw it rejected", coldCache.stats.rejected, 1);
+  check("and holds the right bytes again", await blobId(coldCache.store.bytes.get(damagedId)) === damagedId);
+
+  // Another writer changes one chunk; this browser fetches that one only.
+  device.write(4 * CHUNK, enc.encode("chunk 4, rewritten elsewhere"));
+  await writer.sync({});
+  const moved = newMachine(host, new MemoryDevice({ diskSize: DISK }), { cache: coldCache });
+  await moved.load();
+  const fourth = await objectsRead(host, () => moved.hydrate())();
+  eq("after another writer's sync, only what it changed is downloaded", [fourth.reads, fourth.value.cached], [1, 3]);
+
+  // A store that fails at everything is a machine with no cache.
+  const broken = new ObjectCache({ store: {
+    get: async () => { throw new Error("quota"); }, put: async () => { throw new Error("quota"); },
+    touch: async () => { throw new Error("quota"); }, delete: async () => { throw new Error("quota"); },
+    entries: async () => { throw new Error("quota"); }
+  } });
+  const brokenDevice = new MemoryDevice({ diskSize: DISK });
+  const unlucky = newMachine(host, brokenDevice, { cache: broken });
+  await unlucky.load();
+  const fifth = await objectsRead(host, () => unlucky.hydrate())();
+  await settle();
+  eq("a failing store means the host is asked for everything", fifth.reads, 4);
+  check("and the disk is still right", bytesEqual(brokenDevice.snapshot(), device.snapshot()));
+  check("its failures were counted, not thrown", broken.stats.errors > 0);
+
+  // An encrypted machine keeps ciphertext: the cache holds the object as the
+  // host does, never the plaintext the device received.
+  const salt = randomSaltHex();
+  const cipher = await deriveCipher("a passphrase the cache never sees", salt);
+  const secretHost = new FakeHost();
+  const secretDevice = new MemoryDevice({ diskSize: DISK });
+  const secretCache = new ObjectCache({ store: memoryStore() });
+  const secret = newMachine(secretHost, secretDevice, { cache: secretCache, cipher });
+  await secret.load({ diskSize: DISK, chunkSize: CHUNK, base: "base.img", baseIsBlank: true });
+  const plaintext = "a sentence that must not sit in browser storage";
+  secretDevice.write(2 * CHUNK, enc.encode(plaintext));
+  await secret.sync({});
+  await settle();
+  const kept = [...secretCache.store.bytes.values()].map((b) => new TextDecoder("latin1").decode(b));
+  check("an encrypted machine's cached objects are ciphertext", kept.length > 0 && kept.every((text) => !text.includes(plaintext)));
+}
+
+// A chunk handed over as a view into a larger buffer need not start on a word
+// boundary. The word view used to be built at the byte offset as given, which
+// throws there; the unaligned head is read byte by byte, and a non-zero byte
+// in it must still count.
+console.log("\na zero test on a view that does not start on a word boundary");
+{
+  const backing = new Uint8Array(4096 + 8);
+  for (const offset of [0, 1, 2, 3, 5]) {
+    const view = backing.subarray(offset, offset + 4096);
+    let threw = null;
+    let zero = null;
+    try { zero = isZeroChunk(view); } catch (err) { threw = err; }
+    check(`offset ${offset}: all zeros reads as zero`, !threw && zero === true, threw && threw.message);
+    for (const at of [0, 1, 2, 3, 2047, 4095]) {
+      view[at] = 7;
+      check(`offset ${offset}: a byte at ${at} is seen`, isZeroChunk(view) === false);
+      view[at] = 0;
+    }
+  }
+  check("a view shorter than a word", isZeroChunk(backing.subarray(1, 3)) === true);
 }
 
 console.log(`\n${passed} passed, ${failed} failed`);

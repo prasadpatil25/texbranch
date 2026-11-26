@@ -43,6 +43,7 @@ import {
 } from "../src/tex/assist.js";
 import { zip, unzip, projectEntries } from "../src/tex/zip.js";
 import { readAuth } from "../src/tex/projects.js";
+import { asset, partsUrl } from "../src/tex/assets.js";
 import { idbSeedStore, takeSeed, dropSeed } from "../src/tex/seed.js";
 import { labelsFromAux } from "../src/tex/xref.js";
 import { shellEscapeNotes, machineReason, engineMismatch, collapseRepeats } from "../src/tex/log.js";
@@ -453,8 +454,9 @@ $("boot").addEventListener("click", async () => {
     // The image's length and record are asked for at once with the branch,
     // not after it: three round trips that each waited on the one before, and
     // a branch on the image needs all three.
-    const imageHead = headLength(IMAGE.url);
+    const rawHead = headLength(asset(IMAGE.url));
     const imageRecord = servedImageMeta();
+    const imageHead = imageLength(rawHead, imageRecord);
     // So are the v86 build and the machine saved at its prompt, which an
     // image boot restores (bootState() below). The state is ~24 MB, and v86
     // started its download only once the emulator was built, after the
@@ -494,7 +496,7 @@ $("boot").addEventListener("click", async () => {
     } else {
       imageBytes = await imageHead;
       if (imageBytes === null) {
-        log(`no prebuilt TeX image at ${IMAGE.url}; booting a blank disk, and ` +
+        log(`no prebuilt TeX image at ${asset(IMAGE.url)}; booting a blank disk, and ` +
             `Install TeX will be needed`, "warn");
       } else {
         imageMeta = await imageRecord;
@@ -527,7 +529,9 @@ $("boot").addEventListener("click", async () => {
       hda = { buffer: diskBuffer };
     } else {
       hda = {
-        url: geometry.base, size: diskSize,
+        // The image is fetched from wherever assets.json puts it; the base the
+        // manifest records stays IMAGE.url (src/tex/assets.js).
+        url: geometry.base === IMAGE.url ? asset(IMAGE.url) : geometry.base, size: diskSize,
         async: true, fixed_chunk_size: PROFILE.chunkSize
       };
       // The same image as zstd parts, when pack-image.mjs packed them from
@@ -541,18 +545,25 @@ $("boot").addEventListener("click", async () => {
       // reaches the end (its pattern is /\.[^\.]+(\.zst)?$/, and the leftmost
       // match wins), so "../spikes/..." became ".-0-262144./spikes/...zst" and
       // every part 404'd -- which v86 retries forever, and the BIOS's first
-      // read of the disk never returned. A dotted host does the same. So the
-      // URL handed over is path-absolute, and parts are used only when
-      // ".zst" is the only dot in it.
+      // read of the disk never returned. A dotted host does the same. So
+      // beside the app the URL handed over is path-absolute with ".zst" its
+      // only dot, and on an asset host the parts are named .img.zst, a double
+      // extension the pattern matches whole (partsUrl() in src/tex/assets.js);
+      // a URL v86 would name wrongly is not used.
       const parts = imageMeta && imageMeta.parts;
-      const partsPath = new URL(IMAGE.parts, location.href).pathname;
+      const partsAt = partsUrl(asset(IMAGE.parts), location.origin);
       if (geometry.base === IMAGE.url && parts && parts.sha256 === imageMeta.sha256 &&
-          parts.bytes === diskSize && Number.isInteger(parts.chunkSize) && parts.chunkSize > 0 &&
-          partsPath.indexOf(".") === partsPath.length - ".zst".length) {
+          parts.bytes === diskSize && Number.isInteger(parts.chunkSize) && parts.chunkSize > 0 && partsAt) {
         hda = {
-          url: partsPath, size: diskSize,
+          url: partsAt, size: diskSize,
           async: true, use_parts: true, fixed_chunk_size: parts.chunkSize
         };
+      }
+      // An asset host may carry the parts alone. Without them usable and with
+      // no raw image either, v86 would ask for the missing file forever.
+      if (geometry.base === IMAGE.url && !hda.use_parts && await rawHead === null) {
+        throw new Error(`the TeX image is not reachable: neither ${asset(IMAGE.url)} nor usable parts beside ` +
+          `${asset(IMAGE.parts)} (check assets.json and that the asset host sends CORS headers)`);
       }
     }
 
@@ -1070,6 +1081,24 @@ async function peekManifest(branch) {
  * payload, so HEAD answers "is it there" and "how big is it" in one request
  * rather than fetching 2.5 GB to find out.
  */
+/**
+ * The TeX image's length: its HEAD, or -- an asset host carries the parts
+ * alone, the raw image being 2.5 GB nobody needs to download -- the length
+ * the parts' record names, when they are of this build and v86 can name them
+ * from here (partsUrl() in src/tex/assets.js). Null when neither is there.
+ */
+async function imageLength(rawHead, imageRecord) {
+  const raw = await rawHead;
+  if (raw !== null) return raw;
+  const meta = await imageRecord;
+  const parts = meta && meta.parts;
+  if (parts && parts.sha256 === meta.sha256 && Number.isInteger(parts.bytes) && parts.bytes > 0 &&
+      Number.isInteger(parts.chunkSize) && parts.chunkSize > 0 && partsUrl(asset(IMAGE.parts), location.origin)) {
+    return parts.bytes;
+  }
+  return null;
+}
+
 async function headLength(url) {
   try {
     const response = await fetch(new URL(url, location.href), { method: "HEAD" });
@@ -1092,7 +1121,7 @@ async function headLength(url) {
  */
 async function fetchSavedState(signal) {
   try {
-    const response = await fetch(new URL(IMAGE.state, location.href), { signal });
+    const response = await fetch(asset(IMAGE.state), { signal });
     return response.ok ? await response.arrayBuffer() : null;
   } catch { return null; }
 }
@@ -1107,7 +1136,7 @@ async function servedV86Version() {
 
 async function servedImageMeta() {
   try {
-    const response = await fetch(new URL(IMAGE.meta, location.href));
+    const response = await fetch(asset(IMAGE.meta));
     if (!response.ok) return null;
     const meta = await response.json();
     return typeof meta.sha256 === "string" && meta.sha256 ? meta : null;
@@ -1582,11 +1611,11 @@ $("provision").addEventListener("click", async () => {
       state.chrootReady = true;
 
       status("Fetching the TeX packages…", "idle");
-      const manifest = await (await fetch(PROFILE.manifestUrl)).json();
+      const manifest = await (await fetch(asset(PROFILE.manifestUrl))).json();
       const files = manifest.packages.map((p) => p.file);
       let fetched = 0;
       for (const pkg of manifest.packages) {
-        const bytes = await fetchArrayBuffer(PROFILE.packagesUrl + pkg.file);
+        const bytes = await fetchArrayBuffer(asset(PROFILE.packagesUrl) + pkg.file);
         await state.emulator.create_file(pkg.file, new Uint8Array(bytes));
         if (++fetched % 10 === 0) status(`Fetched ${fetched} of ${files.length} packages.`, "idle");
       }
@@ -4228,7 +4257,7 @@ function machineTree(token, { progname = "pdflatex", engine = "BusyTeX" } = {}) 
         try {
           if (!await preambleModule.ensureFormatDir(run)) throw new Error("no tmpfs over the chroot's /run");
           const onDisk = (await alpineModule.archivesPresent(run, [entry.file])).has(entry.file);
-          const bytes = onDisk ? null : new Uint8Array(await fetchArrayBuffer(PROFILE.tlnetPackagesUrl + entry.file));
+          const bytes = onDisk ? null : new Uint8Array(await fetchArrayBuffer(asset(PROFILE.tlnetPackagesUrl) + entry.file));
           const started = performance.now();
           const unpacked = await texFiles.containerFiles(run, state.emulator, { file: entry.file, bytes });
           for (const [name, data] of unpacked) if (!found.has(name) && (whole || names.includes(name))) found.set(name, data);
@@ -4472,7 +4501,7 @@ async function loadInstaller() {
             for (const name of wanted) {
               const entry = repo.get(name);
               if (present.has(entry.file)) { onDisk.add(name); continue; }
-              const bytes = await fetchArrayBuffer(PROFILE.tlnetPackagesUrl + entry.file);
+              const bytes = await fetchArrayBuffer(asset(PROFILE.tlnetPackagesUrl) + entry.file);
               await state.emulator.create_file(entry.file, new Uint8Array(bytes));
               await alpineModule.stage(guestRun, { name: entry.file, dir: alpineModule.TL_ARCHIVE });
               onDisk.add(name);
@@ -4519,7 +4548,7 @@ async function diskIndex() {
   if (baked) {
     try {
       const [owner, repo] = await Promise.all([
-        verifiedText(IMAGE.ownerMap, baked.ownerMap), verifiedText(IMAGE.repo, baked.repo)
+        verifiedText(asset(IMAGE.ownerMap), baked.ownerMap), verifiedText(asset(IMAGE.repo), baked.repo)
       ]);
       if (owner !== null && repo !== null) return { owner, repo };
     } catch { /* read the disk instead */ }
@@ -4554,7 +4583,7 @@ async function verifiedText(url, sha256) {
 async function servedIndex() {
   try {
     const get = async (name) => {
-      const response = await fetch(PROFILE.tlnetIndexUrl + name);
+      const response = await fetch(asset(PROFILE.tlnetIndexUrl) + name);
       if (!response.ok) return null;
       return await response.text();
     };

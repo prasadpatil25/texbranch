@@ -390,7 +390,8 @@ function openProjects() {
   $("whoami").textContent = state.auth.login ? `signed in as ${state.auth.login}` : "";
   state.host = hostFor(state.auth);
   state.listing = null;
-  state.meta = emptyMeta();
+  writes.confirmed = emptyMeta();
+  state.meta = shownMeta();
   refresh();
 }
 
@@ -412,7 +413,8 @@ async function refresh() {
       readMeta(state.host).catch((err) => { banner(`Titles and tags could not be read: ${err.message}`, "bad"); return null; })
     ]);
     state.listing = listing;
-    if (record) state.meta = record.meta;
+    if (record) writes.confirmed = record.meta;
+    state.meta = shownMeta();
     rebuildRows();
     if (listing.branches.length && !listing.branches.some((b) => b.when)) {
       banner("This token cannot ask for the branches' times, so the list is sorted by name.");
@@ -427,27 +429,57 @@ async function refresh() {
 }
 
 /**
- * Change the record: shown at once, then written; a write that fails is
- * said, and the list read again so it shows what the branch holds.
+ * The record's writes, one at a time, and what the list shows meanwhile:
+ * the record as the branch last confirmed it, with every change not yet
+ * written laid over it in order. On github.com a write takes 3-4.5 s (eight
+ * requests), and writes made side by side each showed their own answer when
+ * it came: an archive finishing after the trash clicked behind it put the
+ * project back in Archived, and the trash vanished from the page though both
+ * landed on the branch. Measured in tools/smoke-projects.mjs --real.
  */
-async function changeMeta(change, message) {
-  const before = state.meta;
-  state.meta = normalizeMeta(change(state.meta));
+const writes = { confirmed: emptyMeta(), pending: [], chain: Promise.resolve() };
+
+function shownMeta() {
+  return writes.pending.reduce((m, entry) => normalizeMeta(entry.change(m)), writes.confirmed);
+}
+
+function showMeta() {
+  state.meta = shownMeta();
   rebuildRows();
   render();
-  try {
-    state.meta = await updateMeta(state.host, change, { message });
-    rebuildRows();
-    render();
-    return true;
-  } catch (err) {
-    state.meta = before;
-    rebuildRows();
-    render();
-    banner(`Could not save that: ${err.message}`, "bad");
-    return false;
-  }
 }
+
+/**
+ * Change the record: shown at once, then written after the writes before it.
+ * A write that fails is said, and its change taken off the page.
+ */
+function changeMeta(change, message) {
+  // The repository it was made in, whichever is open when its turn comes.
+  const host = state.host;
+  const entry = { change };
+  writes.pending.push(entry);
+  showMeta();
+  const done = writes.chain.then(async () => {
+    try {
+      const record = await updateMeta(host, change, { message });
+      if (host === state.host) writes.confirmed = record;
+      return true;
+    } catch (err) {
+      banner(`Could not save that: ${err.message}`, "bad");
+      return false;
+    } finally {
+      writes.pending.splice(writes.pending.indexOf(entry), 1);
+      showMeta();
+    }
+  });
+  writes.chain = done;
+  return done;
+}
+
+// Leaving with a change not yet on the branch would lose it.
+addEventListener("beforeunload", (event) => {
+  if (writes.pending.length) { event.preventDefault(); event.returnValue = ""; }
+});
 
 const VIEW_TITLES = { all: "All projects", open: "Open in a tab", archived: "Archived projects", trash: "Trash" };
 
@@ -702,8 +734,9 @@ async function createProject(title, seed = null) {
   if (title !== titleOf(branch)) {
     // A title the branch cannot spell (another script, punctuation) is kept
     // in the record; a failure leaves the branch name as the title.
-    try { state.meta = await updateMeta(state.host, (m) => setTitle(m, branch, title, titleOf(branch)), { message: `projects: name ${branch}` }); }
-    catch (err) { banner(`The title could not be saved (${err.message}); the project is named ${branch}.`, "bad"); }
+    if (!await changeMeta((m) => setTitle(m, branch, title, titleOf(branch)), `projects: name ${branch}`)) {
+      banner(`The title could not be saved; the project is named ${branch}.`, "bad");
+    }
   }
   let id = null;
   if (seed) {
@@ -786,7 +819,7 @@ async function copy(p) {
   try {
     await copyProject(state.host, p.branch, branch);
     if (answer.text !== titleOf(branch)) {
-      await updateMeta(state.host, (m) => setTitle(m, branch, answer.text, titleOf(branch)), { message: `projects: name ${branch}` }).catch(() => {});
+      await changeMeta((m) => setTitle(m, branch, answer.text, titleOf(branch)), `projects: name ${branch}`);
     }
     banner(`Copied ${p.title} to ${answer.text}.`, "ok");
     await refresh();
@@ -849,7 +882,7 @@ async function deleteForever(list) {
     try { await deleteProject(state.host, p); gone.push(p.branch); state.selected.delete(p.branch); }
     catch (err) { failed.push(`${p.title}: ${err.message}`); }
   }
-  if (gone.length) await updateMeta(state.host, (m) => gone.reduce(forget, m), { message: `projects: forget ${gone.join(", ")}` }).catch(() => {});
+  if (gone.length) await changeMeta((m) => gone.reduce(forget, m), `projects: forget ${gone.join(", ")}`);
   banner(failed.length ? `Not deleted: ${failed.join("; ")}` : "Deleted.", failed.length ? "bad" : "ok");
   await refresh();
 }

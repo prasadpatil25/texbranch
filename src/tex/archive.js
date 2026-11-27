@@ -7,6 +7,8 @@
 // a long name (type "L") to the next regular entry, which is what GNU tar
 // writes for paths over the 100-byte header field.
 
+import { unxz } from "./xz.js";
+
 /**
  * Gunzip in the platform, not in a WASM decode of our own.
  */
@@ -73,6 +75,23 @@ export function tar(files, { mtime = Math.floor(Date.now() / 1000) } = {}) {
   let at = 0;
   for (const p of parts) { out.set(p, at); at += p.length; }
   return out;
+}
+
+/**
+ * Every file of a TeX Live package's container (`<package>.tar.xz`), by its
+ * name: what the tab's engine takes for a file its packs lack. The same
+ * answer as the machine's unpacking (src/tex/files.js containerFiles()) --
+ * the container's own tlpkg/ left out, the first file of a name kept -- with
+ * the xz decoded in the page (src/tex/xz.js), so no machine is needed.
+ */
+export function containerFilesInPage(xzBytes) {
+  const files = new Map();
+  for (const [path, data] of untar(unxz(xzBytes))) {
+    if (path.startsWith("tlpkg/")) continue;
+    const name = path.split("/").pop();
+    if (name && !files.has(name)) files.set(name, data);
+  }
+  return files;
 }
 
 /**

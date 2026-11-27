@@ -267,12 +267,18 @@ export function createFakeGitHost({ owner = "smoke", repo = "rrd", login = "smok
     if (method === "GET" && /^\/actions\/workflows\/[^/]+\/runs$/.test(rest)) {
       return json(res, 200, { total_count: runs.length, workflow_runs: [...runs].reverse() });
     }
-    if ((m = rest.match(/^\/actions\/runs\/(\d+)(\/cancel)?$/))) {
+    if ((m = rest.match(/^\/actions\/runs\/(\d+)(\/cancel|\/jobs)?$/))) {
       const run = runs.find((r) => r.id === Number(m[1]));
       if (!run) return fail(res, 404, "Not Found");
-      if (method === "POST" && m[2]) {
+      if (method === "POST" && m[2] === "/cancel") {
         if (run.status !== "completed") { run.status = "completed"; run.conclusion = "cancelled"; }
         return json(res, 202, {});
+      }
+      // The workflow's compile job; the rest of the run is no concern of the page's.
+      if (method === "GET" && m[2] === "/jobs") {
+        return json(res, 200, { total_count: run.status === "queued" ? 0 : 1, jobs: run.status === "queued" ? [] : [{
+          name: "compile", status: run.status, conclusion: run.conclusion, html_url: `${run.html_url}/job/1`
+        }] });
       }
       if (method === "GET" && !m[2]) return json(res, 200, run);
     }

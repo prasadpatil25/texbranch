@@ -150,7 +150,7 @@ Get-ChildItem src/test*.mjs | ForEach-Object { node $_.FullName }   # all of the
 Each prints `N passed, 0 failed` and exits non-zero on failure. There is no
 shared test library: each file defines its own `check(name, ok, detail)` /
 `eq` / `same` helpers and a header comment saying why the suite exists. Follow
-that shape when adding one. Current state: 48 suites, 3804 assertions, no
+that shape when adding one. Current state: 48 suites, 3813 assertions, no
 network, no tokens (`test-fake-github.mjs` self-skips with a reason when there
 is no POSIX shell; `test-tex-wasm.mjs` reads the vendored archives from disk;
 `test-tex-biber.mjs` drives a fake worker, and runs the worker script once on
@@ -522,19 +522,43 @@ pdfLaTeX, XeLaTeX or LuaLaTeX, biber and Python included, no network. The
 workflow (`tools/actions/rrd-compile.yml`) must be on the repository's
 default branch; the first GitHub compile asks before writing it there
 (`ensureWorkflow()`), and a sign-in without the right to write workflows
-is told what it needs. A run that fails, or no PDF in 25 minutes, falls
-back to the machine, as a BusyTeX crash does. Measured on a private
-sandbox (`tools/actions-spike.mjs`): about 55-120 s from the click to the
-PDF, mostly the cache's restore (35-80 s); ETSII's whole compile 18-37 s
-on the runner. Rules from the spike, both measured: the cache's copy must
-run where the image put it (bind-mounted at `/usr/local/texlive/2026`)
-with the image's own `09-texlive-fonts.conf` and a system font cache
-built once, or XeTeX picks other faces of the same family (Fira Mono
-Oblique for upright, measured on the Inria poster); and the runner's disk
-holds the image or the tree, not both, when the cache is written. Every
-build starts from `project/`, which holds no build outputs, so each one is
-a compile from scratch; a private repository pays for it in Actions
-minutes.
+is told what it needs. A job that fails, or no PDF in 25 minutes, falls
+back to the machine, as a BusyTeX crash does. The page follows the run's
+`compile` job, not the run: a second job may still be rebuilding the
+repository's TeX Live (below) when the PDF is out.
+
+Two things make a build fast, both the workflow's. **The repository's own
+TeX Live**: a build on the whole tree (4.9 GB, 2.2 GB in the cache, 35-80 s
+to restore) is traced with strace, and a second job copies out what the
+traced builds opened -- each package's whole folder, each font family's
+folders in every form -- into a copy of its own (183 MB in the cache for
+the five `texs/` samples, 2-4.5 s to restore). A build on that copy whose
+log says something was not found that the whole tree found compiles again
+on the whole tree, traced, and the copy grows. **What the last compile
+wrote** (`.aux`, `.bbl`, `.fdb_latexmk`, ...) is kept under `state/` on
+`<branch>-pdf` and put back beside the sources for the next build of the
+same document and compiler, never over a file the branch holds; a compile
+that fails on one of those files runs once more without them. Clean
+(`clean`) carries neither. Measured on a private sandbox
+(`tools/actions-spike.mjs --rounds 3`, five samples): the first round on
+the whole tree 55-104 s from the click to the PDF, every later round on
+the copy 15-25 s (ETSII 22-23 s; 4-6 minutes a pass on the machine), the
+same PDFs, the Inria poster's fonts and size identical to the container's.
+
+Rules from the spike, each measured: the tree must run where the image put
+it (bind-mounted at `/usr/local/texlive/2026`) with the image's own
+`09-texlive-fonts.conf` and a system font cache built for it, or XeTeX
+picks other faces of the same family (Fira Mono Oblique for upright, the
+Inria poster); the runner's disk holds the image or the tree, not both,
+when the cache is written; the whole tree is cached before anything
+compiles, and TeX runs as `nobody`, so no document's shell escape reaches
+what later builds restore; and the rebuild job reads every kept build's
+trace (artifacts `rrd-trace`, a day), not its own run's: GitHub keeps one
+job waiting in a concurrency queue and cancels the one it replaces, and
+builds finishing together left their files out of the copy (fqdoa fell
+back to the whole tree twice). A private repository pays for all of it in
+Actions minutes; the first build in a repository, which fills the cache, is
+about four minutes.
 
 The rest of this section is the machine and WASM.
 **WASM is BusyTeX** (`src/tex/busytex.js`), its driver picked by the compiler
@@ -916,7 +940,7 @@ node tools/smoke-projects.mjs --real    # the same on github.com: GITHUB_TOKEN +
 node tools/smoke-projects.mjs --busytex # plus BusyTeX loaded twice in one profile, the second from this browser's copy
 node tools/smoke-projects.mjs --remote-assets  # the large files from another origin, as a static deployment fetches them
 node tools/stage-assets.mjs [--out dir]  # the asset host's tree (parts as .img.zst); lists it without --out
-node tools/actions-spike.mjs [--source cache] [--only etsii,inria]  # GitHub builds of texs/ samples on RRD_REPO, timed (spends Actions minutes)
+node tools/actions-spike.mjs [--source cache] [--rounds 3] [--only etsii,inria] [--clean]  # GitHub builds of texs/ samples on RRD_REPO, timed; later rounds edit and rebuild one branch (spends Actions minutes)
 ```
 
 `tools/smoke-projects.mjs` covers the pages around tex.js: sign-in (token,

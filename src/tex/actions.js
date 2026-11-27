@@ -22,13 +22,22 @@
 //
 // How a build is followed: the dispatch is asked for the run's id
 // (`return_run_details`); a GitHub that does not answer with one is
-// searched by the run's name, which carries the build's id. The run is
-// polled, one request every few seconds, until it completes; then the ref
-// is read once and its build.json must name this build. A ref read alone
-// would cost two requests a poll, and a failed run would be seen only at the
-// timeout. A run that ends without a PDF is a failure of the build, not of
-// the document: latexmk runs with -f, so LaTeX's own errors still end in a
-// successful run with a log.
+// searched by the run's name, which carries the build's id. The run's
+// compile job is polled, one request every few seconds, until it ends; then
+// the ref is read once and its build.json must name this build. Not the run:
+// after a build on the whole of TeX Live, a second job rebuilds the
+// repository's own copy of it, and the PDF is out before that starts. A ref
+// read alone would cost two requests a poll, and a failed job would be seen
+// only at the timeout. A job that ends without a PDF is a failure of the
+// build, not of the document: latexmk runs with -f, so LaTeX's own errors
+// still end in a successful job with a log.
+//
+// Two things a build carries, both the workflow's (tools/actions/
+// rrd-compile.yml): the repository's own TeX Live, the files its builds
+// opened, restored in seconds where the whole tree takes 35-80 s; and what
+// the last compile of the document wrote beside its sources (state/ on
+// `<branch>-pdf`), so latexmk reruns only what changed. A clean build
+// (`clean`, the page's Clean) carries neither.
 
 import { GitHubHost } from "../host/github.js";
 import { toBase64 } from "../host/adapter.js";
@@ -151,12 +160,12 @@ export class ActionsBuilder {
   }
 
   /** Start a build. Returns its id and, when GitHub says, its run. */
-  async dispatch({ branch, main, compiler, build = buildId(this.now()) }) {
+  async dispatch({ branch, main, compiler, clean = false, build = buildId(this.now()) }) {
     if (!BUILD_COMPILERS.includes(compiler)) {
       throw new BuildError(`GitHub builds run ${BUILD_COMPILERS.join(", ")}, not ${compiler}`, { kind: "setup" });
     }
     const ref = await this.defaultBranch();
-    const body = { ref, inputs: { branch, main, compiler, image: IMAGE, build, source: SOURCE } };
+    const body = { ref, inputs: { branch, main, compiler, image: IMAGE, build, source: SOURCE, clean: clean ? "1" : "" } };
     const path = this.path(`/actions/workflows/${WORKFLOW_FILE}/dispatches`);
     const since = this.now() - 60_000;
     let answer;
@@ -225,19 +234,23 @@ export class ActionsBuilder {
       }
       if (!id) id = await this.findRun(build, since);
       if (id) {
-        const run = await this.host.request("GET", this.path(`/actions/runs/${id}`));
-        url = run.html_url || url;
-        if (run.status === "completed") {
-          if (run.conclusion === "cancelled") {
-            throw new BuildError("a newer build of this project cancelled this one on GitHub", { kind: "superseded", url });
+        const answer = await this.host.request("GET", this.path(`/actions/runs/${id}/jobs`));
+        // No job yet: the run is still waiting for a runner.
+        const job = (answer.jobs || []).find((j) => j.name === "compile");
+        if (job) {
+          url = job.html_url || url;
+          if (job.status === "completed") {
+            if (job.conclusion === "cancelled") {
+              throw new BuildError("a newer build of this project cancelled this one on GitHub", { kind: "superseded", url });
+            }
+            if (job.conclusion !== "success") {
+              throw new BuildError(`the GitHub build ${job.conclusion || "failed"} before it made a PDF`, { kind: "failed", url });
+            }
+            step("fetching");
+            return await this.outputs(branch, build, url);
           }
-          if (run.conclusion !== "success") {
-            throw new BuildError(`the GitHub build ${run.conclusion || "failed"} before it made a PDF`, { kind: "failed", url });
-          }
-          step("fetching");
-          return await this.outputs(branch, build, url);
+          step(job.status === "in_progress" ? "running" : "queued");
         }
-        step(run.status === "in_progress" ? "running" : "queued");
       }
       await this.sleep(this.pollMs);
     }
@@ -285,11 +298,11 @@ export class ActionsBuilder {
    * moment ago, and GitHub refuses a dispatch of a workflow it has not
    * registered yet, so a setup refusal is asked again a few times first.
    */
-  async build({ branch, main, compiler, cancelled = () => false, onStep, fresh = false }) {
+  async build({ branch, main, compiler, cancelled = () => false, onStep, fresh = false, clean = false }) {
     let started;
     for (let attempt = 1; ; attempt++) {
       try {
-        started = await this.dispatch({ branch, main, compiler });
+        started = await this.dispatch({ branch, main, compiler, clean });
         break;
       } catch (err) {
         if (!fresh || err.kind !== "setup" || !BUILD_COMPILERS.includes(compiler) || attempt >= 6 || cancelled()) throw err;

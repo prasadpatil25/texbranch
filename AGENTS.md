@@ -160,7 +160,7 @@ Get-ChildItem src/test*.mjs | ForEach-Object { node $_.FullName }   # all of the
 Each prints `N passed, 0 failed` and exits non-zero on failure. There is no
 shared test library: each file defines its own `check(name, ok, detail)` /
 `eq` / `same` helpers and a header comment saying why the suite exists. Follow
-that shape when adding one. Current state: 51 suites, 3913 assertions, no
+that shape when adding one. Current state: 51 suites, 3925 assertions, no
 network, no tokens (`test-fake-github.mjs` self-skips with a reason when there
 is no POSIX shell; `test-tex-xz.mjs` compares with the system's `xz` -- Git
 Bash has one, PowerShell's PATH usually not -- and without it runs 5 of its
@@ -261,7 +261,12 @@ whose `ReplacingHost` is shaped like the host that ate branch 19.
   lane (the project) committed. If the manifest is someone else's, it keeps
   `parent: this.head` so the fast-forward check rejects and the conflict path
   decides. Do not weaken this to "always follow the head": two machine writers
-  would silently rebase and lose a device's writes.
+  would silently rebase and lose a device's writes. The one exception: a
+  branch with **no manifest at all** and a machine that has not committed
+  (`this.head === null`) is a branch only the project lane has written (a
+  new project made without its machine), so the first commit follows its
+  head and carries its files; there is no machine writer to lose writes to.
+  `src/test-tex-project.mjs` checks it on a replacing and a merging host.
 - A machine is held by a lease on `<branch>-lease` (`src/core/lease.js`);
   only a machine: a session without one holds none, its saves checked per
   file instead (the TeX app, below). Tabs
@@ -366,8 +371,19 @@ below); the editor is read-only while it boots, and the page is a
 machine's from then on, the lease the boot's: the machine's disk is chunks
 no check can merge. (When a session held a lease, the boot's own
 `uniqueHolderName()` found the session's name taken by the same tab, minted
-another, and waited out its own lease, measured on github.com.) A new project
-still boots: its branch has no manifest yet, which boot refuses. The page
+another, and waited out its own lease, measured on github.com.) **A new
+project opens without its machine too** (`createProjectBranch()`): with
+GitHub or the tab's engine, its branch is made by one project commit of
+its first files (the projects page's seed, or the starter) and nothing
+else, and the session is built from that commit rather than read back. The
+machine is made on that branch when something needs one: `peekManifest()`
+takes a branch of `project/` files alone (and still refuses any other
+branch without a manifest), `Machine.load({ projectOnly })` starts a fresh
+machine on it, the boot pulls the files onto the new disk, and the
+machine's first commit follows the branch's head carrying them (see the
+`_branchCarry()` rule above). editor.html starts a browser that has not
+chosen an engine on the tab's (the classic page stays on the machine's), so
+no project boots until something asks for the machine. The page
 says whether the machine runs (`setMachineState()`: `data-machine` on the
 root element, off / starting / on): editor.html's rail draws it as a dot,
 the terminal offers **Start the machine** while it is off, the boot log

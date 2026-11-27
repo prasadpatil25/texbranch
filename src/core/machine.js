@@ -164,9 +164,21 @@ export class Machine {
    * @returns {Promise<{existing: boolean}>}
    */
   async load({ diskSize, chunkSize, base, baseIsBlank, baseId = null, machineId,
-               attached = null } = {}) {
+               attached = null, projectOnly = false } = {}) {
     const ref = attached ? attached.ref : await this._settledRef();
-    if (!ref) {
+    // A branch the project lane made, with project files and no machine yet
+    // (a new project opened without one, app/tex.js): this machine starts
+    // fresh, as on a branch that does not exist, and its first commit lands
+    // on the branch's head carrying those files (_branchCarry()). Only when
+    // the caller says the branch holds nothing else (`projectOnly`): a
+    // branch of anything else is no machine to make.
+    if (ref && projectOnly) {
+      const entries = attached ? attached.entries : await this.host.readTree(ref.tree);
+      if (entries.some((e) => e.path === manifestModule.MANIFEST_PATH)) {
+        throw new Error(`${this.branch} has a machine already`);
+      }
+    }
+    if (!ref || projectOnly) {
       if (!diskSize || !chunkSize || !base) {
         throw new Error(
           `branch ${this.branch} does not exist; pass diskSize, chunkSize and base to create it`
@@ -179,7 +191,10 @@ export class Machine {
         machine: machineId || null
       });
       this.head = null;
-      return { existing: false };
+      // The head this machine's first commit parents on (a merging host has
+      // no tree read to find it by; _branchCarry()).
+      this._projectHead = ref ? ref.commit : null;
+      return { existing: false, projectOnly: !!ref };
     }
 
     // Re-attaching after the head moved makes whatever the device holds an
@@ -696,7 +711,8 @@ export class Machine {
   async _branchCarry() {
     const capabilities = this.host.constructor && this.host.constructor.capabilities;
     if (!(capabilities && capabilities.replaceTree)) {
-      return { parent: this.head, foreign: [] };
+      // A machine made on a project's branch: its first commit goes on that head.
+      return { parent: this.head ?? this._projectHead ?? null, foreign: [] };
     }
     const ref = await this._settledRef();
     if (!ref) return { parent: this.head, foreign: [] };
@@ -713,7 +729,13 @@ export class Machine {
       }
     }
     const movedByOtherLane = manifestId !== null && manifestId === this._manifestObjectId;
-    return { parent: movedByOtherLane ? ref.commit : this.head, foreign };
+    // A branch with no manifest at all has no machine writer to lose writes
+    // to: only the project lane has written it (a new project made without
+    // its machine). This machine's first commit follows its head and carries
+    // its files. Not "always follow the head": a manifest that is not ours
+    // is another machine, and that is still the conflict path's to decide.
+    const noMachineYet = manifestId === null && this.head === null;
+    return { parent: movedByOtherLane || noMachineYet ? ref.commit : this.head, foreign };
   }
 
   async _commit({ fresh, prepared, zeroed = [], message, retryOnConflict }) {

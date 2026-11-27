@@ -42,6 +42,7 @@ import { readMeta, forget, updateMeta, META_REF } from "../src/tex/meta.js";
 import { stagedFiles } from "./stage-assets.mjs";
 import { Lease } from "../src/core/lease.js";
 import { relay } from "./signin-worker/relay.js";
+import { commit as projectCommit } from "../src/tex/project.js";
 
 const ROOT = normalize(join(dirname(fileURLToPath(import.meta.url)), ".."));
 const REAL = process.argv.includes("--real");
@@ -816,6 +817,8 @@ async function branchSessionSection(branch) {
   const editorUrl = `${origin}/app/editor.html?host=github&repo=${encodeURIComponent(`${owner}/${repo}`)}&branch=${encodeURIComponent(branch)}`;
   const consoleText = () => page(`document.getElementById("log").textContent`);
   await page(`localStorage.setItem("tex.engineKind", "github"); true`);
+  // A session takes no lease: the lease's ref must not move while it runs.
+  const leaseBefore = (await host.resolveRef(`${branch}-lease`))?.commit ?? null;
   const t0 = Date.now();
   await go(editorUrl);
   const opened = await waitFor("the session", `/without its machine/.test(document.getElementById("log").textContent)`, 60000);
@@ -843,13 +846,48 @@ async function branchSessionSection(branch) {
   record("an edit reaches the branch through the project lane", synced && onBranch);
   record("and the machine lane is carried, the branch still a machine", carried);
 
+  // Another device saves main.tex and references.bib; this tab then saves
+  // main.tex. Its references.bib stands, and main.tex is asked about.
+  const projectIndex = async () => {
+    const ref = await host.resolveRef(branch);
+    return new Map((await host.readTree(ref.tree)).filter((e) => e.path.startsWith("project/")).map((e) => [e.path.slice(8), e.id]));
+  };
+  const deviceMain = `% the other device's main.tex ${RUN}\n`;
+  const deviceBib = `% the other device's references ${RUN}\n`;
+  await projectCommit(host, { branch, index: await projectIndex(), message: "project: another device",
+    writes: [{ path: "main.tex", bytes: new TextEncoder().encode(deviceMain) }, { path: "references.bib", bytes: new TextEncoder().encode(deviceBib) }] });
+  await page(`(() => { const v = window.__smoke.view; v.dispatch({ changes: { from: 0, insert: "% this tab's edit after the other device's\\n" } }); return true; })()`);
+  await sleep(2500);
+  await click("#sync");
+  const asked = await waitFor("the conflict bar", `!!document.querySelector('#conflictbar .conflict[data-path="main.tex"]')`, REAL ? 60000 : 20000);
+  const branchText = async (path) => {
+    const ref = await host.resolveRef(branch);
+    const entry = ref && (await host.readTree(ref.tree)).find((e) => e.path === `project/${path}`);
+    return entry ? new TextDecoder().decode(await host.readObject(entry.id)) : null;
+  };
+  record("a file changed on both sides is asked about, not overwritten", asked && (await branchText("main.tex")) === deviceMain);
+  record("the other device's other file is untouched", (await branchText("references.bib")) === deviceBib);
+  await click('#conflictbar .conflict[data-path="main.tex"] [data-choice="both"]');
+  const both = await until(async () => {
+    const mine = await branchText("main-mine.tex");
+    return (await branchText("main.tex")) === deviceMain && !!mine && mine.includes("this tab's edit after the other device's");
+  }, REAL ? 90000 : 20000);
+  if (!both) { await click("#sync"); await sleep(REAL ? 5000 : 1000); }
+  record("Keep both: theirs in place, this tab's beside it as main-mine.tex", both || await until(async () =>
+    !!(await branchText("main-mine.tex")) && (await branchText("main.tex")) === deviceMain, REAL ? 60000 : 10000));
+  record("and the editor shows theirs, the bar gone", await waitFor("theirs in the editor",
+    `window.__smoke.view.state.doc.toString() === ${JSON.stringify(deviceMain)} && !document.querySelector("#conflictbar .conflict")`, 15000));
+  record("the session made no lease commit", ((await host.resolveRef(`${branch}-lease`))?.commit ?? null) === leaseBefore);
+
   await click("#compile");
   const built = await waitFor("the GitHub build", `/GitHub build: [0-9.]+ s from the dispatch/.test(document.getElementById("log").textContent) && document.getElementById("compile").textContent !== "Stop"`, REAL ? 900000 : 120000);
   record("GitHub compiles it, the machine still off", built && !(await page(`window.__smoke.state.booted`)) &&
     (await page(`document.getElementById("pdfpages").childElementCount`)) > 0, await page(`document.getElementById("compilestate").textContent`));
 
-  // The terminal needs the machine: it starts, and its disk has the edit.
-  await page(`document.getElementById("termInput").value = ${JSON.stringify(`grep -q "${mark}" main.tex && echo "on-disk-$((40+2))"`)}; document.getElementById("termInput").dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true })); true`);
+  // The terminal needs the machine: it starts, and its disk has what the
+  // session settled on -- the other device's main.tex, and this tab's
+  // version, with its edit, beside it as main-mine.tex (Keep both above).
+  await page(`document.getElementById("termInput").value = ${JSON.stringify(`grep -q "${mark}" main-mine.tex && grep -q "the other device" main.tex && echo "on-disk-$((40+2))"`)}; document.getElementById("termInput").dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true })); true`);
   const up = await waitFor("the machine", `window.__smoke.state.booted && /booted in/.test(document.getElementById("log").textContent)`, 240000);
   record("the terminal starts the machine", up);
   // The session's lease passed to the machine's boot, not lost to it (measured on github.com).

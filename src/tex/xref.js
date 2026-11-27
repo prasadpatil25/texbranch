@@ -233,3 +233,33 @@ export function dependencies(sources, job) {
   }
   return out;
 }
+
+/**
+ * What a compile of `job` outside the machine needs first: each document
+ * whose labels it reads, the xref file to make from that document's .aux,
+ * and the namespace the file defines (the reader's own, as targets() writes
+ * it). GitHub's runner and BusyTeX keep no xref files between compiles and
+ * have no file times to judge one by, so each compiles the document named
+ * here, from the same sources, and makes the file for this compile alone.
+ * One level deep, as the machine chain: the other document's own pointers
+ * do not move its labels' numbers.
+ *
+ * @param {Array<{name: string, text: string}>} sources the project's root .tex files
+ * @param {string} job the compiled document, without .tex
+ * @returns {Array<{job: string, file: string, prefix: string}>}
+ */
+export function plan(sources, job) {
+  const self = sources.find((s) => s.name === job);
+  if (!self) return [];
+  const out = [];
+  const seen = new Set();
+  for (const ref of references(self.text)) {
+    if (!ref.prefix || !SAFE_NAME.test(ref.probe)) continue;
+    const dependency = resolve(sources, job, ref.probe);
+    const file = `xref-${ref.probe}.tex`;
+    if (!dependency || !SAFE_NAME.test(dependency) || seen.has(file)) continue;
+    seen.add(file);
+    out.push({ job: dependency, file, prefix: ref.prefix });
+  }
+  return out;
+}

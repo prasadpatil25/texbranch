@@ -167,7 +167,7 @@ console.log("the workflow file and what the page sends");
 {
   const declared = [...WORKFLOW.matchAll(/^ {6}([a-z]+):\n {8}description:/gm)].map((m) => m[1]);
   eq("the workflow declares the inputs the dispatch sends",
-     declared.filter((n) => n !== "debug"), ["branch", "main", "compiler", "image", "build", "source", "clean"]);
+     declared.filter((n) => n !== "debug"), ["branch", "main", "compiler", "image", "build", "source", "clean", "xref"]);
   check("its run name carries the build id, which findRun() matches", /run-name: rrd compile \$\{\{ inputs\.build \}\}/.test(WORKFLOW));
   check("its commit message is the one projects.js hides -pdf refs by", /commit -q -m "build: /.test(WORKFLOW));
   check("it pushes to <branch>-pdf and nowhere else",
@@ -254,6 +254,74 @@ console.log("setting up the workflow");
              /example\.test/.test(err.message));
 }
 
+console.log("the workflow's xref files");
+{
+  // The workflow makes each xref file with its own copy of xref.js's two
+  // functions (the runner has the user's repository, not this app). Run
+  // here as the runner runs it, against the module's own answer.
+  const dedent = (text) => text.split("\n").map((line) => line.replace(/^ {10}/, "")).join("\n");
+  const script = dedent(WORKFLOW.match(/<<'XREF'\n([\s\S]*?)\n {10}XREF\n/)[1]);
+  const check_ = dedent(WORKFLOW.match(/printf '%s' "\$XREF" \| node -e '\n([\s\S]*?)\n {10}'\n/)[1]);
+  const { mkdtempSync, writeFileSync: write, readFileSync: read, rmSync, existsSync } = await import("node:fs");
+  const { tmpdir } = await import("node:os");
+  const { join } = await import("node:path");
+  const { execFileSync, spawnSync } = await import("node:child_process");
+  const { labelsFromAux, xrefFile } = await import("./tex/xref.js");
+  const temp = mkdtempSync(join(tmpdir(), "rrd-xref-"));
+  try {
+    const project = join(temp, "project");
+    (await import("node:fs")).mkdirSync(project);
+    write(join(temp, "xref.js"), script);
+    const aux = [
+      "\\relax",
+      "\\newlabel{sec:a}{{3}{1}{Intro}{section.3}{}}",
+      "\\newlabel{tab:b}{{\\textbf{IV}}{2}{A {nested} title}{table.4}{}}",
+      "\\newlabel{eq:c}{{2#1\\%}{5}}",
+      "\\newlabel{sec:a}{{4}{1}}"
+    ].join("\n") + "\n";
+    write(join(project, "supplement.aux"), aux);
+    const env = { ...process.env, RUNNER_TEMP: temp, MAIN: "repo-as-root-disk.tex" };
+    const validate = (input) => spawnSync(process.execPath, ["-e", check_], { input, env, encoding: "utf8" });
+    const good = validate(JSON.stringify([{ job: "supplement", file: "xref-supplement.tex", prefix: "S" }]));
+    check("the check step takes a plan", good.status === 0, good.stdout + good.stderr);
+    eq("and lists the documents to compile first", read(join(temp, "xref-jobs.txt"), "utf8"), "supplement\n");
+    const refused = [
+      [{ job: "../x", file: "xref-a.tex", prefix: "S" }],
+      [{ job: "a", file: "../xref-a.tex", prefix: "S" }],
+      [{ job: "a", file: "xref-a.tex", prefix: "S}" }],
+      [{ job: "repo-as-root-disk", file: "xref-a.tex", prefix: "S" }],
+      { job: "a" },
+      "not json"
+    ];
+    eq("and refuses a path, a namespace TeX would read past, the document itself, or no list",
+       refused.map((input) => validate(typeof input === "string" ? input : JSON.stringify(input)).status), refused.map(() => 1));
+    eq("an empty input is no plan", [validate("").status, read(join(temp, "xref-jobs.txt"), "utf8")], [0, ""]);
+
+    validate(JSON.stringify([{ job: "supplement", file: "xref-supplement.tex", prefix: "S" }]));
+    write(join(temp, "xref-out.jsonl"), "");
+    const said = execFileSync(process.execPath, [join(temp, "xref.js"), project, "supplement", "0"], { env, encoding: "utf8" });
+    const expected = xrefFile(labelsFromAux(aux), "S", "Generated from supplement.aux by the GitHub build");
+    eq("the runner's xref file is the module's, byte for byte", read(join(project, "xref-supplement.tex"), "utf8"), expected);
+    check("with the last of a repeated label, nested groups, # and % kept", /xr@S@sec:a\\endcsname\{4\}/.test(expected) &&
+          expected.includes("{\\textbf{IV}}") && expected.includes("{2##1\\\\%}"));
+    check("it says what it wrote", /xref-supplement\.tex from supplement\.aux, 3 labels/.test(said), said);
+    eq("and records it for build.json", JSON.parse(read(join(temp, "xref-out.jsonl"), "utf8")),
+       { job: "supplement", file: "xref-supplement.tex", labels: 3, latexmk: 0 });
+    rmSync(join(project, "xref-supplement.tex"));
+    rmSync(join(project, "supplement.aux"));
+    execFileSync(process.execPath, [join(temp, "xref.js"), project, "supplement", "12"], { env, encoding: "utf8" });
+    check("no .aux (a fatal error) writes no file, as the machine's chain", !existsSync(join(project, "xref-supplement.tex")));
+  } finally {
+    rmSync(temp, { recursive: true, force: true });
+  }
+  check("the other documents compile before the main one, in every attempt",
+        /while read -r dep; do\n\s+n=\$\(\(n \+ 1\)\)\n\s+run_latexmk "\$dep"/.test(WORKFLOW) &&
+        WORKFLOW.indexOf('node "$RUNNER_TEMP/xref.js"') < WORKFLOW.indexOf('run_latexmk "$JOB"'));
+  check("a retry forces theirs too", WORKFLOW.includes('while read -r dep; do rm -f "work/project/$JOB_DIR/$dep.fdb_latexmk"; done'));
+  check("what they lacked counts as the build's", WORKFLOW.includes('while read -r dep; do cat "work/project/$JOB_DIR/$dep.log"; done'));
+  check("and their traces join the build's, for the repository's TeX Live", WORKFLOW.includes("trace-xref-*.txt"));
+}
+
 console.log("a build");
 {
   const host = fakeGitHub({ workflow: WORKFLOW, polls: 3 });
@@ -264,6 +332,12 @@ console.log("a build");
   eq("with the page's inputs", Object.keys(host.dispatched.inputs), ["branch", "main", "compiler", "image", "build", "source", "clean"]);
   eq("steps: queued, running, fetching", steps, ["queued", "running", "fetching"]);
   eq("a build is not clean unless asked", host.dispatched.inputs.clean, "");
+  const pointing = fakeGitHub({ workflow: WORKFLOW });
+  const xref = [{ job: "supplement", file: "xref-supplement.tex", prefix: "S" }];
+  await quick(pointing).build({ branch: "paper", main: "main.tex", compiler: "pdflatex", xref });
+  eq("a document reading another's labels names it in the dispatch", JSON.parse(pointing.dispatched.inputs.xref), xref);
+  check("and one that does not leaves the input out, which an older workflow refuses",
+        !("xref" in host.dispatched.inputs));
   const cleaning = fakeGitHub({ workflow: WORKFLOW });
   await quick(cleaning).build({ branch: "paper", main: "main.tex", compiler: "pdflatex", clean: true });
   eq("Clean asks for a clean build", cleaning.dispatched.inputs.clean, "1");

@@ -75,6 +75,9 @@ on:
       debug:
         description: Non-empty prints what fontconfig and XeTeX see before compiling
         default: ""
+      xref:
+        description: 'JSON: the documents whose labels this one reads (\Sref), each {job, file, prefix}'
+        default: ""
 
 permissions:
   contents: write
@@ -90,6 +93,7 @@ env:
   SOURCE: ${{ inputs.source }}
   CLEAN: ${{ inputs.clean }}
   DEBUG: ${{ inputs.debug }}
+  XREF: ${{ inputs.xref }}
   FULL_KEY: rrd-texlive-${{ inputs.image }}-v4
   OWN_PREFIX: rrd-texlive-${{ inputs.image }}-own-v1-
   GH_TOKEN: ${{ github.token }}
@@ -134,6 +138,92 @@ jobs:
             *.tex) ;;
             *) echo "::error::main must be a .tex file"; exit 1 ;;
           esac
+          # Cross-document pointers (\Sref, \Mref): the documents whose labels
+          # this one reads, as the page's src/tex/xref.js plan() names them,
+          # each a plain name in the main document's folder. They compile
+          # first, and xref.js below makes each one's xref file from its .aux.
+          printf '%s' "$XREF" | node -e '
+            let t = "";
+            process.stdin.on("data", (d) => t += d).on("end", () => {
+              const fs = require("fs"), safe = /^[A-Za-z0-9_-]+$/;
+              const job = require("path").basename(process.env.MAIN, ".tex");
+              let list;
+              try { list = t.trim() ? JSON.parse(t) : []; } catch { list = null; }
+              if (!Array.isArray(list) || list.length > 8 || !list.every((x) => x && safe.test(x.job) &&
+                  x.job !== job && /^xref-[A-Za-z0-9_-]+[.]tex$/.test(x.file) && safe.test(x.prefix))) {
+                console.log("::error::bad xref input");
+                process.exit(1);
+              }
+              fs.writeFileSync(process.env.RUNNER_TEMP + "/xref.json", JSON.stringify(list));
+              fs.writeFileSync(process.env.RUNNER_TEMP + "/xref-jobs.txt",
+                [...new Set(list.map((x) => x.job))].map((j) => j + "\n").join(""));
+            });
+          '
+          : > "$RUNNER_TEMP/xref-out.jsonl"
+          # node xref.js <folder> <job> <latexmk exit>: the xref files <job>.aux
+          # makes. labelsFromAux() and xrefFile() are src/tex/xref.js's, the
+          # same text (src/test-tex-actions.mjs runs both on the same .aux).
+          cat > "$RUNNER_TEMP/xref.js" <<'XREF'
+          const fs = require("fs"), path = require("path");
+          const [dir, job, code] = process.argv.slice(2);
+          // BEGIN labelsFromAux
+          function labelsFromAux(text) {
+            const labels = new Map();
+            const marker = "\\newlabel{";
+            let at = 0;
+            while ((at = text.indexOf(marker, at)) !== -1) {
+              let i = at + marker.length;
+              let name = "";
+              while (i < text.length && text[i] !== "}") name += text[i++];
+              if (i >= text.length) break;
+              i++;
+              at = i;
+              if (text[i] !== "{") continue;
+              i++;
+              if (text[i] !== "{") continue;
+              i++;
+              let depth = 1;
+              let value = "";
+              while (i < text.length && depth > 0) {
+                const ch = text[i];
+                if (ch === "\n") break;
+                if (ch === "\\") { value += text[i] + (text[i + 1] ?? ""); i += 2; continue; }
+                if (ch === "{") depth++;
+                else if (ch === "}") { depth--; if (!depth) break; }
+                value += ch;
+                i++;
+              }
+              labels.set(name, value);
+            }
+            return labels;
+          }
+          function xrefFile(labels, prefix, note) {
+            const lines = [`% ${note}. Do not edit by hand.`];
+            for (const [name, value] of labels) {
+              lines.push(
+                `\\expandafter\\def\\csname xr@${prefix}@${name}\\endcsname{` +
+                value.replace(/#/g, "##").replace(/%/g, "\\%") + `}`
+              );
+            }
+            return lines.join("\n") + "\n";
+          }
+          // END xrefFile
+          const list = JSON.parse(fs.readFileSync(path.join(process.env.RUNNER_TEMP, "xref.json"), "utf8"));
+          let aux = "";
+          try { aux = fs.readFileSync(path.join(dir, `${job}.aux`), "utf8"); } catch {}
+          const labels = labelsFromAux(aux);
+          for (const entry of list.filter((x) => x.job === job)) {
+            // No labels (no .aux: a fatal error) writes nothing, as the machine's chain.
+            if (labels.size) {
+              fs.writeFileSync(path.join(dir, entry.file),
+                xrefFile(labels, entry.prefix, `Generated from ${job}.aux by the GitHub build`));
+            }
+            console.log(`xref: ${entry.file} from ${job}.aux, ${labels.size} labels (latexmk exit ${code})`);
+            fs.appendFileSync(path.join(process.env.RUNNER_TEMP, "xref-out.jsonl"), JSON.stringify({
+              job, file: entry.file, labels: labels.size, latexmk: Number(code)
+            }) + "\n");
+          }
+          XREF
           # The steps below share these functions.
           cat > "$RUNNER_TEMP/rrd.sh" <<'RRD'
           now() { date +%s%3N; }
@@ -231,23 +321,38 @@ jobs:
           # invocation" without compiling (measured: every retry on the
           # whole tree ended with the first attempt's failure). A retry drops
           # the record and forces the run (-g).
+          # latexmk on <job>; traced into <trace> when that is not empty.
+          run_latexmk() {
+            local job="$1" force="$2" trace="$3"
+            if [ -n "$trace" ]; then
+              tex strace -f -qq --seccomp-bpf -e trace=open,openat,openat2,execve -o "$trace" \
+                latexmk "$LATEXMK_ENGINE" $force -f -interaction=nonstopmode -file-line-error -synctex=1 "$job.tex"
+            else
+              tex latexmk "$LATEXMK_ENGINE" $force -f -interaction=nonstopmode -file-line-error -synctex=1 "$job.tex"
+            fi
+          }
+
           compile_once() {
-            local traced=0 force=""
+            local traced=0 force="" dep n=0
             [ "$SOURCE" = cache ] && [ "$TREE" = whole ] && command -v strace > /dev/null && traced=1
             if [ "$1" = again ]; then
               rm -f "work/project/$JOB_DIR/$JOB.fdb_latexmk"
+              while read -r dep; do rm -f "work/project/$JOB_DIR/$dep.fdb_latexmk"; done < "$RUNNER_TEMP/xref-jobs.txt"
               force="-g"
             fi
             sudo chmod -R a+rwX work/project
             set +e
-            if [ "$traced" = 1 ]; then
-              tex strace -f -qq --seccomp-bpf -e trace=open,openat,openat2,execve -o /tmp/rrd/home/trace.txt \
-                latexmk "$LATEXMK_ENGINE" $force -f -interaction=nonstopmode -file-line-error -synctex=1 "$JOB.tex" \
-                > latexmk.out 2>&1
-            else
-              tex latexmk "$LATEXMK_ENGINE" $force -f -interaction=nonstopmode -file-line-error -synctex=1 "$JOB.tex" \
-                > latexmk.out 2>&1
-            fi
+            : > latexmk.out
+            # The documents whose labels this one reads, first: each one's
+            # .aux becomes the xref file this one inputs (xref.js above).
+            while read -r dep; do
+              n=$((n + 1))
+              run_latexmk "$dep" "$force" "$([ "$traced" = 1 ] && echo "/tmp/rrd/home/trace-xref-$n.txt")" \
+                >> latexmk.out 2>&1 < /dev/null
+              node "$RUNNER_TEMP/xref.js" "work/project/$JOB_DIR" "$dep" "$?" >> latexmk.out 2>&1
+            done < "$RUNNER_TEMP/xref-jobs.txt"
+            sudo chmod -R a+rwX work/project
+            run_latexmk "$JOB" "$force" "$([ "$traced" = 1 ] && echo /tmp/rrd/home/trace.txt)" >> latexmk.out 2>&1
             local code=$?
             set -e
             [ "$traced" = 1 ] && setenv TRACED 1
@@ -269,7 +374,9 @@ jobs:
 
           # Lines that say the tree lacked something: a file, a font, a program.
           lacking() {
-            cat latexmk.out "work/project/$JOB_DIR/$JOB.log" 2>/dev/null | grep -E \
+            { cat latexmk.out "work/project/$JOB_DIR/$JOB.log"
+              while read -r dep; do cat "work/project/$JOB_DIR/$dep.log"; done < "$RUNNER_TEMP/xref-jobs.txt"
+            } 2>/dev/null | grep -E \
               "LaTeX Error: File \`[^']*' not found|! I can't find file|Font shape \`[^']*' undefined|kpathsea: Running mktex|The font \"[^\"]*\" cannot be found|not loadable: Metric|Latexmk: Missing input file|: not found$|command not found|Can't locate .* in @INC|I couldn't open (style|database) file|Could not find .* (style|file)" \
               | sed -E 's/ on input line [0-9]+//; s/[[:space:]]+$//' | sort -u
           }
@@ -416,6 +523,8 @@ jobs:
               tree: e.NEED_WHOLE === "1" ? "own" : e.TREE, whole: e.NEED_WHOLE === "1", clean: !!e.CLEAN,
               carried: fs.readFileSync(e.RUNNER_TEMP + "/carried.txt", "utf8").split("\n").filter(Boolean).length,
               stateRetry: e.STATE_RETRY === "1", state: count("out/state"),
+              // The documents compiled first for their labels, and what each gave.
+              xref: fs.readFileSync(e.RUNNER_TEMP + "/xref-out.jsonl", "utf8").split("\n").filter(Boolean).map(JSON.parse),
               texlive: tl, engine,
               latexmk: n("LATEXMK_CODE"), pdf: fs.existsSync("out/" + e.JOB + ".pdf"),
               ms: { checkout: n("T_CHECKOUT") - n("T_START"), pull: n("T_PULL") - n("T_CHECKOUT"),
@@ -437,7 +546,7 @@ jobs:
           if [ "${TRACED:-0}" = 1 ]; then
             mkdir -p "$RUNNER_TEMP/rrd-trace"
             cd "$GITHUB_WORKSPACE"
-            cp /tmp/rrd/home/trace.txt "$RUNNER_TEMP/rrd-trace/trace.txt"
+            cat /tmp/rrd/home/trace.txt /tmp/rrd/home/trace-xref-*.txt > "$RUNNER_TEMP/rrd-trace/trace.txt" 2>/dev/null || true
             lacking > "$RUNNER_TEMP/rrd-trace/lacking.txt"
           fi
 

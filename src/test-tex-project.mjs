@@ -1346,6 +1346,48 @@ console.log("\na merging host checks with one read of the tree");
   eq("without check, no read, as before", host.treeReads - unchecked, 0);
 }
 
+console.log("\na machine made on a branch the project lane made keeps its files");
+{
+  // A new project opens without its machine (app/tex.js): its branch is
+  // made by a project commit, project/ and nothing else. When the machine is
+  // started, it begins fresh on that branch, and its first commit must land
+  // on the project's head carrying its files: a commit that listed only the
+  // machine's would replace the tree and delete them, as it did branch 19's
+  // the other way round.
+  const K = 1024;
+  const DISK = 2 * 1024 * K;
+  const CHUNK = 256 * K;
+  for (const [name, make] of [["GitHub (replaces the tree)", () => new ReplacingHost()], ["a merging host", () => new MergingHost()]]) {
+    const host = make();
+    const v1 = enc.encode("\\documentclass{article}\n");
+    const made = await commit(host, { branch: "new", index: new Map(), writes: [{ path: "main.tex", bytes: v1 }] });
+    check(`${name}: set up, a branch of project files alone`, !host.paths("new").includes(MANIFEST));
+    const events = [];
+    const device = new MemoryDevice({ diskSize: DISK });
+    const machine = new Machine({ host, device, branch: "new", governor: new Governor({ ratePerMin: 6e6, concurrency: 8 }),
+      onEvent: (event) => events.push(event) });
+    const loaded = await machine.load({ diskSize: DISK, chunkSize: CHUNK, base: "base.img", baseIsBlank: true, projectOnly: true });
+    eq(`${name}: it loads as a new machine on an existing branch`, loaded, { existing: false, projectOnly: true });
+    device.write(0, enc.encode("the disk's first write"));
+    const established = await machine.sync({ message: "create machine on new" });
+    check(`${name}: the machine is on the branch`, host.paths("new").includes(MANIFEST));
+    if (host.bytesAt) same(`${name}: and the project's file is still there`, host.bytesAt("new", "project/main.tex"), v1);
+    else check(`${name}: and the project's file is still there`, host.paths("new").includes("project/main.tex"));
+    eq(`${name}: no conflict on the way`, events.some((e) => e.type === "conflict-detected"), false);
+    if (host.commits) eq(`${name}: its commit's parent is the project's`, host.commits.get(established.commit).parents, [made.commit]);
+  }
+
+  // A branch that has a machine is not made one again.
+  const host = new ReplacingHost();
+  await seedMachine(host, "taken");
+  const machine = new Machine({ host, device: new MemoryDevice({ diskSize: DISK }), branch: "taken",
+    governor: new Governor({ ratePerMin: 6e6, concurrency: 8 }) });
+  let refused = null;
+  try { await machine.load({ diskSize: DISK, chunkSize: CHUNK, base: "base.img", baseIsBlank: true, projectOnly: true }); }
+  catch (err) { refused = err.message; }
+  check("a branch with a machine already is refused as a project-only one", /has a machine already/.test(refused || ""), refused || "loaded");
+}
+
 console.log(`\n${passed} passed, ${failed} failed`);
 if (failed) {
   console.log("failures:\n  " + failures.join("\n  "));

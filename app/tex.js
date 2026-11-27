@@ -275,6 +275,10 @@ try {
   if (savedCompiler && COMPILERS[savedCompiler]) $("compiler").value = savedCompiler;
   const savedEngine = localStorage.getItem("tex.engineKind");
   if (savedEngine === "wasm") $("engineKind").value = "wasm";
+  // The editor page (the classic one stays as it was) starts a browser that
+  // has not chosen on the tab's engine: it needs no machine and no setup on
+  // any host, so projects open at once. The machine is one choice away.
+  if (savedEngine === null && document.getElementById("opening")) $("engineKind").value = "wasm";
   // GitHub is offered only once the host is known to be GitHub (githubEngineOption()).
   if (savedEngine === "github") state.wantGithubEngine = true;
 } catch { /* storage may be unavailable */ }
@@ -468,10 +472,14 @@ async function openFromUrl() {
         let saved = null;
         try { saved = localStorage.getItem(mainKey()); } catch { /* ignore */ }
         seen = await glance(state.host, branch, { saved });
+        // A new project: its branch is made of its first files, with no
+        // machine (createProjectBranch()); the machine is made on it when
+        // something needs one.
+        if (!seen && !(await state.host.resolveRef(branch))) seen = await createProjectBranch(branch);
       } catch (err) {
-        log(`could not read ${branch}'s files: ${err.message}; booting its machine`, "warn");
+        log(`could not read or make ${branch}'s files: ${err.message}; booting its machine`, "warn");
       }
-      if (seen && seen.machine) {
+      if (seen) {
         try {
           await openBranchSession(seen);
           return;
@@ -675,6 +683,45 @@ function setMachineState(value) {
   }
   $("lint").title = off ? "Needs the machine: chktex runs there. Start it from the terminal." : "";
   termPlaceholder();
+}
+
+/**
+ * A new project's branch, made of its first files and no machine: the seed
+ * the projects page left (a template or a .zip; src/tex/seed.js), or the
+ * starter. One project commit makes the branch; the session is built from
+ * what it committed rather than read back, since GitHub's reads lag its
+ * writes. It used to be the machine's first sync that made the branch, so
+ * every new project booted.
+ */
+async function createProjectBranch(branch) {
+  const id = new URLSearchParams(location.search).get("seed");
+  let seed = null;
+  if (id) {
+    try { seed = await takeSeed(idbSeedStore(), id, branch); } catch (err) { log(`the new project's files could not be read: ${err.message}`, "warn"); }
+  }
+  const files = (seed ? seed.files : [{ path: "main.tex", bytes: toBytes(STARTER) }])
+    .filter((file) => projectModule.isTreePath(file.path) && !projectModule.isBuildOutput(file.path));
+  for (const { path } of files) texFiles.safePath(path);
+  const made = await projectModule.commit(state.host, {
+    branch, writes: files, index: new Map(), message: "project: a new project"
+  });
+  const main = seed && seed.main && files.some((file) => file.path === seed.main) ? seed.main : null;
+  if (main) { try { localStorage.setItem(mainKey(), main); } catch { /* ignore */ } }
+  if (seed) await dropSeed(idbSeedStore(), id).catch(() => {});
+  log(`made ${branch} with its ${files.length} file${files.length === 1 ? "" : "s"} and no machine; ` +
+      "the machine is made on it when something needs one", "ok");
+  const bytes = new Map(files.map((file) => [file.path, file.bytes]));
+  const paths = [...bytes.keys()].sort();
+  const documents = new Set(paths.filter((path) => /\.tex$/i.test(path) && isDocument(new TextDecoder().decode(bytes.get(path)))));
+  return {
+    branch, head: made.commit, machine: false, files: paths, ids: made.index,
+    main: main ?? chooseMain({ files: paths, saved: null, documents }),
+    read: async (path) => {
+      if (!bytes.has(path)) throw new Error(`${path} is not in ${branch}'s project files`);
+      return bytes.get(path);
+    },
+    pdf: async () => null
+  };
 }
 
 /** The last GitHub build's PDF, on screen until a compile shows another. */
@@ -1090,10 +1137,11 @@ $("boot").addEventListener("click", async () => {
       cache: objectCache
     });
     steps.mark("holder");
-    const { existing } = await state.machine.load({
+    const { existing, projectOnly: onProjectBranch } = await state.machine.load({
       diskSize, chunkSize: PROFILE.chunkSize,
       base: geometry.base, baseIsBlank: geometry.baseIsBlank,
       baseId: geometry.baseId,
+      projectOnly: !!(peeked && peeked.projectOnly),
       // The peek already read the ref, the tree and the manifest to decide the
       // geometry; attaching reads them again for nothing unless it is handed
       // what boot already has.
@@ -1244,7 +1292,8 @@ $("boot").addEventListener("click", async () => {
     // branch's, and for a branch whose files so far only lived in disk chunks
     // it finds nothing and changes nothing.
     let pulled = null;
-    if (existing) {
+    // A new machine on a project's branch pulls its files onto the fresh disk too.
+    if (existing || onProjectBranch) {
       try {
         pulled = await projectModule.pull(guestRun, state.emulator, state.host, {
           branch,
@@ -1351,7 +1400,7 @@ $("boot").addEventListener("click", async () => {
     if (state.leaseWait) {
       status(`${branch} is open elsewhere; this tab is not saving to the branch yet.`, "warn");
     } else {
-      status(existing
+      status(existing || onProjectBranch
         ? `Running, attached to ${branch}.`
         : `Running. ${branch} is created by the first sync.`, "ok");
     }
@@ -1786,6 +1835,13 @@ async function peekManifest(branch) {
   if (!ref) return null;
   const entries = await state.host.readTree(ref.tree);
   const entry = entries.find((e) => e.path === manifestModule.MANIFEST_PATH);
+  // A branch the project lane made, its files and nothing else (a new
+  // project opened without its machine): the machine is made on it, its
+  // first commit carrying them (Machine.load()'s projectOnly). A branch of
+  // anything else is still no machine to write chunks into.
+  if (!entry && entries.length && entries.every((e) => e.path.startsWith(projectModule.PROJECT_PREFIX))) {
+    return { ref, entries, manifest: null, projectOnly: true };
+  }
   if (!entry) {
     throw new Error(
       `branch ${branch} already exists, but its head commit ${ref.commit.slice(0, 8)} ` +
@@ -3278,10 +3334,10 @@ renderTree();
 applySidebar();
 
 /** A new project starts with something to compile rather than with nothing. */
+const STARTER = "\\documentclass{article}\n\\begin{document}\nHello, paper.\n\\end{document}\n";
+
 async function starterDocument() {
-  const starter =
-    "\\documentclass{article}\n\\begin{document}\nHello, paper.\n\\end{document}\n";
-  const bytes = toBytes(starter);
+  const bytes = toBytes(STARTER);
   await texFiles.write(guestRun, state.emulator, { path: "main.tex", bytes });
   // The page's copy, which the scan below vouches for: boot opens it from here.
   copies.put("main.tex", bytes);

@@ -511,6 +511,9 @@ async function run() {
   record("at the original's commit", !!copy && copy.commit === original.commit);
 
   section("a new project from a template, in editor.html");
+  // The machine's engine for the sections that follow it (editor.html starts
+  // a browser that has not chosen on the tab's, which boots nothing).
+  await page(`localStorage.setItem("tex.engineKind", "machine"); true`);
   await click("#newProject");
   await click('[data-new="template"]');
   await sleep(300);
@@ -599,6 +602,9 @@ async function run() {
 
   section("a project compiled on GitHub opens without its machine");
   await branchSessionSection(articleBranch);
+
+  section("a new project made without the machine");
+  await newProjectSection();
 
   if (BUSYTEX) {
     section("the tab's engine without the machine");
@@ -946,6 +952,62 @@ async function tabSessionSection(branch) {
   const unpacked = text.match(/BusyTeX unpacked lato\.tar\.xz \([0-9]+ files\) in this tab[^\n]*/);
   record("Lato came from its container, unpacked in the page", !!unpacked, unpacked ? unpacked[0] : text.slice(-300));
   record("and the PDF has no errors", !/error/i.test(await page(`document.getElementById("compilestate").textContent`)));
+  await page(`localStorage.setItem("tex.engineKind", "machine"); true`);
+  await click("#home");
+  await waitFor("projects page", `location.pathname.endsWith("/projects.html")`, 120000);
+}
+
+/**
+ * A new project with an engine that needs no machine (GitHub here; the tab's
+ * is the editor page's default): its branch is made of its first files and
+ * nothing else, it opens and compiles without a boot, and when the terminal
+ * asks for the machine, the machine is made on that branch and keeps the
+ * files (Machine.load()'s projectOnly; peekManifest()).
+ */
+async function newProjectSection() {
+  const consoleText = () => page(`document.getElementById("log").textContent`);
+  await go(projectsUrl);
+  await waitFor("the list", `document.querySelectorAll("#rows a.title").length > 0 || !!document.querySelector(".empty-state")`, 30000);
+  await page(`localStorage.setItem("tex.engineKind", "github"); true`);
+  await click("#newProject");
+  await click('[data-new="template"]');
+  await sleep(300);
+  await page(`[...document.querySelectorAll("#gallery button")].find(b => b.querySelector("b").textContent === "Article").click(); true`);
+  await sleep(300);
+  const title = `Fresh Paper ${RUN}`;
+  const branch = `Fresh-Paper-${RUN}`;
+  await typeInto("#askInput", title);
+  await page(`setTimeout(() => document.getElementById("askGo").click(), 50); true`);
+  made.add(branch);
+  await waitFor("editor", `location.pathname.endsWith("/editor.html")`, 30000);
+  const opened = await waitFor("the session", `/without its machine/.test(document.getElementById("log").textContent)`, 60000);
+  record("a new project opens without booting a machine", opened && !(await page(`window.__smoke.state.booted`)) &&
+    /made [^ ]+ with its \d+ files? and no machine/.test(await consoleText()), (await consoleText()).slice(-300));
+  record("with the template's files in the editor",
+    await waitFor("text", `/The Title of Your Article/.test(window.__smoke.view.state.doc.toString())`, 15000));
+  const first = await branchPaths(branch);
+  record("its branch is its files and nothing else", !!first && first.length > 0 && first.every((p) => p.startsWith("project/")), (first || []).join(", "));
+
+  await page(`(() => { const v = window.__smoke.view; v.dispatch({ changes: { from: v.state.doc.length, insert: "% a new project's edit\\n" } }); return true; })()`);
+  await sleep(2500);
+  await click("#sync");
+  await waitFor("synced", `document.getElementById("syncstate").textContent === "synced"`, 60000);
+  await click("#compile");
+  record("GitHub compiles it, still no machine", await waitFor("the build", `/GitHub build: [0-9.]+ s from the dispatch/.test(document.getElementById("log").textContent) && document.getElementById("compile").textContent !== "Stop"`, REAL ? 900000 : 120000) &&
+    !(await page(`window.__smoke.state.booted`)));
+
+  // The machine, asked for: made on the branch, the files on its disk and kept on the branch.
+  await page(`document.getElementById("termInput").value = ${JSON.stringify('grep -q "a new project" main.tex && echo "made-$((20+1))"')}; document.getElementById("termInput").dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true })); true`);
+  record("the terminal makes its machine", await waitFor("the machine", `window.__smoke.state.booted && /booted in/.test(document.getElementById("log").textContent)`, 240000));
+  record("whose disk has the branch's files, the edit included", await waitFor("grep", `document.getElementById("term").textContent.includes("made-21")`, 60000),
+    (await page(`document.getElementById("term").textContent`)).slice(-200));
+  await click("#sync");
+  const both = await until(async () => {
+    const paths = await branchPaths(branch);
+    return !!paths && paths.includes("manifest.json") && paths.includes("project/main.tex");
+  }, REAL ? 90000 : 30000);
+  record("the machine's first sync puts it on the branch beside the files, not over them", both, (await branchPaths(branch) || []).join(", "));
+  record("with no error on the way", !/ERROR/.test(await consoleText()), (await consoleText()).match(/ERROR[^\n]{0,200}/)?.[0] || "");
   await page(`localStorage.setItem("tex.engineKind", "machine"); true`);
   await click("#home");
   await waitFor("projects page", `location.pathname.endsWith("/projects.html")`, 120000);

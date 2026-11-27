@@ -559,6 +559,9 @@ async function run() {
   section("the GitHub engine (Actions)");
   await githubSection(articleBranch);
 
+  section("a project compiled on GitHub opens without its machine");
+  await branchSessionSection(articleBranch);
+
   section("a new project from a .zip, titled in another script");
   await go(projectsUrl);
   await waitFor("the list", `document.querySelectorAll("#rows a.title").length > 0`, 30000);
@@ -694,8 +697,14 @@ async function leaseSection(branch) {
 async function githubSection(branch) {
   const editorUrl = `${origin}/app/editor.html?host=github&repo=${encodeURIComponent(`${owner}/${repo}`)}&branch=${encodeURIComponent(branch)}`;
   const consoleText = () => page(`document.getElementById("log").textContent`);
+  const booted = `!document.getElementById("switch").disabled && /booted in/.test(document.getElementById("log").textContent)`;
+  // The console says what came first: the glance's line, then the boot's.
+  const before = async (line) => { const t = await consoleText(); const at = t.indexOf(line); return at >= 0 && at < t.indexOf("booted in"); };
   await go(editorUrl);
-  record("the project opens", await waitFor("boot", `!document.getElementById("switch").disabled && /booted in/.test(document.getElementById("log").textContent)`, 240000));
+  record("the project opens", await waitFor("boot", booted, 240000));
+  record("its files showed from the branch before the machine was up (src/tex/glance.js)",
+    await before("project files from the branch"), (await consoleText()).match(/showing [^\n]*branch[^\n]*/)?.[0] || "no glance line");
+  record("and the editor is editable once it is", (await page(`window.__smoke.view.state.readOnly`)) === false);
   record("the engine menu offers GitHub, the host being GitHub",
     await page(`[...document.getElementById("engineKind").options].some((o) => o.value === "github")`));
   await page(`(() => { const s = document.getElementById("engineKind"); s.value = "github"; s.dispatchEvent(new Event("change")); return true; })()`);
@@ -734,6 +743,14 @@ async function githubSection(branch) {
   record("the project branch holds no build output of it", !!projectPaths && !projectPaths.some((p) => /^project\/main\.(pdf|log)$/.test(p)));
   if (fake) record("one build was dispatched", fake.builds.length === 1, String(fake.builds.length));
 
+  // Opened again with the machine's engine (with GitHub's it opens without
+  // the machine, branchSessionSection()): the build's PDF is on screen
+  // before the machine is up.
+  await page(`localStorage.setItem("tex.engineKind", "machine"); true`);
+  await go(editorUrl);
+  record("reopened, it boots", await waitFor("boot", booted, 240000));
+  record("and showed the last GitHub build's PDF before the machine was up", await before("the last GitHub build's PDF"));
+
   // Back to the machine for whatever follows: the choice is kept per browser.
   await page(`(() => { const s = document.getElementById("engineKind"); s.value = "machine"; s.dispatchEvent(new Event("change")); return true; })()`);
   await click("#home");
@@ -744,6 +761,64 @@ async function githubSection(branch) {
   await narrow();
   const titles = await rowTitles();
   record("the projects page does not list the build's ref", titles.length > 0 && !titles.some((t) => / pdf$/i.test(t)), titles.join(" | "));
+}
+
+/**
+ * A branch session (app/tex.js openBranchSession()): with GitHub the
+ * engine, an existing machine's project opens without booting it, edits
+ * reach the branch through the project lane (the machine lane carried),
+ * GitHub compiles, and the terminal starts the machine, whose disk then
+ * has the session's edits.
+ */
+async function branchSessionSection(branch) {
+  const editorUrl = `${origin}/app/editor.html?host=github&repo=${encodeURIComponent(`${owner}/${repo}`)}&branch=${encodeURIComponent(branch)}`;
+  const consoleText = () => page(`document.getElementById("log").textContent`);
+  await page(`localStorage.setItem("tex.engineKind", "github"); true`);
+  const t0 = Date.now();
+  await go(editorUrl);
+  const opened = await waitFor("the session", `/without its machine/.test(document.getElementById("log").textContent)`, 60000);
+  record("it opens without booting the machine", opened && !(await page(`window.__smoke.state.booted`)) &&
+    !/booted in/.test(await consoleText()), `${((Date.now() - t0) / 1000).toFixed(1)} s`);
+  record("the opening screen is gone and the editor editable",
+    await page(`document.getElementById("opening").hidden && window.__smoke.view.state.readOnly === false && document.querySelectorAll("#filetree .tree-file").length > 0`));
+  await sleep(3000);
+  record("and the machine stays off", !(await page(`window.__smoke.state.booted`)) && !/booted in/.test(await consoleText()));
+
+  const mark = `% edited without the machine ${RUN}`;
+  await page(`(() => { const v = window.__smoke.view; v.dispatch({ changes: { from: v.state.doc.length, insert: ${JSON.stringify(`${mark}\n`)} } }); return true; })()`);
+  await sleep(2500);
+  await click("#sync");
+  const synced = await waitFor("synced", `document.getElementById("syncstate").textContent === "synced"`, 60000);
+  let onBranch = false, carried = false;
+  await until(async () => {
+    const ref = await host.resolveRef(branch);
+    const tree = ref ? await host.readTree(ref.tree) : [];
+    const entry = tree.find((e) => e.path === "project/main.tex");
+    onBranch = !!entry && new TextDecoder().decode(await host.readObject(entry.id)).includes(mark);
+    carried = tree.some((e) => e.path === "manifest.json");
+    return onBranch;
+  }, REAL ? 60000 : 10000);
+  record("an edit reaches the branch through the project lane", synced && onBranch);
+  record("and the machine lane is carried, the branch still a machine", carried);
+
+  await click("#compile");
+  const built = await waitFor("the GitHub build", `/GitHub build: [0-9.]+ s from the dispatch/.test(document.getElementById("log").textContent) && document.getElementById("compile").textContent !== "Stop"`, REAL ? 900000 : 120000);
+  record("GitHub compiles it, the machine still off", built && !(await page(`window.__smoke.state.booted`)) &&
+    (await page(`document.getElementById("pdfpages").childElementCount`)) > 0, await page(`document.getElementById("compilestate").textContent`));
+
+  // The terminal needs the machine: it starts, and its disk has the edit.
+  await page(`document.getElementById("termInput").value = ${JSON.stringify(`grep -q "${mark}" main.tex && echo "on-disk-$((40+2))"`)}; document.getElementById("termInput").dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true })); true`);
+  const up = await waitFor("the machine", `window.__smoke.state.booted && /booted in/.test(document.getElementById("log").textContent)`, 240000);
+  record("the terminal starts the machine", up);
+  // The console shows the command as typed; only its output says 42.
+  record("whose disk has the session's edit", await waitFor("grep", `document.getElementById("term").textContent.includes("on-disk-42")`, 60000),
+    (await page(`document.getElementById("term").textContent`)).slice(-200));
+  record("and the editor is the machine's, editable", (await page(`window.__smoke.view.state.readOnly`)) === false &&
+    !/ERROR/.test(await consoleText()), (await consoleText()).match(/ERROR[^\n]*/)?.[0] || "");
+
+  await page(`localStorage.setItem("tex.engineKind", "machine"); true`);
+  await click("#home");
+  await waitFor("projects page", `location.pathname.endsWith("/projects.html")`, 120000);
 }
 
 async function busytexSection() {

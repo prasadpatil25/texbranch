@@ -62,6 +62,7 @@ import {
   previewKind, guestChanges, renames, filesUnder, checkNewPath
 } from "../src/tex/editing.js";
 import { candidates as mainCandidates, chooseMain, needsSources, isDocument, jobOf } from "../src/tex/maindoc.js";
+import { glance } from "../src/tex/glance.js";
 
 import { Compartment, EditorState, EditorSelection, RangeSetBuilder } from "@codemirror/state";
 import {
@@ -138,6 +139,8 @@ const state = {
   // The last workspace scan (path -> size and mtime), the main document, and
   // whether the editor pane is showing a binary file's preview.
   scan: null, mainDoc: null, previewing: false,
+  // The branch's files shown before the boot (showGlance()), and whether the editor holds one.
+  glance: null, glanceShown: false,
   // chktex's last report per file, and whether the machine has chktex at all.
   lint: new Map(), chktex: undefined,
   // The running compile's stop token, a compile asked for while one ran, and
@@ -323,7 +326,7 @@ function githubEngineOption() {
 }
 
 function applyEngineKind() {
-  if (!state.booted) return;
+  if (!state.booted && !state.branchSession) return;
   githubEngineOption();
   const kind = engineKind();
   showCompiler(kind);
@@ -387,6 +390,10 @@ $("engineKind").addEventListener("change", () => {
   applyEngineKind();
   preloadBusytex();
   state.wantGithubEngine = engineKind() === "github";
+  // Another engine compiles on the machine or reads the project from its disk.
+  if (branchMode() && engineKind() !== "github") {
+    needMachine(`the ${engineKind() === "wasm" ? "tab's engine" : "machine's compiler"}`).catch(report);
+  }
   if (engineKind() === "wasm") {
     log("engine set to WASM: pdfLaTeX and XeLaTeX run BusyTeX in this tab; the machine's compilers are not used");
   } else if (engineKind() === "github") {
@@ -452,7 +459,343 @@ async function openFromUrl() {
   }
   $("token").value = auth.token;
   status(`Opening ${branch}…`, "idle");
-  if (await connectRepository()) $("boot").click();
+  if (await connectRepository()) {
+    // A project compiled on GitHub opens without its machine: the editor
+    // works on the branch's files, and the machine starts when something
+    // needs it (openBranchSession()).
+    if (state.wantGithubEngine && supportsActions(state.host)) {
+      let seen = null;
+      try {
+        let saved = null;
+        try { saved = localStorage.getItem(mainKey()); } catch { /* ignore */ }
+        seen = await glance(state.host, branch, { saved });
+      } catch (err) {
+        log(`could not read ${branch}'s files: ${err.message}; booting its machine`, "warn");
+      }
+      if (seen && seen.machine) {
+        try {
+          await openBranchSession(seen);
+          return;
+        } catch (err) {
+          log(`could not open ${branch} without its machine (${err.message}); booting it`, "warn");
+          state.branchSession = null;
+        }
+      }
+      if (seen) presentGlance(seen).catch(() => {});
+      $("boot").click();
+      return;
+    }
+    // The branch's files on screen while the machine boots behind them.
+    showGlance(branch).catch((err) => log(`could not show ${branch}'s files before the boot: ${err.message}`, "warn"));
+    $("boot").click();
+  }
+}
+
+// --- before the machine is up ----------------------------------------------------
+
+/**
+ * The branch's project/ and its last GitHub build's PDF, shown read-only
+ * while the boot runs (src/tex/glance.js). The boot is not changed by it:
+ * once the machine is up, the file being shown reopens from the disk,
+ * editable, and the files and the PDF are the machine's.
+ */
+async function showGlance(branch) {
+  let saved = null;
+  try { saved = localStorage.getItem(mainKey()); } catch { /* ignore */ }
+  const started = performance.now();
+  const seen = await glance(state.host, branch, { saved });
+  return presentGlance(seen, started);
+}
+
+async function presentGlance(seen, started = performance.now()) {
+  const branch = seen && seen.branch;
+  if (!seen || state.booted) return;
+  state.glance = seen;
+  state.files = seen.files;
+  state.mainDoc = seen.main;
+  renderMainSelect();
+  renderTree();
+  await glanceOpen(seen.main ?? seen.files.find((f) => /\.tex$/i.test(f)) ?? seen.files[0]);
+  if (state.booted) return;
+  log(`showing ${branch}'s ${seen.files.length} project file${seen.files.length === 1 ? "" : "s"} ` +
+      `from the branch (${((performance.now() - started) / 1000).toFixed(1)} s); editing turns on when the machine is up`, "ok");
+  status("Showing the branch's files while the machine starts; editing turns on when it is up.", "idle");
+  // The editor page's opening screen steps aside for them.
+  document.documentElement.dataset.glance = "shown";
+  try {
+    const last = await seen.pdf();
+    if (!last || state.booted || state.lastResult) return;
+    await showPdf(last.pdf);
+    if (state.booted && state.lastResult) return;
+    log(`showing the last GitHub build's PDF${last.current ? "" : " (of an earlier version)"} while the machine starts`);
+    pdfNotice(`The last GitHub build's PDF${last.current ? "" : ", from an earlier version of the files"}. ` +
+      "Compile works once the machine is up.");
+  } catch (err) {
+    log(`the last GitHub build's PDF did not load (${err.message})`, "warn");
+  }
+}
+
+/** A file of the glance, in the editor read-only (a figure in the preview). */
+async function glanceOpen(name) {
+  if (!name || !state.glance) return false;
+  const seq = ++openSeq;
+  const bytes = await state.glance.read(name);
+  if (seq !== openSeq || state.booted) return false;
+  if (isBinary(name, bytes)) {
+    await showPreview(name, bytes);
+    state.previewing = true;
+  } else {
+    hidePreview();
+    view.setState(EditorState.create({
+      doc: new TextDecoder().decode(bytes),
+      extensions: [editorExtensions, EditorState.readOnly.of(true)]
+    }));
+    reconfigureEditor();
+    state.previewing = false;
+  }
+  // Its read-only state must not be kept as the file's (openFile()'s buffers).
+  state.glanceShown = true;
+  state.currentFile = name;
+  state.dirty = false;
+  $("savestate").textContent = name;
+  renderTree();
+  renderOutline();
+  return true;
+}
+
+// --- without the machine: a session on the branch --------------------------------
+
+/**
+ * A project whose compiles run on GitHub needs its machine for nothing a
+ * session usually does: the files are on the branch (the project lane), the
+ * edits go back there, and GitHub's runner compiles the branch
+ * (src/tex/actions.js). Booting the machine anyway cost every open 2-3 s
+ * locally, 8-10 s for a first boot and about 21 s on the static site, and a
+ * gigabyte of the tab's memory. So with the GitHub engine chosen, an
+ * existing machine's branch opens as a branch session: the editor works on
+ * the branch's project/ (src/tex/glance.js reads it), a save goes to this
+ * browser's journal and to the session's copy of the files, and the project
+ * lane commits them as it does after a save to the disk (pushProject()),
+ * under the same lease a machine holds, so a second tab waits as before.
+ *
+ * The machine starts when something needs it (needMachine()): the terminal,
+ * a compile on the machine or in the tab, Clean there, a word count, a
+ * restore from history, Install TeX. The session's edits go to the branch
+ * first; the boot's pull then writes them onto the disk as edits made on
+ * the branch, which it already handles (src/tex/project.js pull()), and the
+ * page carries on as a machine's.
+ *
+ * A new project still boots: its branch has no machine yet, and a branch
+ * with project/ and no manifest is one boot refuses (peekManifest()).
+ */
+const branchMode = () => !!state.branchSession && !state.booted;
+
+/** The branch this tab edits, with or without its machine. */
+function currentBranch() {
+  if (state.machine) return state.machine.branch;
+  return state.branchSession ? state.branchSession.branch : null;
+}
+
+async function openBranchSession(seen) {
+  const branch = seen.branch;
+  const session = { branch, glance: seen, edits: new Map(), files: new Set(seen.files) };
+  state.branchSession = session;
+  state.project = { index: new Map(seen.ids), dirty: new DirtyPaths(), note: null, known: true, recorded: null };
+  state.syncable = false;
+  state.files = seen.files.slice();
+  state.mainDoc = seen.main;
+  state.journalScope = journalScope();
+  state.journaled = new Set();
+  // The lease a machine would hold: the project lane writes under it, and a
+  // tab elsewhere holding it makes this one wait, as a booted one does.
+  const lease = new Lease({ host: state.host, branch, holder: await uniqueHolderName() });
+  state.lease = lease;
+  try {
+    const claim = await claimLease(lease);
+    if (!claim.held) leaseWaitFor(lease, branch, claim);
+    else {
+      if (claim.tookOver) log(`${branch} was held by ${claim.tookOver}, a tab of this browser that has closed; this tab takes it over`, "ok");
+      keepLease(lease, branch);
+    }
+  } catch (err) {
+    log(`${err.message}. This tab cannot save to the branch`, "warn");
+  }
+  enable(["sync", "compile", "cleanCompile", "addFiles", "uploadFiles", "newFile", "mainDoc", "engineKind", "compiler",
+    "autoCompile", "wordCount", "history", "zipProject", "switch"], true);
+  applyEngineKind();
+  await offerJournal();
+  $("termInput").disabled = false;
+  termPlaceholder();
+  renderMainSelect();
+  renderTree();
+  await openFile(seen.main ?? seen.files.find((f) => /\.tex$/i.test(f)) ?? seen.files[0]);
+  log(`opened ${branch} without its machine: the editor works on the branch's ${seen.files.length} project ` +
+      "file" + (seen.files.length === 1 ? "" : "s") + ", GitHub compiles them, and the machine starts when something " +
+      "needs it (the terminal, a compile on the machine or in the tab)", "ok");
+  status(state.leaseWait ? `${branch} is open elsewhere; this tab is not saving to the branch yet.`
+    : `Editing ${branch} on the branch; GitHub compiles it.`, state.leaseWait ? "warn" : "ok");
+  document.documentElement.dataset.glance = "shown";
+  presentPdf(seen).catch(() => {});
+}
+
+/** The last GitHub build's PDF, on screen until a compile shows another. */
+async function presentPdf(seen) {
+  const last = await seen.pdf();
+  if (!last || state.lastResult) return;
+  await showPdf(last.pdf);
+  log(`showing the last GitHub build's PDF${last.current ? "" : " (of an earlier version)"}`);
+  pdfNotice(`The last GitHub build's PDF${last.current ? "" : ", from an earlier version of the files"}.`);
+}
+
+/** A file of the session: as edited here, or the branch's. */
+function sessionRead(session, path) {
+  if (session.edits.has(path)) return Promise.resolve(session.edits.get(path));
+  if (!session.files.has(path)) return Promise.reject(new Error(`${path} is not in the project`));
+  return session.glance.read(path);
+}
+
+async function branchOpen(name) {
+  const session = state.branchSession;
+  const seq = ++openSeq;
+  if (state.dirty) await saveNow();
+  const bytes = await sessionRead(session, name);
+  if (seq !== openSeq || !branchMode()) return false;
+  const fromGlance = state.glanceShown;
+  state.glanceShown = false;
+  if (state.currentFile && !state.previewing && !fromGlance) buffers.put(state.currentFile, view.state);
+  if (isBinary(name, bytes)) {
+    state.currentFile = name;
+    state.dirty = false;
+    await showPreview(name, bytes);
+    state.previewing = true;
+    $("savestate").textContent = `${name} — preview`;
+  } else {
+    const text = new TextDecoder().decode(bytes);
+    hidePreview();
+    state.previewing = false;
+    view.setState(buffers.take(name, text) ?? EditorState.create({ doc: text, extensions: editorExtensions }));
+    reconfigureEditor();
+    state.currentFile = name;
+    state.dirty = false;
+    $("savestate").textContent = name;
+    applyDiagnostics();
+  }
+  renderTree();
+  renderOutline();
+  termPlaceholder();
+  return true;
+}
+
+// The file operations' disk, in a branch session: the session's copy.
+async function diskApply({ writes = [], removes = [] }) {
+  if (!branchMode()) return texFiles.apply(guestRun, state.emulator, { writes, removes });
+  const session = state.branchSession;
+  for (const { path, bytes } of writes) { session.edits.set(path, bytes); session.files.add(path); }
+  for (const path of removes) { session.edits.delete(path); session.files.delete(path); }
+}
+
+async function diskReadMany(paths) {
+  if (!branchMode()) return texFiles.readMany(guestRun, state.emulator, paths);
+  const out = new Map();
+  for (const path of paths) {
+    try { out.set(path, await sessionRead(state.branchSession, path)); } catch { /* left out, as tar leaves out */ }
+  }
+  return out;
+}
+
+async function diskCreate(path) {
+  if (!branchMode()) return texFiles.create(guestRun, { path });
+  return diskApply({ writes: [{ path, bytes: new Uint8Array() }] });
+}
+
+async function diskRename(from, to) {
+  if (!branchMode()) return texFiles.rename(guestRun, { from, to });
+  const session = state.branchSession;
+  const moves = renames([...session.files], from, to);
+  for (const [a, b] of moves) {
+    const bytes = await sessionRead(session, a);
+    session.edits.delete(a);
+    session.files.delete(a);
+    session.edits.set(b, bytes);
+    session.files.add(b);
+  }
+}
+
+async function diskRemove(path, { folder = false } = {}) {
+  if (!branchMode()) {
+    return folder ? texFiles.removeDir(guestRun, { path }) : texFiles.remove(guestRun, { path });
+  }
+  const gone = folder ? filesUnder([...state.branchSession.files], path) : [path];
+  return diskApply({ removes: gone });
+}
+
+/** What the project lane owes, read from the session's copy. */
+async function branchChanges() {
+  if (!state.syncable || !state.project) return null;
+  const session = state.branchSession;
+  const carried = state.project.dirty.snapshot();
+  if (!carried.size) return null;
+  const writes = [];
+  const removes = [];
+  for (const path of carried.keys()) {
+    if (!projectModule.isTreePath(path) || projectModule.isBuildOutput(path)) continue;
+    if (session.files.has(path)) writes.push({ path, bytes: await sessionRead(session, path) });
+    else removes.push(path);
+  }
+  return { index: state.project.index, carried, writes, removes };
+}
+
+/** A sync in a branch session: the project lane alone, there being no machine. */
+async function branchSync({ autosave = false } = {}) {
+  if (state.dirty) await saveNow();
+  clearTimeout(state.syncTimer);
+  const mark = planner.captured();
+  const prepared = await branchChanges();
+  const landed = await pushProject(prepared);
+  planner.synced(mark);
+  if (!landed) planner.projectFailed();
+  else if (!autosave) status(prepared ? `Saved to ${currentBranch()}.` : "Nothing to sync.", prepared ? "ok" : "idle");
+  return { project: true };
+}
+
+/**
+ * Start the machine for something only it does. The session's edits go to
+ * the branch first, so the boot's pull finds them there; the editor is
+ * read-only while it boots, and the machine's session takes over after.
+ */
+function needMachine(reason) {
+  if (state.booted) return Promise.resolve(true);
+  if (!state.branchSession) return Promise.resolve(false);
+  if (state.machineStarting) return state.machineStarting;
+  state.machineStarting = (async () => {
+    try {
+      log(`${reason}: starting the machine; this tab's edits go to the branch first, and its disk takes them from there`);
+      status(`Starting the machine (${reason})…`, "idle");
+      if (state.syncable) await doSync({});
+      if (state.syncable && (owedPaths().length || state.dirty)) {
+        throw new Error("the edits did not reach the branch, so the machine was not started: it would start without them");
+      }
+      const session = state.branchSession;
+      // One keeper renews the lease: the boot takes it again under the same holder.
+      if (state.keeper) { state.keeper.stop(); state.keeper = null; }
+      // Read-only while it boots, from the session's copy (glanceOpen()).
+      state.glance = { read: (path) => sessionRead(session, path), files: [...session.files] };
+      if (state.currentFile && !state.previewing) {
+        view.setState(EditorState.create({ doc: view.state.doc, extensions: [editorExtensions, EditorState.readOnly.of(true)] }));
+        reconfigureEditor();
+        state.glanceShown = true;
+      }
+      state.branchSession = null;
+      const up = new Promise((resolve, reject) => { state.onBooted = { resolve, reject }; });
+      $("boot").disabled = false;
+      $("boot").click();
+      await up;
+      return true;
+    } finally {
+      state.machineStarting = null;
+    }
+  })();
+  return state.machineStarting;
 }
 
 // --- boot ----------------------------------------------------------------------
@@ -950,7 +1293,11 @@ $("boot").addEventListener("click", async () => {
     // From the page's copy when it has one: the pull read it and the starter
     // wrote it with the guest held since, so the disk is not asked again --
     // a command on the boot's path, or behind it as the copy's check.
-    await openFile(state.mainDoc ?? state.files.find((f) => /\.tex$/i.test(f)) ?? state.files[0],
+    // The file the glance was showing, if the disk has it: the user may have
+    // opened another one while the machine came up.
+    const glanced = state.glance && state.files.includes(state.currentFile) ? state.currentFile : null;
+    state.glance = null;
+    await openFile(glanced ?? state.mainDoc ?? state.files.find((f) => /\.tex$/i.test(f)) ?? state.files[0],
       { refresh: false, trusted: true });
     steps.mark("open");
     log(steps.line("booted"));
@@ -983,11 +1330,16 @@ $("boot").addEventListener("click", async () => {
     }
     // The WASM pdfLaTeX lane's packs, when that is what this tab compiles with.
     state.bootDone = true;
+    // A branch session that asked for the machine carries on (needMachine()).
+    state.onBooted?.resolve();
+    state.onBooted = null;
     preloadBusytex();
     if (panel.tab === "boot") captureDmesgOnce();
   } catch (err) {
     bootHold?.();
     state.bootFailed = true;
+    state.onBooted?.reject(err);
+    state.onBooted = null;
     log("ERROR: " + err.message, "bad");
     status(err.message, "bad");
     // A boot that failed is not a machine, so it must not keep renewing the
@@ -1559,7 +1911,7 @@ async function usablePreamble(job, compiler) {
 /** A document's key among the kept formats: host, repository, branch, job and compiler. */
 function formatKey(job, compiler) {
   const host = state.host;
-  return `${host.endpoint}/${host.owner}/${host.repo}#${state.machine.branch}\n${job}\n${compiler}`;
+  return `${host.endpoint}/${host.owner}/${host.repo}#${currentBranch()}\n${job}\n${compiler}`;
 }
 
 /**
@@ -2116,7 +2468,7 @@ function scheduleSave() {
     guestLock.run(async () => {
       const wrote = await saveNow();
       // The check reads what was just written, in the same hold of the guest.
-      if (wrote && lintOn()) await lintFile(state.currentFile).catch(() => {});
+      if (wrote && lintOn() && state.booted) await lintFile(state.currentFile).catch(() => {});
       return wrote;
     }).then((wrote) => { if (wrote) autoCompileAfterSave(); }).catch(report);
   }, SAVE_DEBOUNCE_MS);
@@ -2137,7 +2489,9 @@ async function saveNow() {
   const token = saveGate.begin();
   const bytes = toBytes(view.state.doc.toString());
   journalRecord(file, bytes);
-  await texFiles.write(guestRun, state.emulator, { path: file, bytes });
+  // Without the machine, the session's copy is the disk.
+  if (branchMode()) await diskApply({ writes: [{ path: file, bytes }] });
+  else await texFiles.write(guestRun, state.emulator, { path: file, bytes });
   copies.put(file, bytes);
   // This write is the newest text for the file, so an earlier queued save
   // that never landed is superseded.
@@ -2179,7 +2533,8 @@ const planner = new SyncPlanner({
       status("Autosave did not reach the branch; it will try again.", "warn");
     });
   },
-  branchExists: () => !!(state.machine && state.machine.head),
+  // A branch session's branch exists: only an existing machine's opens that way.
+  branchExists: () => !!(state.machine && state.machine.head) || branchMode(),
   leaseVouched: () => !!(state.keeper && state.keeper.holds())
 });
 
@@ -2197,9 +2552,9 @@ function report(err) { log("ERROR: " + err.message, "bad"); status(err.message, 
  * repository. Null when there is no journal or no branch.
  */
 function journalScope() {
-  if (!journal || !state.host || !state.machine) return null;
+  if (!journal || !state.host || !currentBranch()) return null;
   const host = state.host;
-  return `${host.endpoint}/${host.owner}/${host.repo}#${state.machine.branch}`;
+  return `${host.endpoint}/${host.owner}/${host.repo}#${currentBranch()}`;
 }
 
 /**
@@ -2251,7 +2606,7 @@ async function offerJournal() {
       else unknown.push(path);
     }
     if (unknown.length) {
-      for (const [path, bytes] of await texFiles.readMany(guestRun, state.emulator, unknown)) disk.set(path, bytes);
+      for (const [path, bytes] of await diskReadMany(unknown)) disk.set(path, bytes);
     }
     const offered = await journal.recover(state.journalScope, disk);
     if (!offered.length) return;
@@ -2280,10 +2635,10 @@ function takeRecoverable() {
 
 $("recoverRestore").addEventListener("click", () => {
   const offered = takeRecoverable();
-  if (!offered.length || !state.booted) return;
+  if (!offered.length || !(state.booted || state.branchSession)) return;
   fileOp(async () => {
     // As one archive (files.js apply()), the way an upload reaches the disk.
-    await texFiles.apply(guestRun, state.emulator, {
+    await diskApply({
       writes: offered.map((entry) => ({ path: entry.path, bytes: entry.bytes }))
     });
     for (const entry of offered) {
@@ -2292,6 +2647,8 @@ $("recoverRestore").addEventListener("click", () => {
     // The open file, if restored, reloads like one a compile rewrote; the
     // entries stay journaled until a project commit carries them.
     await reconcileOpenFile(await refreshFiles());
+    // A session's copy changed under the open file: it shows the restored text.
+    if (branchMode() && offered.some((entry) => entry.path === state.currentFile)) await branchOpen(state.currentFile);
     scheduleSync();
     log(`restored ${offered.map((entry) => entry.path).join(", ")} from this browser's copy; ` +
         "the next sync carries them", "ok");
@@ -2315,6 +2672,13 @@ $("recoverDiscard").addEventListener("click", () => {
  * @returns {Promise<{changed: string[], removed: string[]}>}
  */
 async function refreshFiles() {
+  // A branch session's files are its copy's; nothing on a disk changes behind it.
+  if (branchMode()) {
+    state.files = [...state.branchSession.files].sort();
+    await resolveMain();
+    renderTree();
+    return { changed: [], removed: [] };
+  }
   const now = await texFiles.scan(guestRun, state.emulator);
   let changes = { changed: [], removed: [] };
   if (state.scan && state.project) {
@@ -2366,7 +2730,8 @@ async function reconcileOpenFile({ changed, removed }) {
 
 /** Per repository and branch: the setting is the project's, not the browser's. */
 function mainKey() {
-  return `tex.main:${$("repo").value.trim()}:${state.machine ? state.machine.branch : ""}`;
+  // Before the boot (the glance) the branch is the form's, which the boot then takes.
+  return `tex.main:${$("repo").value.trim()}:${state.machine ? state.machine.branch : $("branch").value.trim()}`;
 }
 
 /**
@@ -2382,7 +2747,7 @@ async function resolveMain() {
   if (needsSources({ files: state.files, saved })) {
     documents = new Set();
     // Every candidate in one command (files.js readMany()), not two each.
-    for (const [file, bytes] of await texFiles.readMany(guestRun, state.emulator, mainCandidates(state.files))) {
+    for (const [file, bytes] of await diskReadMany(mainCandidates(state.files))) {
       if (isDocument(new TextDecoder().decode(bytes))) documents.add(file);
     }
   }
@@ -2426,6 +2791,13 @@ $("mainDoc").addEventListener("change", () => {
 // --- file operations ----------------------------------------------------------------
 
 /** A file operation holds the guest, like every other multi-command operation. */
+/** Before the boot (the glance), a file operation has no disk to work on. */
+function notYet() {
+  if (state.booted || state.branchSession) return false;
+  status("The machine is still starting; that works once it is up.", "idle");
+  return true;
+}
+
 async function fileOp(fn) {
   const release = await guestLock.acquire();
   try { await fn(); } catch (err) { report(err); } finally { release(); }
@@ -2447,12 +2819,13 @@ async function closeEditor() {
 }
 
 async function newFile(folder = "") {
+  if (notYet()) return;
   const input = prompt("New file — a path in the project (folders are created as needed):",
                        folder ? `${folder}/` : "");
   if (input === null) return;
   await fileOp(async () => {
     const path = checkNewPath(input, state.files);
-    await texFiles.create(guestRun, { path });
+    await diskCreate(path);
     if (state.project) state.project.dirty.mark(path);
     await refreshFiles();
     scheduleSync();
@@ -2462,6 +2835,7 @@ async function newFile(folder = "") {
 }
 
 async function renamePath(path, { folder = false } = {}) {
+  if (notYet()) return;
   const input = prompt(`Rename ${path}${folder ? "/" : ""} to:`, path);
   if (input === null || input.trim() === path) return;
   await fileOp(async () => {
@@ -2472,7 +2846,7 @@ async function renamePath(path, { folder = false } = {}) {
     // The open file's unsaved text goes to the disk under its old name first;
     // the mv then carries it.
     if (state.dirty && moves.some(([from]) => from === state.currentFile)) await saveNow();
-    await texFiles.rename(guestRun, { from: path, to });
+    await diskRename(path, to);
     let remembered = null;
     try { remembered = localStorage.getItem(mainKey()); } catch { /* ignore */ }
     for (const [from, next] of moves) {
@@ -2495,13 +2869,13 @@ async function renamePath(path, { folder = false } = {}) {
 }
 
 async function deletePath(path, { folder = false } = {}) {
+  if (notYet()) return;
   const affected = folder ? filesUnder(state.files, path) : [path];
   const what = folder ? `${path}/ and the ${affected.length} file${affected.length === 1 ? "" : "s"} in it` : path;
   if (!confirm(`Delete ${what}? The branch keeps its history; the next sync removes ` +
                `${affected.length === 1 ? "it" : "them"} from the project.`)) return;
   await fileOp(async () => {
-    if (folder) await texFiles.removeDir(guestRun, { path });
-    else await texFiles.remove(guestRun, { path });
+    await diskRemove(path, { folder });
     for (const file of affected) {
       buffers.drop(file);
       copies.drop(file);
@@ -2777,6 +3151,9 @@ async function seedProject(branch) {
  * characters, and the next keystroke would save them over it.
  */
 async function openFile(name, { refresh = true, trusted = false } = {}) {
+  // Without the machine: the session's copy (a branch session), or the
+  // branch's, read-only, while the machine boots (the glance).
+  if (!state.booted) return state.branchSession ? branchOpen(name) : state.glance ? glanceOpen(name) : false;
   // The latest click wins: a read that waited out a busy guest must not
   // replace a file opened after it was asked for.
   const seq = ++openSeq;
@@ -2806,7 +3183,10 @@ async function openFile(name, { refresh = true, trusted = false } = {}) {
   // to the file being left, so it is written before that file's state is put
   // away.
   await leaveFile(guestLock.busy);
-  if (state.currentFile && !state.previewing) buffers.put(state.currentFile, view.state);
+  // A file the glance showed is the branch's text, read-only: not kept as the file's state.
+  const fromGlance = state.glanceShown;
+  state.glanceShown = false;
+  if (state.currentFile && !state.previewing && !fromGlance) buffers.put(state.currentFile, view.state);
 
   if (isBinary(name, bytes)) {
     state.currentFile = name;
@@ -3235,6 +3615,9 @@ function markCurrentSection() {
  */
 async function countProjectWords() {
   if (!state.mainDoc) { status("There is no main document to count.", "warn"); return; }
+  if (!state.booted) {
+    try { if (!await needMachine("a word count")) return; } catch (err) { report(err); return; }
+  }
   $("wordCount").disabled = true;
   try {
     const totals = { words: 0, headers: 0, captions: 0, inlineMath: 0, displayMath: 0 };
@@ -3376,15 +3759,15 @@ const HISTORY_LIMIT = 200;
 function histStatus(text) { $("histStatus").textContent = text || ""; }
 
 async function openHistory() {
-  if (!state.host || !state.machine) return;
-  $("histBranch").textContent = state.machine.branch;
+  if (!state.host || !currentBranch()) return;
+  $("histBranch").textContent = currentBranch();
   $("historyDialog").showModal();
   $("histVersions").innerHTML = "";
   $("histFiles").innerHTML = "";
   $("histDiff").innerHTML = `<div class="empty">Choose a version, then a file.</div>`;
   histStatus("reading the branch's commits…");
   try {
-    historyView.entries = await state.host.history(state.machine.branch, { limit: HISTORY_LIMIT });
+    historyView.entries = await state.host.history(currentBranch(), { limit: HISTORY_LIMIT });
   } catch (err) {
     // A branch the first sync has not created yet has no history to read.
     historyView.entries = [];
@@ -3551,6 +3934,9 @@ async function showChange(change, button) {
 
 /** One file back to a version's bytes, as a new change. */
 async function restoreFile(path, id, sha) {
+  if (!state.booted) {
+    try { if (!await needMachine("a restore from history")) return; } catch (err) { report(err); return; }
+  }
   const unsaved = state.currentFile === path && state.dirty;
   if (!confirm(`Restore ${path} as of ${sha}?` +
                (unsaved ? " Its unsaved edits here are replaced." : "") +
@@ -3575,6 +3961,9 @@ async function restoreFile(path, id, sha) {
  * a restore is not a reason to lose work that is in no version at all.
  */
 async function restoreProject(version) {
+  if (!state.booted) {
+    try { if (!await needMachine("a restore from history")) return; } catch (err) { report(err); return; }
+  }
   const sha = version.entry.commit.slice(0, 8);
   const current = state.project ? state.project.index : new Map();
   const writes = [...version.index].filter(([path, id]) => current.get(path) !== id || state.project.dirty.has(path));
@@ -3667,6 +4056,7 @@ const UPLOAD_BATCH_BYTES = 32 * 1048576;
  * Every path is checked before any lands.
  */
 async function uploadEntries(entries) {
+  if (notYet()) return;
   if (!entries.length) return;
   if (!state.booted) { status("Boot a machine first.", "bad"); return; }
   enable(["addFiles", "uploadFiles"], false);
@@ -3695,7 +4085,7 @@ async function uploadEntries(entries) {
     let size = 0;
     const flush = async () => {
       if (!batch.length) return;
-      await texFiles.apply(guestRun, state.emulator, { writes: batch });
+      await diskApply({ writes: batch });
       for (const { path } of batch) {
         pendingSaves.drop(path);
         if (state.project) state.project.dirty.mark(path);
@@ -3866,7 +4256,17 @@ function stopCompile() {
 $("cleanCompile").addEventListener("click", () => { cleanCompile().catch(report); });
 
 async function cleanCompile() {
-  if (!state.booted || state.compiling) return;
+  if (state.compiling) return;
+  if (!state.booted) {
+    if (!state.branchSession) return;
+    // GitHub's runner keeps nothing but what the build carries; Clean is its clean build.
+    if (engineKind() === "github") {
+      state.githubClean = true;
+      log("compiling from scratch on GitHub: nothing carried from the last build, on the whole of TeX Live");
+      return runCompile();
+    }
+    try { if (!await needMachine("a compile from scratch")) return; } catch (err) { report(err); return; }
+  }
   const job = jobName();
   const last = state.lastResult && state.lastResult.job === job ? state.lastResult : null;
   const passMs = last && last.passes && last.passes.length ? Math.max(...last.passes.map((p) => p.ms)) : 0;
@@ -3981,7 +4381,16 @@ function autoCompileAfterSave() {
 }
 
 async function runCompile({ onlyIfCurrent = false } = {}) {
-  if (!state.booted) { status("Boot a machine first.", "bad"); return; }
+  if (!state.booted) {
+    if (!state.branchSession || onlyIfCurrent) {
+      if (!onlyIfCurrent) status("Boot a machine first.", "bad");
+      return;
+    }
+    // Only GitHub compiles without the machine (a branch session).
+    if (engineKind() !== "github") {
+      try { await needMachine(engineKind() === "wasm" ? "a compile in the tab" : "a compile on the machine"); } catch (err) { report(err); return; }
+    }
+  }
   if (state.compiling) {
     // The boot's own look for a PDF that is still current (showLastPdf())
     // takes a fraction of a second; a click that lands inside it is a compile
@@ -4164,7 +4573,7 @@ async function runCompile({ onlyIfCurrent = false } = {}) {
       const clean = !!state.githubClean;
       state.githubClean = false;
       const out = await builder.build({
-        branch: state.machine.branch, main: `${job}.tex`, compiler, fresh, clean,
+        branch: currentBranch(), main: `${job}.tex`, compiler, fresh, clean,
         cancelled: () => token.requested,
         onStep: (e) => {
           if (!token.requested) $("compilestate").textContent = words[e.type] || "GitHub…";
@@ -4179,7 +4588,8 @@ async function runCompile({ onlyIfCurrent = false } = {}) {
       if (out.pdf) writes.push({ path: `${job}.pdf`, bytes: out.pdf });
       if (out.log) writes.push({ path: `${job}.log`, bytes: new TextEncoder().encode(out.log) });
       if (out.synctex) writes.push({ path: `${job}.synctex.gz`, bytes: out.synctex });
-      if (writes.length) await texFiles.apply(cancellable(guestRun, token), state.emulator, { writes });
+      // Onto the disk, where every engine's outputs go; a branch session has none.
+      if (writes.length && state.booted) await texFiles.apply(cancellable(guestRun, token), state.emulator, { writes });
       const parsed = parseTexLog(out.log);
       const exit = out.record.latexmk;
       if (!out.pdf && !parsed.errors.length) {
@@ -4521,7 +4931,7 @@ async function pushForBuild(token) {
     throw new Error(`${wait ? `${wait.branch} is held by ${wait.holder}, so` : "This tab does not hold the lease, so"} ` +
       "its edits cannot reach the branch, and GitHub compiles the branch: take over, or choose another engine");
   }
-  if (owes() || !state.machine.head) {
+  if (owes() || (state.machine && !state.machine.head)) {
     $("compilestate").textContent = "GitHub: syncing the edits first…";
     await doSync({ lane: "project" });
   }
@@ -4741,6 +5151,13 @@ function saveBytes(bytes, name, type = "application/octet-stream") {
  * held -- a copy the page kept may be one a compile has since rewritten.
  */
 async function downloadFile(path) {
+  // Before the machine is up, the branch's copy.
+  if (!state.booted && (state.branchSession || state.glance)) {
+    const read = state.branchSession ? sessionRead(state.branchSession, path) : state.glance.read(path);
+    try { saveBytes(await read, path.split("/").pop()); } catch (err) { report(err); }
+    return;
+  }
+  if (notYet()) return;
   try {
     const name = path.split("/").pop();
     if (path === state.currentFile && state.dirty && !state.previewing) {
@@ -4771,11 +5188,11 @@ $("zipProject").addEventListener("click", async () => {
       if (state.dirty) await saveNow();
       const paths = state.files.filter((path) => projectModule.isTreePath(path) &&
         !projectModule.isBuildOutput(path) && path !== artifact);
-      return texFiles.readMany(guestRun, state.emulator, paths);
+      return diskReadMany(paths);
     });
     const files = [...found].sort(([a], [b]) => (a < b ? -1 : 1)).map(([path, bytes]) => ({ path, bytes }));
     const archive = await zip(files);
-    const name = `${state.host.repo}-${state.machine.branch}.zip`.replace(/[^A-Za-z0-9._-]+/g, "-");
+    const name = `${state.host.repo}-${currentBranch()}.zip`.replace(/[^A-Za-z0-9._-]+/g, "-");
     saveBytes(archive, name, "application/zip");
     log(`${name}: ${files.length} file${files.length === 1 ? "" : "s"}, ${(archive.length / 1048576).toFixed(2)} MB`, "ok");
     status(`Downloading ${name}.`, "ok");
@@ -5740,7 +6157,7 @@ async function pushProject(prepared, { message } = {}) {
   try {
     const note = state.project.note;
     const result = await projectModule.commit(state.host, {
-      branch: state.machine.branch, writes, removes, index,
+      branch: currentBranch(), writes, removes, index,
       message: message || (note ? `project: ${note}` : undefined)
     });
     if (note === state.project.note) state.project.note = null;
@@ -5826,6 +6243,10 @@ async function doSync({ autosave = false, lane = "full" } = {}) {
 }
 
 async function doSyncOnce({ autosave = false, lane = "full" } = {}) {
+  if (branchMode()) {
+    state.syncing = true;
+    try { return await branchSync({ autosave }); } finally { state.syncing = false; }
+  }
   if (!state.machine) return;
   // The sync holds the guest while it reads it: the unmount, the flush and
   // the snapshot must not have a compile pass or a terminal command between
@@ -5859,7 +6280,7 @@ function owedPaths() {
  */
 function renderSyncState() {
   const el = $("syncstate");
-  if (!state.booted || !state.project) {
+  if (!(state.booted || state.branchSession) || !state.project) {
     el.textContent = "";
     return;
   }
@@ -5902,7 +6323,7 @@ setInterval(renderSyncState, 1000);
  * syncs first and asks its own question.
  */
 addEventListener("beforeunload", (event) => {
-  if (state.leaving || !state.booted || !state.project) return;
+  if (state.leaving || !(state.booted || state.branchSession) || !state.project) return;
   // A leave taken while the machine was busy writes behind the guest lock and
   // clears the editor's dirty flag to do it; that queued write is owed too, and
   // has to ask before the tab goes.
@@ -5989,7 +6410,7 @@ $("publish").addEventListener("click", async () => {
     // boot, and a site named from it would land beside some other branch.
     const owner = state.host.owner;
     const repo = state.host.repo;
-    const siteBranch = `${state.machine.branch}-site`;
+    const siteBranch = `${currentBranch()}-site`;
     const job = state.lastResult.job || jobName();
     // Everything interpolated is escaped: a job name may hold <, & or quotes.
     const index =
@@ -6256,6 +6677,10 @@ function interruptGuest() {
 
 /** The prompt line names the directory commands run in and the open file. */
 function termPlaceholder() {
+  if (branchMode()) {
+    $("termInput").placeholder = "a command starts the machine, then runs in its TeX chroot at /project";
+    return;
+  }
   const open = state.currentFile ? ` — ${state.currentFile} is open` : "";
   $("termInput").placeholder =
     `command — runs in the machine's TeX chroot at /project${open}; ↑ history`;
@@ -6268,7 +6693,10 @@ async function runTerminalCommand(line) {
     status("A command is still running — Ctrl+C interrupts it.", "warn");
     return;
   }
-  if (!state.booted) { status("Boot a machine first.", "bad"); return; }
+  if (!state.booted) {
+    if (!state.branchSession && !state.machineStarting) { status("Boot a machine first.", "bad"); return; }
+    try { if (!await needMachine("the terminal")) return; } catch (err) { report(err); return; }
+  }
 
   // The command runs inside the machine's TeX chroot, in /project: that is
   // where the .tex files live and where pdflatex and bibtex can be found, so

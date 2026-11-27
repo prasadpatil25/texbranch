@@ -55,7 +55,9 @@ src/tex/           project.js (the project lane), files.js (workspace), compile,
                   actions (the GitHub engine: a compile run on GitHub's
                   runner by tools/actions/rrd-compile.yml, dispatched and
                   followed through the API, its outputs read back from
-                  `<branch>-pdf`)
+                  `<branch>-pdf`), glance (a project's files read from its
+                  branch before its machine is up, and the last GitHub
+                  build's PDF: what the editor shows first)
 src/ui/           terminal renderer and keyboard mapping
 src/analysis/     measurement harnesses behind the paper's tables (some need tokens)
 app/projects.html+projects.js  the starting page: GitHub sign-in through the
@@ -150,7 +152,7 @@ Get-ChildItem src/test*.mjs | ForEach-Object { node $_.FullName }   # all of the
 Each prints `N passed, 0 failed` and exits non-zero on failure. There is no
 shared test library: each file defines its own `check(name, ok, detail)` /
 `eq` / `same` helpers and a header comment saying why the suite exists. Follow
-that shape when adding one. Current state: 48 suites, 3813 assertions, no
+that shape when adding one. Current state: 49 suites, 3827 assertions, no
 network, no tokens (`test-fake-github.mjs` self-skips with a reason when there
 is no POSIX shell; `test-tex-wasm.mjs` reads the vendored archives from disk;
 `test-tex-biber.mjs` drives a fake worker, and runs the worker script once on
@@ -307,6 +309,32 @@ whose `ReplacingHost` is shaped like the host that ate branch 19.
 
 `app/tex.html` + `app/tex.js`, served at `/app/tex.html`. One page = one tab =
 one machine (a v86 emulator), the disk committed to a branch the user picks.
+
+**Opening a project from the URL (editor.html) does not wait for the
+machine.** The branch's `project/` is on the branch as files, so
+`showGlance()` reads it through the host (`src/tex/glance.js`) and shows the
+tree, the main document read-only, and the last GitHub build's PDF when it
+is of that document, while the boot below runs unchanged; when the machine
+is up, the file being shown reopens from the disk, editable. And **with the
+GitHub engine chosen, an existing machine's project opens without booting
+it at all** (`openBranchSession()`, a branch session): the editor works on a
+copy of the branch's files in the page, a save goes to this browser's
+journal and that copy (`diskApply()` and its siblings stand in for the
+guest's file calls), the project lane commits it as after a save to the
+disk (`pushProject()`, carrying the machine lane as ever), under the lease a
+machine holds, and GitHub compiles the branch. The machine starts when
+something needs it (`needMachine()`): the terminal, the machine's or the
+tab's engine, Clean there, a word count, a restore from history. The
+session's edits are pushed first, so the boot's pull finds them on the
+branch and writes them onto the disk (a file "changed only on the branch",
+below); the editor is read-only while it boots, and the page is a
+machine's from then on. One keeper renews the lease: the session's stops,
+and the boot claims the lease again under the same holder. A new project
+still boots: its branch has no manifest yet, which boot refuses.
+`tools/smoke-projects.mjs` drives both: the glance's lines before the
+boot's, the build's PDF before the machine is up, and a branch session that
+edits, syncs, compiles on GitHub and then starts the machine from the
+terminal, whose disk has the edit.
 
 Boot, in order: resolve the branch; if it exists, read tree + manifest and
 hydrate the disk from the chunk objects; pull `project/` files into the guest's

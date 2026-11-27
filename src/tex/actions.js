@@ -1,0 +1,301 @@
+// The GitHub engine: a compile run on GitHub's own runner, with a native
+// 64-bit TeX Live 2026, by the workflow tools/actions/rrd-compile.yml.
+//
+// The page cannot run code on GitHub; a repository can. The workflow lives
+// in the repository that holds the projects (.github/workflows/), and a
+// compile is a workflow_dispatch naming the branch, the main document and
+// the compiler. The runner checks out the branch's project/ alone, compiles
+// with latexmk, and force-pushes a parentless commit of the PDF, the log,
+// the synctex and a build.json to `<branch>-pdf`. Nothing here, and nothing
+// the workflow does, writes the project branch: it has two writers already
+// (AGENTS.md, "two lanes, one branch"). So the runner compiles what the
+// branch holds, and the page puts the edits there first (its project lane).
+//
+// Measured in the spike (tools/actions-spike.mjs, a private sandbox, five
+// texs/ samples): a runner starts 2-9 s after the dispatch; TeX Live comes
+// from the repository's Actions cache in 35-80 s (pulling the 2.8 GB image
+// instead is 79-110 s every run); ETSII's whole compile is 18-37 s against
+// 4-6 minutes a pass on the machine. Dispatch to PDF is about a minute and
+// a half, so this is the engine for a heavy document or one that needs what
+// neither the machine nor the tab has (LuaLaTeX, biber, shell escape), not
+// for every keystroke.
+//
+// How a build is followed: the dispatch is asked for the run's id
+// (`return_run_details`); a GitHub that does not answer with one is
+// searched by the run's name, which carries the build's id. The run is
+// polled, one request every few seconds, until it completes; then the ref
+// is read once and its build.json must name this build. A ref read alone
+// would cost two requests a poll, and a failed run would be seen only at the
+// timeout. A run that ends without a PDF is a failure of the build, not of
+// the document: latexmk runs with -f, so LaTeX's own errors still end in a
+// successful run with a log.
+
+import { GitHubHost } from "../host/github.js";
+import { toBase64 } from "../host/adapter.js";
+
+export const WORKFLOW_FILE = "rrd-compile.yml";
+export const WORKFLOW_PATH = `.github/workflows/${WORKFLOW_FILE}`;
+/** The compilers the workflow runs (its latexmk -pdf, -pdfxe, -pdflua). */
+export const BUILD_COMPILERS = ["pdflatex", "xelatex", "lualatex"];
+/** The texlive/texlive tag, and where the runner gets it from. */
+export const IMAGE = "latest";
+export const SOURCE = "cache";
+
+/** The ref a branch's builds land on. */
+export function pdfRef(branch) { return `${branch}-pdf`; }
+
+/** Whether the host runs workflows this way: GitHub, and GitHub Enterprise. */
+export function supportsActions(host) { return host instanceof GitHubHost; }
+
+/** A build's id: the run's name carries it, and build.json echoes it back. */
+export function buildId(now = Date.now(), random = Math.random) {
+  return `${now.toString(36)}-${Math.floor(random() * 36 ** 4).toString(36).padStart(4, "0")}`;
+}
+
+/**
+ * Why a build did not give a PDF, when that is not the document's doing.
+ * `kind`: "setup" (no workflow, or the sign-in may not run or write one),
+ * "failed" (the run failed or ended without this build), "superseded"
+ * (a newer build of the branch cancelled it), "timeout", "cancelled".
+ */
+export class BuildError extends Error {
+  constructor(message, { kind, url = null } = {}) {
+    super(message);
+    this.kind = kind;
+    this.url = url;
+    this.buildFailed = kind === "failed" || kind === "timeout";
+    this.cancelled = kind === "cancelled";
+  }
+}
+
+const same = (a, b) => String(a).replace(/\r\n/g, "\n") === String(b).replace(/\r\n/g, "\n");
+
+function decodeBase64(text) {
+  const binary = atob(String(text).replace(/\s+/g, ""));
+  const bytes = new Uint8Array(binary.length);
+  for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i);
+  return bytes;
+}
+
+export class ActionsBuilder {
+  /**
+   * @param {GitHubHost} host
+   * @param {Object} options
+   * @param {string} options.workflow the workflow file's text, as the app carries it
+   * @param {string} [options.workflowUrl] where a user can get it, for the setup message
+   */
+  constructor(host, { workflow, workflowUrl = null, pollMs = 4000, timeoutMs = 25 * 60_000,
+                      sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms)), now = Date.now } = {}) {
+    this.host = host;
+    this.workflow = workflow;
+    this.workflowUrl = workflowUrl;
+    this.pollMs = pollMs;
+    this.timeoutMs = timeoutMs;
+    this.sleep = sleep;
+    this.now = now;
+    this._defaultBranch = null;
+  }
+
+  path(suffix) { return this.host.base(suffix); }
+
+  async defaultBranch() {
+    if (!this._defaultBranch) this._defaultBranch = (await this.host.request("GET", this.path(""))).default_branch;
+    return this._defaultBranch;
+  }
+
+  /**
+   * The workflow on the repository's default branch: there, current (the
+   * app's text), or neither. workflow_dispatch runs the default branch's copy.
+   */
+  async status() {
+    const branch = await this.defaultBranch();
+    try {
+      const file = await this.host.request("GET",
+        this.path(`/contents/${WORKFLOW_PATH}?ref=${encodeURIComponent(branch)}`));
+      const text = new TextDecoder().decode(decodeBase64(file.content || ""));
+      return { installed: true, current: same(text, this.workflow), defaultBranch: branch, sha: file.sha };
+    } catch (err) {
+      if (err.status === 404) return { installed: false, current: false, defaultBranch: branch, sha: null };
+      throw err;
+    }
+  }
+
+  /**
+   * Write the app's workflow to the default branch, as a new file or over an
+   * older copy. GitHub refuses it to a sign-in without the right to write
+   * workflows -- a classic token's `workflow` scope, a fine-grained token's
+   * Workflows permission -- with a 403 or a 404.
+   */
+  async install(status = null) {
+    const current = status || await this.status();
+    try {
+      await this.host.request("PUT", this.path(`/contents/${WORKFLOW_PATH}`), {
+        body: {
+          message: current.installed ? "rrd: update the GitHub build workflow" : "rrd: add the GitHub build workflow",
+          content: toBase64(new TextEncoder().encode(this.workflow)),
+          branch: current.defaultBranch,
+          ...(current.sha ? { sha: current.sha } : {})
+        }
+      });
+    } catch (err) {
+      if (err.status === 403 || err.status === 404) {
+        throw new BuildError(
+          `GitHub would not let this sign-in write ${WORKFLOW_PATH}: that needs a classic token with the ` +
+          "workflow scope, or a fine-grained token with Workflows: write. Sign in with one, or add the file " +
+          `to ${this.host.owner}/${this.host.repo}'s ${current.defaultBranch} branch yourself` +
+          (this.workflowUrl ? ` (it is at ${this.workflowUrl})` : ""), { kind: "setup" });
+      }
+      throw err;
+    }
+    return { installed: true, current: true, defaultBranch: current.defaultBranch };
+  }
+
+  /** Start a build. Returns its id and, when GitHub says, its run. */
+  async dispatch({ branch, main, compiler, build = buildId(this.now()) }) {
+    if (!BUILD_COMPILERS.includes(compiler)) {
+      throw new BuildError(`GitHub builds run ${BUILD_COMPILERS.join(", ")}, not ${compiler}`, { kind: "setup" });
+    }
+    const ref = await this.defaultBranch();
+    const body = { ref, inputs: { branch, main, compiler, image: IMAGE, build, source: SOURCE } };
+    const path = this.path(`/actions/workflows/${WORKFLOW_FILE}/dispatches`);
+    const since = this.now() - 60_000;
+    let answer;
+    try {
+      try {
+        answer = await this.host.request("POST", path, { body: { ...body, return_run_details: true } });
+      } catch (err) {
+        // A GitHub that does not know the field refuses it; the run is then
+        // found by its name.
+        if (err.status !== 422 || !/return_run_details/i.test(err.message)) throw err;
+        answer = await this.host.request("POST", path, { body });
+      }
+    } catch (err) {
+      if (err.status === 404 || err.status === 403) {
+        throw new BuildError(`GitHub would not start ${WORKFLOW_FILE} on ${this.host.owner}/${this.host.repo} ` +
+          `(${err.status}): the workflow is missing, Actions are off for the repository, or this sign-in ` +
+          "may not run workflows", { kind: "setup" });
+      }
+      if (err.status === 422) {
+        throw new BuildError(`GitHub does not take ${WORKFLOW_PATH} as a workflow it can start: ${err.message}`,
+          { kind: "setup" });
+      }
+      throw err;
+    }
+    const runId = answer && (answer.workflow_run_id || answer.id) || null;
+    return { build, runId, url: (answer && answer.html_url) || null, since };
+  }
+
+  /** The run named for `build`, or null when GitHub has not listed it yet. */
+  async findRun(build, since) {
+    const created = encodeURIComponent(`>=${new Date(since).toISOString()}`);
+    const list = await this.host.request("GET",
+      this.path(`/actions/workflows/${WORKFLOW_FILE}/runs?event=workflow_dispatch&per_page=30&created=${created}`));
+    const run = (list.workflow_runs || []).find((r) => r.display_title === `rrd compile ${build}`
+      || r.name === `rrd compile ${build}`);
+    return run ? run.id : null;
+  }
+
+  async cancel(runId) {
+    if (!runId) return;
+    try { await this.host.request("POST", this.path(`/actions/runs/${runId}/cancel`)); } catch { /* best effort */ }
+  }
+
+  /**
+   * Follow a dispatched build until its outputs are on `<branch>-pdf`.
+   * `onStep({ type: "queued" | "running" | "fetching", url })`; `cancelled()`
+   * is asked between polls, and a Stop cancels the run too, so it stops
+   * spending the repository's minutes.
+   */
+  async wait({ branch, build, runId = null, since, cancelled = () => false, onStep = () => {} }) {
+    const deadline = this.now() + this.timeoutMs;
+    let id = runId;
+    let url = null;
+    let said = null;
+    const step = (type) => { if (type !== said) { said = type; onStep({ type, url }); } };
+    step("queued");
+    for (;;) {
+      if (cancelled()) {
+        await this.cancel(id);
+        throw new BuildError("the GitHub build was stopped", { kind: "cancelled", url });
+      }
+      if (this.now() > deadline) {
+        await this.cancel(id);
+        throw new BuildError(`the GitHub build gave no PDF in ${Math.round(this.timeoutMs / 60000)} minutes`,
+          { kind: "timeout", url });
+      }
+      if (!id) id = await this.findRun(build, since);
+      if (id) {
+        const run = await this.host.request("GET", this.path(`/actions/runs/${id}`));
+        url = run.html_url || url;
+        if (run.status === "completed") {
+          if (run.conclusion === "cancelled") {
+            throw new BuildError("a newer build of this project cancelled this one on GitHub", { kind: "superseded", url });
+          }
+          if (run.conclusion !== "success") {
+            throw new BuildError(`the GitHub build ${run.conclusion || "failed"} before it made a PDF`, { kind: "failed", url });
+          }
+          step("fetching");
+          return await this.outputs(branch, build, url);
+        }
+        step(run.status === "in_progress" ? "running" : "queued");
+      }
+      await this.sleep(this.pollMs);
+    }
+  }
+
+  /**
+   * The build's files from `<branch>-pdf`. A ref read right after the run
+   * can still answer the previous build (GitHub's reads lag its writes,
+   * AGENTS.md), so a build.json naming another build is read again, a few
+   * times, before it counts as missing.
+   */
+  async outputs(branch, build, url = null) {
+    for (let attempt = 1; ; attempt++) {
+      const head = await this.host.resolveRef(pdfRef(branch));
+      if (head) {
+        const entries = new Map((await this.host.readTree(head.tree)).map((e) => [e.path, e.id]));
+        const recordId = entries.get("build.json");
+        if (recordId) {
+          const record = JSON.parse(new TextDecoder().decode(await this.host.readObject(recordId)));
+          if (record.build === build) {
+            const job = String(record.main || "").split("/").pop().replace(/\.tex$/, "");
+            const read = async (name) => entries.has(name) ? this.host.readObject(entries.get(name)) : null;
+            const text = async (name) => { const b = await read(name); return b ? new TextDecoder().decode(b) : ""; };
+            return {
+              record,
+              commit: head.commit,
+              url,
+              pdf: await read(`${job}.pdf`),
+              synctex: await read(`${job}.synctex.gz`),
+              log: await text(`${job}.log`),
+              latexmk: await text("latexmk.txt")
+            };
+          }
+        }
+      }
+      if (attempt >= 5) {
+        throw new BuildError(`the GitHub build finished but ${pdfRef(branch)} does not hold it`, { kind: "failed", url });
+      }
+      await this.sleep(this.pollMs);
+    }
+  }
+
+  /**
+   * Dispatch and follow, in one call. `fresh`: the workflow was written a
+   * moment ago, and GitHub refuses a dispatch of a workflow it has not
+   * registered yet, so a setup refusal is asked again a few times first.
+   */
+  async build({ branch, main, compiler, cancelled = () => false, onStep, fresh = false }) {
+    let started;
+    for (let attempt = 1; ; attempt++) {
+      try {
+        started = await this.dispatch({ branch, main, compiler });
+        break;
+      } catch (err) {
+        if (!fresh || err.kind !== "setup" || !BUILD_COMPILERS.includes(compiler) || attempt >= 6 || cancelled()) throw err;
+        await this.sleep(3000);
+      }
+    }
+    return this.wait({ branch, build: started.build, runId: started.runId, since: started.since, cancelled, onStep });
+  }
+}

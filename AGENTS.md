@@ -51,7 +51,11 @@ src/tex/           project.js (the project lane), files.js (workspace), compile,
                   IndexedDB; tex.js writes them in place of the starter),
                   assets (where the large files under spikes/tex/ are fetched
                   from: beside the app, or an asset host assets.json names
-                  for the page's hostname; IMAGE.url stays the image's name)
+                  for the page's hostname; IMAGE.url stays the image's name),
+                  actions (the GitHub engine: a compile run on GitHub's
+                  runner by tools/actions/rrd-compile.yml, dispatched and
+                  followed through the API, its outputs read back from
+                  `<branch>-pdf`)
 src/ui/           terminal renderer and keyboard mapping
 src/analysis/     measurement harnesses behind the paper's tables (some need tokens)
 app/projects.html+projects.js  the starting page: GitHub sign-in through the
@@ -82,7 +86,9 @@ spikes/tex/       TeX image pipeline: prepare.mjs, tlnet.mjs (the TeX Live 2026
                   fetches the BusyTeX packs; extras/ holds the Lato and
                   Font Awesome 5 APKs vendor/tex-wasm's addons came from
 texs/             sample documents baked into the TeX image's /project
-tools/            bridge.mjs (loopback reach into a machine), fake-github.mjs
+tools/            bridge.mjs (loopback reach into a machine), fake-github.mjs;
+                  actions/rrd-compile.yml (the GitHub engine's workflow, the
+                  copy the page installs) and actions-spike.mjs (what it costs)
 traces/, spikes/*.csv   captured measurements; do not regenerate casually
 vendor/           redistributed third-party material; see NOTICE, keep licenses;
                   vendor/tex-wasm/ is the WASM TeX engine and its offline
@@ -144,7 +150,7 @@ Get-ChildItem src/test*.mjs | ForEach-Object { node $_.FullName }   # all of the
 Each prints `N passed, 0 failed` and exits non-zero on failure. There is no
 shared test library: each file defines its own `check(name, ok, detail)` /
 `eq` / `same` helpers and a header comment saying why the suite exists. Follow
-that shape when adding one. Current state: 47 suites, 3762 assertions, no
+that shape when adding one. Current state: 48 suites, 3804 assertions, no
 network, no tokens (`test-fake-github.mjs` self-skips with a reason when there
 is no POSIX shell; `test-tex-wasm.mjs` reads the vendored archives from disk;
 `test-tex-biber.mjs` drives a fake worker, and runs the worker script once on
@@ -214,6 +220,14 @@ Mechanics (`src/host/adapter.js` capabilities, `src/host/github.js:20`):
   are keyed by branch name). It commits as the lease does (`replaces`,
   `parent`, `branchExists`) and replays a write refused for a moved head.
   `projectsOf()` hides the ref; `branchProblem()` refuses it as a name.
+- A GitHub build (`src/tex/actions.js`) is a third writer, and it never
+  touches the project's branch: GitHub's runner checks out `project/`,
+  compiles, and force-pushes a parentless commit (`build: <main> ...`) to
+  `<branch>-pdf`, replaced by each build. So the runner compiles what the
+  branch holds, and the page pushes the project lane first
+  (`pushForBuild()` in `app/tex.js`); a tab without the lease builds only
+  when it owes nothing. `projectsOf()` hides `-pdf` like `-lease` and
+  `-site`, and a delete takes it.
 - Do not "fix" this by passing `base_tree` to the GitHub API: the machine lane
   deliberately deletes objects by omission (GC), and `base_tree` would undo it.
 
@@ -499,7 +513,30 @@ of a document importing fontawesome5 spent 63 s on tlmgr being told "package
 already present" (first install 96 s); measured after: 0.1 s, and a whole
 second compile 4.3 s.
 
-The engine menu (machine/WASM, `#engineKind`) picks where a compile runs.
+The engine menu (machine/WASM/GitHub, `#engineKind`) picks where a compile
+runs. **GitHub is GitHub's runner** (`src/tex/actions.js`), offered only
+when the host is GitHub (tex.js adds the option, so neither page's markup
+names it): a native 64-bit TeX Live 2026 from the official texlive/texlive
+image, kept in the repository's Actions cache, running latexmk with
+pdfLaTeX, XeLaTeX or LuaLaTeX, biber and Python included, no network. The
+workflow (`tools/actions/rrd-compile.yml`) must be on the repository's
+default branch; the first GitHub compile asks before writing it there
+(`ensureWorkflow()`), and a sign-in without the right to write workflows
+is told what it needs. A run that fails, or no PDF in 25 minutes, falls
+back to the machine, as a BusyTeX crash does. Measured on a private
+sandbox (`tools/actions-spike.mjs`): about 55-120 s from the click to the
+PDF, mostly the cache's restore (35-80 s); ETSII's whole compile 18-37 s
+on the runner. Rules from the spike, both measured: the cache's copy must
+run where the image put it (bind-mounted at `/usr/local/texlive/2026`)
+with the image's own `09-texlive-fonts.conf` and a system font cache
+built once, or XeTeX picks other faces of the same family (Fira Mono
+Oblique for upright, measured on the Inria poster); and the runner's disk
+holds the image or the tree, not both, when the cache is written. Every
+build starts from `project/`, which holds no build outputs, so each one is
+a compile from scratch; a private repository pays for it in Actions
+minutes.
+
+The rest of this section is the machine and WASM.
 **WASM is BusyTeX** (`src/tex/busytex.js`), its driver picked by the compiler
 menu: pdfLaTeX runs its pdfTeX (`pdftex_bibtex8`), XeLaTeX its XeTeX
 (`xetex_bibtex8_dvipdfmx`). XeLaTeX ran on Tectonic (`src/tex/wasm.js`,
@@ -879,6 +916,7 @@ node tools/smoke-projects.mjs --real    # the same on github.com: GITHUB_TOKEN +
 node tools/smoke-projects.mjs --busytex # plus BusyTeX loaded twice in one profile, the second from this browser's copy
 node tools/smoke-projects.mjs --remote-assets  # the large files from another origin, as a static deployment fetches them
 node tools/stage-assets.mjs [--out dir]  # the asset host's tree (parts as .img.zst); lists it without --out
+node tools/actions-spike.mjs [--source cache] [--only etsii,inria]  # GitHub builds of texs/ samples on RRD_REPO, timed (spends Actions minutes)
 ```
 
 `tools/smoke-projects.mjs` covers the pages around tex.js: sign-in (token,
@@ -888,7 +926,11 @@ branch listing, rename, tags, archive, trash, delete forever and copy (each
 checked on the host: the record on `rrd-projects`, the branches), a new
 project from a template and from a .zip opened in `editor.html` (booted,
 compiled, the menus, toolbar, layouts, rail, terminal and build-file toggle
-used, then synced by Home), and with `--busytex` the second session asking
+used, then synced by Home), a compile on GitHub's runner (the engine
+offered for a GitHub host, the workflow installed after the page asks, the
+edit on the branch before the build, the build on `<branch>-pdf` and not
+listed; the in-memory host's runner makes a one-page PDF, `--real` compiles
+on GitHub and spends the repository's minutes), and with `--busytex` the second session asking
 the server for SOURCE.txt alone. Run it after any change to `app/` as well
 as smoke-tex: editor.html carries every id tex.js looks up, and only a boot
 of it shows one missing. `--real` names everything with the run's id,

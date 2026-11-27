@@ -508,7 +508,11 @@ async function showGlance(branch) {
 
 async function presentGlance(seen, started = performance.now()) {
   const branch = seen && seen.branch;
-  if (!seen || state.booted) return;
+  // Each way the glance does not show says so, with how long it had taken:
+  // on github.com it once showed nothing, and the console did not say why.
+  const took = () => `${((performance.now() - started) / 1000).toFixed(1)} s`;
+  if (!seen) { log(`nothing of the branch to show before the boot (${took()})`); return; }
+  if (state.booted) { log(`the machine was up before ${branch}'s files were read from the branch (${took()}); nothing shown before it`); return; }
   state.glance = seen;
   state.files = seen.files;
   state.mainDoc = seen.main;
@@ -517,7 +521,7 @@ async function presentGlance(seen, started = performance.now()) {
   // The PDF is fetched while the main document opens, not after it.
   const lastBuild = seen.pdf().catch((err) => { log(`the last GitHub build's PDF did not load (${err.message})`, "warn"); return null; });
   await glanceOpen(seen.main ?? seen.files.find((f) => /\.tex$/i.test(f)) ?? seen.files[0]);
-  if (state.booted) return;
+  if (state.booted) { log(`the machine was up before ${branch}'s main document was read (${took()}); nothing shown before it`); return; }
   log(`showing ${branch}'s ${seen.files.length} project file${seen.files.length === 1 ? "" : "s"} ` +
       `from the branch (${((performance.now() - started) / 1000).toFixed(1)} s); editing turns on when the machine is up`, "ok");
   status("Showing the branch's files while the machine starts; editing turns on when it is up.", "idle");
@@ -525,7 +529,8 @@ async function presentGlance(seen, started = performance.now()) {
   document.documentElement.dataset.glance = "shown";
   try {
     const last = await lastBuild;
-    if (!last || state.booted || state.lastResult) return;
+    if (!last) { log(`no GitHub build of ${seen.main || "the main document"} to show (${took()})`); return; }
+    if (state.booted || state.lastResult) { log(`the machine was up before the last GitHub build's PDF was read (${took()})`); return; }
     await showPdf(last.pdf);
     if (state.booted && state.lastResult) return;
     log(`showing the last GitHub build's PDF${last.current ? "" : " (of an earlier version)"} while the machine starts`);

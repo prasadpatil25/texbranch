@@ -743,10 +743,14 @@ async function githubSection(branch) {
   const booted = `!document.getElementById("switch").disabled && /booted in/.test(document.getElementById("log").textContent)`;
   // The console says what came first: the glance's line, then the boot's.
   const before = async (line) => { const t = await consoleText(); const at = t.indexOf(line); return at >= 0 && at < t.indexOf("booted in"); };
+  // What the console said of the glance and the boot, in order, for a check that fails.
+  const glanceLines = () => page(`[...document.querySelectorAll("#log div")].map((d) => d.textContent)
+    .filter((t) => /from the branch|before the boot|GitHub build|machine was up|nothing of the branch|could not show|booted in|restoring|restored/.test(t)).join(" | ")`);
   await go(editorUrl);
   record("the project opens", await waitFor("boot", booted, 240000));
+  console.log(`      | ${await glanceLines()}`);
   record("its files showed from the branch before the machine was up (src/tex/glance.js)",
-    await before("project files from the branch"), (await consoleText()).match(/showing [^\n]*branch[^\n]*/)?.[0] || "no glance line");
+    await before("project files from the branch"), await glanceLines());
   record("and the editor is editable once it is", (await page(`window.__smoke.view.state.readOnly`)) === false);
   record("the engine menu offers GitHub, the host being GitHub",
     await page(`[...document.getElementById("engineKind").options].some((o) => o.value === "github")`));
@@ -792,7 +796,8 @@ async function githubSection(branch) {
   await page(`localStorage.setItem("tex.engineKind", "machine"); true`);
   await go(editorUrl);
   record("reopened, it boots", await waitFor("boot", booted, 240000));
-  record("and showed the last GitHub build's PDF before the machine was up", await before("the last GitHub build's PDF"));
+  console.log(`      | ${await glanceLines()}`);
+  record("and showed the last GitHub build's PDF before the machine was up", await before("the last GitHub build's PDF"), await glanceLines());
 
   // Back to the machine for whatever follows: the choice is kept per browser.
   await page(`(() => { const s = document.getElementById("engineKind"); s.value = "machine"; s.dispatchEvent(new Event("change")); return true; })()`);

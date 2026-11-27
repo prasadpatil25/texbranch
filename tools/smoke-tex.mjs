@@ -1042,8 +1042,9 @@ async function run() {
     // The packs lack collection-science and collection-publishers: this paper
     // stopped at its \usepackage{algorithm}, and its bibliography would have
     // waited on IEEEtran.bst after it. They come from the machine's own TeX
-    // tree now (src/tex/busytex.js). Its \Sref pointers print ?? here, as
-    // xref is the machine's alone.
+    // tree now (src/tex/busytex.js). Its \Sref pointers read the
+    // supplement's labels: the tab compiles supplement.tex first and hands
+    // its labels as xref-supplement.tex (src/tex/xref.js plan()).
     console.log("\nthe rrd paper with BusyTeX pdfLaTeX: IEEEtran, the algorithm styles and IEEEtran.bst from the machine's TeX tree");
     const dir = join(ROOT, "texs/rrd");
     const walk = (at) => readdirSync(join(dir, at), { withFileTypes: true }).flatMap((entry) =>
@@ -1077,8 +1078,13 @@ async function run() {
     record("BusyTeX compiles the rrd paper", rrdDone === true, String(rrdDone));
     const rrd = await page(`(() => { const r = __smoke.state.lastResult;
       return { pdf: !!r.pdf, pages: r.log.pages, errors: r.log.errors.map((e) => e.message),
-        citations: r.log.citations.map((c) => c.name), shown: __smoke.viewer.pages.length, fromTree: r.fromTree || [] };
+        citations: r.log.citations.map((c) => c.name), shown: __smoke.viewer.pages.length, fromTree: r.fromTree || [],
+        xrefs: r.xrefs, unresolved: (r.rawLog.match(/in the supplement undefined/g) || []).length,
+        said: [...document.querySelectorAll("#log div")].map((d) => d.textContent).filter((t) => /for its labels|reads labels from/.test(t)) };
     })()`);
+    record("the supplement compiles first, for its labels", rrd.said.some((t) => /compiled supplement\.tex for its labels: [1-9]/.test(t)) &&
+      rrd.xrefs.length === 1 && rrd.xrefs[0].file === "xref-supplement.tex" && rrd.xrefs[0].labels > 0, JSON.stringify({ said: rrd.said, xrefs: rrd.xrefs }));
+    record("and no \\Sref is left undefined", rrd.unresolved === 0, `${rrd.unresolved} undefined`);
     record("the files the packs lack came from the machine's tree",
       ["IEEEtran.cls", "IEEEtran.bst", "algorithm.sty", "algpseudocode.sty", "algorithmicx.sty"].every((name) => rrd.fromTree.includes(name)),
       JSON.stringify(rrd.fromTree));

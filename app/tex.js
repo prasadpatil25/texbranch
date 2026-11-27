@@ -3890,6 +3890,9 @@ async function cleanCompile() {
     // scratch is from scratch there too.
     busytexCompiler.forget(job);
     keepDigest(formatKey(job, $("compiler").value), null);
+    // And on GitHub: the next build carries nothing from the last one, and
+    // runs on the whole of TeX Live (src/tex/actions.js).
+    state.githubClean = true;
     log(removed.length
       ? `removed ${removed.length} auxiliary file${removed.length === 1 ? "" : "s"} of ${job}.tex ` +
         `(${removed.join(", ")}); compiling it from scratch`
@@ -4158,8 +4161,10 @@ async function runCompile({ onlyIfCurrent = false } = {}) {
         running: "GitHub: compiling…",
         fetching: "GitHub: fetching the PDF…"
       };
+      const clean = !!state.githubClean;
+      state.githubClean = false;
       const out = await builder.build({
-        branch: state.machine.branch, main: `${job}.tex`, compiler, fresh,
+        branch: state.machine.branch, main: `${job}.tex`, compiler, fresh, clean,
         cancelled: () => token.requested,
         onStep: (e) => {
           if (!token.requested) $("compilestate").textContent = words[e.type] || "GitHub…";
@@ -4189,8 +4194,16 @@ async function runCompile({ onlyIfCurrent = false } = {}) {
       }
       const runner = out.record.ms || {};
       const s = (value) => value == null ? "?" : (value / 1000).toFixed(1);
-      log(`GitHub build: ${s(ms)} s from the dispatch to the PDF; on the runner, TeX Live ${s(runner.pull)} s ` +
-          `and the compile ${s(runner.compile)} s (latexmk exit ${exit}; ${out.record.texlive || "TeX Live"})` +
+      const record = out.record;
+      const tree = record.tree === "own" ? (record.whole
+        ? "the repository's own copy of TeX Live, which lacked something, then the whole of it"
+        : "the repository's own copy of TeX Live")
+        : record.tree === "whole" ? "the whole of TeX Live" : "TeX Live's image";
+      log(`GitHub build: ${s(ms)} s from the dispatch to the PDF; on the runner, ${tree} in ${s(runner.pull)} s ` +
+          `and the compile ${s(runner.compile)} s (latexmk exit ${exit}; ${record.texlive || "TeX Live"}` +
+          (record.carried ? `; ${record.carried} files carried from the last build` : "") +
+          (record.stateRetry ? ", which broke it, so it ran again from the sources" : "") +
+          (record.clean ? "; from scratch" : "") + ")" +
           (out.url ? `; ${out.url}` : ""), exit === 0 ? "ok" : "warn");
       const code = exit === 0 ? 0 : 1;
       return {

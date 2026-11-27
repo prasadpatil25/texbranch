@@ -118,16 +118,21 @@ function fakeGitHub({ workflow = null, writable = true, runDetails = true, concl
       if (method === "GET" && path.includes(`/actions/workflows/${WORKFLOW_FILE}/runs`)) {
         return { workflow_runs: runs.map((r) => ({ id: r.id, display_title: `rrd compile ${r.inputs.build}` })) };
       }
-      const runMatch = /\/actions\/runs\/(\d+)(\/cancel)?$/.exec(path);
+      const runMatch = /\/actions\/runs\/(\d+)\/(cancel|jobs)$/.exec(path);
       if (runMatch) {
         const run = runs.find((r) => r.id === Number(runMatch[1]));
-        if (runMatch[2]) { if (run.status !== "completed") { run.status = "completed"; run.conclusion = "cancelled"; } host.cancelled = run.id; return null; }
+        if (runMatch[2] === "cancel") { if (run.status !== "completed") { run.status = "completed"; run.conclusion = "cancelled"; } host.cancelled = run.id; return null; }
+        // The run's compile job; the first poll finds none yet (no runner),
+        // and a second job after it -- the repository's own TeX Live --
+        // stays in progress, which the page must not wait for.
+        if (run.polls++ === 0) return { jobs: [] };
         if (run.status !== "completed") {
-          run.polls++;
-          if (run.polls >= polls) { run.status = "completed"; run.conclusion = conclusion; if (conclusion === "success") land(run); }
+          if (run.polls > polls) { run.status = "completed"; run.conclusion = conclusion; if (conclusion === "success") land(run); }
           else run.status = "in_progress";
         }
-        return { id: run.id, status: run.status, conclusion: run.conclusion || null, html_url: run.html_url };
+        const jobs = [{ name: "compile", status: run.status, conclusion: run.conclusion || null, html_url: `${run.html_url}/job/1` }];
+        if (run.status === "completed" && run.conclusion === "success") jobs.push({ name: "the repository's TeX Live", status: "in_progress", conclusion: null });
+        return { jobs };
       }
       throw httpError(500, `fake has no ${method} ${path}`);
     },
@@ -160,7 +165,7 @@ console.log("the workflow file and what the page sends");
 {
   const declared = [...WORKFLOW.matchAll(/^ {6}([a-z]+):\n {8}description:/gm)].map((m) => m[1]);
   eq("the workflow declares the inputs the dispatch sends",
-     declared.filter((n) => n !== "debug"), ["branch", "main", "compiler", "image", "build", "source"]);
+     declared.filter((n) => n !== "debug"), ["branch", "main", "compiler", "image", "build", "source", "clean"]);
   check("its run name carries the build id, which findRun() matches", /run-name: rrd compile \$\{\{ inputs\.build \}\}/.test(WORKFLOW));
   check("its commit message is the one projects.js hides -pdf refs by", /commit -q -m "build: /.test(WORKFLOW));
   check("it pushes to <branch>-pdf and nowhere else",
@@ -179,11 +184,32 @@ console.log("the workflow file and what the page sends");
       else scripts.push({ lines: [run[2]] });
     }
   }
-  eq("the workflow's five scripts were found", scripts.length, 5);
+  eq("the workflow's nine scripts were found", scripts.length, 9);
   check("no script has an expression spliced into it", scripts.every((s) => !s.lines.join("\n").includes("${{")));
   for (const compiler of BUILD_COMPILERS) {
     check(`it knows ${compiler}`, new RegExp(`${compiler}\\)\\s+echo "LATEXMK_ENGINE=`).test(WORKFLOW));
   }
+  // What every later build restores must be out of a document's reach: TeX
+  // runs as nobody, and the whole tree is cached before anything compiles;
+  // the repository's own copy is rebuilt from the whole tree, after the PDF.
+  check("TeX runs as nobody, with no network", /unshare --net -- setpriv --reuid=65534 --regid=65534/.test(WORKFLOW));
+  const stepNames = [...WORKFLOW.matchAll(/^ {6}- name: (.+)$/gm)].map((m) => m[1]);
+  const at = (name) => stepNames.indexOf(name);
+  check("the whole tree is kept in the cache before the compile",
+        at("Keep the whole of TeX Live in the cache") >= 0 && at("Keep the whole of TeX Live in the cache") < at("Compile"));
+  check("the repository's own copy is rebuilt after the PDF is published",
+        at("Publish to <branch>-pdf") < at("Rebuild the repository's TeX Live") &&
+        at("Rebuild the repository's TeX Live") < at("Keep the repository's TeX Live in the cache"));
+  check("what a compile wrote is published under state/ for the next build", /out\/state\//.test(WORKFLOW) &&
+        /git -C "\$prev" archive FETCH_HEAD state/.test(WORKFLOW));
+  check("a carried file never replaces one the branch holds", /if \[ ! -e "work\/project\/\$f" \]/.test(WORKFLOW));
+  // GitHub keeps one job waiting and cancels the one it replaces: a rebuild
+  // reading its own run's trace alone lost the files of builds that
+  // finished together (measured: fqdoa fell back to the whole tree twice).
+  check("the rebuild reads every kept build's trace, not its run's alone",
+        /actions\/artifacts\?name=rrd-trace/.test(WORKFLOW) && !/download-artifact/.test(WORKFLOW));
+  check("and runs in a queue of its own, never cancelled by a newer build",
+        /group: rrd-own-texlive-[^\n]+\n\s+cancel-in-progress: false/.test(WORKFLOW));
   eq("the page asks for the full image, from the Actions cache", [IMAGE, SOURCE], ["latest", "cache"]);
   check("a build id is URL- and name-safe", /^[a-z0-9]+-[a-z0-9]{4}$/.test(buildId(Date.UTC(2026, 10, 27), () => 0.5)));
   eq("pdfRef", pdfRef("My-CV"), "My-CV-pdf");
@@ -228,14 +254,18 @@ console.log("a build");
   const out = await quick(host).build({ branch: "paper", main: "main.tex", compiler: "pdflatex",
     onStep: (e) => steps.push(e.type) });
   eq("the dispatch runs the default branch's workflow", host.dispatched.ref, "trunk");
-  eq("with the page's inputs", Object.keys(host.dispatched.inputs), ["branch", "main", "compiler", "image", "build", "source"]);
+  eq("with the page's inputs", Object.keys(host.dispatched.inputs), ["branch", "main", "compiler", "image", "build", "source", "clean"]);
   eq("steps: queued, running, fetching", steps, ["queued", "running", "fetching"]);
+  eq("a build is not clean unless asked", host.dispatched.inputs.clean, "");
+  const cleaning = fakeGitHub({ workflow: WORKFLOW });
+  await quick(cleaning).build({ branch: "paper", main: "main.tex", compiler: "pdflatex", clean: true });
+  eq("Clean asks for a clean build", cleaning.dispatched.inputs.clean, "1");
   eq("the outputs are the build's", [new TextDecoder().decode(out.pdf), out.synctex.length, /Output written/.test(out.log),
      out.record.build === host.dispatched.inputs.build], ["%PDF-1.5 fake", 2, true, true]);
   check("latexmk's own output comes along", /up-to-date/.test(out.latexmk));
-  check("and the run's page", /actions\/runs\/100$/.test(out.url));
-  const polls = host.calls.filter((c) => /actions\/runs\/\d+$/.test(c)).length;
-  eq("one request a poll while the run goes (no ref reads)", [polls, host.calls.filter((c) => c.startsWith("ref ")).length], [3, 1]);
+  check("and the compile job's page", /actions\/runs\/100\/job\/1$/.test(out.url));
+  const polls = host.calls.filter((c) => /actions\/runs\/\d+\/jobs$/.test(c)).length;
+  eq("one request a poll while the compile job goes, none for the job after it (no ref reads)", [polls, host.calls.filter((c) => c.startsWith("ref ")).length], [4, 1]);
 
   const lagging = fakeGitHub({ workflow: WORKFLOW, staleReads: 2 });
   await quick(lagging).build({ branch: "paper", main: "main.tex", compiler: "pdflatex" });
@@ -276,7 +306,7 @@ console.log("builds that give no PDF");
     (err) => err.kind === "setup");
   await rejects("a run that failed is the build's failure, with its page",
     () => quick(fakeGitHub({ workflow: WORKFLOW, conclusion: "failure" })).build({ branch: "p", main: "main.tex", compiler: "pdflatex" }),
-    (err) => err.kind === "failed" && err.buildFailed && /runs\/100$/.test(err.url));
+    (err) => err.kind === "failed" && err.buildFailed && /runs\/100\/job\/1$/.test(err.url));
   await rejects("a run that ended without this build on the ref",
     () => quick(fakeGitHub({ workflow: WORKFLOW, wrongBuild: true })).build({ branch: "p", main: "main.tex", compiler: "pdflatex" }),
     (err) => err.kind === "failed" && /p-pdf does not hold it/.test(err.message));

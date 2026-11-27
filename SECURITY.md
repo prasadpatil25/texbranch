@@ -69,6 +69,20 @@ token in `localStorage` instead, on the disk of that browser's profile, until
 Sign out removes it. That is a choice for a computer only its user reaches; the
 storage is the app origin's, which the machine origin cannot read (above).
 
+**The static site's GitHub sign-in passes through a relay.** On a static
+host the projects page signs in with GitHub's device flow through a
+Cloudflare Worker (`tools/signin-worker/`), because GitHub's two device-flow
+endpoints answer no CORS. The access token passes through the Worker on its
+way to the page, so the Worker is trusted like the app: it keeps, logs and
+reads nothing, relays only those two endpoints and the flow's own fields,
+only for this app's client id, and gives its answers CORS headers only for
+the origins it is configured with, so no other page can read one. There is
+no client secret anywhere (the device flow has none). The token asks for
+`repo` and `workflow`: an OAuth App token reaches every repository the user
+can, which is what an OAuth App is; a user who wants less uses a
+fine-grained token instead. Where the relay is comes only from `signin.json`,
+a committed file keyed by hostname, never from a URL.
+
 **An asset host is trusted like the app.** A static deployment fetches the
 large files under `spikes/tex/` from the host `assets.json` names
 (`src/tex/assets.js`). BusyTeX's scripts from there run in the app origin's

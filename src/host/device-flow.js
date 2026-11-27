@@ -22,10 +22,20 @@
 // loopback. A guessable handle would let one local process collect a token the
 // user authorised for another. A token is handed out exactly once and the entry
 // is forgotten in the same breath.
-
-import { randomBytes } from "node:crypto";
+//
+// The same client runs in the page too, against a relay (src/host/signin.js):
+// GitHub's two device-flow endpoints answer no CORS, so a page cannot call
+// them itself, and on a static site there is no bridge. Hence Web Crypto for
+// the handles, which Node 20+ and every browser have, and no node: import.
 
 const DEFAULT_BASE = "https://github.com";
+
+/** 16 random bytes as hex. */
+function randomHandle() {
+  const bytes = new Uint8Array(16);
+  globalThis.crypto.getRandomValues(bytes);
+  return [...bytes].map((b) => b.toString(16).padStart(2, "0")).join("");
+}
 const GRANT = "urn:ietf:params:oauth:grant-type:device_code";
 
 export class DeviceLogin {
@@ -37,7 +47,10 @@ export class DeviceLogin {
    * @param {typeof fetch} [options.fetch]
    * @param {() => number} [options.now]
    */
-  constructor({ clientId, scope = "", base = DEFAULT_BASE, fetch: doFetch = globalThis.fetch, now = Date.now } = {}) {
+  // The default fetch is called through a wrapper: kept as this.fetch and
+  // called as a method, a browser refuses it ("Illegal invocation"), which
+  // Node does not; the page's sign-in through the relay met that.
+  constructor({ clientId, scope = "", base = DEFAULT_BASE, fetch: doFetch = (...args) => globalThis.fetch(...args), now = Date.now } = {}) {
     if (!clientId) throw new Error("a client id is required");
     this.clientId = clientId;
     this.scope = scope;
@@ -86,7 +99,7 @@ export class DeviceLogin {
       throw new Error("GitHub did not return a device code");
     }
 
-    const handle = randomBytes(16).toString("hex");
+    const handle = randomHandle();
     const interval = Number(answer.interval) || 5;
     this.pending.set(handle, {
       deviceCode: answer.device_code,

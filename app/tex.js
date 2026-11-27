@@ -46,7 +46,8 @@ import { readAuth } from "../src/tex/projects.js";
 import { asset, partsUrl } from "../src/tex/assets.js";
 import { idbSeedStore, takeSeed, dropSeed } from "../src/tex/seed.js";
 import { labelsFromAux } from "../src/tex/xref.js";
-import { shellEscapeNotes, machineReason, engineMismatch, collapseRepeats } from "../src/tex/log.js";
+import { shellEscapeNotes, machineReason, engineMismatch, collapseRepeats, parse as parseTexLog } from "../src/tex/log.js";
+import { ActionsBuilder, BuildError, supportsActions, WORKFLOW_PATH } from "../src/tex/actions.js";
 import { chktexCommand, parseChktex, REPORT_ON_DISK } from "../src/tex/lint.js";
 import { SyncPlanner } from "../src/tex/syncplan.js";
 import {
@@ -212,12 +213,18 @@ const WASM_COMPILERS = [
   { value: "pdflatex", label: "pdfLaTeX (BusyTeX)" },
   { value: "xelatex", label: "XeLaTeX (BusyTeX)" }
 ];
-const compilerChoices = (kind) => kind === "wasm" ? WASM_COMPILERS : MACHINE_COMPILERS;
-const compilerKey = (kind) => kind === "wasm" ? "tex.compilerWasm" : "tex.compiler";
+// GitHub's runner has the whole of TeX Live 2026 natively (src/tex/actions.js).
+const GITHUB_COMPILERS = [
+  { value: "pdflatex", label: "pdfLaTeX (GitHub)" },
+  { value: "xelatex", label: "XeLaTeX (GitHub)" },
+  { value: "lualatex", label: "LuaLaTeX (GitHub)" }
+];
+const compilerChoices = (kind) => kind === "wasm" ? WASM_COMPILERS : kind === "github" ? GITHUB_COMPILERS : MACHINE_COMPILERS;
+const compilerKey = (kind) => kind === "wasm" ? "tex.compilerWasm" : kind === "github" ? "tex.compilerGithub" : "tex.compiler";
 let compilerLane = null;
 
 function storedCompiler(kind) {
-  const fallback = kind === "wasm" ? "pdflatex" : DEFAULT_COMPILER;
+  const fallback = kind === "machine" ? DEFAULT_COMPILER : "pdflatex";
   try {
     const value = localStorage.getItem(compilerKey(kind));
     return compilerChoices(kind).some((choice) => choice.value === value) ? value : fallback;
@@ -263,7 +270,10 @@ try {
   if (savedBranch) $("branch").value = savedBranch;
   const savedCompiler = localStorage.getItem("tex.compiler");
   if (savedCompiler && COMPILERS[savedCompiler]) $("compiler").value = savedCompiler;
-  if (localStorage.getItem("tex.engineKind") === "wasm") $("engineKind").value = "wasm";
+  const savedEngine = localStorage.getItem("tex.engineKind");
+  if (savedEngine === "wasm") $("engineKind").value = "wasm";
+  // GitHub is offered only once the host is known to be GitHub (githubEngineOption()).
+  if (savedEngine === "github") state.wantGithubEngine = true;
 } catch { /* storage may be unavailable */ }
 
 // The compiler is a setting, persisted the way the branch is, and read fresh
@@ -286,17 +296,43 @@ $("compiler").addEventListener("change", () => {
 // \XeTeXglyphname traps the engine and its packages were other releases.
 // The menu is rebuilt per lane so neither choice overwrites the other.
 function engineKind() {
-  return $("engineKind").value === "wasm" ? "wasm" : "machine";
+  const value = $("engineKind").value;
+  return value === "wasm" || value === "github" ? value : "machine";
+}
+
+/**
+ * The third place a compile can run, GitHub's runner (src/tex/actions.js),
+ * offered when the project's host is GitHub. The option is made here, not
+ * in the pages' markup, so a host without Actions never shows it and
+ * tex.html stays as it is.
+ */
+function githubEngineOption() {
+  const select = $("engineKind");
+  let option = [...select.options].find((o) => o.value === "github");
+  const offered = !!state.host && supportsActions(state.host);
+  if (offered && !option) {
+    option = document.createElement("option");
+    option.value = "github";
+    option.textContent = "GitHub (Actions)";
+    select.append(option);
+    if (state.wantGithubEngine) select.value = "github";
+  } else if (!offered && option) {
+    if (select.value === "github") select.value = "machine";
+    option.remove();
+  }
 }
 
 function applyEngineKind() {
   if (!state.booted) return;
-  const wasm = engineKind() === "wasm";
-  showCompiler(wasm ? "wasm" : "machine");
+  githubEngineOption();
+  const kind = engineKind();
+  showCompiler(kind);
   $("compiler").disabled = false;
-  $("compiler").title = wasm
-    ? "pdfLaTeX and XeLaTeX run BusyTeX, which downloads about 340 MB the first time it is chosen (later sessions read it from the browser's cache). DVI and LuaLaTeX are machine-only for now."
-    : "The engine the compile runs, under the names Overleaf offers. LaTeX writes a DVI (turned into a PDF when the machine can); XeLaTeX and LuaLaTeX are greyed out when this machine does not carry them.";
+  $("compiler").title = {
+    wasm: "pdfLaTeX and XeLaTeX run BusyTeX, which downloads about 340 MB the first time it is chosen (later sessions read it from the browser's cache). DVI and LuaLaTeX are machine-only for now.",
+    github: "Compiles on GitHub's runner with the whole of TeX Live 2026 (latexmk, biber, LuaLaTeX). The edits go to the branch first; a build takes about a minute and a half, and a private repository spends Actions minutes.",
+    machine: "The engine the compile runs, under the names Overleaf offers. LaTeX writes a DVI (turned into a PDF when the machine can); XeLaTeX and LuaLaTeX are greyed out when this machine does not carry them."
+  }[kind];
 }
 
 /**
@@ -350,8 +386,12 @@ $("engineKind").addEventListener("change", () => {
   try { localStorage.setItem("tex.engineKind", engineKind()); } catch { /* ignore */ }
   applyEngineKind();
   preloadBusytex();
+  state.wantGithubEngine = engineKind() === "github";
   if (engineKind() === "wasm") {
     log("engine set to WASM: pdfLaTeX and XeLaTeX run BusyTeX in this tab; the machine's compilers are not used");
+  } else if (engineKind() === "github") {
+    log("engine set to GitHub: a compile syncs the edits to the branch, and GitHub's runner compiles the branch " +
+        "with TeX Live 2026 (about a minute and a half a build); the PDF comes back to this tab");
   } else {
     log(`engine set to the machine: compiles run ${$("compiler").value} inside the guest`);
   }
@@ -3971,8 +4011,9 @@ async function runCompile({ onlyIfCurrent = false } = {}) {
     }
     if (state.dirty) await saveNow();
     const wasm = engineKind() === "wasm";
+    const github = engineKind() === "github";
     const compiler = $("compiler").value;
-    if (onlyIfCurrent && wasm) return;
+    if (onlyIfCurrent && (wasm || github)) return;
     // The WASM engine needs the project, not the guest's tools: no chroot, no
     // distribution probe, no fontconfig. The machine still holds the files, so
     // the boot above and the save stay. A compile the in-browser engine fails
@@ -3999,12 +4040,12 @@ async function runCompile({ onlyIfCurrent = false } = {}) {
         }
       }
     };
-    if (!wasm) await prepareMachine();
+    if (!wasm && !github) await prepareMachine();
 
     // The look at boot changes nothing, so it leaves a sync that is due alone.
     if (!onlyIfCurrent) clearTimeout(state.syncTimer);
 
-    let backend = wasm ? (driverFor(compiler) ? "busytex" : null) : "machine";
+    let backend = github ? "github" : wasm ? (driverFor(compiler) ? "busytex" : null) : "machine";
     if (wasm && !backend) throw new Error(
       `the WASM engine does not run ${compiler}; choose pdfLaTeX or XeLaTeX (BusyTeX)`
     );
@@ -4020,7 +4061,25 @@ async function runCompile({ onlyIfCurrent = false } = {}) {
     // between the share's file reads even though the engine run itself is one
     // synchronous call it cannot interrupt.
     let result;
-    if (wasm) {
+    if (github) {
+      try {
+        result = await githubCompile();
+      } catch (err) {
+        // A build that failed on GitHub's side -- the run failing, or no
+        // PDF in time -- is not the document's fault, so the machine
+        // compiles it instead, as for a BusyTeX crash. A setup problem (no
+        // workflow, no right to run one) and a Stop are answers of their own.
+        if (!err.buildFailed || err.cancelled) throw err;
+        if (!release) release = await guestLock.acquire();
+        await prepareMachine();
+        if (state.engines && !state.engines.has(compiler)) throw err;
+        log(`the GitHub build failed (${err.message}${err.url ? `; ${err.url}` : ""}): ` +
+            `compiling with the machine's ${compiler} instead`, "warn");
+        backend = "machine";
+        state.compileBackend = "machine";
+        result = await machineCompile();
+      }
+    } else if (wasm) {
       try {
         result = await busytexCompiler.compile(cancellable(guestRun, token), state.emulator, {
           job,
@@ -4075,6 +4134,85 @@ async function runCompile({ onlyIfCurrent = false } = {}) {
       }
     } else result = await machineCompile();
     if (!result) return;
+
+    // GitHub's runner (src/tex/actions.js) compiles the branch, not the disk:
+    // the project lane puts this tab's edits there first, and the build's
+    // PDF, log and synctex come back from <branch>-pdf and are written onto
+    // the disk, where the viewer, Download and the machine lane find them as
+    // they find every engine's. The guest is let go for the build -- the
+    // sync takes it, and a minute of network needs none -- and held again
+    // for the write. Every build starts from the branch's project/, which
+    // holds no build outputs, so each is a compile from scratch; latexmk
+    // runs as many passes, bibtex or biber as it takes.
+    async function githubCompile() {
+      release();
+      release = null;
+      await pushForBuild(token);
+      const builder = await actionsBuilder();
+      const fresh = await ensureWorkflow(builder);
+      if (token.requested) throw new CancelledError("compile");
+      const started = Date.now();
+      $("compilestate").textContent = "GitHub: starting…";
+      const words = {
+        queued: "GitHub: waiting for a runner…",
+        running: "GitHub: compiling…",
+        fetching: "GitHub: fetching the PDF…"
+      };
+      const out = await builder.build({
+        branch: state.machine.branch, main: `${job}.tex`, compiler, fresh,
+        cancelled: () => token.requested,
+        onStep: (e) => {
+          if (!token.requested) $("compilestate").textContent = words[e.type] || "GitHub…";
+          log(`GitHub build: ${e.type === "queued" ? "waiting for a runner" : e.type === "running"
+            ? "compiling on the runner" : "fetching its outputs"}${e.url ? ` (${e.url})` : ""}`);
+        }
+      });
+      const ms = Date.now() - started;
+      release = await guestLock.acquire();
+      if (token.requested) throw new CancelledError("compile");
+      const writes = [];
+      if (out.pdf) writes.push({ path: `${job}.pdf`, bytes: out.pdf });
+      if (out.log) writes.push({ path: `${job}.log`, bytes: new TextEncoder().encode(out.log) });
+      if (out.synctex) writes.push({ path: `${job}.synctex.gz`, bytes: out.synctex });
+      if (writes.length) await texFiles.apply(cancellable(guestRun, token), state.emulator, { writes });
+      const parsed = parseTexLog(out.log);
+      const exit = out.record.latexmk;
+      if (!out.pdf && !parsed.errors.length) {
+        parsed.errors.push({
+          message: `latexmk exited with code ${exit} and wrote no PDF; the log has the first failure.`,
+          file: null, line: null, context: ""
+        });
+      }
+      let synctex = null;
+      if (out.synctex) {
+        try { synctex = await parseSynctex(out.synctex); } catch { synctex = null; }
+      }
+      const runner = out.record.ms || {};
+      const s = (value) => value == null ? "?" : (value / 1000).toFixed(1);
+      log(`GitHub build: ${s(ms)} s from the dispatch to the PDF; on the runner, TeX Live ${s(runner.pull)} s ` +
+          `and the compile ${s(runner.compile)} s (latexmk exit ${exit}; ${out.record.texlive || "TeX Live"})` +
+          (out.url ? `; ${out.url}` : ""), exit === 0 ? "ok" : "warn");
+      const code = exit === 0 ? 0 : 1;
+      return {
+        job,
+        compiler: "github",
+        backend: "github",
+        engine: compiler,
+        passes: [{ pass: 1, ms: runner.compile ?? ms, code }],
+        // latexmk's account of its passes and tools, then TeX's own log.
+        rawLog: `${out.latexmk}\n${out.log}`,
+        log: parsed,
+        pdf: out.pdf,
+        dvi: null,
+        synctex,
+        stale: false,
+        converged: code === 0 && !parsed.errors.length,
+        bibtex: null, convert: null, installs: [], xrefs: [], tools: [],
+        build: out.record,
+        buildUrl: out.url,
+        totalMs: ms
+      };
+    }
 
     // The machine's chain: the menu's choice, or the fallback for a document
     // the in-browser engine failed on. First, whether its last compile is
@@ -4353,6 +4491,77 @@ async function runCompile({ onlyIfCurrent = false } = {}) {
       keepPreamble(keepAfter);
     }
   }
+}
+
+/**
+ * Before a GitHub build: the branch must hold what the editor shows, since
+ * the runner compiles the branch. The project lane commits what this tab
+ * owes (a full sync when the branch has no machine yet, syncHeld()); a tab
+ * that does not hold the lease cannot write the branch, so it may build
+ * only when it owes nothing -- the branch's copy is then the editor's.
+ */
+async function pushForBuild(token) {
+  const owes = () => owedPaths().length > 0 || pendingSaves.size > 0 || state.dirty;
+  if (!state.syncable) {
+    if (!owes()) return;
+    const wait = state.leaseWait;
+    throw new Error(`${wait ? `${wait.branch} is held by ${wait.holder}, so` : "This tab does not hold the lease, so"} ` +
+      "its edits cannot reach the branch, and GitHub compiles the branch: take over, or choose another engine");
+  }
+  if (owes() || !state.machine.head) {
+    $("compilestate").textContent = "GitHub: syncing the edits first…";
+    await doSync({ lane: "project" });
+  }
+  if (token.requested) throw new CancelledError("compile");
+  if (owes()) {
+    throw new Error("the edits did not reach the branch (the console says why), and GitHub compiles the branch: " +
+      "compile again once a sync lands, or choose another engine");
+  }
+}
+
+/** The GitHub engine for this tab's host, with the app's own copy of the workflow. */
+let actions = null;
+async function actionsBuilder() {
+  if (actions && actions.host === state.host) return actions;
+  const url = new URL("../tools/actions/rrd-compile.yml", import.meta.url);
+  const response = await fetch(url, { cache: "no-cache" });
+  if (!response.ok) throw new Error(`the app's build workflow did not load (${response.status} from ${url.pathname})`);
+  actions = new ActionsBuilder(state.host, { workflow: await response.text(), workflowUrl: url.href });
+  actions.ready = false;
+  return actions;
+}
+
+/**
+ * The workflow on the repository's default branch, once a session. Writing
+ * it is a commit to the user's repository, and the builds spend its Actions
+ * minutes, so it is asked first; an older copy is offered the app's, and
+ * kept when declined. Returns whether it was written just now (GitHub may
+ * refuse a dispatch for a few seconds after).
+ */
+async function ensureWorkflow(builder) {
+  if (builder.ready) return false;
+  const status = await builder.status();
+  const repo = `${state.host.owner}/${state.host.repo}`;
+  if (status.installed && status.current) { builder.ready = true; return false; }
+  const question = status.installed
+    ? `GitHub builds run ${WORKFLOW_PATH} in ${repo}, and the copy there is not this app's. ` +
+      `Replace it on the ${status.defaultBranch} branch?`
+    : `GitHub builds need a workflow in ${repo}: this adds ${WORKFLOW_PATH} to its ${status.defaultBranch} branch. ` +
+      "Builds run on GitHub Actions, which a private repository pays for in minutes " +
+      "(about 2,000 a month on GitHub's Free plan). Add it?";
+  if (!confirm(question)) {
+    if (status.installed) {
+      log(`${WORKFLOW_PATH} in ${repo} is not this app's copy; building with it as it is`, "warn");
+      builder.ready = true;
+      return false;
+    }
+    throw new BuildError("GitHub builds need the workflow file: compile again and allow it, or choose another engine",
+      { kind: "setup" });
+  }
+  await builder.install(status);
+  log(`${status.installed ? "updated" : "added"} ${WORKFLOW_PATH} on ${repo}@${status.defaultBranch}`, "ok");
+  builder.ready = true;
+  return true;
 }
 
 /**

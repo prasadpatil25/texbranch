@@ -1,0 +1,307 @@
+// Tests for the GitHub engine: src/tex/actions.js and the workflow it starts
+// (tools/actions/rrd-compile.yml).
+//
+// A build is a conversation with three parts of GitHub's API -- the workflow
+// file on the default branch, the dispatch and its run, and the build's
+// `<branch>-pdf` ref -- and each part has an unpleasant answer the page must
+// read right: a 404 that means "no workflow" or "no right to write one", a
+// dispatch that does not say which run it started, a run cancelled by a
+// newer build of the same branch, and a ref read just after the run that
+// still answers the build before (GitHub's reads lag its writes). Each is
+// played here by a fake shaped like those answers. The workflow file is read
+// as well: the inputs the page sends must be the ones it declares, and its
+// commit message the one the projects page hides `-pdf` refs by.
+//
+// Run with: node src/test-tex-actions.mjs
+
+import { readFileSync } from "node:fs";
+import { fileURLToPath } from "node:url";
+import {
+  ActionsBuilder, BuildError, pdfRef, supportsActions, buildId, WORKFLOW_PATH, WORKFLOW_FILE,
+  BUILD_COMPILERS, IMAGE, SOURCE
+} from "./tex/actions.js";
+import { createHost } from "./host/index.js";
+import { toBase64 } from "./host/adapter.js";
+import { projectsOf } from "./tex/projects.js";
+
+let passed = 0, failed = 0;
+const failures = [];
+function check(name, ok, detail = "") {
+  if (ok) { passed++; console.log("  PASS  " + name); }
+  else { failed++; failures.push(name); console.log("  FAIL  " + name + (detail ? "   [" + detail + "]" : "")); }
+}
+function eq(name, actual, expected) {
+  check(name, JSON.stringify(actual) === JSON.stringify(expected),
+        `got ${JSON.stringify(actual)}, want ${JSON.stringify(expected)}`);
+}
+async function rejects(name, fn, test) {
+  try { await fn(); check(name, false, "did not throw"); }
+  catch (err) { check(name, test(err), `${err.kind}: ${err.message}`); }
+}
+
+const WORKFLOW = readFileSync(fileURLToPath(new URL("../tools/actions/rrd-compile.yml", import.meta.url)), "utf8");
+const encode = (text) => new TextEncoder().encode(text);
+
+function httpError(status, message = "") {
+  const err = new Error(`${status} ${message}`);
+  err.status = status;
+  return err;
+}
+
+/**
+ * GitHub as the builder meets it: a repository with a default branch, a
+ * workflow file or none, runs that move through queued, in_progress and
+ * completed one poll at a time, and refs read through the adapter's calls.
+ */
+function fakeGitHub({ workflow = null, writable = true, runDetails = true, conclusion = "success",
+                      staleReads = 0, polls = 2, wrongBuild = false } = {}) {
+  const calls = [];
+  const files = new Map();
+  if (workflow !== null) files.set(WORKFLOW_PATH, { text: workflow, sha: "wf1" });
+  const refs = new Map();
+  const objects = new Map();
+  let runs = [];
+  let nextObject = 1;
+  const put = (bytes) => { const id = `o${nextObject++}`; objects.set(id, bytes); return id; };
+
+  // The runner, done: the build's files on <branch>-pdf as one commit.
+  function land(run) {
+    const job = run.inputs.main.replace(/\.tex$/, "");
+    const record = { build: wrongBuild ? "someone-else" : run.inputs.build, branch: run.inputs.branch,
+                     main: run.inputs.main, compiler: run.inputs.compiler, latexmk: 0, pdf: true };
+    const tree = [
+      { path: "build.json", id: put(encode(JSON.stringify(record))) },
+      { path: `${job}.pdf`, id: put(encode("%PDF-1.5 fake")) },
+      { path: `${job}.log`, id: put(encode("This is pdfTeX\nOutput written on main.pdf (1 page, 9 bytes).\n")) },
+      { path: `${job}.synctex.gz`, id: put(new Uint8Array([31, 139])) },
+      { path: "latexmk.txt", id: put(encode("Latexmk: All targets are up-to-date\n")) }
+    ];
+    const name = pdfRef(run.inputs.branch);
+    const previous = refs.get(name);
+    refs.set(name, { commit: `c${run.id}`, tree, stale: previous ? staleReads : 0, previous });
+  }
+
+  const host = {
+    owner: "me", repo: "papers",
+    base: (suffix = "") => `/repos/me/papers${suffix}`,
+    async request(method, path, { body } = {}) {
+      calls.push(`${method} ${path.replace(/\?.*$/, "")}`);
+      if (method === "GET" && path === "/repos/me/papers") return { default_branch: "trunk" };
+      if (path.startsWith(`/repos/me/papers/contents/${WORKFLOW_PATH}`)) {
+        if (method === "GET") {
+          if (!path.includes("ref=trunk")) throw httpError(400, "wrong ref");
+          const file = files.get(WORKFLOW_PATH);
+          if (!file) throw httpError(404, "Not Found");
+          return { content: toBase64(encode(file.text)), sha: file.sha };
+        }
+        if (method === "PUT") {
+          if (!writable) throw httpError(404, "Not Found");
+          if (files.has(WORKFLOW_PATH) && body.sha !== files.get(WORKFLOW_PATH).sha) throw httpError(409, "sha");
+          files.set(WORKFLOW_PATH, { text: new TextDecoder().decode(Uint8Array.from(atob(body.content), (c) => c.charCodeAt(0))), sha: "wf2" });
+          host.put = body;
+          return { content: {} };
+        }
+      }
+      if (method === "POST" && path.endsWith(`/actions/workflows/${WORKFLOW_FILE}/dispatches`)) {
+        if (!files.has(WORKFLOW_PATH)) throw httpError(404, "Not Found");
+        if (body.return_run_details && !runDetails) throw httpError(422, "Invalid request: return_run_details is not a permitted key");
+        for (const run of runs) if (run.inputs.branch === body.inputs.branch && run.status !== "completed") {
+          // The workflow's concurrency group: a newer build cancels an older one.
+          run.status = "completed"; run.conclusion = "cancelled";
+        }
+        const run = { id: 100 + runs.length, inputs: body.inputs, ref: body.ref, status: "queued", polls: 0,
+                      html_url: `https://github.com/me/papers/actions/runs/${100 + runs.length}` };
+        runs.push(run);
+        host.dispatched = body;
+        return body.return_run_details ? { workflow_run_id: run.id, html_url: run.html_url } : null;
+      }
+      if (method === "GET" && path.includes(`/actions/workflows/${WORKFLOW_FILE}/runs`)) {
+        return { workflow_runs: runs.map((r) => ({ id: r.id, display_title: `rrd compile ${r.inputs.build}` })) };
+      }
+      const runMatch = /\/actions\/runs\/(\d+)(\/cancel)?$/.exec(path);
+      if (runMatch) {
+        const run = runs.find((r) => r.id === Number(runMatch[1]));
+        if (runMatch[2]) { if (run.status !== "completed") { run.status = "completed"; run.conclusion = "cancelled"; } host.cancelled = run.id; return null; }
+        if (run.status !== "completed") {
+          run.polls++;
+          if (run.polls >= polls) { run.status = "completed"; run.conclusion = conclusion; if (conclusion === "success") land(run); }
+          else run.status = "in_progress";
+        }
+        return { id: run.id, status: run.status, conclusion: run.conclusion || null, html_url: run.html_url };
+      }
+      throw httpError(500, `fake has no ${method} ${path}`);
+    },
+    async resolveRef(name) {
+      calls.push(`ref ${name}`);
+      const ref = refs.get(name);
+      if (!ref) return null;
+      if (ref.stale > 0) { ref.stale--; return ref.previous ? { commit: ref.previous.commit, tree: ref.previous.commit } : null; }
+      return { commit: ref.commit, tree: ref.commit };
+    },
+    async readTree(id) {
+      for (const ref of refs.values()) {
+        if (ref.commit === id) return ref.tree.map((e) => ({ path: e.path, id: e.id, size: 0 }));
+        if (ref.previous && ref.previous.commit === id) return ref.previous.tree.map((e) => ({ path: e.path, id: e.id, size: 0 }));
+      }
+      throw httpError(404, "tree");
+    },
+    async readObject(id) { return objects.get(id); },
+    calls, files, runs
+  };
+  return host;
+}
+
+const quick = (host, extra = {}) => new ActionsBuilder(host, {
+  workflow: WORKFLOW, workflowUrl: "https://example.test/rrd-compile.yml",
+  pollMs: 1, sleep: async () => {}, ...extra
+});
+
+console.log("the workflow file and what the page sends");
+{
+  const declared = [...WORKFLOW.matchAll(/^ {6}([a-z]+):\n {8}description:/gm)].map((m) => m[1]);
+  eq("the workflow declares the inputs the dispatch sends",
+     declared.filter((n) => n !== "debug"), ["branch", "main", "compiler", "image", "build", "source"]);
+  check("its run name carries the build id, which findRun() matches", /run-name: rrd compile \$\{\{ inputs\.build \}\}/.test(WORKFLOW));
+  check("its commit message is the one projects.js hides -pdf refs by", /commit -q -m "build: /.test(WORKFLOW));
+  check("it pushes to <branch>-pdf and nowhere else",
+        [...WORKFLOW.matchAll(/HEAD:refs\/heads\/([^"]+)"/g)].map((m) => m[1]).join() === "$BRANCH-pdf");
+  // A branch or path is text the dispatcher chose; spliced into a script it
+  // would be run as shell. Inputs reach scripts through env: only.
+  const scripts = [];
+  let block = null;
+  for (const line of WORKFLOW.split(/\r?\n/)) {
+    const indent = line.match(/^ */)[0].length;
+    if (block && line.trim() && indent <= block.indent) block = null;
+    if (block) { block.lines.push(line); continue; }
+    const run = /^( *)(?:- )?run: (.*)$/.exec(line);
+    if (run) {
+      if (run[2].trim() === "|") scripts.push(block = { indent: run[1].length, lines: [] });
+      else scripts.push({ lines: [run[2]] });
+    }
+  }
+  eq("the workflow's five scripts were found", scripts.length, 5);
+  check("no script has an expression spliced into it", scripts.every((s) => !s.lines.join("\n").includes("${{")));
+  for (const compiler of BUILD_COMPILERS) {
+    check(`it knows ${compiler}`, new RegExp(`${compiler}\\)\\s+echo "LATEXMK_ENGINE=`).test(WORKFLOW));
+  }
+  eq("the page asks for the full image, from the Actions cache", [IMAGE, SOURCE], ["latest", "cache"]);
+  check("a build id is URL- and name-safe", /^[a-z0-9]+-[a-z0-9]{4}$/.test(buildId(Date.UTC(2026, 10, 27), () => 0.5)));
+  eq("pdfRef", pdfRef("My-CV"), "My-CV-pdf");
+  check("GitHub runs workflows", supportsActions(createHost("github", { token: "t", owner: "o", repo: "r" })));
+  check("GitLab does not, this way", !supportsActions(createHost("gitlab", { token: "t", owner: "o", repo: "r" })));
+  const rows = projectsOf({ defaultBranch: "trunk", branches: [
+    { name: "paper", when: null }, { name: "paper-pdf", when: null, message: "build: main.tex (pdflatex) from abc" }] });
+  eq("a build's ref is not a project", rows.map((r) => [r.branch, r.pdf]), [["paper", "paper-pdf"]]);
+}
+
+console.log("setting up the workflow");
+{
+  const none = quick(fakeGitHub());
+  eq("no workflow on the default branch", await none.status(),
+     { installed: false, current: false, defaultBranch: "trunk", sha: null });
+  const host = fakeGitHub();
+  const builder = quick(host);
+  await builder.install();
+  eq("installed on the default branch", host.put.branch, "trunk");
+  check("as a new file (no sha)", !("sha" in host.put));
+  eq("and then it is there and current", await builder.status(),
+     { installed: true, current: true, defaultBranch: "trunk", sha: "wf2" });
+
+  const old = fakeGitHub({ workflow: "name: rrd compile\n# an older copy\n" });
+  const stale = await quick(old).status();
+  check("an older copy is installed but not current", stale.installed && !stale.current);
+  await quick(old).install(stale);
+  eq("an update names the copy it replaces", old.put.sha, "wf1");
+  check("a copy with CRLF line endings is still current",
+        (await quick(fakeGitHub({ workflow: WORKFLOW.replace(/\n/g, "\r\n") })).status()).current);
+
+  await rejects("a sign-in that may not write workflows is told what it needs",
+    () => quick(fakeGitHub({ writable: false })).install(),
+    (err) => err instanceof BuildError && err.kind === "setup" && /workflow scope/.test(err.message) &&
+             /example\.test/.test(err.message));
+}
+
+console.log("a build");
+{
+  const host = fakeGitHub({ workflow: WORKFLOW, polls: 3 });
+  const steps = [];
+  const out = await quick(host).build({ branch: "paper", main: "main.tex", compiler: "pdflatex",
+    onStep: (e) => steps.push(e.type) });
+  eq("the dispatch runs the default branch's workflow", host.dispatched.ref, "trunk");
+  eq("with the page's inputs", Object.keys(host.dispatched.inputs), ["branch", "main", "compiler", "image", "build", "source"]);
+  eq("steps: queued, running, fetching", steps, ["queued", "running", "fetching"]);
+  eq("the outputs are the build's", [new TextDecoder().decode(out.pdf), out.synctex.length, /Output written/.test(out.log),
+     out.record.build === host.dispatched.inputs.build], ["%PDF-1.5 fake", 2, true, true]);
+  check("latexmk's own output comes along", /up-to-date/.test(out.latexmk));
+  check("and the run's page", /actions\/runs\/100$/.test(out.url));
+  const polls = host.calls.filter((c) => /actions\/runs\/\d+$/.test(c)).length;
+  eq("one request a poll while the run goes (no ref reads)", [polls, host.calls.filter((c) => c.startsWith("ref ")).length], [3, 1]);
+
+  const lagging = fakeGitHub({ workflow: WORKFLOW, staleReads: 2 });
+  await quick(lagging).build({ branch: "paper", main: "main.tex", compiler: "pdflatex" });
+  const second = await quick(lagging).build({ branch: "paper", main: "main.tex", compiler: "xelatex" });
+  eq("a ref read that still answers the build before is read again", second.record.compiler, "xelatex");
+
+  const older = fakeGitHub({ workflow: WORKFLOW, runDetails: false });
+  const found = await quick(older).build({ branch: "paper", main: "main.tex", compiler: "lualatex" });
+  check("a GitHub that names no run: the run is found by its name", found.record.compiler === "lualatex" &&
+        older.calls.some((c) => c.endsWith("/runs")));
+}
+
+console.log("a workflow written a moment ago");
+{
+  // GitHub refuses the first dispatches of a workflow it has not registered.
+  const host = fakeGitHub({ workflow: WORKFLOW });
+  const real = host.request;
+  let refusals = 2;
+  host.request = async (method, path, options) => {
+    if (method === "POST" && path.endsWith("/dispatches") && refusals > 0) { refusals--; throw httpError(422, "Workflow does not have 'workflow_dispatch' trigger"); }
+    return real(method, path, options);
+  };
+  const out = await quick(host).build({ branch: "p", main: "main.tex", compiler: "pdflatex", fresh: true });
+  check("a fresh workflow's refused dispatch is asked again", out.record.compiler === "pdflatex" && refusals === 0);
+  refusals = 1;
+  await rejects("an old one's refusal is the answer at once",
+    () => quick(host).build({ branch: "p", main: "main.tex", compiler: "pdflatex" }),
+    (err) => err.kind === "setup" && /workflow_dispatch/.test(err.message));
+}
+
+console.log("builds that give no PDF");
+{
+  await rejects("no workflow: a setup problem, not the document's",
+    () => quick(fakeGitHub()).build({ branch: "paper", main: "main.tex", compiler: "pdflatex" }),
+    (err) => err.kind === "setup" && /missing/.test(err.message));
+  await rejects("a compiler the workflow does not run",
+    () => quick(fakeGitHub({ workflow: WORKFLOW })).build({ branch: "paper", main: "main.tex", compiler: "latex" }),
+    (err) => err.kind === "setup");
+  await rejects("a run that failed is the build's failure, with its page",
+    () => quick(fakeGitHub({ workflow: WORKFLOW, conclusion: "failure" })).build({ branch: "p", main: "main.tex", compiler: "pdflatex" }),
+    (err) => err.kind === "failed" && err.buildFailed && /runs\/100$/.test(err.url));
+  await rejects("a run that ended without this build on the ref",
+    () => quick(fakeGitHub({ workflow: WORKFLOW, wrongBuild: true })).build({ branch: "p", main: "main.tex", compiler: "pdflatex" }),
+    (err) => err.kind === "failed" && /p-pdf does not hold it/.test(err.message));
+
+  const host = fakeGitHub({ workflow: WORKFLOW, polls: 50 });
+  const builder = quick(host);
+  const first = await builder.dispatch({ branch: "p", main: "main.tex", compiler: "pdflatex" });
+  await builder.dispatch({ branch: "p", main: "main.tex", compiler: "pdflatex" });
+  await rejects("a newer build of the branch cancels this one",
+    () => builder.wait({ branch: "p", build: first.build, runId: first.runId, since: first.since }),
+    (err) => err.kind === "superseded");
+
+  let asked = 0;
+  const stopping = fakeGitHub({ workflow: WORKFLOW, polls: 50 });
+  await rejects("a Stop stops the build, and cancels its run",
+    () => quick(stopping).build({ branch: "p", main: "main.tex", compiler: "pdflatex", cancelled: () => ++asked > 2 }),
+    (err) => err.cancelled && stopping.cancelled === 100);
+
+  let clock = 0;
+  const slow = fakeGitHub({ workflow: WORKFLOW, polls: 1e9 });
+  await rejects("a build past the timeout is given up, and cancelled",
+    () => new ActionsBuilder(slow, { workflow: WORKFLOW, pollMs: 1000, timeoutMs: 5000, now: () => clock,
+      sleep: async (ms) => { clock += ms; } }).build({ branch: "p", main: "main.tex", compiler: "pdflatex" }),
+    (err) => err.kind === "timeout" && err.buildFailed && slow.cancelled === 100);
+}
+
+console.log(`\n${passed} passed, ${failed} failed`);
+if (failed) { console.log("failed: " + failures.join("; ")); process.exit(1); }

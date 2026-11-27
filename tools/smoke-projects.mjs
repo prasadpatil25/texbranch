@@ -556,6 +556,9 @@ async function run() {
   section("the lease between tabs and devices");
   await leaseSection(articleBranch);
 
+  section("the GitHub engine (Actions)");
+  await githubSection(articleBranch);
+
   section("a new project from a .zip, titled in another script");
   await go(projectsUrl);
   await waitFor("the list", `document.querySelectorAll("#rows a.title").length > 0`, 30000);
@@ -679,6 +682,70 @@ async function leaseSection(branch) {
   record("Home lets it go", await goHome());
 }
 
+/**
+ * A compile on GitHub's runner (src/tex/actions.js): the engine is offered
+ * for a GitHub host, the workflow is installed after the page asks (the
+ * driver accepts), the edit reaches the branch before the build, the build
+ * lands on <branch>-pdf and nowhere else, its PDF is shown, and the
+ * projects page does not list the -pdf ref. In memory the fake's runner
+ * makes a one-page PDF and records what it read; with --real, GitHub
+ * compiles (about a minute and a half, and the repository's minutes).
+ */
+async function githubSection(branch) {
+  const editorUrl = `${origin}/app/editor.html?host=github&repo=${encodeURIComponent(`${owner}/${repo}`)}&branch=${encodeURIComponent(branch)}`;
+  const consoleText = () => page(`document.getElementById("log").textContent`);
+  await go(editorUrl);
+  record("the project opens", await waitFor("boot", `!document.getElementById("switch").disabled && /booted in/.test(document.getElementById("log").textContent)`, 240000));
+  record("the engine menu offers GitHub, the host being GitHub",
+    await page(`[...document.getElementById("engineKind").options].some((o) => o.value === "github")`));
+  await page(`(() => { const s = document.getElementById("engineKind"); s.value = "github"; s.dispatchEvent(new Event("change")); return true; })()`);
+  const compilers = await page(`[...document.getElementById("compiler").options].map((o) => o.value).join()`);
+  record("its compilers are pdfLaTeX, XeLaTeX and LuaLaTeX", compilers === "pdflatex,xelatex,lualatex", compilers);
+  const mark = `% compiled on GitHub ${RUN}`;
+  await page(`(() => { const v = window.__smoke.view; v.dispatch({ changes: { from: v.state.doc.length, insert: ${JSON.stringify(`${mark}\n`)} } }); return true; })()`);
+  const t0 = Date.now();
+  await click("#compile"); // the workflow's confirm() is accepted by the driver
+  const done = await waitFor("the GitHub build", `/GitHub build: [0-9.]+ s from the dispatch/.test(document.getElementById("log").textContent) && document.getElementById("compile").textContent !== "Stop" && !/GitHub|compiling|stopping/i.test(document.getElementById("compilestate").textContent)`, REAL ? 900000 : 120000);
+  const shown = await page(`document.getElementById("compilestate").textContent`);
+  const backend = await page(`window.__smoke.state.lastResult && window.__smoke.state.lastResult.backend`);
+  record("Recompile on GitHub shows the build's PDF", done && backend === "github" && /page/.test(shown) &&
+    (await page(`document.getElementById("pdfpages").childElementCount`)) > 0,
+    `${shown}, ${backend}, ${((Date.now() - t0) / 1000).toFixed(1)} s${done ? "" : `; ${(await consoleText()).slice(-300)}`}`);
+
+  const repoInfo = await host.request("GET", host.base(""));
+  const file = await host.request("GET", host.base(`/contents/.github/workflows/rrd-compile.yml?ref=${repoInfo.default_branch}`)).catch(() => null);
+  const ours = readFileSync(join(ROOT, "tools/actions/rrd-compile.yml"), "utf8").replace(/\r\n/g, "\n");
+  record("the workflow is on the default branch, the app's own copy",
+    !!file && Buffer.from(file.content, "base64").toString("utf8").replace(/\r\n/g, "\n") === ours);
+
+  const pdfHead = await host.resolveRef(`${branch}-pdf`);
+  const entries = pdfHead ? new Map((await host.readTree(pdfHead.tree)).map((e) => [e.path, e.id])) : new Map();
+  const build = entries.has("build.json") ? JSON.parse(new TextDecoder().decode(await host.readObject(entries.get("build.json")))) : null;
+  record("the build is on <branch>-pdf: build.json, the PDF and the log",
+    !!build && build.branch === branch && entries.has("main.pdf") && entries.has("main.log"), [...entries.keys()].join(", "));
+  let compiled = "";
+  if (build) {
+    const commit = await host.readCommit(build.commit);
+    const source = (await host.readTree(commit.tree)).find((e) => e.path === "project/main.tex");
+    compiled = source ? new TextDecoder().decode(await host.readObject(source.id)) : "";
+  }
+  record("the runner compiled the edit: the project lane put it on the branch first", compiled.includes(mark));
+  const projectPaths = await branchPaths(branch);
+  record("the project branch holds no build output of it", !!projectPaths && !projectPaths.some((p) => /^project\/main\.(pdf|log)$/.test(p)));
+  if (fake) record("one build was dispatched", fake.builds.length === 1, String(fake.builds.length));
+
+  // Back to the machine for whatever follows: the choice is kept per browser.
+  await page(`(() => { const s = document.getElementById("engineKind"); s.value = "machine"; s.dispatchEvent(new Event("change")); return true; })()`);
+  await click("#home");
+  await waitFor("projects page", `location.pathname.endsWith("/projects.html")`, 120000);
+  // Home's link has no ?api=, which points the page at the in-memory host.
+  await go(projectsUrl);
+  await waitFor("the list", `document.querySelectorAll("#rows a.title").length > 0`, 30000);
+  await narrow();
+  const titles = await rowTitles();
+  record("the projects page does not list the build's ref", titles.length > 0 && !titles.some((t) => / pdf$/i.test(t)), titles.join(" | "));
+}
+
 async function busytexSection() {
   section("BusyTeX kept in this browser");
   busytexServed.length = 0;
@@ -705,7 +772,7 @@ async function cleanUp() {
   if (!REAL) return;
   if (KEEP) { console.log(`\n--keep: left ${[...made].join(", ")}`); return; }
   for (const branch of made) {
-    for (const ref of [branch, `${branch}-lease`, `${branch}-site`]) {
+    for (const ref of [branch, `${branch}-lease`, `${branch}-site`, `${branch}-pdf`]) {
       try { if (await host.resolveRef(ref)) await host.deleteBranch(ref); } catch (err) { console.log(`      | could not delete ${ref}: ${err.message}`); }
     }
   }

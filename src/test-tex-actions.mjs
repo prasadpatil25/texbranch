@@ -204,6 +204,11 @@ console.log("the workflow file and what the page sends");
         at("Rebuild the repository's TeX Live") < at("Keep the repository's TeX Live in the cache"));
   check("what a compile wrote is published under state/ for the next build", /out\/state\//.test(WORKFLOW) &&
         /git -C "\$prev" archive FETCH_HEAD state/.test(WORKFLOW));
+  // latexmk keeps a record of the failed run and, with the sources unchanged, answered a
+  // retry "Nothing to do" (measured on github.com: every retry on the whole tree failed).
+  check("a retry forces latexmk past its record of the failed run",
+        WORKFLOW.split("compile_once again").length === 3 && WORKFLOW.includes('force="-g"') &&
+        WORKFLOW.includes('rm -f "work/project/$JOB_DIR/$JOB.fdb_latexmk"'));
   check("a carried file never replaces one the branch holds", /if \[ ! -e "work\/project\/\$f" \]/.test(WORKFLOW));
   // GitHub keeps one job waiting and cancels the one it replaces: a rebuild
   // reading its own run's trace alone lost the files of builds that

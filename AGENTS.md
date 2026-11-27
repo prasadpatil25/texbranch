@@ -18,7 +18,10 @@ what a browser is; the browser apps live in `app/`.
 src/core/         sync engine: machine.js (the protocol), chunker, manifest,
                   objectid, governor (rate limiting), lease, publish, bisect, crypto
 src/host/         adapter.js (the Host contract + capabilities), github.js,
-                  gitlab.js, forgejo.js, device-flow.js, index.js (createHost)
+                  gitlab.js, forgejo.js, device-flow.js (GitHub's device
+                  sign-in, for the bridge and the page alike), signin.js
+                  (the relay signin.json names for the page's hostname),
+                  index.js (createHost)
 src/device/       the five-operation device contract + memory.js and nbd.js;
                   prefetch.js (fetching the image's first reads ahead)
 src/guest/        driving a guest shell: runner, control (client), fs, alpine, net
@@ -90,7 +93,9 @@ spikes/tex/       TeX image pipeline: prepare.mjs, tlnet.mjs (the TeX Live 2026
 texs/             sample documents baked into the TeX image's /project
 tools/            bridge.mjs (loopback reach into a machine), fake-github.mjs;
                   actions/rrd-compile.yml (the GitHub engine's workflow, the
-                  copy the page installs) and actions-spike.mjs (what it costs)
+                  copy the page installs) and actions-spike.mjs (what it costs);
+                  signin-worker/ (the static site's GitHub sign-in relay, a
+                  Cloudflare Worker: relay.js, deployed with wrangler)
 traces/, spikes/*.csv   captured measurements; do not regenerate casually
 vendor/           redistributed third-party material; see NOTICE, keep licenses;
                   vendor/tex-wasm/ is the WASM TeX engine and its offline
@@ -152,7 +157,7 @@ Get-ChildItem src/test*.mjs | ForEach-Object { node $_.FullName }   # all of the
 Each prints `N passed, 0 failed` and exits non-zero on failure. There is no
 shared test library: each file defines its own `check(name, ok, detail)` /
 `eq` / `same` helpers and a header comment saying why the suite exists. Follow
-that shape when adding one. Current state: 49 suites, 3827 assertions, no
+that shape when adding one. Current state: 50 suites, 3860 assertions, no
 network, no tokens (`test-fake-github.mjs` self-skips with a reason when there
 is no POSIX shell; `test-tex-wasm.mjs` reads the vendored archives from disk;
 `test-tex-biber.mjs` drives a fake worker, and runs the worker script once on
@@ -988,6 +993,25 @@ as smoke-tex: editor.html carries every id tex.js looks up, and only a boot
 of it shows one missing. `--real` names everything with the run's id,
 deletes what it made (and `rrd-projects` when the repository had none) unless
 `--keep`, and waits on its host checks, since GitHub's reads lag its writes.
+
+**Signing in on a static host.** GitHub's device flow needs no secret, but
+its two endpoints (`/login/device/code`, `/login/oauth/access_token`)
+answer no CORS, so a page cannot call them. Locally the bridge relays them;
+on the static site a Cloudflare Worker does (`tools/signin-worker/`,
+`https://rrd-signin.githubpage.workers.dev`), and `signin.json` at the root
+names it with the OAuth App's client id for the page's hostname
+(`src/host/signin.js`; a committed file, never a URL parameter, as with
+`assets.json`). The page runs `DeviceLogin` itself against it, asking for
+`repo workflow`: the projects, and the GitHub engine's one write of its
+workflow. The relay passes those two paths alone, the flow's fields alone,
+the app's client id alone, and answers with CORS only the origins in
+`ALLOWED_ORIGINS`; it keeps nothing (`src/test-signin.mjs`). The smoke test
+signs in through the relay's own code on `localhost` in front of
+`tools/fake-github.mjs`. `DeviceLogin` calls the browser's `fetch` through a
+wrapper: kept as a property and called as a method, Chrome refused it
+("Illegal invocation"), which Node does not. Changing the client id or the
+site's origin means `wrangler deploy` from that folder after editing
+`wrangler.toml`.
 
 **Deploying on a static host.** GitHub Pages publishes the code (at most
 1 GB, no file over 100 MB); the files under `spikes/tex/` (about 2.3 GB with

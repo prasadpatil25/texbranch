@@ -20,6 +20,8 @@
 // helper refs. Archive is a mark too, that keeps a project out of the list.
 
 import { createHost } from "../src/host/index.js";
+import { DeviceLogin } from "../src/host/device-flow.js";
+import { loadSignin } from "../src/host/signin.js";
 import { zip, unzip, projectEntries } from "../src/tex/zip.js";
 import {
   projectsOf, titleOf, slugify, branchProblem, copyName, relativeTime, refsOf,
@@ -61,7 +63,10 @@ const state = {
 };
 
 const TOKEN_HINTS = {
-  github: 'A fine-grained token with <b>Contents: read and write</b> on the repository. <a href="https://github.com/settings/personal-access-tokens/new" target="_blank" rel="noopener">Create one</a>.',
+  // Contents for the projects; workflow (classic) or Workflows and Actions
+  // (fine-grained) for the GitHub engine, which writes its workflow once and
+  // then starts builds (src/tex/actions.js).
+  github: 'A <a href="https://github.com/settings/tokens/new?scopes=repo,workflow&amp;description=LaTeX%20on%20git" target="_blank" rel="noopener">classic token with <b>repo</b> and <b>workflow</b></a>, or a <a href="https://github.com/settings/personal-access-tokens/new" target="_blank" rel="noopener">fine-grained one</a> with <b>Contents</b>, <b>Workflows</b> and <b>Actions</b> set to read and write on the repository. The workflow permission is only for compiling on GitHub.',
   forgejo: "An access token with repository read and write. On Codeberg: Settings, then Applications.",
   gitlab: "A personal access token with the <b>api</b> scope, Developer access or more."
 };
@@ -216,8 +221,14 @@ $("hostKind").addEventListener("change", () => {
   $("tokenHint").innerHTML = TOKEN_HINTS[$("hostKind").value] || "";
 });
 
-/** GitHub's own sign-in is offered only when the bridge is there and can do it. */
+/**
+ * GitHub's own sign-in is offered when something can relay its device flow:
+ * the relay signin.json names for this hostname (src/host/signin.js; the
+ * static site's), or the bridge on loopback when it runs and can do it.
+ */
 async function checkBridge() {
+  state.signin = await loadSignin();
+  if (state.signin) { $("oauthBox").hidden = false; return; }
   try {
     const status = await (await fetch(`${BRIDGE}/_bridge/status`, { signal: AbortSignal.timeout(1500) })).json();
     $("oauthBox").hidden = !status.github;
@@ -254,13 +265,32 @@ $("tokenStep").addEventListener("submit", async (event) => {
   }
 });
 
-// GitHub's device flow through the bridge: a code to type at github.com, and
-// this page asks the bridge until GitHub says yes, no, or the code expires.
+/**
+ * GitHub's device flow, one of two ways: run in this page against the relay
+ * (DeviceLogin, the same client the bridge runs), or asked of the bridge.
+ * Either answers start() with a code to type and poll() with the same
+ * statuses.
+ */
+function deviceFlow() {
+  if (state.signin) {
+    const login = new DeviceLogin({ clientId: state.signin.clientId, scope: state.signin.scope, base: state.signin.relay });
+    return { start: () => login.start(), poll: (handle) => login.poll(handle), forgotten: "This sign-in was lost. Press Sign in with GitHub again." };
+  }
+  return {
+    start: async () => (await fetch(`${BRIDGE}/_bridge/github/start`)).json(),
+    poll: async (handle) => (await fetch(`${BRIDGE}/_bridge/github/poll?handle=${encodeURIComponent(handle)}`)).json(),
+    forgotten: "The bridge has forgotten this sign-in. Press Sign in with GitHub again."
+  };
+}
+
+// A code to type at github.com, and this page asks until GitHub says yes,
+// no, or the code expires.
 $("githubSignIn").addEventListener("click", async () => {
   const button = $("githubSignIn");
   button.disabled = true;
+  const flow = deviceFlow();
   try {
-    const started = await (await fetch(`${BRIDGE}/_bridge/github/start`)).json();
+    const started = await flow.start();
     if (started.error) throw new Error(started.detail ? `${started.error}: ${started.detail}` : started.error);
     $("deviceUserCode").textContent = started.userCode;
     $("deviceLink").href = started.verificationUri;
@@ -272,7 +302,7 @@ $("githubSignIn").addEventListener("click", async () => {
     const until = Date.now() + (Number(started.expiresIn) || 900) * 1000;
     while (Date.now() < until) {
       await new Promise((r) => setTimeout(r, every));
-      const result = await (await fetch(`${BRIDGE}/_bridge/github/poll?handle=${encodeURIComponent(started.handle)}`)).json();
+      const result = await flow.poll(started.handle);
       if (result.status === "pending") continue;
       if (result.status === "done") {
         $("deviceCode").hidden = true;
@@ -283,7 +313,7 @@ $("githubSignIn").addEventListener("click", async () => {
       throw new Error({
         denied: "You declined it at GitHub.",
         expired: "The code expired. Press Sign in with GitHub again.",
-        unknown: "The bridge has forgotten this sign-in. Press Sign in with GitHub again."
+        unknown: flow.forgotten
       }[result.status] || `${result.error || result.status}${result.description ? ": " + result.description : ""}`);
     }
     throw new Error("The code expired before it was entered.");

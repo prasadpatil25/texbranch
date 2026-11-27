@@ -370,7 +370,7 @@ function preloadBusytex() {
 }
 
 function startBusytexPreload() {
-  if (!state.bootDone || state.busytexPreload || state.compiling || busytexCompiler.started) return;
+  if (!(state.bootDone || state.branchSession) || state.busytexPreload || state.compiling || busytexCompiler.started) return;
   if (engineKind() !== "wasm" || !driverFor($("compiler").value)) return;
   const started = Date.now();
   log("loading BusyTeX's packs in the background, so the first compile does not wait for them");
@@ -391,9 +391,7 @@ $("engineKind").addEventListener("change", () => {
   preloadBusytex();
   state.wantGithubEngine = engineKind() === "github";
   // Another engine compiles on the machine or reads the project from its disk.
-  if (branchMode() && engineKind() !== "github") {
-    needMachine(`the ${engineKind() === "wasm" ? "tab's engine" : "machine's compiler"}`).catch(report);
-  }
+  if (branchMode() && engineKind() === "machine") needMachine("the machine's compiler").catch(report);
   if (engineKind() === "wasm") {
     log("engine set to WASM: pdfLaTeX and XeLaTeX run BusyTeX in this tab; the machine's compilers are not used");
   } else if (engineKind() === "github") {
@@ -460,10 +458,11 @@ async function openFromUrl() {
   $("token").value = auth.token;
   status(`Opening ${branch}…`, "idle");
   if (await connectRepository()) {
-    // A project compiled on GitHub opens without its machine: the editor
-    // works on the branch's files, and the machine starts when something
-    // needs it (openBranchSession()).
-    if (state.wantGithubEngine && supportsActions(state.host)) {
+    // A project compiled on GitHub or in the tab opens without its machine:
+    // the editor works on the branch's files, and the machine starts when
+    // something needs it (openBranchSession()). The tab's engine needs no
+    // GitHub, so that is any host's.
+    if ((state.wantGithubEngine && supportsActions(state.host)) || engineKind() === "wasm") {
       let seen = null;
       try {
         let saved = null;
@@ -515,6 +514,8 @@ async function presentGlance(seen, started = performance.now()) {
   state.mainDoc = seen.main;
   renderMainSelect();
   renderTree();
+  // The PDF is fetched while the main document opens, not after it.
+  const lastBuild = seen.pdf().catch((err) => { log(`the last GitHub build's PDF did not load (${err.message})`, "warn"); return null; });
   await glanceOpen(seen.main ?? seen.files.find((f) => /\.tex$/i.test(f)) ?? seen.files[0]);
   if (state.booted) return;
   log(`showing ${branch}'s ${seen.files.length} project file${seen.files.length === 1 ? "" : "s"} ` +
@@ -523,7 +524,7 @@ async function presentGlance(seen, started = performance.now()) {
   // The editor page's opening screen steps aside for them.
   document.documentElement.dataset.glance = "shown";
   try {
-    const last = await seen.pdf();
+    const last = await lastBuild;
     if (!last || state.booted || state.lastResult) return;
     await showPdf(last.pdf);
     if (state.booted && state.lastResult) return;
@@ -629,11 +630,14 @@ async function openBranchSession(seen) {
   renderMainSelect();
   renderTree();
   await openFile(seen.main ?? seen.files.find((f) => /\.tex$/i.test(f)) ?? seen.files[0]);
+  const compiles = engineKind() === "wasm" ? "this tab compiles them (BusyTeX)" : "GitHub compiles them";
   log(`opened ${branch} without its machine: the editor works on the branch's ${seen.files.length} project ` +
-      "file" + (seen.files.length === 1 ? "" : "s") + ", GitHub compiles them, and the machine starts when something " +
-      "needs it (the terminal, a compile on the machine or in the tab)", "ok");
+      "file" + (seen.files.length === 1 ? "" : "s") + `, ${compiles}, and the machine starts when something ` +
+      "needs it (the terminal, the machine's own compiler)", "ok");
   status(state.leaseWait ? `${branch} is open elsewhere; this tab is not saving to the branch yet.`
-    : `Editing ${branch} on the branch; GitHub compiles it.`, state.leaseWait ? "warn" : "ok");
+    : `Editing ${branch} on the branch; ${compiles.replace(/ them/, " it")}.`, state.leaseWait ? "warn" : "ok");
+  // The tab's packs load behind the editor, as after a boot.
+  preloadBusytex();
   document.documentElement.dataset.glance = "shown";
   presentPdf(seen).catch(() => {});
 }
@@ -776,8 +780,15 @@ function needMachine(reason) {
         throw new Error("the edits did not reach the branch, so the machine was not started: it would start without them");
       }
       const session = state.branchSession;
-      // One keeper renews the lease: the boot takes it again under the same holder.
+      // The boot claims the lease afresh, so the session lets go of it first.
+      // Kept, it was held under the session's holder name, which the boot's
+      // own uniqueHolderName() found taken (by this very tab, still
+      // answering for it) and replaced; the boot then took the lease for
+      // another tab's and waited for it to lapse (measured on github.com).
       if (state.keeper) { state.keeper.stop(); state.keeper = null; }
+      if (state.lease && state.syncable) await state.lease.release().catch(() => {});
+      state.lease = null;
+      state.syncable = false;
       // Read-only while it boots, from the session's copy (glanceOpen()).
       state.glance = { read: (path) => sessionRead(session, path), files: [...session.files] };
       if (state.currentFile && !state.previewing) {
@@ -4265,6 +4276,11 @@ async function cleanCompile() {
       log("compiling from scratch on GitHub: nothing carried from the last build, on the whole of TeX Live");
       return runCompile();
     }
+    if (engineKind() === "wasm") {
+      busytexCompiler.forget(jobName());
+      log("compiling from scratch in the tab: nothing carried from the last compile");
+      return runCompile();
+    }
     try { if (!await needMachine("a compile from scratch")) return; } catch (err) { report(err); return; }
   }
   const job = jobName();
@@ -4386,9 +4402,9 @@ async function runCompile({ onlyIfCurrent = false } = {}) {
       if (!onlyIfCurrent) status("Boot a machine first.", "bad");
       return;
     }
-    // Only GitHub compiles without the machine (a branch session).
-    if (engineKind() !== "github") {
-      try { await needMachine(engineKind() === "wasm" ? "a compile in the tab" : "a compile on the machine"); } catch (err) { report(err); return; }
+    // GitHub and the tab's engine compile without the machine (a branch session).
+    if (engineKind() === "machine") {
+      try { await needMachine("a compile on the machine"); } catch (err) { report(err); return; }
     }
   }
   if (state.compiling) {
@@ -4498,7 +4514,9 @@ async function runCompile({ onlyIfCurrent = false } = {}) {
           compiler,
           // Looked up as the engine running would: XeTeX-only files sit
           // under tex/xelatex/ (files.js treeFiles()).
-          tree: machineTree(token, { progname: compiler }),
+          tree: state.booted ? machineTree(token, { progname: compiler }) : pageTree(),
+          // Without the machine, the page's copy of the branch's files (a branch session).
+          source: state.booted ? null : sessionSource(),
           // A .bcf makes BusyTeX's compile hand the job to the page's biber;
           // the engine's own biber flattens nested .bib paths.
           biber: { run: (request) => biberRunner().run(request) },
@@ -4536,6 +4554,11 @@ async function runCompile({ onlyIfCurrent = false } = {}) {
         // compiler compiles the document instead, whatever it uses. A
         // machine without that compiler leaves the failure as the answer.
         if (!err.engineCrashed || err.cancelled) throw err;
+        // The machine's compiler is the fallback; a session without the machine says so instead.
+        if (!state.booted) {
+          throw new Error(`BusyTeX failed on this document (${err.reason}), a fault inside the engine; ` +
+            "the machine's own compiler can compile it: choose it in the engine menu, which starts the machine");
+        }
         await prepareMachine();
         if (state.engines && !state.engines.has(compiler)) throw err;
         log(`BusyTeX failed on this document (${err.reason}), a fault inside the engine: ` +
@@ -5012,6 +5035,96 @@ async function ensureWorkflow(builder) {
  * failure to ask is the same: the compile then reports the missing file, as
  * before. A Stop is a Stop.
  */
+/**
+ * What machineTree() gives BusyTeX, without the machine (a branch session):
+ * a file the packs lack comes from its TeX Live package's container, fetched
+ * from the mirror and unpacked in the page (src/tex/xz.js, in a worker), the
+ * whole package, as the machine's unpacking gives it. The machine's own tree
+ * is not there to ask first, so every such file is a container; a session
+ * keeps what it unpacked.
+ */
+function pageTree({ engine = "BusyTeX" } = {}) {
+  const find = async (names, { whole = true } = {}) => {
+    const found = new Map();
+    try {
+      const installer = await autoInstaller();
+      if (!installer) return found;
+      const plan = planInstall({ map: installer.map, missingFiles: names, installable: installer.installable });
+      for (const pkg of plan.packages) {
+        const entry = installer.entry(pkg);
+        if (!entry || !entry.tl || !entry.file) continue;
+        try {
+          const started = performance.now();
+          const unpacked = await containerInPage(entry.file);
+          for (const [name, data] of unpacked) if (!found.has(name) && (whole || names.includes(name))) found.set(name, data);
+          log(`${engine} unpacked ${entry.file} (${unpacked.size} files) in this tab for ` +
+              `${(plan.reasons.get(pkg) || []).join(", ")} (${((performance.now() - started) / 1000).toFixed(1)} s)`);
+        } catch (err) {
+          log(`unpacking ${entry.file} for ${engine} failed: ${err.message}`, "bad");
+        }
+      }
+    } catch (err) {
+      log(`the TeX Live mirror could not be asked for ${names.join(", ")} (${err.message})`, "warn");
+    }
+    return found;
+  };
+  return {
+    find,
+    fonts: async (families) => {
+      const installer = await autoInstaller();
+      const names = installer ? [...new Set(families.flatMap((family) => familyFiles(installer.map, family)))] : [];
+      return names.length ? find(names, { whole: false }) : new Map();
+    }
+  };
+}
+
+/** A container's files, fetched and unpacked once a session (src/tex/container-worker.js). */
+const unpackedContainers = new Map();
+let containerWorker = null;
+let containerSeq = 0;
+function containerInPage(file) {
+  if (!unpackedContainers.has(file)) {
+    const pending = (async () => {
+      const bytes = await fetchArrayBuffer(asset(PROFILE.tlnetPackagesUrl) + file);
+      containerWorker ??= new Worker(new URL("../src/tex/container-worker.js", import.meta.url), { type: "module" });
+      const id = ++containerSeq;
+      return new Promise((resolve, reject) => {
+        const listen = ({ data }) => {
+          if (data.id !== id) return;
+          containerWorker.removeEventListener("message", listen);
+          if (data.error) reject(new Error(data.error));
+          else resolve(new Map(data.entries));
+        };
+        containerWorker.addEventListener("message", listen);
+        containerWorker.postMessage({ id, bytes }, [bytes]);
+      });
+    })();
+    pending.catch(() => unpackedContainers.delete(file));
+    unpackedContainers.set(file, pending);
+  }
+  return unpackedContainers.get(file);
+}
+
+/** The page's copy of the branch's files, as BusyTeX reads a project (a branch session). */
+function sessionSource() {
+  const session = state.branchSession;
+  return {
+    read: async ({ skip }) => {
+      const paths = [...session.files].filter((path) => !skip(path)).sort();
+      const files = new Map();
+      // Eight at a time: the first compile reads the branch's blobs it has not shown yet.
+      for (let i = 0; i < paths.length; i += 8) {
+        const batch = paths.slice(i, i + 8);
+        const bytes = await Promise.all(batch.map((path) => sessionRead(session, path)));
+        batch.forEach((path, j) => files.set(path, bytes[j]));
+      }
+      return { paths, files };
+    },
+    // The PDF, log and synctex stay in the page: the session has no disk.
+    write: async () => {}
+  };
+}
+
 function machineTree(token, { progname = "pdflatex", engine = "BusyTeX" } = {}) {
   const run = cancellable(guestRun, token);
   const read = (names) => texFiles.treeFiles(run, state.emulator, names, { progname });
@@ -5339,6 +5452,8 @@ async function diskIndex() {
       if (owner !== null && repo !== null) return { owner, repo };
     } catch { /* read the disk instead */ }
   }
+  // No machine (a branch session): the served index alone (servedIndex()).
+  if (!state.booted) return null;
   try {
     const dir = alpineModule.CACHE.replace(/^\//, "");
     const read = async (name) =>

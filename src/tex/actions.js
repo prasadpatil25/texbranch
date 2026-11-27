@@ -234,7 +234,17 @@ export class ActionsBuilder {
       }
       if (!id) id = await this.findRun(build, since);
       if (id) {
-        const answer = await this.host.request("GET", this.path(`/actions/runs/${id}/jobs`));
+        // A run GitHub has just named can still answer 404 for its jobs:
+        // its reads lag its writes (measured: the dispatch's run id, asked
+        // at once). That is no job yet, as an empty list is; the timeout
+        // bounds it.
+        let answer;
+        try {
+          answer = await this.host.request("GET", this.path(`/actions/runs/${id}/jobs`));
+        } catch (err) {
+          if (err.status !== 404) throw err;
+          answer = { jobs: [] };
+        }
         // No job yet: the run is still waiting for a runner.
         const job = (answer.jobs || []).find((j) => j.name === "compile");
         if (job) {

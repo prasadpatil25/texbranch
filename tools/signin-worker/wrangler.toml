@@ -1,0 +1,11 @@
+# The sign-in relay (relay.js). `wrangler deploy` from this folder.
+# CLIENT_ID is the GitHub OAuth App's client id (public; the device flow has
+# no secret). ALLOWED_ORIGINS are the origins that may read its answers,
+# comma-separated: the static site's, no path.
+name = "rrd-signin"
+main = "worker.js"
+compatibility_date = "2026-11-01"
+
+[vars]
+CLIENT_ID = "Ov23ctYQD4Jgu6L9PKV1"
+ALLOWED_ORIGINS = "https://prasadpatil25.github.io"

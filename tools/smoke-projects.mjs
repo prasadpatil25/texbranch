@@ -41,6 +41,7 @@ import { blobId } from "../src/core/objectid.js";
 import { readMeta, forget, updateMeta, META_REF } from "../src/tex/meta.js";
 import { stagedFiles } from "./stage-assets.mjs";
 import { Lease } from "../src/core/lease.js";
+import { relay } from "./signin-worker/relay.js";
 
 const ROOT = normalize(join(dirname(fileURLToPath(import.meta.url)), ".."));
 const REAL = process.argv.includes("--real");
@@ -163,6 +164,24 @@ const server = http.createServer(async (req, res) => {
     const u = new URL(req.url, "http://x");
     const url = decodeURIComponent(u.pathname);
     if (fake && url.startsWith("/__github/")) return await fake.handle(req, res, url.slice("/__github".length) + u.search);
+    // The static site's sign-in, played here: signin.json names a relay for
+    // "localhost" (the app runs on 127.0.0.1), and the relay is the Worker's
+    // own code in front of tools/fake-github.mjs.
+    if (RELAY && url === "/signin.json") {
+      res.writeHead(200, { "content-type": "application/json", "cache-control": "no-store" });
+      return res.end(JSON.stringify({ github: { localhost: { clientId: RELAY_CLIENT, relay: `http://localhost:${PORT}/__relay` } } }));
+    }
+    if (RELAY && url.startsWith("/__relay/")) {
+      const chunks = [];
+      for await (const chunk of req) chunks.push(chunk);
+      const headers = {};
+      for (const name of ["origin", "content-type", "accept"]) if (req.headers[name]) headers[name] = req.headers[name];
+      const answer = await relay(new Request(`http://localhost:${PORT}${url.slice("/__relay".length)}`, {
+        method: req.method, headers, body: req.method === "POST" ? Buffer.concat(chunks) : undefined
+      }), { CLIENT_ID: RELAY_CLIENT, ALLOWED_ORIGINS: `http://localhost:${PORT}`, GITHUB_BASE: FAKE_GITHUB });
+      res.writeHead(answer.status, Object.fromEntries(answer.headers));
+      return res.end(Buffer.from(await answer.arrayBuffer()));
+    }
     if (url === "/app/editor.html") {
       res.writeHead(200, { "content-type": "text/html", "cache-control": "no-store" });
       return res.end(readFileSync(join(ROOT, "app/editor.html"), "utf8").replace('src="./tex.js"', 'src="./tex-projects-smoke.js"'));
@@ -214,10 +233,14 @@ async function bridgeFree() {
   try { await fetch("http://localhost:9000/_bridge/status", { signal: AbortSignal.timeout(1000) }); return false; } catch { return true; }
 }
 let bridge = false;
+/** The static site's sign-in relay, played on localhost when the fake GitHub runs (and the app is on 127.0.0.1). */
+let RELAY = false;
+const RELAY_CLIENT = "Iv1.test-client-do-not-trust";
 if (!REAL && await bridgeFree()) {
   helpers.push(spawn(process.execPath, [join(ROOT, "tools/fake-github.mjs"), "--port", "9100"], { stdio: "ignore" }));
   helpers.push(spawn(process.execPath, [join(ROOT, "tools/bridge.mjs"), "--github-client-id", "Iv1.test-client-do-not-trust", "--github-base", FAKE_GITHUB], { stdio: "ignore" }));
   bridge = true;
+  RELAY = !REMOTE_ASSETS;
 }
 
 // ------------------------------------------------------------------- chrome
@@ -344,6 +367,20 @@ async function run() {
   await send("Runtime.enable");
 
   section("sign-in");
+  if (RELAY) {
+    // On another origin, so its storage leaves the main sign-in alone.
+    await go(`http://localhost:${PORT}/app/projects.html?api=${encodeURIComponent(`http://localhost:${PORT}/__github`)}`);
+    await page(`localStorage.clear(); sessionStorage.clear(); true`);
+    await go(`http://localhost:${PORT}/app/projects.html?api=${encodeURIComponent(`http://localhost:${PORT}/__github`)}`);
+    record("signin.json's relay offers Sign in with GitHub (the static site's way)",
+      await waitFor("relay sign-in", `!document.getElementById("oauthBox").hidden`, 6000));
+    await page(`window.open = () => null; document.getElementById("githubSignIn").click(); true`);
+    await waitFor("device code", `document.getElementById("deviceUserCode").textContent.length > 3`, 15000);
+    const relayCode = await page(`document.getElementById("deviceUserCode").textContent`);
+    await fetch(`${FAKE_GITHUB}/login/device?user_code=${encodeURIComponent(relayCode)}&outcome=approve`).catch(() => null);
+    record("and signs in through the relay, the page asking GitHub itself", await waitFor("repository step",
+      `!document.getElementById("repoStep").hidden`, 30000), await page(`document.getElementById("signinMsg").textContent`));
+  }
   await go(projectsUrl);
   await page(`localStorage.clear(); sessionStorage.clear(); true`);
   await go(projectsUrl);

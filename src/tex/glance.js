@@ -31,6 +31,10 @@ import { pdfRef } from "./actions.js";
  * @param {string|null} [options.saved] the main document this browser chose for the branch
  */
 export async function glance(host, branch, { saved = null } = {}) {
+  // The build's ref is asked for beside the branch's, not after the files:
+  // read in turn, the PDF was nine requests behind, and on github.com a quick
+  // boot was up before it, so the glance never showed it (measured).
+  const build = host.resolveRef(pdfRef(branch)).catch(() => null);
   const head = await host.resolveRef(branch);
   if (!head) return null;
   const entries = await host.readTree(head.tree);
@@ -83,9 +87,9 @@ export async function glance(host, branch, { saved = null } = {}) {
      * when there is none, or it is another document's.
      */
     async pdf() {
-      const build = await host.resolveRef(pdfRef(branch));
-      if (!build) return null;
-      const outputs = new Map((await host.readTree(build.tree)).map((e) => [e.path, e.id]));
+      const ref = await build;
+      if (!ref) return null;
+      const outputs = new Map((await host.readTree(ref.tree)).map((e) => [e.path, e.id]));
       if (!outputs.has("build.json")) return null;
       let record;
       try { record = JSON.parse(new TextDecoder().decode(await host.readObject(outputs.get("build.json")))); } catch { return null; }

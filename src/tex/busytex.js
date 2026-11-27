@@ -619,7 +619,12 @@ export class BusytexCompiler {
    * Without a .bcf the run is unchanged, so a classic \bibliography still
    * gets bibtex8 and a document without citations pays nothing.
    */
-  async compile(run, emulator, { job, compiler = "pdflatex", onStep = () => {}, tree = null, biber = null } = {}) {
+  //
+  // `source` is where the project is read from and the outputs go: the
+  // machine's /project by default (readProject(), apply()), or, with no
+  // machine running, the page's copy of the branch's files
+  // (`{ read({ skip }) -> { paths, files }, write(writes) }`, app/tex.js).
+  async compile(run, emulator, { job, compiler = "pdflatex", onStep = () => {}, tree = null, biber = null, source = null } = {}) {
     if (!job) throw new Error("a job name is required");
     const driver = driverFor(compiler);
     if (!driver) {
@@ -631,9 +636,8 @@ export class BusytexCompiler {
     this._lastPercent = -1;
 
     // Only what changed since the last compile crosses the share (readProject).
-    const { paths, files: project } = await readProject(run, emulator, {
-      skip: (path) => isJobOutput(path, job)
-    });
+    const skip = (path) => isJobOutput(path, job);
+    const { paths, files: project } = source ? await source.read({ skip }) : await readProject(run, emulator, { skip });
     onStep({ type: "engine", engine: "busytex", driver, files: paths.length });
     if (!paths.includes(`${job}.tex`)) {
       throw new Error(`${job}.tex is not in the project.`);
@@ -965,7 +969,8 @@ export class BusytexCompiler {
     if (pdf) outputs.push({ path: `${job}.pdf`, bytes: pdf });
     if (logText) outputs.push({ path: `${job}.log`, bytes: new TextEncoder().encode(logText) });
     if (synctexBytes) outputs.push({ path: `${job}.synctex.gz`, bytes: synctexBytes });
-    await apply(run, emulator, { writes: outputs });
+    if (source) await source.write(outputs);
+    else await apply(run, emulator, { writes: outputs });
 
     const log = parseLog(logText);
     if (result.exit_code !== 0 && !log.errors.length) {

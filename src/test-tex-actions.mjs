@@ -54,7 +54,7 @@ function httpError(status, message = "") {
  * completed one poll at a time, and refs read through the adapter's calls.
  */
 function fakeGitHub({ workflow = null, writable = true, runDetails = true, conclusion = "success",
-                      staleReads = 0, polls = 2, wrongBuild = false } = {}) {
+                      staleReads = 0, polls = 2, wrongBuild = false, jobs404 = 0 } = {}) {
   const calls = [];
   const files = new Map();
   if (workflow !== null) files.set(WORKFLOW_PATH, { text: workflow, sha: "wf1" });
@@ -121,6 +121,8 @@ function fakeGitHub({ workflow = null, writable = true, runDetails = true, concl
       const runMatch = /\/actions\/runs\/(\d+)\/(cancel|jobs)$/.exec(path);
       if (runMatch) {
         const run = runs.find((r) => r.id === Number(runMatch[1]));
+        // A run just named: GitHub can answer 404 for its jobs for a while.
+        if (runMatch[2] === "jobs" && jobs404 > 0) { jobs404--; throw httpError(404, "Not Found"); }
         if (runMatch[2] === "cancel") { if (run.status !== "completed") { run.status = "completed"; run.conclusion = "cancelled"; } host.cancelled = run.id; return null; }
         // The run's compile job; the first poll finds none yet (no runner),
         // and a second job after it -- the repository's own TeX Live --
@@ -294,6 +296,14 @@ console.log("a workflow written a moment ago");
   await rejects("an old one's refusal is the answer at once",
     () => quick(host).build({ branch: "p", main: "main.tex", compiler: "pdflatex" }),
     (err) => err.kind === "setup" && /workflow_dispatch/.test(err.message));
+}
+
+console.log("a run GitHub has just named");
+{
+  // Measured on github.com: the dispatch's run id, asked for its jobs at once, answered 404.
+  const lagging = fakeGitHub({ workflow: WORKFLOW, jobs404: 2 });
+  const out = await quick(lagging).build({ branch: "p", main: "main.tex", compiler: "pdflatex" });
+  check("a 404 for its jobs is no job yet, not a failure", out.record.compiler === "pdflatex");
 }
 
 console.log("builds that give no PDF");

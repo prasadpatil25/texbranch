@@ -599,6 +599,11 @@ async function run() {
   section("a project compiled on GitHub opens without its machine");
   await branchSessionSection(articleBranch);
 
+  if (BUSYTEX) {
+    section("the tab's engine without the machine");
+    await tabSessionSection(articleBranch);
+  }
+
   section("a new project from a .zip, titled in another script");
   await go(projectsUrl);
   await waitFor("the list", `document.querySelectorAll("#rows a.title").length > 0`, 30000);
@@ -847,12 +852,46 @@ async function branchSessionSection(branch) {
   await page(`document.getElementById("termInput").value = ${JSON.stringify(`grep -q "${mark}" main.tex && echo "on-disk-$((40+2))"`)}; document.getElementById("termInput").dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true })); true`);
   const up = await waitFor("the machine", `window.__smoke.state.booted && /booted in/.test(document.getElementById("log").textContent)`, 240000);
   record("the terminal starts the machine", up);
+  // The session's lease passed to the machine's boot, not lost to it (measured on github.com).
+  record("and this tab still holds the lease", await waitFor("the lease", `window.__smoke.state.syncable === true && !window.__smoke.state.leaseWait`, 30000));
   // The console shows the command as typed; only its output says 42.
   record("whose disk has the session's edit", await waitFor("grep", `document.getElementById("term").textContent.includes("on-disk-42")`, 60000),
     (await page(`document.getElementById("term").textContent`)).slice(-200));
   record("and the editor is the machine's, editable", (await page(`window.__smoke.view.state.readOnly`)) === false &&
     !/ERROR/.test(await consoleText()), (await consoleText()).match(/ERROR[^\n]*/)?.[0] || "");
 
+  await page(`localStorage.setItem("tex.engineKind", "machine"); true`);
+  await click("#home");
+  await waitFor("projects page", `location.pathname.endsWith("/projects.html")`, 120000);
+}
+
+/**
+ * The tab's engine with no machine at all: the project opens as a branch
+ * session, BusyTeX compiles the page's copy of the files, and a package its
+ * packs lack (Lato) comes from its TeX Live container, unpacked in the page
+ * (src/tex/xz.js in src/tex/container-worker.js), not on the machine.
+ */
+async function tabSessionSection(branch) {
+  const editorUrl = `${origin}/app/editor.html?host=github&repo=${encodeURIComponent(`${owner}/${repo}`)}&branch=${encodeURIComponent(branch)}`;
+  const consoleText = () => page(`document.getElementById("log").textContent`);
+  await page(`localStorage.setItem("tex.engineKind", "wasm"); localStorage.setItem("tex.compilerWasm", "pdflatex"); true`);
+  await go(editorUrl);
+  record("with the tab's engine chosen, it opens without the machine",
+    await waitFor("the session", `/without its machine/.test(document.getElementById("log").textContent)`, 60000) &&
+    /this tab compiles them/.test(await consoleText()) && !(await page(`window.__smoke.state.booted`)));
+  // A package the packs lack: Lato is in collection-fontsextra's part they leave out.
+  await page(`(() => { const v = window.__smoke.view; const t = v.state.doc.toString(); const i = t.indexOf("\\n", t.indexOf("\\\\documentclass")) + 1; v.dispatch({ changes: { from: i, insert: "\\\\usepackage[default]{lato}\\n" } }); return true; })()`);
+  await sleep(2500);
+  const t0 = Date.now();
+  await click("#compile");
+  const done = await waitFor("the tab's compile", `!!window.__smoke.state.lastResult && window.__smoke.state.lastResult.backend === "busytex" && document.getElementById("compile").textContent !== "Stop"`, 600000);
+  const text = await consoleText();
+  record("BusyTeX compiles the page's copy, the machine still off", done && !(await page(`window.__smoke.state.booted`)) &&
+    (await page(`document.getElementById("pdfpages").childElementCount`)) > 0,
+    `${await page(`document.getElementById("compilestate").textContent`)}, ${((Date.now() - t0) / 1000).toFixed(1)} s`);
+  const unpacked = text.match(/BusyTeX unpacked lato\.tar\.xz \([0-9]+ files\) in this tab[^\n]*/);
+  record("Lato came from its container, unpacked in the page", !!unpacked, unpacked ? unpacked[0] : text.slice(-300));
+  record("and the PDF has no errors", !/error/i.test(await page(`document.getElementById("compilestate").textContent`)));
   await page(`localStorage.setItem("tex.engineKind", "machine"); true`);
   await click("#home");
   await waitFor("projects page", `location.pathname.endsWith("/projects.html")`, 120000);

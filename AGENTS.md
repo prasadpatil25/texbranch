@@ -60,7 +60,10 @@ src/tex/           project.js (the project lane), files.js (workspace), compile,
                   followed through the API, its outputs read back from
                   `<branch>-pdf`), glance (a project's files read from its
                   branch before its machine is up, and the last GitHub
-                  build's PDF: what the editor shows first)
+                  build's PDF: what the editor shows first), xz (.xz
+                  decompression in plain JavaScript, for TeX Live's
+                  containers when no machine unpacks them; container-worker
+                  runs it off the page's thread)
 src/ui/           terminal renderer and keyboard mapping
 src/analysis/     measurement harnesses behind the paper's tables (some need tokens)
 app/projects.html+projects.js  the starting page: GitHub sign-in through the
@@ -157,9 +160,11 @@ Get-ChildItem src/test*.mjs | ForEach-Object { node $_.FullName }   # all of the
 Each prints `N passed, 0 failed` and exits non-zero on failure. There is no
 shared test library: each file defines its own `check(name, ok, detail)` /
 `eq` / `same` helpers and a header comment saying why the suite exists. Follow
-that shape when adding one. Current state: 50 suites, 3860 assertions, no
+that shape when adding one. Current state: 51 suites, 3891 assertions, no
 network, no tokens (`test-fake-github.mjs` self-skips with a reason when there
-is no POSIX shell; `test-tex-wasm.mjs` reads the vendored archives from disk;
+is no POSIX shell; `test-tex-xz.mjs` compares with the system's `xz` -- Git
+Bash has one, PowerShell's PATH usually not -- and without it runs 5 of its
+30, skipping the rest with the reason; `test-tex-wasm.mjs` reads the vendored archives from disk;
 `test-tex-biber.mjs` drives a fake worker, and runs the worker script once on
 BusyTeX's real biber when its assets are beside the image -- five of the
 count, skipped with a reason without them;
@@ -321,15 +326,27 @@ machine.** The branch's `project/` is on the branch as files, so
 tree, the main document read-only, and the last GitHub build's PDF when it
 is of that document, while the boot below runs unchanged; when the machine
 is up, the file being shown reopens from the disk, editable. And **with the
-GitHub engine chosen, an existing machine's project opens without booting
-it at all** (`openBranchSession()`, a branch session): the editor works on a
+GitHub engine or the tab's engine chosen, an existing machine's project
+opens without booting it at all** (`openBranchSession()`, a branch
+session; the tab's engine on any host): the editor works on a
 copy of the branch's files in the page, a save goes to this browser's
 journal and that copy (`diskApply()` and its siblings stand in for the
 guest's file calls), the project lane commits it as after a save to the
 disk (`pushProject()`, carrying the machine lane as ever), under the lease a
-machine holds, and GitHub compiles the branch. The machine starts when
-something needs it (`needMachine()`): the terminal, the machine's or the
-tab's engine, Clean there, a word count, a restore from history. The
+machine holds, and GitHub or BusyTeX compiles. BusyTeX then reads the
+page's copy (`sessionSource()`, the `source` of its compile) and keeps its
+outputs in the page, and a file its packs lack comes from its TeX Live
+package's container, fetched from the mirror and unpacked in the page
+(`pageTree()`; `src/tex/xz.js`, an xz decoder of our own, run in
+`src/tex/container-worker.js` because Lato's container is seconds of work)
+where the machine's chroot unpacked it with its xz; a session keeps what it
+unpacked. There is no machine's TeX tree to ask first, so every such file
+is a container, and an engine crash has no machine compile to fall back
+on: it says to choose the machine's compiler. The decoder is checked against
+`xz -d` byte for byte on every container of the mirror
+(`tools/xz-corpus.mjs`; the suite runs a sample). The machine starts when
+something needs it (`needMachine()`): the terminal, the machine's own
+compiler, Clean there, a word count, a restore from history. The
 session's edits are pushed first, so the boot's pull finds them on the
 branch and writes them onto the disk (a file "changed only on the branch",
 below); the editor is read-only while it boots, and the page is a
@@ -974,6 +991,7 @@ node tools/smoke-projects.mjs --busytex # plus BusyTeX loaded twice in one profi
 node tools/smoke-projects.mjs --remote-assets  # the large files from another origin, as a static deployment fetches them
 node tools/stage-assets.mjs [--out dir]  # the asset host's tree (parts as .img.zst); lists it without --out
 node tools/actions-spike.mjs [--source cache] [--rounds 3] [--only etsii,inria] [--clean]  # GitHub builds of texs/ samples on RRD_REPO, timed; later rounds edit and rebuild one branch (spends Actions minutes)
+node tools/xz-corpus.mjs [--limit N]  # every mirror container through src/tex/xz.js against xz -d, byte for byte
 ```
 
 `tools/smoke-projects.mjs` covers the pages around tex.js: sign-in (token,

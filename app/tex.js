@@ -4296,9 +4296,10 @@ const UPLOAD_BATCH_BYTES = 32 * 1048576;
  * Every path is checked before any lands.
  */
 async function uploadEntries(entries) {
+  // No machine needed: the files go to the disk, or to a session's copy of
+  // the branch's files (diskApply()). notYet() is the read-only glance.
   if (notYet()) return;
   if (!entries.length) return;
-  if (!state.booted) { status("Boot a machine first.", "bad"); return; }
   enable(["addFiles", "uploadFiles"], false);
   let release = null;
   try {
@@ -4364,7 +4365,7 @@ async function uploadEntries(entries) {
     report(err);
   } finally {
     release?.();
-    enable(["addFiles", "uploadFiles"], state.booted);
+    enable(["addFiles", "uploadFiles"], state.booted || !!state.branchSession);
   }
 }
 
@@ -4389,7 +4390,7 @@ async function uploadEntries(entries) {
   sidebarEl.addEventListener("dragover", (event) => {
     if (!carriesFiles(event)) return;
     event.preventDefault();
-    event.dataTransfer.dropEffect = state.booted ? "copy" : "none";
+    event.dataTransfer.dropEffect = state.booted || state.branchSession ? "copy" : "none";
     clearTarget();
     target(event)?.classList.add("drop-target");
   });
@@ -4620,7 +4621,7 @@ $("autoCompile").addEventListener("change", () => {
 });
 
 function autoCompileAfterSave() {
-  if (!$("autoCompile").checked || !state.booted || !state.mainDoc) return;
+  if (!$("autoCompile").checked || !(state.booted || state.branchSession) || !state.mainDoc) return;
   if (state.compiling) { state.compileAgain = true; return; }
   runCompile();
 }
@@ -5521,7 +5522,7 @@ async function downloadFile(path) {
  * off the disk in one guest command, after the open file's edits are saved.
  */
 $("zipProject").addEventListener("click", async () => {
-  if (!state.booted) return;
+  if (!state.booted && !state.branchSession) return;
   $("zipProject").disabled = true;
   try {
     status("Reading the project's files…", "idle");
@@ -6854,7 +6855,7 @@ function showPanel(tab) {
   panel.tab = tab;
   panel.collapsed = false;
   applyPanel();
-  if (tab === "term" && state.booted) $("termInput").focus();
+  if (tab === "term" && (state.booted || state.branchSession)) $("termInput").focus();
   if (tab === "boot") captureDmesgOnce();
   if (tab === "log") renderRawLog();
 }

@@ -225,17 +225,27 @@ jobs:
 
           # One latexmk; traced when it runs on the whole tree, for the
           # repository's own copy.
+          # `again`: a retry of a compile that failed. latexmk keeps its own
+          # record of a run (.fdb_latexmk), and with the sources unchanged it
+          # answered the retry "Nothing to do ... gave an error in previous
+          # invocation" without compiling (measured: every retry on the
+          # whole tree ended with the first attempt's failure). A retry drops
+          # the record and forces the run (-g).
           compile_once() {
-            local traced=0
+            local traced=0 force=""
             [ "$SOURCE" = cache ] && [ "$TREE" = whole ] && command -v strace > /dev/null && traced=1
+            if [ "$1" = again ]; then
+              rm -f "work/project/$JOB_DIR/$JOB.fdb_latexmk"
+              force="-g"
+            fi
             sudo chmod -R a+rwX work/project
             set +e
             if [ "$traced" = 1 ]; then
               tex strace -f -qq --seccomp-bpf -e trace=open,openat,openat2,execve -o /tmp/rrd/home/trace.txt \
-                latexmk "$LATEXMK_ENGINE" -f -interaction=nonstopmode -file-line-error -synctex=1 "$JOB.tex" \
+                latexmk "$LATEXMK_ENGINE" $force -f -interaction=nonstopmode -file-line-error -synctex=1 "$JOB.tex" \
                 > latexmk.out 2>&1
             else
-              tex latexmk "$LATEXMK_ENGINE" -f -interaction=nonstopmode -file-line-error -synctex=1 "$JOB.tex" \
+              tex latexmk "$LATEXMK_ENGINE" $force -f -interaction=nonstopmode -file-line-error -synctex=1 "$JOB.tex" \
                 > latexmk.out 2>&1
             fi
             local code=$?
@@ -253,7 +263,7 @@ jobs:
               while IFS= read -r f; do rm -f "work/project/$f"; done < "$RUNNER_TEMP/carried.txt"
               : > "$RUNNER_TEMP/carried.txt"
               setenv STATE_RETRY 1
-              compile_once
+              compile_once again
             fi
           }
 
@@ -367,7 +377,7 @@ jobs:
           . "$RUNNER_TEMP/rrd.sh"
           whole_tree
           # The carried files came from a build on the same sources; they stay.
-          compile_once
+          compile_once again
           tail -n 40 latexmk.out
           setenv T_COMPILE "$(now)"
 

@@ -210,6 +210,13 @@ button.hint { background: var(--warn-soft) !important; border-color: var(--warn)
 .rail > button.on { color: var(--accent); background: var(--accent-soft); }
 .rail > button.on::before { content: ""; position: absolute; left: -5px; top: 7px; bottom: 7px; width: 3px; border-radius: 2px; background: var(--accent); }
 .rail .spacer { flex: 1; }
+/* The machine's state (tex.js setMachineState(), data-machine on the root):
+   a ring while it is off, amber while it starts, filled while it runs. */
+#machineDot .mdot { width: 10px; height: 10px; border-radius: 50%; border: 2px solid var(--ink-3); }
+:root[data-machine="starting"] #machineDot .mdot { border-color: var(--warn); background: var(--warn-soft); animation: mpulse 1.2s ease-in-out infinite; }
+:root[data-machine="on"] #machineDot .mdot { border-color: var(--accent); background: var(--accent); }
+@keyframes mpulse { 50% { opacity: .35; } }
+@media (prefers-reduced-motion: reduce) { :root[data-machine="starting"] #machineDot .mdot { animation: none; } }
 .rail .badge {
   position: absolute; top: 3px; right: 3px; min-width: 14px; height: 14px; padding: 0 3px; border-radius: 7px;
   background: var(--crit); color: #fff; font-size: 9.5px; line-height: 14px; font-weight: 600;
@@ -629,6 +636,7 @@ dialog form { text-align: right; margin-top: 8px; }
     <button data-rail="console" title="Console: what the app is doing with the machine"><svg class="i" viewBox="0 0 24 24"><path d="M4 6h16M4 10h10M4 14h16M4 18h8"/></svg></button>
     <button data-rail="log" title="Compile log"><svg class="i" viewBox="0 0 24 24"><path d="M12 3l9 16H3z"/><path d="M12 10v4M12 17v.5"/></svg><span class="badge" id="errBadge" hidden></span></button>
     <button data-rail="boot" title="Boot log: the machine's kernel and init messages"><svg class="i" viewBox="0 0 24 24"><path d="M12 3v8"/><path d="M6.3 7.5a8 8 0 1 0 11.4 0"/></svg></button>
+    <button id="machineDot" type="button" title="The machine"><span class="mdot"></span></button>
     <span class="spacer"></span>
     <div class="menu" data-menu style="position:relative">
       <button class="menu-btn" type="button" title="Editor settings" style="width:34px;height:34px;padding:0;display:grid;place-items:center;color:var(--ink-3)"><svg class="i" viewBox="0 0 24 24"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.7 1.7 0 0 0 .3 1.8l.1.1a2 2 0 1 1-2.8 2.8l-.1-.1a1.7 1.7 0 0 0-1.8-.3 1.7 1.7 0 0 0-1 1.5V21a2 2 0 1 1-4 0v-.1a1.7 1.7 0 0 0-1.1-1.5 1.7 1.7 0 0 0-1.8.3l-.1.1a2 2 0 1 1-2.8-2.8l.1-.1a1.7 1.7 0 0 0 .3-1.8 1.7 1.7 0 0 0-1.5-1H3a2 2 0 1 1 0-4h.1a1.7 1.7 0 0 0 1.5-1.1 1.7 1.7 0 0 0-.3-1.8l-.1-.1a2 2 0 1 1 2.8-2.8l.1.1a1.7 1.7 0 0 0 1.8.3H9a1.7 1.7 0 0 0 1-1.5V3a2 2 0 1 1 4 0v.1a1.7 1.7 0 0 0 1 1.5 1.7 1.7 0 0 0 1.8-.3l.1-.1a2 2 0 1 1 2.8 2.8l-.1.1a1.7 1.7 0 0 0-.3 1.8V9a1.7 1.7 0 0 0 1.5 1H21a2 2 0 1 1 0 4h-.1a1.7 1.7 0 0 0-1.5 1z"/></svg></button>

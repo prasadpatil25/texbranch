@@ -367,7 +367,13 @@ machine's from then on, the lease the boot's: the machine's disk is chunks
 no check can merge. (When a session held a lease, the boot's own
 `uniqueHolderName()` found the session's name taken by the same tab, minted
 another, and waited out its own lease, measured on github.com.) A new project
-still boots: its branch has no manifest yet, which boot refuses.
+still boots: its branch has no manifest yet, which boot refuses. The page
+says whether the machine runs (`setMachineState()`: `data-machine` on the
+root element, off / starting / on): editor.html's rail draws it as a dot,
+the terminal offers **Start the machine** while it is off, the boot log
+says no boot has run, and chktex is greyed with why; the opening screen
+shows plain steps ("Reading the project's files", "Starting the machine")
+mapped from the console's lines, which stay in the Console and Boot log.
 `tools/smoke-projects.mjs` drives both: the glance's lines before the
 boot's, the build's PDF before the machine is up, and a branch session that
 edits, syncs, compiles on GitHub and then starts the machine from the

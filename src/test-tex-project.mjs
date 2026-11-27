@@ -1227,6 +1227,125 @@ console.log("\nwhat a compile from scratch removes first");
   eq("an empty project removes nothing", cleanable([], "main"), []);
 }
 
+// ------------------------------------------------ conflicts, without a lease
+
+console.log("\na save checks the branch's copy of each file before it replaces it");
+{
+  // A session without the machine takes no lease (app/tex.js): two tabs,
+  // two devices or a web edit can change the project meanwhile, and a save
+  // sends whole files, so the later save of a file silently replaced the
+  // earlier one. With `check` a file whose branch copy is no longer the one
+  // this session started from is held back and named; the rest commit.
+  const host = new ReplacingHost();
+  const { objectId } = await seedMachine(host, "p");
+  const v1 = enc.encode("first version\n");
+  const notesV1 = enc.encode("notes\n");
+  const gone = enc.encode("to be removed\n");
+  const first = await commit(host, {
+    branch: "p", index: new Map(),
+    writes: [{ path: "main.tex", bytes: v1 }, { path: "notes.tex", bytes: notesV1 }, { path: "old.tex", bytes: gone }]
+  });
+
+  // Elsewhere: main.tex edited, old.tex edited, both.tex created.
+  const theirs = enc.encode("their edit\n");
+  const theirOld = enc.encode("they kept and changed it\n");
+  const theirBoth = enc.encode("theirs, made at the same time\n");
+  const head = host.branches.get("p");
+  const files = host.trees.get(host.commits.get(head).tree).map((e) => ({ path: e.path, bytes: new Uint8Array(0), id: e.id, skipUpload: true }));
+  for (const [path, bytes] of [["project/main.tex", theirs], ["project/old.tex", theirOld], ["project/both.tex", theirBoth]]) {
+    const at = files.findIndex((f) => f.path === path);
+    const entry = { path, bytes, id: await blobId(bytes) };
+    if (at >= 0) files[at] = entry; else files.push(entry);
+  }
+  await host.commit({ branch: "p", message: "elsewhere", parent: head, branchExists: true, files });
+
+  // Here: main.tex edited, notes.tex edited, both.tex created, old.tex removed.
+  const ours = enc.encode("our edit\n");
+  const notesV2 = enc.encode("our notes, edited\n");
+  const ourBoth = enc.encode("ours\n");
+  const before = host.requestCount;
+  const result = await commit(host, {
+    branch: "p", index: first.index, check: true, removes: ["old.tex"],
+    writes: [{ path: "main.tex", bytes: ours }, { path: "notes.tex", bytes: notesV2 }, { path: "both.tex", bytes: ourBoth }]
+  });
+  eq("the files changed on both sides are named, the rest not", result.conflicts.map((c) => c.path).sort(),
+     ["both.tex", "main.tex", "old.tex"]);
+  const main = result.conflicts.find((c) => c.path === "main.tex");
+  eq("each with what it started from, theirs and ours", [main.base, main.theirs, main.ours],
+     [first.index.get("main.tex"), await blobId(theirs), await blobId(ours)]);
+  eq("one made on both sides started from nothing", result.conflicts.find((c) => c.path === "both.tex").base, null);
+  eq("one removed here and changed there is no removal of ours", result.conflicts.find((c) => c.path === "old.tex").ours, null);
+  same("their main.tex is still the branch's", host.bytesAt("p", "project/main.tex"), theirs);
+  same("their old.tex was not removed", host.bytesAt("p", "project/old.tex"), theirOld);
+  same("our other edit landed", host.bytesAt("p", "project/notes.tex"), notesV2);
+  eq("in one commit", result.files, 1);
+  eq("and it cost what a save costs on GitHub: the check reads nothing more", host.requestCount - before, 7);
+  eq("the session's index keeps the held-back files at where it started",
+     [result.index.get("main.tex"), result.index.has("both.tex"), result.index.get("old.tex"), result.index.get("notes.tex")],
+     [first.index.get("main.tex"), false, first.index.get("old.tex"), await blobId(notesV2)]);
+  eq("the machine's files are carried", host.paths("p").filter((p) => !p.startsWith("project/")).sort(),
+     [MANIFEST, objectPath(objectId)].sort());
+
+  // The user keeps theirs where they choose it, and theirs elsewhere.
+  const kept = await commit(host, {
+    branch: "p", index: result.index, check: true, force: ["main.tex"],
+    writes: [{ path: "main.tex", bytes: ours }, { path: "both.tex", bytes: ourBoth }]
+  });
+  same("keep mine sends it over theirs", host.bytesAt("p", "project/main.tex"), ours);
+  eq("a file not forced is still held back", kept.conflicts.map((c) => c.path), ["both.tex"]);
+
+  const agreeing = await commit(host, {
+    branch: "p", index: kept.index, check: true, writes: [{ path: "both.tex", bytes: theirBoth }]
+  });
+  eq("the same bytes on both sides are no conflict, and nothing to send",
+     [agreeing.conflicts.length, agreeing.commit], [0, null]);
+
+  const removedThere = await commit(host, {
+    branch: "p", index: new Map([...kept.index, ["ghost.tex", "never-there"]]), check: true, removes: ["ghost.tex"]
+  });
+  eq("removing what the branch no longer has is neither a removal nor a conflict",
+     [removedThere.conflicts.length, removedThere.commit], [0, null]);
+
+  let threw = null;
+  try { await commit(host, { branch: "deleted-meanwhile", index: new Map(), requireBranch: true, writes: [{ path: "a.tex", bytes: ours }] }); }
+  catch (err) { threw = err.message; }
+  check("a session's branch deleted under it is not made again as project files alone", /not on the host/.test(threw || ""), threw || "made it");
+}
+
+console.log("\na save that loses the race is checked again against the winner");
+{
+  const host = new ReplacingHost();
+  await seedMachine(host, "p");
+  const first = await commit(host, { branch: "p", index: new Map(), writes: [{ path: "main.tex", bytes: enc.encode("v1\n") }] });
+  const theirs = enc.encode("theirs, landing during our ref update\n");
+  const theirsId = await blobId(theirs);
+  host.onRefUpdate = () => {
+    host.onRefUpdate = null;
+    const head = host.branches.get("p");
+    const files = host.trees.get(host.commits.get(head).tree).map((e) => (e.path === "project/main.tex"
+      ? { path: e.path, bytes: theirs, id: theirsId } : { path: e.path, bytes: new Uint8Array(0), id: e.id, skipUpload: true }));
+    return host.commit({ branch: "p", message: "their save", parent: head, branchExists: true, files });
+  };
+  const result = await commit(host, { branch: "p", index: first.index, check: true, writes: [{ path: "main.tex", bytes: enc.encode("ours\n") }] });
+  eq("the replay finds their edit and holds ours back", result.conflicts.map((c) => c.path), ["main.tex"]);
+  same("theirs stands", host.bytesAt("p", "project/main.tex"), theirs);
+}
+
+console.log("\na merging host checks with one read of the tree");
+{
+  const host = new MergingHost();
+  const first = await commit(host, { branch: "m", index: new Map(), writes: [{ path: "main.tex", bytes: enc.encode("v1\n") }] });
+  const elsewhere = await commit(host, { branch: "m", index: first.index, writes: [{ path: "main.tex", bytes: enc.encode("theirs\n") }] });
+  check("set up: the branch moved", !!elsewhere.commit);
+  const reads = host.treeReads;
+  const result = await commit(host, { branch: "m", index: first.index, check: true, writes: [{ path: "main.tex", bytes: enc.encode("ours\n") }] });
+  eq("their edit is held, not overwritten", result.conflicts.map((c) => c.path), ["main.tex"]);
+  eq("one tree read for it", host.treeReads - reads, 1);
+  const unchecked = host.treeReads;
+  await commit(host, { branch: "m", index: elsewhere.index, writes: [{ path: "notes.tex", bytes: enc.encode("n\n") }] });
+  eq("without check, no read, as before", host.treeReads - unchecked, 0);
+}
+
 console.log(`\n${passed} passed, ${failed} failed`);
 if (failed) {
   console.log("failures:\n  " + failures.join("\n  "));

@@ -160,7 +160,7 @@ Get-ChildItem src/test*.mjs | ForEach-Object { node $_.FullName }   # all of the
 Each prints `N passed, 0 failed` and exits non-zero on failure. There is no
 shared test library: each file defines its own `check(name, ok, detail)` /
 `eq` / `same` helpers and a header comment saying why the suite exists. Follow
-that shape when adding one. Current state: 51 suites, 3891 assertions, no
+that shape when adding one. Current state: 51 suites, 3913 assertions, no
 network, no tokens (`test-fake-github.mjs` self-skips with a reason when there
 is no POSIX shell; `test-tex-xz.mjs` compares with the system's `xz` -- Git
 Bash has one, PowerShell's PATH usually not -- and without it runs 5 of its
@@ -262,7 +262,9 @@ whose `ReplacingHost` is shaped like the host that ate branch 19.
   `parent: this.head` so the fast-forward check rejects and the conflict path
   decides. Do not weaken this to "always follow the head": two machine writers
   would silently rebase and lose a device's writes.
-- A machine is held by a lease on `<branch>-lease` (`src/core/lease.js`); tabs
+- A machine is held by a lease on `<branch>-lease` (`src/core/lease.js`);
+  only a machine: a session without one holds none, its saves checked per
+  file instead (the TeX app, below). Tabs
   renew every 4 minutes, expiry is 10. `LeaseKeeper` does the renewing: a
   failure is retried every 30 s and reported, a `LeaseError` means the lease
   is lost and the tab stops syncing. Holder names come from
@@ -332,8 +334,19 @@ session; the tab's engine on any host): the editor works on a
 copy of the branch's files in the page, a save goes to this browser's
 journal and that copy (`diskApply()` and its siblings stand in for the
 guest's file calls), the project lane commits it as after a save to the
-disk (`pushProject()`, carrying the machine lane as ever), under the lease a
-machine holds, and GitHub or BusyTeX compiles. BusyTeX then reads the
+disk (`pushProject()`, carrying the machine lane as ever), and GitHub or
+BusyTeX compiles. A session takes **no lease**: every project commit, a
+session's or a machine's, is checked (`commit()`'s `check` in
+`src/tex/project.js`): a file whose branch copy is no longer the one this
+tab started from -- another tab, another device, a web edit -- is held
+back, named in `conflicts`, and asked about above the editor (keep mine,
+`force`; take theirs; keep both, mine as `<name>-mine`), while the other
+files commit. On GitHub the check reads nothing more (the commit reads the
+branch's project files anyway); on a merging host it is one tree read. A
+session's lease cost eight requests at every open and a commit on
+`<branch>-lease` every four minutes, and allowed one editor at a time; and
+a session's branch deleted under it is refused (`requireBranch`), not made
+again as project files without a machine. BusyTeX then reads the
 page's copy (`sessionSource()`, the `source` of its compile) and keeps its
 outputs in the page, and a file its packs lack comes from its TeX Live
 package's container, fetched from the mirror and unpacked in the page
@@ -350,8 +363,10 @@ compiler, Clean there, a word count, a restore from history. The
 session's edits are pushed first, so the boot's pull finds them on the
 branch and writes them onto the disk (a file "changed only on the branch",
 below); the editor is read-only while it boots, and the page is a
-machine's from then on. One keeper renews the lease: the session's stops,
-and the boot claims the lease again under the same holder. A new project
+machine's from then on, the lease the boot's: the machine's disk is chunks
+no check can merge. (When a session held a lease, the boot's own
+`uniqueHolderName()` found the session's name taken by the same tab, minted
+another, and waited out its own lease, measured on github.com.) A new project
 still boots: its branch has no manifest yet, which boot refuses.
 `tools/smoke-projects.mjs` drives both: the glance's lines before the
 boot's, the build's PDF before the machine is up, and a branch session that

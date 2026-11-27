@@ -74,6 +74,7 @@ import { fontFace, familyFaces, fontspecFile, fontspecName } from "./opentype.js
 import { TEX_PROGRAMS } from "./busytex-runs.js";
 import { keepStorage, prunePreloadCache, describeLoad } from "./busytex-cache.js";
 import { asset } from "./assets.js";
+import { labelsFromAux, xrefFile } from "./xref.js";
 
 /**
  * Where spikes/tex/busytex.mjs puts the engine and packs: beside the app, or
@@ -195,6 +196,27 @@ export function isTextPath(path) {
   return TEXT.test(path);
 }
 
+/**
+ * A digest of a project's files but those `leave` names: path and bytes,
+ * FNV-1a over both. It tells "the same sources as last time" apart, no more.
+ */
+export function projectSignature(project, leave = () => false) {
+  let hash = 0x811c9dc5;
+  let count = 0;
+  const mix = (byte) => { hash ^= byte; hash = Math.imul(hash, 0x01000193) >>> 0; };
+  const encoder = new TextEncoder();
+  for (const path of [...project.keys()].sort()) {
+    if (leave(path)) continue;
+    count++;
+    for (const byte of encoder.encode(path)) mix(byte);
+    mix(0);
+    const bytes = project.get(path);
+    for (let i = 0; i < bytes.length; i++) mix(bytes[i]);
+    mix(0xff);
+  }
+  return `${count}:${hash.toString(16)}`;
+}
+
 export function isJobOutput(path, job) {
   return JOB_OUTPUTS.test(path) && path.startsWith(`${job}.`);
 }
@@ -277,10 +299,14 @@ export class BusytexCompiler {
     // What each job's last good compile wrote that a pass reads back, per
     // engine: handed to its next compile (compile()).
     this._carried = new Map();
+    // Each document compiled for another's pointers: the signature of the
+    // sources it was compiled from, and its labels (compile()'s `xref`).
+    this._xref = new Map();
   }
 
   /** Forget what a job's last compiles left to carry (Clean: from scratch). */
   forget(job) {
+    this._xref.clear();
     for (const key of [...this._carried.keys()]) if (key.startsWith(`${job}\n`)) this._carried.delete(key);
   }
 
@@ -624,7 +650,7 @@ export class BusytexCompiler {
   // machine's /project by default (readProject(), apply()), or, with no
   // machine running, the page's copy of the branch's files
   // (`{ read({ skip }) -> { paths, files }, write(writes) }`, app/tex.js).
-  async compile(run, emulator, { job, compiler = "pdflatex", onStep = () => {}, tree = null, biber = null, source = null } = {}) {
+  async compile(run, emulator, { job, compiler = "pdflatex", onStep = () => {}, tree = null, biber = null, source = null, xref = [] } = {}) {
     if (!job) throw new Error("a job name is required");
     const driver = driverFor(compiler);
     if (!driver) {
@@ -663,6 +689,43 @@ export class BusytexCompiler {
       err.cancelled = true;
       throw err;
     };
+
+    // Cross-document pointers (\Sref, \Mref): each document whose labels
+    // this one reads (`xref`, src/tex/xref.js plan()) is compiled first, and
+    // its .aux becomes the xref file this compile is handed, over the
+    // project's own copy, which a machine compile may have left stale. A
+    // document whose sources are as they were at its last compile this
+    // session is not compiled again (`_xref`); the compiled document's own
+    // .tex and outputs, and the xref files, are not its sources. One level
+    // deep, as the machine chain: its own pointers do not move its numbers.
+    const xrefs = [];
+    for (const dep of new Set(xref.map((entry) => entry.job))) {
+      const signature = projectSignature(project, (path) =>
+        path === `${job}.tex` || /^xref-/.test(path) || isJobOutput(path, dep) || isJobOutput(path, job));
+      const key = `${dep}\n${driver}`;
+      let known = this._xref.get(key);
+      if (!known || known.signature !== signature) {
+        const before = Date.now();
+        const built = await this.compile(run, emulator, { job: dep, compiler, tree, biber, source });
+        cancelled();
+        const aux = (this._carried.get(key) || new Map()).get(`${dep}.aux`);
+        known = { signature, labels: aux ? labelsFromAux(new TextDecoder().decode(aux)) : new Map() };
+        this._xref.set(key, known);
+        onStep({ type: "xref-build", job: dep, ms: Date.now() - before, errors: built.log.errors.length,
+          labels: known.labels.size });
+      }
+      for (const entry of xref.filter((x) => x.job === dep)) {
+        // No labels (a compile that failed) writes nothing, as the machine's chain.
+        if (!known.labels.size) continue;
+        const contents = xrefFile(known.labels, entry.prefix, `Generated from ${dep}.aux by the tab's compile`);
+        const existing = files.find((file) => file.path === entry.file);
+        if (existing) existing.contents = contents;
+        else files.push({ path: entry.file, contents });
+        present.add(entry.file);
+        own.add(entry.file);
+        xrefs.push({ file: entry.file, from: dep, labels: known.labels.size });
+      }
+    }
 
     // What the packs lack, from the machine's tree (header): the names the
     // sources ask for that neither the packs nor the project carry, then the
@@ -1006,7 +1069,7 @@ export class BusytexCompiler {
       bibtex: null,
       convert: null,
       installs: [],
-      xrefs: [],
+      xrefs,
       tools,
       log,
       pdf,

@@ -39,6 +39,7 @@ import { join, relative, dirname } from "node:path";
 import { fileURLToPath } from "node:url";
 import { isBuildOutput, isTreePath } from "../src/tex/project.js";
 import { templateFiles } from "../src/tex/templates.js";
+import { plan as xrefPlan } from "../src/tex/xref.js";
 
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), "..");
 const WORKFLOW = "rrd-compile.yml";
@@ -266,7 +267,11 @@ async function oneBuild(sample, image, round, defaultBranch, made) {
   const build = `${branch}-${Date.now().toString(36)}`;
   const since = new Date(Date.now() - 60_000).toISOString();
   const started = Date.now();
-  const body = { ref: defaultBranch, inputs: { branch, main: sample.main, compiler: sample.compiler, image, build, source: SOURCE, ...(flag("--clean") ? { clean: "1" } : {}), ...(flag("--debug") ? { debug: "1" } : {}) } };
+  // The documents whose labels the main one reads, as the page sends them (xref.js plan()).
+  const roots = files.filter((f) => !f.path.includes("/") && /\.tex$/i.test(f.path) && !f.path.startsWith("xref-"))
+    .map((f) => ({ name: f.path.replace(/\.tex$/i, ""), text: Buffer.from(f.bytes).toString("utf8") }));
+  const xref = roots.length > 1 && !sample.main.includes("/") ? xrefPlan(roots, sample.main.replace(/\.tex$/i, "")) : [];
+  const body = { ref: defaultBranch, inputs: { branch, main: sample.main, compiler: sample.compiler, image, build, source: SOURCE, ...(flag("--clean") ? { clean: "1" } : {}), ...(flag("--debug") ? { debug: "1" } : {}), ...(xref.length ? { xref: JSON.stringify(xref) } : {}) } };
   const path = `/repos/${repo}/actions/workflows/${WORKFLOW}/dispatches`;
   // Newer GitHub answers the run's id when asked; an older one may refuse
   // the field, and then the run is found by its name.

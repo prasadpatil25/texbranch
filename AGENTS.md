@@ -160,7 +160,7 @@ Get-ChildItem src/test*.mjs | ForEach-Object { node $_.FullName }   # all of the
 Each prints `N passed, 0 failed` and exits non-zero on failure. There is no
 shared test library: each file defines its own `check(name, ok, detail)` /
 `eq` / `same` helpers and a header comment saying why the suite exists. Follow
-that shape when adding one. Current state: 51 suites, 3925 assertions, no
+that shape when adding one. Current state: 51 suites, 3957 assertions, no
 network, no tokens (`test-fake-github.mjs` self-skips with a reason when there
 is no POSIX shell; `test-tex-xz.mjs` compares with the system's `xz` -- Git
 Bash has one, PowerShell's PATH usually not -- and without it runs 5 of its
@@ -522,6 +522,25 @@ of its reader compiled the document again first and reported the build
 failed. Do not make passes change to chase `\Sref` warnings: they
 are not rerun-fixable, only data-fixable.
 
+**GitHub's runner and the tab make the xref files too**, for their own
+compile only. Neither keeps xref files between compiles nor has file
+times to judge one by, so the page asks `plan()` in `src/tex/xref.js`
+(the same `resolve()`) which documents the compiled one reads labels
+from (`xrefPlanFor()` in `app/tex.js`, from the project's root `.tex`
+files), and each engine compiles those first, one level deep as the
+chain: the workflow's `xref` input (sent only when there is a plan: a
+workflow older than the input refuses a dispatch naming it) runs latexmk
+on each before the main document, in every attempt, and the workflow's
+own copy of `labelsFromAux()`/`xrefFile()` makes the file from its .aux
+(`src/test-tex-actions.mjs` runs that copy against the module, byte for
+byte); BusyTeX's `compile({ xref })` compiles each and hands its labels as
+the xref file, over the project's copy, and compiles it again only when
+its sources changed (`projectSignature()`, the compiled document's own
+`.tex` left out). Neither writes the file to the branch or the disk.
+Measured: on GitHub, `texs/rrd`'s main text took 44 labels from the
+supplement and the supplement 28 from the main text, no `??` left in
+either; in the tab, the supplement compiled for its labels in 4.5 s.
+
 The guest has `rrd` (a shell script over wget, baked onto the TeX disk) for
 `status`, `url`, `serve`, `unserve`, `sync`, `publish` -- `publish` writes the
 site to `<branch>-site` as ordinary files, a separate lane again, never the
@@ -872,8 +891,8 @@ documents carry Unicode prose and .bib fields through the machine and
 BusyTeX's pdfLaTeX and XeLaTeX; the checks are that they compile with no
 errors and the citation resolves, not that text extraction preserves every
 glyph -- OT1's ToUnicode map still drops `ł` from copied text although the
-page shows it. The WASM lane builds no xref, so \Sref/\Mref projects print ??
-there. `tools/smoke-tex.mjs --busytex` compiles through BusyTeX's XeTeX and
+page shows it. The WASM lane compiles the other document of an \Sref/\Mref
+project first, for its labels (above). `tools/smoke-tex.mjs --busytex` compiles through BusyTeX's XeTeX and
 pdfTeX and the machine; `--resume` adds the `texs/resume`
 document and compiles it through the machine and BusyTeX's pdfTeX and XeTeX,
 which need Lato and Font Awesome 5.
@@ -973,7 +992,7 @@ Mod-i selects a syntax node the legacy stex mode does not have; the Keys
 button lists the editor's shortcuts. The PDF has a page box. A machine compile over a minute is offered the
 tab's engine ("Compile in the tab", `offerTab()`), once a session, when
 nothing in it needs the machine -- an engine BusyTeX has, no program run
-through shell escape, no cross-document xref, BusyTeX's assets served: the
+through shell escape, BusyTeX's assets served: the
 machine's pdfTeX runs on an emulated x86, and the ETSII thesis template
 took 4-6 minutes a pass there against 45 s for the whole compile in the
 tab, and 15 s for the next one (measured in `--etsii-machine`).
@@ -1722,8 +1741,6 @@ to shrink them. Use a repo you do not mind filling with junk.
   runs on Tectonic: BusyTeX's XeTeX compiles fontawesome7 and the Inria
   poster (see the engine menu above). The crash marking and the fallback to
   the machine built for it now serve the BusyTeX lane.
-- Xref is VM-only under both WASM lanes: a project using \Sref/\Mref prints
-  ?? when it compiles through BusyTeX.
 - BusyTeX compiles with what the machine has or the mirror's containers
   carry, and no more. On the `texs/` samples: `uniTS`'s physics and
   interval and `inria`'s multiobjective are in the image's tree; `inria`'s

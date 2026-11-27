@@ -527,6 +527,67 @@ console.log("\nbiber is selected by the .bcf, not by the source text");
   FakeWorker.project = null;
 }
 
+{
+  // Cross-document pointers in the tab: the document whose labels this one
+  // reads is compiled first, and its .aux becomes the xref file this
+  // compile is handed, over a stale copy on the disk. Not again while its
+  // sources are unchanged; again once they change.
+  const encoder = new TextEncoder();
+  const disk = new Map([
+    ["/disk/project/paper.tex", encoder.encode(
+      "\\documentclass{article}\\makeatletter\\newcommand{\\Sref}[1]{\\@ifundefined{xr@S@#1}{??}{\\@nameuse{xr@S@#1}}}\n" +
+      "\\InputIfFileExists{xref-supp.tex}{}{}\n\\begin{document}See \\Sref{sec:a}.\\end{document}\n")],
+    ["/disk/project/supp.tex", encoder.encode("\\documentclass{article}\\begin{document}\\section{A}\\label{sec:a}\\end{document}\n")],
+    ["/disk/project/xref-supp.tex", encoder.encode("% stale\n")]
+  ]);
+  const emulator = fakeEmulator();
+  const compiler = new BusytexCompiler({ WorkerImpl: FakeWorker, assets: base, fetchImpl: packFetch(null) });
+  let section = "1";
+  FakeWorker.respond = (message) => ({
+    pdf: new Uint8Array([37, 80, 68, 70]),
+    log: "Output written on x.pdf (1 page, 4 bytes).",
+    exit_code: 0,
+    logs: [],
+    generated: message.main_tex_path === "supp.tex"
+      ? { "supp.aux": encoder.encode(`\\newlabel{sec:a}{{${section}}{1}}\n`) } : {}
+  });
+  const xref = [{ job: "supp", file: "xref-supp.tex", prefix: "S" }];
+  let worker = null;
+  const compileMain = async () => {
+    const steps = [];
+    // This compiler's worker: the first compile makes it.
+    const before = worker ? worker.posted.length : 0;
+    const result = await compiler.compile(memoryGuest(disk, emulator), emulator, {
+      job: "paper", compiler: "pdflatex", xref, onStep: (step) => steps.push(step)
+    });
+    worker = FakeWorker.last;
+    const requests = FakeWorker.last.posted.slice(before).filter((m) => m.main_tex_path);
+    return { result, steps, requests };
+  };
+  const first = await compileMain();
+  eq("the other document compiles first, then this one", first.requests.map((m) => m.main_tex_path), ["supp.tex", "paper.tex"]);
+  const handed = first.requests[1].files.find((file) => file.path === "xref-supp.tex");
+  eq("handed its labels as the xref file, over the disk's stale copy", handed?.contents,
+     "% Generated from supp.aux by the tab's compile. Do not edit by hand.\n\\expandafter\\def\\csname xr@S@sec:a\\endcsname{1}\n");
+  eq("the result names it, as the machine chain's does", first.result.xrefs, [{ file: "xref-supp.tex", from: "supp", labels: 1 }]);
+  check("and a step says so", first.steps.some((s) => s.type === "xref-build" && s.job === "supp" && s.labels === 1));
+  const again = await compileMain();
+  eq("unchanged, the other document is not compiled again", again.requests.map((m) => m.main_tex_path), ["paper.tex"]);
+  check("and its labels are still handed", again.requests[0].files.some((file) => file.path === "xref-supp.tex" && /\{1\}/.test(file.contents)));
+  section = "2";
+  disk.set("/disk/project/supp.tex", encoder.encode("\\documentclass{article}\\begin{document}\\section{Z}\\section{A}\\label{sec:a}\\end{document}\n"));
+  const edited = await compileMain();
+  eq("edited, it is compiled again", edited.requests.map((m) => m.main_tex_path), ["supp.tex", "paper.tex"]);
+  check("and the new number is handed", edited.requests[1].files.some((file) => file.path === "xref-supp.tex" && /\{2\}/.test(file.contents)));
+  disk.set("/disk/project/paper.tex", encoder.encode(disk.get("/disk/project/paper.tex").length + "\n" + new TextDecoder().decode(disk.get("/disk/project/paper.tex"))));
+  const own = await compileMain();
+  eq("an edit to this document alone does not compile the other", own.requests.map((m) => m.main_tex_path), ["paper.tex"]);
+  const plain = await compiler.compile(memoryGuest(disk, emulator), emulator, { job: "supp", compiler: "pdflatex" });
+  eq("a compile with no plan makes no xref file", plain.xrefs, []);
+  compiler.stop();
+  FakeWorker.respond = null;
+}
+
 // ------------------------------------------- what the packs lack, from the tree
 
 /**

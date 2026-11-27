@@ -45,7 +45,7 @@ import { zip, unzip, projectEntries } from "../src/tex/zip.js";
 import { readAuth } from "../src/tex/projects.js";
 import { asset, partsUrl } from "../src/tex/assets.js";
 import { idbSeedStore, takeSeed, dropSeed } from "../src/tex/seed.js";
-import { labelsFromAux } from "../src/tex/xref.js";
+import { labelsFromAux, plan as xrefPlan } from "../src/tex/xref.js";
 import { shellEscapeNotes, machineReason, engineMismatch, collapseRepeats, parse as parseTexLog } from "../src/tex/log.js";
 import { ActionsBuilder, BuildError, supportsActions, WORKFLOW_PATH } from "../src/tex/actions.js";
 import { chktexCommand, parseChktex, REPORT_ON_DISK } from "../src/tex/lint.js";
@@ -778,6 +778,21 @@ async function diskApply({ writes = [], removes = [] }) {
   const session = state.branchSession;
   for (const { path, bytes } of writes) { session.edits.set(path, bytes); session.files.add(path); }
   for (const path of removes) { session.edits.delete(path); session.files.delete(path); }
+}
+
+/**
+ * The documents whose labels `job` reads (\Sref, \Mref; src/tex/xref.js
+ * plan()), for an engine that keeps no xref files: GitHub's runner and
+ * BusyTeX compile each first and make the file from its .aux. Read from the
+ * project's root .tex files, only when there are two or more of them.
+ */
+async function xrefPlanFor(job) {
+  const roots = state.files.filter((path) => !path.includes("/") && /\.tex$/i.test(path) && !path.startsWith("xref-"));
+  if (roots.length < 2 || job.includes("/")) return [];
+  const decoder = new TextDecoder();
+  const sources = [...await diskReadMany(roots)].map(([path, bytes]) =>
+    ({ name: path.replace(/\.tex$/i, ""), text: decoder.decode(bytes) }));
+  return xrefPlan(sources, job);
 }
 
 async function diskReadMany(paths) {
@@ -4561,8 +4576,8 @@ const CLEAN_ASK_MS = 30000;
  * from scratch, measured on a user's machine and in the smoke test. So after a machine compile longer than this, the PDF pane offers
  * the switch -- once a session, and only when nothing in the compile needs
  * the machine: an engine BusyTeX has, no program run through shell escape,
- * no cross-document xref (the WASM lane builds none), and BusyTeX's assets
- * served. Taking it is the engine menu's own WASM setting, kept per browser.
+ * and BusyTeX's assets served. A cross-document xref no longer keeps it
+ * back: the tab compiles the other document first (xrefPlanFor()). Taking it is the engine menu's own WASM setting, kept per browser.
  */
 const SLOW_MACHINE_MS = 60000;
 const tabOffer = { made: false, served: null };
@@ -4575,8 +4590,7 @@ function busytexServed() {
 async function offerTab(result, compiler) {
   if (tabOffer.made || engineKind() !== "machine" || !driverFor(compiler) || !(result.totalMs > SLOW_MACHINE_MS)) return;
   const shelled = (result.log.shell || []).some((entry) => entry.status === "executed" || entry.status === "allowed");
-  const xref = (result.xrefs || []).length > 0 || state.files.some((path) => /^xref-[^/]*\.tex$/.test(path));
-  if (shelled || xref || !await busytexServed()) return;
+  if (shelled || !await busytexServed()) return;
   tabOffer.made = true;
   $("tryWasm").hidden = false;
   log(`${result.job}.tex took ${Math.round(result.totalMs / 1000)} s on the machine, whose pdfTeX runs on an ` +
@@ -4710,6 +4724,12 @@ async function runCompile({ onlyIfCurrent = false } = {}) {
     state.compileBackend = backend;
     const job = jobName();
     if (job !== "main" && !onlyIfCurrent) log(`compiling ${job}.tex, the main document`, "ok");
+    // The machine's chain makes its own xref files (src/tex/compile.js).
+    const xref = github || wasm ? await xrefPlanFor(job) : [];
+    if (xref.length && !onlyIfCurrent) {
+      const others = [...new Set(xref.map((x) => `${x.job}.tex`))];
+      log(`${job}.tex reads labels from ${others.join(", ")}: ${github ? "GitHub" : "the tab"} compiles ${others.length > 1 ? "them" : "it"} first`);
+    }
     if (!wasm && compiler !== DEFAULT_COMPILER && !onlyIfCurrent) {
       log(`the compiler menu selects ${compiler}; it runs instead of pdflatex`);
     }
@@ -4747,11 +4767,16 @@ async function runCompile({ onlyIfCurrent = false } = {}) {
           tree: state.booted ? machineTree(token, { progname: compiler }) : pageTree(),
           // Without the machine, the page's copy of the branch's files (a branch session).
           source: state.booted ? null : sessionSource(),
+          xref,
           // A .bcf makes BusyTeX's compile hand the job to the page's biber;
           // the engine's own biber flattens nested .bib paths.
           biber: { run: (request) => biberRunner().run(request) },
           onStep: (e) => {
             if (e.type === "asset" || e.type === "ready") busytexAssetStep(e);
+            if (e.type === "xref-build") {
+              log(`compiled ${e.job}.tex for its labels: ${e.labels} in ${e.ms} ms` +
+                  (e.errors ? `, ${e.errors} error${e.errors > 1 ? "s" : ""}` : ""), e.labels ? "ok" : "warn");
+            }
             if (e.type === "engine") {
               $("compilestate").textContent = "compiling.";
               log(`BusyTeX ready: ${e.driver}, ${e.files} project files`);
@@ -4826,7 +4851,7 @@ async function runCompile({ onlyIfCurrent = false } = {}) {
       const clean = !!state.githubClean;
       state.githubClean = false;
       const out = await builder.build({
-        branch: currentBranch(), main: `${job}.tex`, compiler, fresh, clean,
+        branch: currentBranch(), main: `${job}.tex`, compiler, fresh, clean, xref,
         cancelled: () => token.requested,
         onStep: (e) => {
           if (!token.requested) $("compilestate").textContent = words[e.type] || "GitHub…";
@@ -4868,6 +4893,10 @@ async function runCompile({ onlyIfCurrent = false } = {}) {
           (record.stateRetry ? ", which broke it, so it ran again from the sources" : "") +
           (record.clean ? "; from scratch" : "") + ")" +
           (out.url ? `; ${out.url}` : ""), exit === 0 ? "ok" : "warn");
+      for (const x of record.xref || []) {
+        log(`GitHub build: ${x.file} from ${x.job}.aux, ${x.labels} labels` +
+            (x.latexmk ? ` (latexmk exit ${x.latexmk} on ${x.job}.tex)` : ""), x.labels ? "ok" : "warn");
+      }
       const code = exit === 0 ? 0 : 1;
       return {
         job,

@@ -10,7 +10,7 @@
 // Run with: node src/test-tex-xref.mjs
 
 import { readFileSync } from "node:fs";
-import { labelsFromAux, xrefFile, references, targets, dependencies } from "./tex/xref.js";
+import { labelsFromAux, xrefFile, references, targets, dependencies, plan } from "./tex/xref.js";
 
 let passed = 0, failed = 0;
 const failures = [];
@@ -195,6 +195,28 @@ console.log("\na one-way reference is the named document's, whoever else points 
      [{ file: "xref-appendix.tex", prefix: "A", reader: "notes" }]);
   eq("and notes' compile writes draft's", targets(sources, "notes"),
      [{ file: "xref-notes.tex", prefix: "N", reader: "draft" }]);
+}
+
+{
+  // plan(): what GitHub's runner and BusyTeX compile first, with the
+  // namespace each xref file defines -- the reader's own.
+  const read = (name) => readFileSync(new URL(`../texs/rrd/${name}.tex`, import.meta.url), "utf8");
+  const rrd = [{ name: "repo-as-root-disk", text: read("repo-as-root-disk") }, { name: "supplement", text: read("supplement") }];
+  eq("the main text compiles the supplement first, for xref-supplement.tex under S", plan(rrd, "repo-as-root-disk"),
+     [{ job: "supplement", file: "xref-supplement.tex", prefix: "S" }]);
+  eq("the supplement compiles the main text first, for xref-main.tex under M", plan(rrd, "supplement"),
+     [{ job: "repo-as-root-disk", file: "xref-main.tex", prefix: "M" }]);
+  const sources = [
+    { name: "appendix", text: "\\documentclass{article}\\begin{document}\\section{X}\\label{sec:x}\\end{document}" },
+    { name: "notes", text: "\\@ifundefined{xr@A@#1}{}{}\\InputIfFileExists{xref-appendix.tex}{}{}" },
+    { name: "draft", text: "\\@ifundefined{xr@N@#1}{}{}\\InputIfFileExists{xref-notes.tex}{}{}" }
+  ];
+  eq("one level deep: draft compiles notes, not appendix", plan(sources, "draft"),
+     [{ job: "notes", file: "xref-notes.tex", prefix: "N" }]);
+  eq("a document that points nowhere needs nothing first", plan(sources, "appendix"), []);
+  eq("nor does one the project lacks", plan(sources, "missing"), []);
+  eq("a probe with no namespace before it makes no file",
+     plan([{ name: "a", text: "\\InputIfFileExists{xref-b.tex}{}{}" }, { name: "b", text: "\\label{x}" }], "a"), []);
 }
 
 console.log(`\n${passed} passed, ${failed} failed`);

@@ -160,12 +160,18 @@ export class ActionsBuilder {
   }
 
   /** Start a build. Returns its id and, when GitHub says, its run. */
-  async dispatch({ branch, main, compiler, clean = false, build = buildId(this.now()) }) {
+  /**
+   * `xref`: the documents whose labels `main` reads (src/tex/xref.js
+   * plan()), compiled first on the runner. Sent only when there are some:
+   * a workflow older than the input refuses a dispatch that names it.
+   */
+  async dispatch({ branch, main, compiler, clean = false, xref = [], build = buildId(this.now()) }) {
     if (!BUILD_COMPILERS.includes(compiler)) {
       throw new BuildError(`GitHub builds run ${BUILD_COMPILERS.join(", ")}, not ${compiler}`, { kind: "setup" });
     }
     const ref = await this.defaultBranch();
     const body = { ref, inputs: { branch, main, compiler, image: IMAGE, build, source: SOURCE, clean: clean ? "1" : "" } };
+    if (xref.length) body.inputs.xref = JSON.stringify(xref);
     const path = this.path(`/actions/workflows/${WORKFLOW_FILE}/dispatches`);
     const since = this.now() - 60_000;
     let answer;
@@ -308,11 +314,11 @@ export class ActionsBuilder {
    * moment ago, and GitHub refuses a dispatch of a workflow it has not
    * registered yet, so a setup refusal is asked again a few times first.
    */
-  async build({ branch, main, compiler, cancelled = () => false, onStep, fresh = false, clean = false }) {
+  async build({ branch, main, compiler, cancelled = () => false, onStep, fresh = false, clean = false, xref = [] }) {
     let started;
     for (let attempt = 1; ; attempt++) {
       try {
-        started = await this.dispatch({ branch, main, compiler, clean });
+        started = await this.dispatch({ branch, main, compiler, clean, xref });
         break;
       } catch (err) {
         if (!fresh || err.kind !== "setup" || !BUILD_COMPILERS.includes(compiler) || attempt >= 6 || cancelled()) throw err;

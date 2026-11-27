@@ -66,13 +66,45 @@ const run = Date.now().toString(36).slice(-4) + Math.random().toString(36).slice
 const rounds = Number(option("--rounds", "1"));
 const only = option("--only", "")?.split(",").filter(Boolean) ?? [];
 
-const SAMPLES = [
+const FIVE = [
   { name: "starter", template: "article", compiler: "pdflatex" },
   { name: "journal", dir: "texs/journal", main: "saucis.tex", compiler: "pdflatex" },
   { name: "fqdoa", dir: "texs/fqdoa", main: "fqdoa_tc.tex", compiler: "pdflatex" },
   { name: "etsii", dir: "texs/Plantilla_LaTeX_TFT_ETSII", main: "main.tex", compiler: "pdflatex" },
   { name: "inria", dir: "texs/inria", main: "inria-poster.tex", compiler: "xelatex" }
-].filter((sample) => !only.length || only.includes(sample.name));
+];
+// --all: every document of texs/, with the engine each needs: fontspec
+// means XeLaTeX; book's latexmkrc picks its own; texs/overleaf/README.md
+// names the two of its templates that need XeLaTeX.
+const OVERLEAF = ["bibliography-multibib", "book-basic", "calendar-cdcalendar", "chemistry-lab-report",
+  "conference-nlp4call", "cv-latexcv-minimalistic", "cv-resume-sb2nov", "exam-math",
+  "formal-letter-official-addressee", "homework-carleton", "journal-ieee-one-column",
+  "newsletter-un-periodico", "poster-gemini", "presentation-tutorium", "report-cibb-short-paper",
+  "thesis-cleanthesis"].map((name) => ({
+  name: `ol-${name}`, dir: `texs/overleaf/${name}`,
+  main: name === "conference-nlp4call" ? "nlp4call_template.tex" : "main.tex",
+  compiler: ["newsletter-un-periodico", "poster-gemini"].includes(name) ? "xelatex" : "pdflatex"
+}));
+const ALL = [
+  ...FIVE,
+  { name: "ieee-tim", dir: "texs/1A_Final_Manuscript", main: "IEEE_TIM_DOA.tex", compiler: "pdflatex" },
+  { name: "biodata", dir: "texs/biodata", main: "Bio-Data.tex", compiler: "pdflatex" },
+  { name: "book", dir: "texs/book", main: "main.tex", compiler: "pdflatex" },
+  { name: "cv", dir: "texs/cv", main: "main.tex", compiler: "pdflatex" },
+  { name: "gemini", dir: "texs/gemini-master", main: "poster.tex", compiler: "xelatex" },
+  { name: "jarticle", dir: "texs/journal-article", main: "main.tex", compiler: "pdflatex" },
+  { name: "personal-resume", dir: "texs/personal", main: "Resume v0.17.tex", compiler: "pdflatex" },
+  { name: "personal-biodata", dir: "texs/personal", main: "Bio-Data.tex", compiler: "xelatex" },
+  { name: "qdoa", dir: "texs/qdoa", main: "paper_qdoa.tex", compiler: "pdflatex" },
+  { name: "resume", dir: "texs/resume", main: "Prasad_Patil_Resume_altacv.tex", compiler: "pdflatex" },
+  { name: "rrd", dir: "texs/rrd", main: "repo-as-root-disk.tex", compiler: "pdflatex" },
+  { name: "rrd-supplement", dir: "texs/rrd", main: "supplement.tex", compiler: "pdflatex" },
+  { name: "template", dir: "texs/template", main: "main.tex", compiler: "pdflatex" },
+  { name: "units", dir: "texs/uniTS", main: "presentazione.tex", compiler: "pdflatex" },
+  { name: "loose-resume", dir: "texs", main: "Resume v0.17.tex", only: ["Resume v0.17.tex"], compiler: "pdflatex" },
+  ...OVERLEAF
+];
+const SAMPLES = (flag("--all") ? ALL : FIVE).filter((sample) => !only.length || only.includes(sample.name));
 
 // latest is TeX Live 2026 full (2.8 GB compressed); latest-medium is
 // 0.9 GB and lacks much of what these samples load, which is the question.
@@ -146,6 +178,7 @@ function sampleFiles(sample) {
     // What the branch's project/ would hold: no build outputs, not the
     // main document's PDF, no path a git tree cannot hold.
     .filter(({ path }) => isTreePath(path) && !isBuildOutput(path) && path !== `${job}.pdf`)
+    .filter(({ path }) => !sample.only || sample.only.includes(path))
     .map(({ path, full }) => ({ path, bytes: readFileSync(full) }));
 }
 
@@ -291,6 +324,8 @@ async function main() {
       for (const image of IMAGES) {
         for (const sample of SAMPLES) {
           if (image !== "latest" && !["starter", "etsii"].includes(sample.name)) continue;
+          // Started apart: 36 branches made at once tripped GitHub's secondary rate limit.
+          if (jobs.length) await wait(2000);
           jobs.push((async () => {
             try {
               return await oneBuild(sample, image, round, defaultBranch, made);

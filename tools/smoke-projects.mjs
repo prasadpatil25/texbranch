@@ -848,6 +848,23 @@ async function branchSessionSection(branch) {
     offUi.machine === "off" && /machine is off/.test(offUi.dot) && offUi.start && /has not started/.test(offUi.bootlog) && /Needs the machine/.test(offUi.lint),
     JSON.stringify(offUi));
 
+  // Uploading needs no machine: the files join the session's copy and the branch.
+  const uploaded = `appendix-${RUN}.tex`;
+  await page(`(() => {
+    const dt = new DataTransfer();
+    dt.items.add(new File(["An appendix uploaded without the machine."], ${JSON.stringify(uploaded)}, { type: "text/plain" }));
+    const input = document.getElementById("uploadFilesInput");
+    input.files = dt.files;
+    input.dispatchEvent(new Event("change"));
+    return true;
+  })()`);
+  record("an upload lands in the tree with the machine off", await waitFor("the upload",
+    `[...document.querySelectorAll("#filetree .tree-file")].some((f) => f.dataset.path === ${JSON.stringify(uploaded)})`, 15000) &&
+    !(await page(`window.__smoke.state.booted`)) && !(await page(`document.getElementById("uploadFiles").disabled`)),
+    (await consoleText()).slice(-200));
+  await click("#sync");
+  record("and reaches the branch", await until(async () => (await branchPaths(branch) || []).includes(`project/${uploaded}`), REAL ? 60000 : 10000));
+
   const mark = `% edited without the machine ${RUN}`;
   await page(`(() => { const v = window.__smoke.view; v.dispatch({ changes: { from: v.state.doc.length, insert: ${JSON.stringify(`${mark}\n`)} } }); return true; })()`);
   await sleep(2500);

@@ -607,20 +607,16 @@ async function openBranchSession(seen) {
   state.mainDoc = seen.main;
   state.journalScope = journalScope();
   state.journaled = new Set();
-  // The lease a machine would hold: the project lane writes under it, and a
-  // tab elsewhere holding it makes this one wait, as a booted one does.
-  const lease = new Lease({ host: state.host, branch, holder: await uniqueHolderName() });
-  state.lease = lease;
-  try {
-    const claim = await claimLease(lease);
-    if (!claim.held) leaseWaitFor(lease, branch, claim);
-    else {
-      if (claim.tookOver) log(`${branch} was held by ${claim.tookOver}, a tab of this browser that has closed; this tab takes it over`, "ok");
-      keepLease(lease, branch);
-    }
-  } catch (err) {
-    log(`${err.message}. This tab cannot save to the branch`, "warn");
-  }
+  // No lease. A session writes the project lane alone, and every save
+  // checks the branch's copy of each file it sends (project.js commit()'s
+  // `check`): another tab or device saving other files saves too, and one
+  // that changed the same file is asked about (the conflict bar) rather than
+  // overwritten. The lease is the machine's, whose disk cannot be merged; the
+  // boot takes it when the machine starts (needMachine()). It used to be
+  // taken here too: eight requests at every open, a commit on <branch>-lease
+  // every four minutes, and one editor at a time.
+  state.lease = null;
+  state.syncable = true;
   enable(["sync", "compile", "cleanCompile", "addFiles", "uploadFiles", "newFile", "mainDoc", "engineKind", "compiler",
     "autoCompile", "wordCount", "history", "zipProject", "switch"], true);
   applyEngineKind();
@@ -780,13 +776,11 @@ function needMachine(reason) {
         throw new Error("the edits did not reach the branch, so the machine was not started: it would start without them");
       }
       const session = state.branchSession;
-      // The boot claims the lease afresh, so the session lets go of it first.
-      // Kept, it was held under the session's holder name, which the boot's
-      // own uniqueHolderName() found taken (by this very tab, still
-      // answering for it) and replaced; the boot then took the lease for
-      // another tab's and waited for it to lapse (measured on github.com).
+      // The boot claims the machine's lease; a session holds none. (When one
+      // did, the boot's own uniqueHolderName() found the session's name taken
+      // by this very tab, minted another, took the lease for another tab's
+      // and waited for it to lapse -- measured on github.com.)
       if (state.keeper) { state.keeper.stop(); state.keeper = null; }
-      if (state.lease && state.syncable) await state.lease.release().catch(() => {});
       state.lease = null;
       state.syncable = false;
       // Read-only while it boots, from the session's copy (glanceOpen()).
@@ -1535,6 +1529,143 @@ function showLeaseBar(text) {
   }
   document.getElementById("leaseText").textContent = text;
   bar.style.display = "flex";
+}
+
+// --- files changed elsewhere ------------------------------------------------------
+
+/**
+ * Files a save held back because the branch's copy changed since this
+ * session read it (project.js commit()'s `check`): another tab, another
+ * device, a web edit. Each stays owed and is named above the editor with
+ * the three answers a merge tool gives: keep mine (sent over theirs), take
+ * theirs (this tab's copy becomes the branch's), keep both (mine beside
+ * theirs as <name>-mine, theirs in place).
+ */
+function noteConflicts(conflicts, tried = []) {
+  state.conflicts ??= new Map();
+  // A path that went through this time is no longer one.
+  for (const path of tried) if (!conflicts.some((conflict) => conflict.path === path)) state.conflicts.delete(path);
+  for (const conflict of conflicts) {
+    if (!state.conflicts.has(conflict.path)) {
+      log(`${conflict.path} was ${conflict.theirs === null ? "deleted" : "changed"} elsewhere since this tab read it; ` +
+          "this tab's version was not saved over it (keep yours, take theirs or keep both, above the editor)", "warn");
+    }
+    state.conflicts.set(conflict.path, conflict);
+  }
+  renderConflicts();
+}
+
+function renderConflicts() {
+  let bar = document.getElementById("conflictbar");
+  const list = [...(state.conflicts || new Map()).values()];
+  if (!list.length) { if (bar) { bar.replaceChildren(); bar.style.display = "none"; } return; }
+  if (!bar) {
+    bar = document.createElement("div");
+    bar.id = "conflictbar";
+    bar.setAttribute("role", "alert");
+    bar.style.cssText = "display:flex;flex-direction:column;gap:6px;padding:6px 10px;font-size:12.5px;" +
+      "background:var(--warn-soft);color:var(--warn);border-bottom:1px solid var(--rule-soft)";
+    $("editorpane").insertBefore(bar, $("recoverbar"));
+  }
+  bar.replaceChildren(...list.map((conflict) => {
+    const row = document.createElement("div");
+    row.className = "conflict";
+    row.dataset.path = conflict.path;
+    row.style.cssText = "display:flex;flex-wrap:wrap;align-items:center;gap:8px";
+    const text = document.createElement("span");
+    text.style.cssText = "flex:1;min-width:12em";
+    text.textContent = conflict.ours === null
+      ? `${conflict.path}: you deleted it here, and it was changed elsewhere since this tab read it.`
+      : `${conflict.path} was ${conflict.theirs === null ? "deleted" : "changed"} elsewhere since this tab read it; ` +
+        "your version is not on the branch yet.";
+    row.append(text);
+    for (const [choice, label, title] of [
+      ["mine", "Keep mine", "Save this tab's version over the other one"],
+      ["theirs", "Take theirs", "Replace this tab's version with the branch's"],
+      ["both", "Keep both", "Keep the branch's version, and this tab's beside it as a -mine copy"]
+    ]) {
+      const button = document.createElement("button");
+      button.type = "button";
+      button.className = "btn";
+      button.dataset.choice = choice;
+      button.textContent = label;
+      button.title = title;
+      button.addEventListener("click", () => { resolveConflict(conflict.path, choice).catch(report); });
+      row.append(button);
+    }
+    return row;
+  }));
+  bar.style.display = "flex";
+}
+
+/** This tab's copy of a file: the session's, or the disk's. */
+async function localBytes(path) {
+  if (branchMode()) return sessionRead(state.branchSession, path).catch(() => null);
+  return guestLock.run(() => texFiles.maybeRead(guestRun, state.emulator, { path }));
+}
+
+/** Put bytes (or nothing, a removal) at a path in this tab's copy. */
+async function writeLocal(path, bytes) {
+  const op = bytes ? { writes: [{ path, bytes }] } : { removes: [path] };
+  if (branchMode()) await diskApply(op);
+  else await guestLock.run(() => texFiles.apply(guestRun, state.emulator, op));
+  if (bytes) copies.put(path, bytes); else copies.drop(path);
+  buffers.drop(path);
+  pendingSaves.drop(path);
+}
+
+function settleOne(path) {
+  const gen = state.project.dirty.snapshot().get(path);
+  if (gen !== undefined) state.project.dirty.settle(new Map([[path, gen]]));
+}
+
+/** A free name beside a file: main-mine.tex, main-mine-2.tex... */
+function mineName(path) {
+  const slash = path.lastIndexOf("/");
+  const dot = path.lastIndexOf(".");
+  const stem = dot > slash ? path.slice(0, dot) : path;
+  const ext = dot > slash ? path.slice(dot) : "";
+  for (let n = 1; ; n++) {
+    const name = `${stem}-mine${n > 1 ? `-${n}` : ""}${ext}`;
+    if (!state.files.includes(name)) return name;
+  }
+}
+
+async function resolveConflict(path, choice) {
+  const conflict = state.conflicts && state.conflicts.get(path);
+  if (!conflict) return;
+  if (path === state.currentFile && state.dirty) await guestLock.run(saveNow);
+  const mine = conflict.ours === null ? null : await localBytes(path);
+  if (choice === "mine") {
+    const gen = state.project.dirty.snapshot().get(path) ?? 0;
+    await pushProject({
+      index: state.project.index, carried: new Map([[path, gen]]),
+      writes: mine ? [{ path, bytes: mine }] : [], removes: mine ? [] : [path]
+    }, { force: [path] });
+    if (!state.conflicts.has(path)) log(`kept this tab's ${path} over the other version`, "ok");
+    return;
+  }
+  // Theirs in place; for both, mine beside it first.
+  if (choice === "both" && mine) {
+    const copy = mineName(path);
+    await writeLocal(copy, mine);
+    state.project.dirty.mark(copy);
+    log(`kept this tab's ${path} as ${copy}`, "ok");
+  }
+  const theirs = conflict.theirs === null ? null : await state.host.readObject(conflict.theirs);
+  await writeLocal(path, theirs);
+  if (conflict.theirs === null) state.project.index.delete(path);
+  else state.project.index.set(path, conflict.theirs);
+  settleOne(path);
+  journalDrop(path);
+  state.conflicts.delete(path);
+  renderConflicts();
+  await refreshFiles();
+  if (path === state.currentFile) {
+    if (theirs) await openFile(path); else await closeEditor();
+  }
+  log(`took the branch's ${path}${conflict.theirs === null ? " (deleted there)" : ""}`, "ok");
+  scheduleSync();
 }
 
 // --- switching machines ---------------------------------------------------------
@@ -6265,20 +6396,25 @@ function noteOffBranch(paths) {
  * Commit what readProjectChanges() read; needs no guest. A path saved again
  * while the push is out stays owed (the dirty set was frozen at the read).
  */
-async function pushProject(prepared, { message } = {}) {
+async function pushProject(prepared, { message, force = [] } = {}) {
   if (!prepared) return true;
   const { index, carried, writes, removes } = prepared;
   const dirty = state.project.dirty;
   try {
     const note = state.project.note;
+    // Checked: a file changed elsewhere since this session read it is held
+    // back and asked about (noteConflicts()), never overwritten.
     const result = await projectModule.commit(state.host, {
       branch: currentBranch(), writes, removes, index,
-      message: message || (note ? `project: ${note}` : undefined)
+      message: message || (note ? `project: ${note}` : undefined),
+      check: true, force, requireBranch: branchMode()
     });
     if (note === state.project.note) state.project.note = null;
     state.project.index = result.index;
     state.project.known = true;
-    dirty.settle(carried);
+    const held = new Set((result.conflicts || []).map((conflict) => conflict.path));
+    dirty.settle(new Map([...carried].filter(([path]) => !held.has(path))));
+    noteConflicts(result.conflicts || [], [...carried.keys()]);
     // What the commit carried is on the branch; the browser's copy of it is
     // no longer the only one.
     if (journal && state.journalScope) journal.settle(state.journalScope, result.index).catch(() => {});

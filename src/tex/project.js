@@ -577,9 +577,25 @@ async function settledRef(host, branch, used, attempts = 10, waitMs = 300) {
  * @returns {Promise<{commit: string|null, index: Map, files: number, requests: number}>}
  *   `index`: this session's view (above), not the branch's tree
  */
+/**
+ * `check`: a file this save would overwrite or remove is left alone when the
+ * branch's copy is no longer the one this session started from (`index`) --
+ * another tab, device or a web edit changed it since -- and named in the
+ * answer's `conflicts` ({ path, base, theirs, ours }, blob ids, null for
+ * none) instead of being sent; the other files commit as ever. Whole files
+ * are what a save sends, so without it the later save of one file silently
+ * replaced the earlier, which is why a session without the machine took the
+ * machine's lease. A file whose branch copy already equals this save's is
+ * neither sent nor a conflict. `force` names the paths sent regardless (the
+ * user chose their copy). A replacing host reads the branch's project files
+ * on every save anyway; a merging host reads them for the check alone, one
+ * request, and only when asked. `requireBranch`: refuse rather than create a
+ * branch that is not there (a session's, deleted under it, would otherwise
+ * come back as project files without a machine).
+ */
 export async function commit(host, {
   branch, prefix = PROJECT_PREFIX, writes = [], removes = [], index,
-  message, retryOnConflict = true
+  message, retryOnConflict = true, check = false, force = [], requireBranch = false
 } = {}) {
   // The caller leaves these out (isTreePath()); one that slips through is
   // named here rather than sent, which the host answers with a 422 that
@@ -603,13 +619,14 @@ export async function commit(host, {
     if (index.has(path)) removed.set(path, index.get(path));
     entries.delete(path);
   }
-  const changed = upload.length + removed.size;
-  if (!changed) return { commit: null, index, files: 0, requests: 0 };
+  if (!(upload.length + removed.size)) return { commit: null, index, files: 0, requests: 0, conflicts: [] };
   // What the disk matches once this lands; `entries` may become the
   // winner's tree on a merging host's replay below, this does not.
   const session = new Map(entries);
+  const forced = new Set(force);
 
   let ref = await host.resolveRef(branch);
+  if (!ref && requireBranch) throw new Error(`${branch} is not on the host any more`);
   for (let attempt = 0; ; attempt++) {
     // A replacing host's tree is exactly the files the commit names, so the
     // base must be the branch's project files as they stand -- not the
@@ -617,19 +634,59 @@ export async function commit(host, {
     // the one the carry needed anyway; the machine lane's entries come from
     // the same answer.
     const carried = ref && replacesTree(host) ? await branchTree(host, ref, prefix) : null;
+
+    // The check, against the branch's project files as they stand (above).
+    let send = upload;
+    let drop = removed;
+    const conflicts = [];
+    if (check) {
+      const current = carried ? carried.project : ref ? await treeIndex(host, ref, prefix) : new Map();
+      send = [];
+      drop = new Map();
+      for (const write of upload) {
+        const theirs = current.get(write.path);
+        if (theirs === write.id) continue;
+        const base = index.get(write.path);
+        if (theirs !== base && !forced.has(write.path)) {
+          conflicts.push({ path: write.path, base: base ?? null, theirs: theirs ?? null, ours: write.id });
+          continue;
+        }
+        // A merging host replaces the blob the branch has now.
+        if (!replacesTree(host)) write.replaces = theirs;
+        send.push(write);
+      }
+      for (const [path, base] of removed) {
+        const theirs = current.get(path);
+        if (theirs === undefined) continue;
+        if (theirs !== base && !forced.has(path)) {
+          conflicts.push({ path, base, theirs, ours: null });
+          continue;
+        }
+        drop.set(path, theirs);
+      }
+    }
+    // A file held back stays at what this session started from.
+    const kept = new Map(session);
+    for (const conflict of conflicts) {
+      if (conflict.base === null) kept.delete(conflict.path);
+      else kept.set(conflict.path, conflict.base);
+    }
+    const changed = send.length + drop.size;
+    if (!changed) return { commit: null, index: kept, files: 0, requests: 0, conflicts };
+
     const base = carried ? carried.project : new Map(entries);
-    for (const write of upload) base.set(write.path, write.id);
-    for (const path of removed.keys()) base.delete(path);
+    for (const write of send) base.set(write.path, write.id);
+    for (const path of drop.keys()) base.delete(path);
     try {
       const committed = await host.commit({
         branch, parent: ref ? ref.commit : null, branchExists: !!ref,
         message: message || `project: ${changed} file${changed === 1 ? "" : "s"} changed`,
-        files: fileList(upload, base, prefix, carried ? carried.foreign : []),
-        removed: [...removed].map(([path, id]) => ({ path: prefix + path, id }))
+        files: fileList(send, base, prefix, carried ? carried.foreign : []),
+        removed: [...drop].map(([path, id]) => ({ path: prefix + path, id }))
       });
       return {
-        commit: committed.commit, index: session, files: changed,
-        requests: committed.requests || 0
+        commit: committed.commit, index: kept, files: changed,
+        requests: committed.requests || 0, conflicts
       };
     } catch (err) {
       const lost = isLostRace(err);

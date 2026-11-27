@@ -833,6 +833,14 @@ async function branchSessionSection(branch) {
     await page(`document.getElementById("opening").hidden && window.__smoke.view.state.readOnly === false && document.querySelectorAll("#filetree .tree-file").length > 0`));
   await sleep(3000);
   record("and the machine stays off", !(await page(`window.__smoke.state.booted`)) && !/booted in/.test(await consoleText()));
+  const machineUi = () => page(`({ machine: document.documentElement.dataset.machine,
+    dot: document.getElementById("machineDot").title,
+    start: !!document.getElementById("startMachine") && !document.getElementById("startMachine").hidden,
+    bootlog: document.getElementById("bootlog").textContent, lint: document.getElementById("lint").title })`);
+  const offUi = await machineUi();
+  record("the page says the machine is off: the rail's dot, a Start button by the terminal, the boot log, chktex",
+    offUi.machine === "off" && /machine is off/.test(offUi.dot) && offUi.start && /has not started/.test(offUi.bootlog) && /Needs the machine/.test(offUi.lint),
+    JSON.stringify(offUi));
 
   const mark = `% edited without the machine ${RUN}`;
   await page(`(() => { const v = window.__smoke.view; v.dispatch({ changes: { from: v.state.doc.length, insert: ${JSON.stringify(`${mark}\n`)} } }); return true; })()`);
@@ -896,6 +904,9 @@ async function branchSessionSection(branch) {
   const up = await waitFor("the machine", `window.__smoke.state.booted && /booted in/.test(document.getElementById("log").textContent)`, 240000);
   record("the terminal starts the machine", up);
   // The session's lease passed to the machine's boot, not lost to it (measured on github.com).
+  const onUi = await machineUi();
+  record("then that it runs: the dot, no Start button, the boot log is the boot's",
+    onUi.machine === "on" && /running/.test(onUi.dot) && !onUi.start && !/has not started/.test(onUi.bootlog), JSON.stringify(onUi).slice(0, 300));
   record("and this tab still holds the lease", await waitFor("the lease", `window.__smoke.state.syncable === true && !window.__smoke.state.leaseWait`, 30000));
   // The console shows the command as typed; only its output says 42.
   record("whose disk has the session's edit", await waitFor("grep", `document.getElementById("term").textContent.includes("on-disk-42")`, 60000),

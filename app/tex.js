@@ -641,6 +641,40 @@ async function openBranchSession(seen) {
   preloadBusytex();
   document.documentElement.dataset.glance = "shown";
   presentPdf(seen).catch(() => {});
+  setMachineState("off");
+}
+
+/**
+ * Whether the machine runs, for the page to say so: "off" in a session
+ * without it, "starting" while a boot runs, "on" after. Published as
+ * data-machine on the root element (the editor page's rail draws it), and
+ * what only the machine does says so while it is off: the terminal offers
+ * to start it, the boot log says none has run, chktex is greyed with why.
+ */
+function setMachineState(value) {
+  document.documentElement.dataset.machine = value;
+  const off = value === "off";
+  let start = document.getElementById("startMachine");
+  if (!start && off) {
+    start = document.createElement("button");
+    start.id = "startMachine";
+    start.type = "button";
+    start.className = "btn";
+    start.textContent = "Start the machine";
+    start.title = "Boot this project's machine (about 10 to 20 s): the terminal, the machine's own compiler and chktex run there";
+    start.style.cssText = "margin-left:8px;flex:none";
+    start.addEventListener("click", () => { needMachine("you started it").catch(report); });
+    $("termInput").insertAdjacentElement("afterend", start);
+  }
+  if (start) start.hidden = !off;
+  const bootlog = $("bootlog");
+  if (off && !bootlog.textContent) {
+    bootlog.textContent = "The machine has not started in this session. It starts when something needs it: " +
+      "the terminal, or the machine's own compiler.";
+    bootlog.dataset.placeholder = "1";
+  }
+  $("lint").title = off ? "Needs the machine: chktex runs there. Start it from the terminal." : "";
+  termPlaceholder();
 }
 
 /** The last GitHub build's PDF, on screen until a compile shows another. */
@@ -821,6 +855,7 @@ $("boot").addEventListener("click", async () => {
   if (!state.host) { status("Connect first.", "bad"); return; }
   // The branch field names the machine from here on; it unlocks if boot fails.
   enable(["boot", "connect", "branch"], false);
+  setMachineState("starting");
   const branch = $("branch").value.trim() || `tex-${Date.now().toString(36)}`;
   $("branch").value = branch;
   try { localStorage.setItem("tex.branch", branch); } catch { /* ignore */ }
@@ -1340,6 +1375,7 @@ $("boot").addEventListener("click", async () => {
     }
     // The WASM pdfLaTeX lane's packs, when that is what this tab compiles with.
     state.bootDone = true;
+    setMachineState("on");
     // A branch session that asked for the machine carries on (needMachine()).
     state.onBooted?.resolve();
     state.onBooted = null;
@@ -1349,6 +1385,7 @@ $("boot").addEventListener("click", async () => {
     bootHold?.();
     state.bootFailed = true;
     state.onBooted?.reject(err);
+    setMachineState("off");
     state.onBooted = null;
     log("ERROR: " + err.message, "bad");
     status(err.message, "bad");
@@ -6864,6 +6901,7 @@ $("term").addEventListener("blur", () => {
 /** Capture starts before the machine's first byte and stops at the prompt. */
 function startBootLog() {
   $("bootlog").textContent = "";
+  delete $("bootlog").dataset.placeholder;
   panel.bootLines = 0;
   panel.bootCapturing = true;
   showPanel("console");
@@ -6934,7 +6972,7 @@ function interruptGuest() {
 /** The prompt line names the directory commands run in and the open file. */
 function termPlaceholder() {
   if (branchMode()) {
-    $("termInput").placeholder = "a command starts the machine, then runs in its TeX chroot at /project";
+    $("termInput").placeholder = "the machine is off: a command starts it (about 10 to 20 s), then runs at /project";
     return;
   }
   const open = state.currentFile ? ` — ${state.currentFile} is open` : "";

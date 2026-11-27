@@ -339,12 +339,39 @@ function opened() {
   refreshChecks();
 }
 
-// The newest console line is the step the boot is on.
+// The step the opening is on, in plain words: the console's own lines say
+// "restored 13 chunks" and "disk mounted", which mean nothing to a writer
+// (the boot log button is there for whoever wants them).
+const STEPS = [
+  [/without its machine|project files? from the branch/, "Reading the project's files"],
+  [/^booting a |restoring|restored \d+ chunks|of the image ahead|saved machine|shell is up/, "Starting the machine"],
+  [/disk mounted|pulled from the branch|project: /, "Bringing the files onto the machine"],
+  [/held by|takes it over|lease/, "Checking who else has it open"],
+  [/booted in/, "Ready"]
+];
 new MutationObserver(() => {
-  if (opening.hidden) return;
+  if (opening.hidden || opening.classList.contains("failed")) return;
   const last = $("log").lastElementChild;
-  if (last && !opening.classList.contains("failed")) $("openingStep").textContent = last.textContent;
+  const step = last && STEPS.find(([pattern]) => pattern.test(last.textContent));
+  if (step) $("openingStep").textContent = `${step[1]}...`;
 }).observe($("log"), { childList: true });
+
+// The machine's dot in the rail: what it is, and the terminal, where it starts.
+const MACHINE = {
+  off: "The machine is off: this project edits and compiles without it. The terminal starts it.",
+  starting: "The machine is starting.",
+  on: "The machine is running: the terminal, its compiler and chktex are there."
+};
+function showMachine() {
+  const value = document.documentElement.dataset.machine;
+  $("machineDot").title = MACHINE[value] || "The machine";
+  $("machineDot").hidden = !value;
+}
+new MutationObserver(showMachine).observe(document.documentElement, { attributes: true, attributeFilter: ["data-machine"] });
+showMachine();
+$("machineDot").addEventListener("click", () => {
+  if (!(panelShown() && activeTab() === "term")) document.querySelector('[data-rail="term"]').click();
+});
 
 new MutationObserver(() => { if (booted()) opened(); })
   .observe($("switch"), { attributes: true, attributeFilter: ["disabled"] });

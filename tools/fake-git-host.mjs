@@ -24,6 +24,15 @@
 // of the process; `snapshot()` lets a driver look at it. Latency is modelled
 // in one place, on demand: `holdRef()` keeps a branch's ref updates open for
 // a while, so a driver can act while a commit is still out.
+//
+// GitHub Actions, as the GitHub engine meets it (src/tex/actions.js): the
+// contents API for the workflow file, a dispatch (404 without the file), a
+// run that is queued, then in progress, then done, and a runner that does
+// what tools/actions/rrd-compile.yml does with its result -- a parentless
+// commit of the PDF, log, synctex and build.json on `<branch>-pdf`. It
+// compiles nothing: the PDF is one page naming the build, and `builds`
+// records the main document's text as the runner read it off the branch,
+// which is what a driver checks (the edits reached the branch first).
 
 import { createHash } from "node:crypto";
 
@@ -47,6 +56,9 @@ export function createFakeGitHost({ owner = "smoke", repo = "rrd", login = "smok
   const log = [];              // every request, for a driver's assertions
   const hold = { name: null, ms: 0, open: 0 };
   let clock = Date.UTC(2026, 9, 19, 9, 0, 0);
+  const contents = new Map();  // path -> Buffer, the default branch's files the contents API wrote
+  const runs = [];             // GitHub Actions runs
+  const builds = [];           // what the fake runner compiled: inputs and the main document's text
 
   const prefix = `/repos/${owner}/${repo}`;
 
@@ -215,7 +227,91 @@ export function createFakeGitHost({ owner = "smoke", repo = "rrd", login = "smok
       if (!refs.delete(name)) return fail(res, 422, "Reference does not exist");
       res.writeHead(204); res.end(); return;
     }
+
+    // --- Actions ---------------------------------------------------------
+    if ((m = rest.match(/^\/contents\/(.+)$/))) {
+      const file = decodeURIComponent(m[1]);
+      if (method === "GET") {
+        if (!contents.has(file)) return fail(res, 404, "Not Found");
+        const bytes = contents.get(file);
+        return json(res, 200, { path: file, sha: gitBlobId(bytes), encoding: "base64", content: bytes.toString("base64") });
+      }
+      if (method === "PUT") {
+        const { content, sha } = await body(req);
+        if (contents.has(file) && sha !== gitBlobId(contents.get(file))) return fail(res, 409, `${file} does not match ${sha}`);
+        const bytes = Buffer.from(content || "", "base64");
+        contents.set(file, bytes);
+        return json(res, contents.size ? 200 : 201, { content: { path: file, sha: gitBlobId(bytes) } });
+      }
+    }
+    if (method === "POST" && (m = rest.match(/^\/actions\/workflows\/([^/]+)\/dispatches$/))) {
+      const { ref, inputs = {}, return_run_details: details } = await body(req);
+      if (!contents.has(`.github/workflows/${m[1]}`)) return fail(res, 404, "Not Found");
+      // The workflow's concurrency group: a newer build of a branch cancels the one running.
+      for (const r of runs) {
+        if (r.inputs.branch === inputs.branch && r.status !== "completed") { r.status = "completed"; r.conclusion = "cancelled"; }
+      }
+      const run = { id: 9000 + runs.length, ref, inputs, status: "queued", conclusion: null,
+        html_url: `https://github.com/${owner}/${repo}/actions/runs/${9000 + runs.length}`,
+        display_title: `rrd compile ${inputs.build || ""}`, created_at: new Date().toISOString() };
+      runs.push(run);
+      setTimeout(() => { if (run.status === "queued") run.status = "in_progress"; }, 1000);
+      setTimeout(() => {
+        if (run.status === "completed") return;
+        try { land(run); run.conclusion = "success"; } catch { run.conclusion = "failure"; }
+        run.status = "completed";
+      }, 2500);
+      if (details) return json(res, 200, { workflow_run_id: run.id, run_url: run.html_url, html_url: run.html_url });
+      res.writeHead(204); res.end(); return;
+    }
+    if (method === "GET" && /^\/actions\/workflows\/[^/]+\/runs$/.test(rest)) {
+      return json(res, 200, { total_count: runs.length, workflow_runs: [...runs].reverse() });
+    }
+    if ((m = rest.match(/^\/actions\/runs\/(\d+)(\/cancel)?$/))) {
+      const run = runs.find((r) => r.id === Number(m[1]));
+      if (!run) return fail(res, 404, "Not Found");
+      if (method === "POST" && m[2]) {
+        if (run.status !== "completed") { run.status = "completed"; run.conclusion = "cancelled"; }
+        return json(res, 202, {});
+      }
+      if (method === "GET" && !m[2]) return json(res, 200, run);
+    }
     return fail(res, 404, `not modelled: ${method} ${rest}`);
+  }
+
+  /** The runner's work, as rrd-compile.yml does it, minus the TeX. */
+  function land(run) {
+    const { branch, main, compiler, build } = run.inputs;
+    const source = snapshot(branch);
+    const text = source && source.read(`project/${main}`);
+    if (!text) throw new Error(`no project/${main} on ${branch}`);
+    builds.push({ inputs: run.inputs, text: text.toString("utf8") });
+    const job = main.replace(/\.tex$/, "");
+    const pdf = tinyPdf(`GitHub build ${build}`);
+    const log = `This is pdfTeX, Version 3.141592653-2.6-1.40.29 (TeX Live 2026) (fake runner)\n` +
+      `(./${main}\n)\nOutput written on ${job}.pdf (1 page, ${pdf.length} bytes).\nTranscript written on ${job}.log.\n`;
+    const record = { build, branch, commit: source.head, main, compiler, image: "fake", source: "cache", cache: "hit",
+      texlive: "TeX Live (https://tug.org/texlive) version 2026", engine: "pdfTeX (fake runner)",
+      latexmk: 0, pdf: true, ms: { checkout: 900, pull: 400, compile: 700, job: 2100 } };
+    const files = [
+      ["build.json", Buffer.from(JSON.stringify(record, null, 2))],
+      [`${job}.pdf`, pdf],
+      [`${job}.log`, Buffer.from(log)],
+      ["latexmk.txt", Buffer.from(`Rc files read:\nLatexmk: applying rule '${compiler}'...\n`)]
+    ];
+    const list = files.map(([path, bytes]) => {
+      const id = gitBlobId(bytes);
+      blobs.set(id, bytes);
+      return { path, sha: id, size: bytes.length };
+    }).sort((a, b) => (a.path < b.path ? -1 : 1));
+    const tree = treeId(list);
+    trees.set(tree, list);
+    clock += 1000;
+    const date = new Date(clock).toISOString();
+    const message = `build: ${main} (${compiler}) from ${source.head}`;
+    const id = sha1(JSON.stringify([message, tree, [], date]));
+    commits.set(id, { tree, parents: [], message, date });
+    refs.set(`heads/${branch}-pdf`, id);
   }
 
   function isAncestor(ancestor, of) {
@@ -258,5 +354,25 @@ export function createFakeGitHost({ owner = "smoke", repo = "rrd", login = "smok
     hold.ms = ms;
   }
 
-  return { handle, snapshot, log, owner, repo, holdRef, held: () => hold.open };
+  return { handle, snapshot, log, owner, repo, holdRef, held: () => hold.open, contents, runs, builds };
+}
+
+/** A one-page PDF that says `text`, with a correct cross-reference table. */
+function tinyPdf(text) {
+  const content = `BT /F1 24 Tf 72 700 Td (${String(text).replace(/[()\\]/g, "")}) Tj ET`;
+  const objects = [
+    "<< /Type /Catalog /Pages 2 0 R >>",
+    "<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+    "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents 4 0 R /Resources << /Font << /F1 5 0 R >> >> >>",
+    `<< /Length ${content.length} >>\nstream\n${content}\nendstream`,
+    "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>"
+  ];
+  let out = "%PDF-1.4\n";
+  const offsets = [];
+  objects.forEach((object, i) => { offsets.push(out.length); out += `${i + 1} 0 obj\n${object}\nendobj\n`; });
+  const xref = out.length;
+  out += `xref\n0 ${objects.length + 1}\n0000000000 65535 f \n` +
+    offsets.map((n) => `${String(n).padStart(10, "0")} 00000 n \n`).join("") +
+    `trailer\n<< /Size ${objects.length + 1} /Root 1 0 R >>\nstartxref\n${xref}\n%%EOF\n`;
+  return Buffer.from(out, "latin1");
 }

@@ -79,6 +79,22 @@ repository, keyed by the page's hostname: there is no URL parameter for it,
 because a link carrying one would be a way to run someone's code beside the
 token. Pin a base to one build and serve it over HTTPS.
 
+**A GitHub build runs in the user's own repository.** The GitHub engine
+(`src/tex/actions.js`) compiles on GitHub Actions with a workflow the page
+writes to the repository's default branch, and only after the user says yes:
+writing it is a commit, and the builds spend the repository's minutes. The
+document goes nowhere new: the runner reads the branch the project already
+lives on, and its PDF goes back to the same repository (`<branch>-pdf`). The
+workflow takes the branch, main document and compiler as inputs and hands
+them to its scripts as environment variables, never as expressions spliced
+into a script, so a branch name cannot be run as shell; it checks each
+before use. TeX runs with no network and as the runner's user, so a
+document's shell escape or `latexmkrc` reaches its own checkout and the
+runner's throwaway disk. The workflow's token can write the repository's
+contents (it pushes the build's ref), as any workflow given
+`contents: write` can; nothing in the job runs code from outside the
+repository but the texlive/texlive image and GitHub's own actions.
+
 **The control plane is reachable only from the guest.** It listens on the tab's
 address on an emulated link with two hosts on it. Nothing outside the browser can
 route to it.

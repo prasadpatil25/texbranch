@@ -321,6 +321,9 @@ const opening = $("opening");
 let bootStarted = $("boot").disabled;
 
 function failed(message) {
+  // Back over the editor if the glance (below) had put it away.
+  opening.hidden = false;
+  opening.classList.remove("done");
   opening.classList.add("failed");
   $("openingStep").textContent = "The project did not open.";
   $("openingError").hidden = !message;
@@ -345,6 +348,12 @@ new MutationObserver(() => {
 
 new MutationObserver(() => { if (booted()) opened(); })
   .observe($("switch"), { attributes: true, attributeFilter: ["disabled"] });
+
+// The branch's files are on screen before the machine is up (tex.js
+// showGlance()): the opening screen steps aside for them, and the status
+// line says the boot goes on.
+new MutationObserver(() => { if (document.documentElement.dataset.glance && !opening.hidden) opened(); })
+  .observe(document.documentElement, { attributes: true, attributeFilter: ["data-glance"] });
 
 new MutationObserver(() => {
   if (booted()) return;

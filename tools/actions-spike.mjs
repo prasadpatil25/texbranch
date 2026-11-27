@@ -17,9 +17,19 @@
 // which it deletes with its -pdf ref unless --keep. The token comes from
 // the environment (GH_TOKEN or GITHUB_TOKEN) and is never printed.
 //
+// Round 1 makes each branch; every later round edits its main document
+// and builds again, after waiting for the repository's runs to settle (the
+// job that rebuilds the repository's own TeX Live from a traced build). So
+// round 1 shows a build with nothing kept, and the rounds after it what a
+// user's next compiles cost: the own copy and the last compile's files.
+// Measured from no own copy (five samples, three rounds): 55-104 s, then
+// 15-25 s. The table's `tree` says which TeX Live a build began on
+// ("own+whole": the copy lacked something), `carried` how many files the
+// last build left it.
+//
 //   $env:GH_TOKEN = (gh auth token); $env:RRD_REPO = "owner/sandbox"
-//   node tools/actions-spike.mjs [--rounds 2] [--only etsii,inria]
-//                                [--medium] [--keep] [--out results.json]
+//   node tools/actions-spike.mjs [--source cache] [--rounds 3] [--only etsii,inria]
+//                                [--clean] [--medium] [--keep] [--out results.json]
 //
 // A private repository spends Actions minutes (about 2,000 a month on the
 // Free plan); a round of the five samples is five jobs of a few minutes.
@@ -156,6 +166,25 @@ async function makeBranch(branch, files) {
   return files.reduce((sum, file) => sum + file.bytes.length, 0);
 }
 
+// A later round edits the main document, as a user would between compiles:
+// the build after it is the one the carried files are for.
+async function editBranch(branch, sample, round) {
+  const { json: ref } = await api("GET", `/repos/${repo}/git/ref/heads/${encodeURIComponent(branch)}`);
+  const { json: commit } = await api("GET", `/repos/${repo}/git/commits/${ref.object.sha}`);
+  const main = sampleFiles(sample).find((f) => f.path === sample.main);
+  const bytes = Buffer.concat([Buffer.from(main.bytes), Buffer.from(`
+% edited for round ${round}
+`)]);
+  const { json: blob } = await api("POST", `/repos/${repo}/git/blobs`, { content: bytes.toString("base64"), encoding: "base64" });
+  const { json: tree } = await api("POST", `/repos/${repo}/git/trees`, {
+    base_tree: commit.tree.sha, tree: [{ path: `project/${sample.main}`, mode: "100644", type: "blob", sha: blob.sha }]
+  });
+  const { json: next } = await api("POST", `/repos/${repo}/git/commits`, {
+    message: `project: edit for round ${round}`, tree: tree.sha, parents: [ref.object.sha]
+  });
+  await api("PATCH", `/repos/${repo}/git/refs/heads/${encodeURIComponent(branch)}`, { sha: next.sha });
+}
+
 async function deleteRef(branch) {
   await api("DELETE", `/repos/${repo}/git/refs/heads/${encodeURIComponent(branch)}`, null, { allow: [404, 422] });
 }
@@ -196,14 +225,15 @@ async function pdfSize(branch, job) {
 }
 
 async function oneBuild(sample, image, round, defaultBranch, made) {
-  const branch = `opencode-ci-${sample.name}-${run}-${image.replace(/^latest-?/, "") || "full"}-${round}`;
+  // One branch a sample: round 1 makes it, each later round edits it.
+  const branch = `opencode-ci-${sample.name}-${run}-${image.replace(/^latest-?/, "") || "full"}`;
   const files = sampleFiles(sample);
   made.add(branch);
-  const bytes = await makeBranch(branch, files);
+  const bytes = round === 1 ? await makeBranch(branch, files) : (await editBranch(branch, sample, round), 0);
   const build = `${branch}-${Date.now().toString(36)}`;
   const since = new Date(Date.now() - 60_000).toISOString();
   const started = Date.now();
-  const body = { ref: defaultBranch, inputs: { branch, main: sample.main, compiler: sample.compiler, image, build, source: SOURCE, ...(flag("--debug") ? { debug: "1" } : {}) } };
+  const body = { ref: defaultBranch, inputs: { branch, main: sample.main, compiler: sample.compiler, image, build, source: SOURCE, ...(flag("--clean") ? { clean: "1" } : {}), ...(flag("--debug") ? { debug: "1" } : {}) } };
   const path = `/repos/${repo}/actions/workflows/${WORKFLOW}/dispatches`;
   // Newer GitHub answers the run's id when asked; an older one may refuse
   // the field, and then the run is found by its name.
@@ -234,6 +264,14 @@ async function oneBuild(sample, image, round, defaultBranch, made) {
 
 // -- the run ------------------------------------------------------------------
 
+async function settle() {
+  for (let tries = 0; tries < 120; tries++) {
+    const { json } = await api("GET", `/repos/${repo}/actions/workflows/${WORKFLOW}/runs?per_page=20`);
+    if (!json.workflow_runs.some((r) => r.status !== "completed")) return;
+    await wait(10_000);
+  }
+}
+
 const seconds = (ms) => (Number.isFinite(ms) ? (ms / 1000).toFixed(1) : "-");
 
 async function main() {
@@ -245,6 +283,10 @@ async function main() {
   const made = new Set();
   try {
     for (let round = 1; round <= rounds; round++) {
+      // A round after a build on the whole tree waits for the job that
+      // rebuilds the repository's own TeX Live from it; that copy is what
+      // the round measures.
+      if (round > 1) await settle();
       const jobs = [];
       for (const image of IMAGES) {
         for (const sample of SAMPLES) {
@@ -271,7 +313,7 @@ async function main() {
 
   console.log("");
   console.log(`source: ${SOURCE}`);
-  console.log("sample   image          round  result        files  queue s  checkout s  get TL s  compile s  job s  to PDF s  PDF KB  latexmk  cache");
+  console.log("sample   image          round  result        files  queue s  checkout s  get TL s  compile s  job s  to PDF s  PDF KB  latexmk  tree   carried");
   for (const r of results) {
     if (r.error) {
       console.log(`${r.sample.padEnd(8)} ${r.image.padEnd(14)} ${String(r.round).padEnd(6)} error: ${r.error}`);
@@ -283,7 +325,7 @@ async function main() {
       String(r.conclusion).padEnd(13), String(r.files).padStart(5),
       seconds(r.ms.queue).padStart(8), seconds(m.checkout).padStart(11), seconds(m.pull).padStart(9),
       seconds(m.compile).padStart(10), seconds(r.ms.job).padStart(6), seconds(r.ms.toPdf).padStart(9),
-      String(Math.round(r.pdfBytes / 1024)).padStart(7), String(r.record?.latexmk ?? "-").padStart(8), String(r.record?.cache ?? "-").padStart(6)
+      String(Math.round(r.pdfBytes / 1024)).padStart(7), String(r.record?.latexmk ?? "-").padStart(8), `  ${String(r.record?.tree ?? "-")}${r.record?.whole ? "+whole" : ""}`.padEnd(13), String(r.record?.carried ?? "-").padStart(4)
     ].join(" "));
   }
   const versions = results.find((r) => r.record)?.record;

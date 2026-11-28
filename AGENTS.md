@@ -385,7 +385,11 @@ machine on it, the boot pulls the files onto the new disk, and the
 machine's first commit follows the branch's head carrying them (see the
 `_branchCarry()` rule above). editor.html starts a browser that has not
 chosen an engine on the tab's (the classic page stays on the machine's), so
-no project boots until something asks for the machine. **A project remembers
+no project boots until something asks for the machine. Its opening screen's
+Open (the Boot button), pressed by a person (`event.isTrusted`; the page's
+own clicks boot), connects if the form has not and opens the project the
+same way (`openWithoutMachine()`, shared with `openFromUrl()`): it booted
+the machine whatever the engine. **A project remembers
 the engine, compiler and main document it was last compiled with** (`keepSettings()`): in
 the projects record, written when a compile runs with anything else, and in
 the page's URL (`engine=`, `compiler=`, `main=`), which the projects page writes from

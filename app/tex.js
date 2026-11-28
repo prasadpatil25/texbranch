@@ -486,40 +486,47 @@ async function openFromUrl() {
   $("token").value = auth.token;
   status(`Opening ${branch}…`, "idle");
   if (await connectRepository()) {
-    // A project compiled on GitHub or in the tab opens without its machine:
-    // the editor works on the branch's files, and the machine starts when
-    // something needs it (openBranchSession()). The tab's engine needs no
-    // GitHub, so that is any host's.
-    if ((state.wantGithubEngine && supportsActions(state.host)) || engineKind() === "wasm") {
-      let seen = null;
-      try {
-        let saved = null;
-        try { saved = localStorage.getItem(mainKey()); } catch { /* ignore */ }
-        seen = await glance(state.host, branch, { saved });
-        // A new project: its branch is made of its first files, with no
-        // machine (createProjectBranch()); the machine is made on it when
-        // something needs one.
-        if (!seen && !(await state.host.resolveRef(branch))) seen = await createProjectBranch(branch);
-      } catch (err) {
-        log(`could not read or make ${branch}'s files: ${err.message}; booting its machine`, "warn");
-      }
-      if (seen) {
-        try {
-          await openBranchSession(seen);
-          return;
-        } catch (err) {
-          log(`could not open ${branch} without its machine (${err.message}); booting it`, "warn");
-          state.branchSession = null;
-        }
-      }
-      if (seen) presentGlance(seen).catch(() => {});
-      $("boot").click();
-      return;
-    }
+    if (await openWithoutMachine(branch)) return;
     // The branch's files on screen while the machine boots behind them.
     showGlance(branch).catch((err) => log(`could not show ${branch}'s files before the boot: ${err.message}`, "warn"));
     $("boot").click();
   }
+}
+
+/**
+ * A project compiled on GitHub or in the tab opens without its machine:
+ * the editor works on the branch's files, and the machine starts when
+ * something needs it (openBranchSession()). The tab's engine needs no
+ * GitHub, so that is any host's. False when the engine is the machine's,
+ * for the caller to boot; true when it opened, or when it could not and
+ * booted the machine itself.
+ */
+async function openWithoutMachine(branch) {
+  if (!((state.wantGithubEngine && supportsActions(state.host)) || engineKind() === "wasm")) return false;
+  let seen = null;
+  try {
+    let saved = null;
+    try { saved = localStorage.getItem(mainKey()); } catch { /* ignore */ }
+    seen = await glance(state.host, branch, { saved });
+    // A new project: its branch is made of its first files, with no
+    // machine (createProjectBranch()); the machine is made on it when
+    // something needs one.
+    if (!seen && !(await state.host.resolveRef(branch))) seen = await createProjectBranch(branch);
+  } catch (err) {
+    log(`could not read or make ${branch}'s files: ${err.message}; booting its machine`, "warn");
+  }
+  if (seen) {
+    try {
+      await openBranchSession(seen);
+      return true;
+    } catch (err) {
+      log(`could not open ${branch} without its machine (${err.message}); booting it`, "warn");
+      state.branchSession = null;
+    }
+  }
+  if (seen) presentGlance(seen).catch(() => {});
+  $("boot").click();
+  return true;
 }
 
 // --- before the machine is up ----------------------------------------------------
@@ -969,7 +976,19 @@ function needMachine(reason) {
  * the measurement), one gigabyte of RAM (a warm pass needs it; the 128 MB
  * default will not hold the format).
  */
-$("boot").addEventListener("click", async () => {
+$("boot").addEventListener("click", async (event) => {
+  // The editor page's opening screen calls this button Open, and a person
+  // pressing it (a trusted click: the page's own clicks, when something
+  // needs the machine, are not) means "open the project": it connects when
+  // the form has not, and opens without the machine for GitHub or the tab's
+  // engine, as the projects page's link does. It booted the machine
+  // whatever the engine, and said "Connect first." before a Connect.
+  if (event.isTrusted && document.getElementById("opening") && !state.booted && !state.branchSession &&
+      !state.machineStarting && $("branch").value.trim()) {
+    if (!state.host && !(await connectRepository())) return;
+    githubEngineOption();
+    if (await openWithoutMachine($("branch").value.trim())) return;
+  }
   if (!state.host) { status("Connect first.", "bad"); return; }
   // The branch field names the machine from here on; it unlocks if boot fails.
   enable(["boot", "connect", "branch"], false);

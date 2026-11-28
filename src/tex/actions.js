@@ -46,8 +46,17 @@ export const WORKFLOW_FILE = "rrd-compile.yml";
 export const WORKFLOW_PATH = `.github/workflows/${WORKFLOW_FILE}`;
 /** The compilers the workflow runs (its latexmk -pdf, -pdfxe, -pdflua). */
 export const BUILD_COMPILERS = ["pdflatex", "xelatex", "lualatex"];
-/** The texlive/texlive tag, and where the runner gets it from. */
-export const IMAGE = "latest";
+/**
+ * The texlive/texlive image, and where the runner gets it from. Pinned by
+ * digest: `latest` is rebuilt every week and becomes TeX Live 2027 when
+ * that is released (about April 2027), and the machine and the tab are
+ * TeX Live 2026; a repository whose cached tree was evicted (7 days
+ * unused) would have copied the new release in. This is `latest` of
+ * 2026-11-22, TeX Live 2026. The tag stays for the reader; the digest
+ * decides. A new pin is a new cache key: each repository's first build
+ * after it copies the tree again (about four minutes).
+ */
+export const IMAGE = "latest@sha256:b20c42c2a5b1be892c26e6d3b896e9aa20350528ddd0d4444d23e5925ea1545d";
 export const SOURCE = "cache";
 
 /** The ref a branch's builds land on. */

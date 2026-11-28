@@ -6,8 +6,9 @@
 # page installs there when its GitHub engine is first used, after asking
 # (src/tex/actions.js, ensureWorkflow() in app/tex.js), and the one
 # tools/actions-spike.mjs measures. It is option B of the GitHub engine: the
-# official texlive/texlive image (TeX Live 2026 while that is the current
-# release) rather than the user's own 32-bit disk.
+# official texlive/texlive image, TeX Live 2026, pinned by digest by the
+# page (src/tex/actions.js IMAGE: `latest@sha256:...`), rather than the
+# user's own 32-bit disk.
 #
 # Where TeX Live comes from (source=cache, what the page asks for):
 # - The repository's own TeX Live first: the files its builds have opened,
@@ -125,7 +126,8 @@ jobs:
             image|cache) ;;
             *) echo "::error::unknown source $SOURCE"; exit 1 ;;
           esac
-          if ! printf '%s' "$TAG" | grep -Eq '^[A-Za-z0-9._-]{1,64}$'; then
+          # A tag, or a tag pinned to a digest (tag@sha256:...): the digest decides.
+          if ! printf '%s' "$TAG" | grep -Eq '^[A-Za-z0-9._-]{1,64}(@sha256:[0-9a-f]{64})?$'; then
             echo "::error::bad image tag"; exit 1
           fi
           if ! git check-ref-format "refs/heads/$BRANCH"; then

@@ -24,7 +24,6 @@ import { host } from "./net-broker.js";
 const V86_ROOT = "../spike-c";
 const SITE = "/tmp/www";        // a plain directory: this demo is about the network,
                                 // and pointing httpd at /disk/www is the same call
-const PROMPT = /[#$%>]\s*$/;
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
 export async function main({ machine = "1", onStep = console.log } = {}) {

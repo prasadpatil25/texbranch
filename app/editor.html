@@ -364,7 +364,11 @@ main.only-editor #editorGrip, main.only-pdf #editorGrip { display: none; }
 /* --- PDF ------------------------------------------------------------------------ */
 #pdfpane { position: relative; background: var(--pdf-bg); }
 #pdfpane > .head { flex-wrap: nowrap; }
-.compile-group { display: inline-flex; }
+.compile-group { display: inline-flex; align-items: stretch; }
+/* The options button's menu wrapper is a flex box, so the button takes the
+   Compile button's full height: as a block it kept its own 24 px of a 30 px
+   pair, top-aligned. */
+.compile-group > .menu { display: flex; }
 #compile { border-radius: 999px 0 0 999px !important; padding: 5px 14px 5px 12px !important; font-weight: 600; }
 #compile::before {
   content: ""; width: 14px; height: 14px; background: currentColor;
@@ -372,7 +376,7 @@ main.only-editor #editorGrip, main.only-pdf #editorGrip { display: none; }
           mask: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='2.4' stroke-linecap='round'%3E%3Cpath d='M20 11a8 8 0 1 0-2.3 5.7M20 5v6h-6'/%3E%3C/svg%3E") center / contain no-repeat;
 }
 #compile:not(.primary) { background: var(--crit-soft) !important; color: var(--crit) !important; border-color: var(--crit) !important; }
-#compileMenuBtn { border-radius: 0 999px 999px 0 !important; border-left: 1px solid rgba(0,0,0,.15) !important; padding: 5px 9px !important; background: var(--accent) !important; color: var(--accent-ink) !important; border-color: var(--accent) !important; }
+#compileMenuBtn { display: inline-flex; align-items: center; border-radius: 0 999px 999px 0 !important; border-left: 1px solid rgba(0,0,0,.15) !important; padding: 5px 9px !important; background: var(--accent) !important; color: var(--accent-ink) !important; border-color: var(--accent) !important; }
 .compile-pop { min-width: 290px; padding: 8px; }
 .compile-pop .row { display: grid; grid-template-columns: 96px 1fr; align-items: center; gap: 8px; padding: 4px 6px; }
 .compile-pop .row label { color: var(--ink-2); font-size: 12.5px; }

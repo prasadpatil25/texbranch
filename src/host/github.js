@@ -224,7 +224,15 @@ export class GitHubHost extends Host {
     return { login: user.login };
   }
 
-  async repositories({ limit = 300 } = {}) {
+  /**
+   * With `installed` (a GitHub App's user token): the repositories the app is
+   * installed on, from its installations. `/user/repos` answers such a token
+   * with every repository the user can reach, installed or not (measured on
+   * github.com: 16 listed, the app installed on 1), and a repository the app
+   * is not installed on refuses every request after it is picked.
+   */
+  async repositories({ limit = 300, installed = false } = {}) {
+    if (installed) return this.installedRepositories({ limit });
     const out = [];
     for (let page = 1; out.length < limit; page++) {
       const list = await this.request("GET", `/user/repos?per_page=100&sort=pushed&page=${page}`);
@@ -239,6 +247,29 @@ export class GitHubHost extends Host {
       if (!list || list.length < 100) break;
     }
     return out.slice(0, limit);
+  }
+
+  /** The repositories a GitHub App's installations reach, with the user's access, newest first. */
+  async installedRepositories({ limit = 300 } = {}) {
+    const out = [];
+    const listed = await this.request("GET", "/user/installations?per_page=100");
+    for (const installation of (listed && listed.installations) || []) {
+      for (let page = 1; out.length < limit; page++) {
+        const answer = await this.request("GET", `/user/installations/${installation.id}/repositories?per_page=100&page=${page}`);
+        const list = (answer && answer.repositories) || [];
+        for (const r of list) {
+          out.push({
+            fullName: r.full_name,
+            private: !!r.private,
+            // The user's own access to it; the app's write access is a given.
+            canWrite: !r.permissions || !!r.permissions.push,
+            when: r.pushed_at || r.updated_at || null
+          });
+        }
+        if (list.length < 100) break;
+      }
+    }
+    return out.sort((x, y) => String(y.when || "").localeCompare(String(x.when || ""))).slice(0, limit);
   }
 
   async readTree(treeSha) {

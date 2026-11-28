@@ -163,7 +163,7 @@ Get-ChildItem src/test*.mjs | ForEach-Object { node $_.FullName }   # all of the
 Each prints `N passed, 0 failed` and exits non-zero on failure. There is no
 shared test library: each file defines its own `check(name, ok, detail)` /
 `eq` / `same` helpers and a header comment saying why the suite exists. Follow
-that shape when adding one. Current state: 52 suites, 3927 assertions, no
+that shape when adding one. Current state: 52 suites, 3929 assertions, no
 network, no tokens (`test-fake-github.mjs` self-skips with a reason when there
 is no POSIX shell; `test-tex-xz.mjs` compares with the system's `xz` -- Git
 Bash has one, PowerShell's PATH usually not -- and without it runs 5 of its
@@ -1090,7 +1090,10 @@ site's tabs, reading the stored sign-in again first: a refresh token works
 once, and another tab may have spent it. Both pages pass the renewal to
 their hosts (`renewal()` in `app/projects.js`, `tokenRenewal()` in
 `app/tex.js`, for the token the page opened with). The repository step
-links the app's install page, since it reaches only where it is installed.
+lists the app's installations' repositories (`installedRepositories()` in
+`src/host/github.js`; `/user/repos` answers an app token with every
+repository the user can reach, measured: 16 listed, the app installed on 1)
+and links the app's install page.
 The fake GitHub has a test app whose tokens expire after 40 s
 (`Iv23.test-app-do-not-trust` in `app/idp.js`); the smoke test signs in
 through it and sees the list's token renewed through the relay.

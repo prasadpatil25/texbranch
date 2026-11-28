@@ -98,6 +98,17 @@ export function createFakeGitHost({ owner = "smoke", repo = "rrd", login = "smok
         full_name: `${owner}/${repo}`, private: true, permissions: { push: true }, pushed_at: new Date(clock).toISOString()
       }]);
     }
+    // A GitHub App sign-in lists what the app is installed on, as GitHub does:
+    // the installations, then each one's repositories with the user's access.
+    if (method === "GET" && route === "/user/installations") {
+      return json(res, 200, { total_count: 1, installations: [{ id: 1, app_slug: "texbranch-test",
+        account: { login: owner }, repository_selection: "selected" }] });
+    }
+    if (method === "GET" && route === "/user/installations/1/repositories") {
+      return json(res, 200, Number(url.searchParams.get("page") || 1) > 1 ? { total_count: 1, repositories: [] } : {
+        total_count: 1, repositories: [{ full_name: `${owner}/${repo}`, private: true, permissions: { push: true },
+          pushed_at: new Date(clock).toISOString() }] });
+    }
     // The projects page's one query (GitHubHost.listBranches): every ref under
     // refs/heads/ with its head commit, in one page. The query's text is not
     // read; its answer is shaped as GitHub's.

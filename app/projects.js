@@ -24,7 +24,7 @@ import { DeviceLogin } from "../src/host/device-flow.js";
 import { loadSignin } from "../src/host/signin.js";
 import { zip, unzip, projectEntries } from "../src/tex/zip.js";
 import {
-  projectsOf, titleOf, slugify, branchProblem, copyName, relativeTime, refsOf,
+  projectsOf, titleOf, slugify, branchProblem, relativeTime, refsOf,
   copyProject, deleteProject, projectFiles, readAuth, writeAuth, clearAuth
 } from "../src/tex/projects.js";
 import {

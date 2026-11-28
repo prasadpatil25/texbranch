@@ -18,8 +18,7 @@
 //   node src/analysis/publish-cost.mjs --latex
 
 import { publish } from "../core/publish.js";
-import { compareHosts, GitHubHost, GitLabHost, ForgejoHost } from "../host/index.js";
-import { blobId } from "../core/objectid.js";
+import { compareHosts } from "../host/index.js";
 
 const encoder = new TextEncoder();
 

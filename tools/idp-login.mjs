@@ -29,7 +29,7 @@
 //   --no-open      print the URL instead of opening a browser
 
 import http from "node:http";
-import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
 import { spawn } from "node:child_process";
 
 const args = process.argv.slice(2);

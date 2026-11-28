@@ -9,7 +9,7 @@
 
 import { startGateway, PROXY_URL } from "./net/gateway.js";
 import { NetStack } from "./net/stack.js";
-import { encodeRequest, ResponseParser } from "./net/http.js";
+import { ResponseParser } from "./net/http.js";
 import {
   ARP_OP, ETHERTYPE, FLAG, PROTO,
   decodeArp, decodeEthernet, decodeIp, decodeTcp,

@@ -8,7 +8,7 @@
 //
 // Run with: node src/test-tex-files.mjs
 
-import { write, read, maybeRead, readDiskFile, list, remove, apply, safePath, treeFiles, containerFiles, shellPrograms, PROJECT_DIR } from "./tex/files.js";
+import { write, read, maybeRead, readDiskFile, list, remove, apply, treeFiles, containerFiles, shellPrograms, PROJECT_DIR } from "./tex/files.js";
 import { MountError, MISSING, UNKNOWN } from "./guest/fs.js";
 import { PROFILE, checkJob } from "./tex/profile.js";
 import { readFileSync, writeFileSync, mkdirSync, mkdtempSync, rmSync, existsSync, chmodSync, readdirSync } from "node:fs";

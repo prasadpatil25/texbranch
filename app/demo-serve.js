@@ -27,7 +27,7 @@ import { Governor } from "../src/core/governor.js";
 import { Terminal } from "../src/ui/terminal.js";
 import { attachKeyboard } from "./terminal-input.js";
 import { makeRunner } from "../src/guest/runner.js";
-import { rc, atPrompt } from "../src/guest/fs.js";
+import { atPrompt } from "../src/guest/fs.js";
 import * as fs from "../src/guest/fs.js";
 import { V86Net } from "../src/device/net.js";
 import { MemoryHost } from "./demo-loop.js";
@@ -184,7 +184,3 @@ export async function main({
   };
 }
 
-/** Escape for a single-quoted shell string: end the quoting, emit a quote, resume. */
-function shellQuote(text) {
-  return String(text).replace(/'/g, "'\\''");
-}

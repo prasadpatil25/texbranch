@@ -25,14 +25,18 @@ function signedOut(message) {
 }
 
 /**
- * The stored sign-in's fields from a token exchange's answer: an app's
- * refresh token and both expiry times. An answer without a refresh token
- * (an OAuth App's, which does not expire) adds none.
+ * The stored sign-in's fields from a token exchange's answer. `app`: it was
+ * the GitHub App that signed in -- said by the caller, from the client it
+ * used, never guessed from the answer: an OAuth App that opted into expiring
+ * tokens answers a refresh token too, and taken for the app, its token was
+ * sent to the app's installations endpoint (403, measured on the live
+ * site). A refresh token adds it and both expiry times, whichever client.
  */
-export function appFields(answer, now = Date.now()) {
-  if (!answer || !answer.refresh_token) return {};
+export function appFields(answer, now = Date.now(), app = false) {
+  const fields = app ? { app: true } : {};
+  if (!answer || !answer.refresh_token) return fields;
   return {
-    app: true,
+    ...fields,
     refresh: answer.refresh_token,
     expiresAt: now + (Number(answer.expires_in) || 8 * 3600) * 1000,
     refreshExpiresAt: answer.refresh_token_expires_in ? now + Number(answer.refresh_token_expires_in) * 1000 : 0
@@ -50,7 +54,7 @@ export function githubAppRenewer({ signin, stores, readAuth, writeAuth, fetchImp
   return ({ token, force = false } = {}) => {
     const run = async () => {
       const stored = readAuth(stores);
-      if (!stored || !stored.app || !stored.refresh) {
+      if (!stored || !stored.refresh) {
         throw signedOut("This browser no longer holds the GitHub sign-in: sign in again on the projects page.");
       }
       // Another tab renewed it meanwhile: its token, unspent.
@@ -60,18 +64,20 @@ export function githubAppRenewer({ signin, stores, readAuth, writeAuth, fetchImp
       if (stored.refreshExpiresAt && now() >= stored.refreshExpiresAt) {
         throw signedOut("Your GitHub sign-in has expired (after six months): sign in again on the projects page.");
       }
-      if (!signin || !signin.app) throw signedOut("This site cannot renew the GitHub sign-in: sign in again on the projects page.");
+      // Renewed by the client that signed in: the GitHub App's, or the OAuth App's.
+      const client = stored.app ? signin && signin.app && signin.app.clientId : signin && signin.clientId;
+      if (!client) throw signedOut("This site cannot renew the GitHub sign-in: sign in again on the projects page.");
       const response = await doFetch(`${signin.relay}/login/oauth/access_token`, {
         method: "POST",
         headers: { "Content-Type": "application/x-www-form-urlencoded", Accept: "application/json" },
-        body: new URLSearchParams({ client_id: signin.app.clientId, grant_type: "refresh_token", refresh_token: stored.refresh }).toString()
+        body: new URLSearchParams({ client_id: client, grant_type: "refresh_token", refresh_token: stored.refresh }).toString()
       });
       const answer = await response.json().catch(() => ({}));
       if (!answer.access_token) {
         throw signedOut(`Your GitHub sign-in could not be renewed (${answer.error || `HTTP ${response.status}`}): ` +
           "sign in again on the projects page.");
       }
-      const next = { ...stored, token: answer.access_token, ...appFields(answer, now()) };
+      const next = { ...stored, token: answer.access_token, ...appFields(answer, now(), stored.app === true) };
       if (!next.refreshExpiresAt) next.refreshExpiresAt = stored.refreshExpiresAt;
       writeAuth(stores, next);
       return { token: next.token, expiresAt: next.expiresAt };

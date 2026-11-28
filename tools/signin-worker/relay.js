@@ -22,8 +22,9 @@
 // CLIENT_SECRET) and the GitHub App (APP_CLIENT_ID, with APP_CLIENT_SECRET),
 // which reaches only the repositories it is installed on and whose user
 // tokens expire after 8 hours. Renewing one -- grant_type=refresh_token --
-// needs that client's secret too, so the relay does it, for the GitHub
-// App's client only: an OAuth App token does not expire.
+// needs that client's secret too, so the relay does it, with the secret of
+// the client that asks: the GitHub App's, or the OAuth App's when it has
+// opted into expiring tokens (its answers then carry a refresh token too).
 //
 // What it will relay, so it is no open proxy and no one else's sign-in:
 // - those two paths, POST, form-encoded, at most 2 KB;
@@ -87,9 +88,8 @@ export async function relay(request, env, doFetch = fetch) {
   const secret = app ? env.APP_CLIENT_SECRET : env.CLIENT_SECRET;
 
   if (pathname === "/login/oauth/access_token" && fields.get("grant_type") === "refresh_token") {
-    // Renewing a GitHub App user token: its refresh token and the secret,
-    // nothing of either sign-in flow.
-    if (!app) return respond(400, { error: "refresh_not_allowed" }, cors);
+    // Renewing an expiring user token: its refresh token and its client's
+    // secret, nothing of either sign-in flow.
     if (!secret) return respond(501, { error: "web_flow_not_configured" }, cors);
     if (!fields.get("refresh_token")) return respond(400, { error: "refresh_token_required" }, cors);
     for (const name of [...WEB_FIELDS, "device_code", "scope"]) fields.delete(name);

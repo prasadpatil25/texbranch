@@ -1,0 +1,16 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">
+  <!-- Texbranch's mark, the Commit T: a T drawn as a git graph. As the app
+       icon: white on the app's teal. The pages draw the same paths inline. -->
+  <rect width="64" height="64" rx="15" fill="#14685A"/>
+  <g transform="translate(8.96 8.96) scale(0.72)" fill="none" stroke="#FFFFFF" stroke-width="7" stroke-linecap="round" stroke-linejoin="round">
+    <path d="M14 15H50"/>
+    <path d="M32 15V49"/>
+    <path d="M32 31C32 40 37 44 46 44"/>
+    <g fill="#FFFFFF" stroke="none">
+      <circle cx="14" cy="15" r="6"/>
+      <circle cx="50" cy="15" r="6"/>
+      <circle cx="32" cy="51" r="6"/>
+      <circle cx="47" cy="44" r="6"/>
+    </g>
+  </g>
+</svg>

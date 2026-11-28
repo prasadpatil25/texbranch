@@ -60,6 +60,8 @@ spikes/tex/lato.tar.xz
 spikes/tex/lato/
 spikes/tex/image/
 texs/
+# Scratch files: screenshots and the like.
+tmp/
 # Compile outputs beside the sample documents. Every compile rewrites them, so
 # tracked they only add noise to diffs (they were, once: a resume's .aux, .fls,
 # .log and .synctex.gz). The PDFs and the .bbl stay tracked: a submission's

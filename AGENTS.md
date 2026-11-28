@@ -95,7 +95,11 @@ spikes/tex/       TeX image pipeline: prepare.mjs, tlnet.mjs (the TeX Live 2026
                   pack-image.mjs (the image as zstd parts, booted when current); busytex.mjs
                   fetches the BusyTeX packs; extras/ holds the Lato and
                   Font Awesome 5 APKs vendor/tex-wasm's addons came from
-texs/             sample documents baked into the TeX image's /project
+texs/             sample documents baked into the TeX image's /project;
+                  local only (ignored, not in the repository: some are
+                  personal or the paper's), so suites that read them skip
+                  without them and the smoke tests' --resume, --rrd and the
+                  like need them in place
 tools/            bridge.mjs (loopback reach into a machine), fake-github.mjs;
                   actions/rrd-compile.yml (the GitHub engine's workflow, the
                   copy the page installs) and actions-spike.mjs (what it costs);

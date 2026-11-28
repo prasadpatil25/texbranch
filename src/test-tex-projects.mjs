@@ -145,6 +145,15 @@ console.log("auth storage");
   writeAuth({ session, local }, { kind: "github", token: "t3", remember: true });
   clearAuth({ session, local });
   check("sign out clears both", !session.getItem(AUTH_KEY) && !local.getItem(AUTH_KEY));
+  // A GitHub App sign-in: its expiring token, the refresh token and both expiry times travel with it.
+  writeAuth({ session, local }, { kind: "github", token: "ghu_1", repo: "me/papers", login: "me", remember: true,
+    app: true, refresh: "ghr_1", expiresAt: 1000, refreshExpiresAt: 9000 });
+  eq("a GitHub App sign-in keeps its refresh token and expiry times", readAuth({ session, local }),
+     { kind: "github", token: "ghu_1", repo: "me/papers", login: "me", remember: true,
+       app: true, refresh: "ghr_1", expiresAt: 1000, refreshExpiresAt: 9000 });
+  writeAuth({ session, local }, { kind: "github", token: "gho_2", remember: true });
+  eq("an OAuth App sign-in has none of them", Object.keys(readAuth({ session, local })).sort(), ["kind", "login", "remember", "repo", "token"]);
+  clearAuth({ session, local });
 }
 
 // ------------------------------------------------------------ actions on a host

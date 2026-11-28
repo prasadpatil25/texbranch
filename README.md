@@ -128,8 +128,12 @@ Your token stays in your browser and is sent only to your git host. *Sign in
 with GitHub* passes once through a small relay (a Cloudflare Worker), because
 GitHub's sign-in endpoints cannot be called from a page directly: the token
 comes back to your page through it, and it keeps nothing. It also holds the
-app's client secret, so the page never does. The GitHub app asks for `repo` (your projects are branches) and
-`workflow` (the one build file). `SECURITY.md` has the threat model and what
+app's client secret, so the page never does. *Sign in with GitHub* uses the
+Texbranch GitHub App: it reaches only the repositories you install it on,
+with permission to read and write their contents, run their builds and
+write the one build file, and its token expires after 8 hours and renews by
+itself. The earlier sign-in, which reaches all your repositories, is still
+offered under the button. `SECURITY.md` has the threat model and what
 was tested.
 
 ## Running it yourself

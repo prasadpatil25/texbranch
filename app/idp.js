@@ -604,6 +604,14 @@ export const GITHUB_CLIENTS = {
     secret: "test-client-secret-do-not-trust",
     device: false,
     callbacks: ["http://127.0.0.1:9000/_bridge/github/callback"]
+  },
+  // A GitHub App: its user tokens expire (here after 40 seconds, so a test
+  // sees one renewed) and come with refresh tokens, each good once.
+  "Iv23.test-app-do-not-trust": {
+    secret: "test-app-secret-do-not-trust",
+    device: false,
+    expire: 40,
+    callbacks: ["http://127.0.0.1:9000/_bridge/github/callback"]
   }
 };
 
@@ -612,6 +620,7 @@ export function githubClientFile(client) {
   return [
     `secret=${client.secret}`,
     `device=${client.device ? "on" : "off"}`,
+    ...(client.expire ? [`expire=${client.expire}`] : []),
     ...client.callbacks.map((url) => `callback=${url}`)
   ].join("\n");
 }
@@ -633,7 +642,8 @@ IDP=\${RRD_IDP:-__ROOT__}
 DEV=$IDP/device
 GHC=$IDP/gh-codes
 
-mkdir -p "$DEV" "$GHC" 2>/dev/null
+GHR=$IDP/gh-refresh
+mkdir -p "$DEV" "$GHC" "$GHR" 2>/dev/null
 
 # Which endpoint. busybox httpd puts whatever followed the script name into
 # PATH_INFO; when a host does not, the request line still carries it.
@@ -668,7 +678,7 @@ wants_json() { case "$HTTP_ACCEPT" in *application/json*) return 0 ;; esac; retu
 # These two are numbers in GitHub's JSON. Everything else is a string, and the
 # list is spelled out rather than guessed from the value because a user code of
 # all digits would otherwise turn into one.
-numeric() { case "$1" in expires_in|interval) return 0 ;; esac; return 1; }
+numeric() { case "$1" in expires_in|interval|refresh_token_expires_in) return 0 ;; esac; return 1; }
 
 # Answer with key=value pairs in whichever encoding was asked for.
 #
@@ -979,7 +989,40 @@ if [ "$route" = "/login/oauth/access_token" ]; then
         "error_description=a code_verifier is required when a code_challenge was sent"
     fi
 
+    # A GitHub App with expiring tokens (\`expire\` in its file): the token
+    # lives that many seconds and comes with a refresh token, kept until used.
+    expire=$(client_field "$client_id" expire)
+    if [ -n "$expire" ]; then
+      refresh=ghr_$(hex40)
+      echo "client_id=$client_id" > "$GHR/$refresh"
+      reply "200 OK" "access_token=ghu_$(hex40)" "token_type=bearer" "scope=" \\
+        "expires_in=$expire" "refresh_token=$refresh" "refresh_token_expires_in=15897600"
+    fi
+
     reply "200 OK" "access_token=ghu_$(hex40)" "token_type=bearer" "scope=$(get scope)"
+  fi
+
+  # Renewing a GitHub App's user token: the secret, and a refresh token this
+  # issued and nobody has used -- GitHub retires it with the answer, so a
+  # second renewal with it is refused, as a tab spending another tab's would be.
+  if [ "$grant" = "refresh_token" ]; then
+    secret=$(decode "$(field client_secret)")
+    refresh=$(safe "$(decode "$(field refresh_token)")")
+    [ -n "$secret" ] && [ "$secret" = "$(client_field "$client_id" secret)" ] || reply "200 OK" \\
+      "error=incorrect_client_credentials" \\
+      "error_description=The client_id and/or client_secret passed are incorrect."
+    record="$GHR/$refresh"
+    [ -n "$refresh" ] && [ -f "$record" ] || reply "200 OK" "error=bad_refresh_token" \\
+      "error_description=The refresh token passed is incorrect or expired."
+    owner=$(grep '^client_id=' "$record" | head -n 1 | cut -d= -f2-)
+    rm -f "$record"
+    [ "$owner" = "$client_id" ] || reply "200 OK" "error=bad_refresh_token" \\
+      "error_description=The refresh token passed is incorrect or expired."
+    expire=$(client_field "$client_id" expire)
+    next=ghr_$(hex40)
+    echo "client_id=$client_id" > "$GHR/$next"
+    reply "200 OK" "access_token=ghu_$(hex40)" "token_type=bearer" "scope=" \\
+      "expires_in=\${expire:-28800}" "refresh_token=$next" "refresh_token_expires_in=15897600"
   fi
 
   reply "200 OK" "error=unsupported_grant_type" \\

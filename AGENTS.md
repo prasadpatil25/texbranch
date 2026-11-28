@@ -163,7 +163,7 @@ Get-ChildItem src/test*.mjs | ForEach-Object { node $_.FullName }   # all of the
 Each prints `N passed, 0 failed` and exits non-zero on failure. There is no
 shared test library: each file defines its own `check(name, ok, detail)` /
 `eq` / `same` helpers and a header comment saying why the suite exists. Follow
-that shape when adding one. Current state: 51 suites, 3888 assertions, no
+that shape when adding one. Current state: 52 suites, 3927 assertions, no
 network, no tokens (`test-fake-github.mjs` self-skips with a reason when there
 is no POSIX shell; `test-tex-xz.mjs` compares with the system's `xz` -- Git
 Bash has one, PowerShell's PATH usually not -- and without it runs 5 of its
@@ -1074,6 +1074,26 @@ projects page (GitHub allows one per OAuth App, so a local run keeps the
 device flow through the bridge). The smoke test drives it against the fake
 GitHub in `app/idp.js`, which requires the secret and the verifier, with
 the smoke's projects page registered by `tools/fake-github.mjs --callback`.
+**With `app` in the entry (`{clientId, slug}`), the web flow signs in
+through the GitHub App** (`texbranch`, client `Iv23liPp6U07wzZpQk6h`;
+Contents, Actions and Workflows write, Metadata read; installed on chosen
+repositories), and the OAuth App stays one click away (`#githubClassic`).
+Its user token expires after 8 hours, so the sign-in record keeps `app`,
+`refresh`, `expiresAt` and `refreshExpiresAt` (`readAuth()`/`writeAuth()`
+in `src/tex/projects.js`), and every host request renews it
+(`renewToken()` in `src/host/adapter.js`): 5 minutes before it expires (at
+most half a short token's life), and once on a 401, one renewal shared by
+the requests that need it. The renewal itself (`src/host/session.js`) asks
+the relay with `grant_type=refresh_token` (the relay adds
+`APP_CLIENT_SECRET`, for the app's client only) under one Web Lock for the
+site's tabs, reading the stored sign-in again first: a refresh token works
+once, and another tab may have spent it. Both pages pass the renewal to
+their hosts (`renewal()` in `app/projects.js`, `tokenRenewal()` in
+`app/tex.js`, for the token the page opened with). The repository step
+links the app's install page, since it reaches only where it is installed.
+The fake GitHub has a test app whose tokens expire after 40 s
+(`Iv23.test-app-do-not-trust` in `app/idp.js`); the smoke test signs in
+through it and sees the list's token renewed through the relay.
 
 **Deploying on a static host.** GitHub Pages publishes the code (at most
 1 GB, no file over 100 MB); the files under `spikes/tex/` (about 2.3 GB with

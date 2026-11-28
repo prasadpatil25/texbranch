@@ -22,6 +22,7 @@
 import { createHost } from "../src/host/index.js";
 import { DeviceLogin } from "../src/host/device-flow.js";
 import { loadSignin } from "../src/host/signin.js";
+import { githubAppRenewer, appFields } from "../src/host/session.js";
 import { zip, unzip, projectEntries } from "../src/tex/zip.js";
 import {
   projectsOf, titleOf, slugify, branchProblem, relativeTime, refsOf,
@@ -68,6 +69,8 @@ const webReturn = takeWebReturn();
 // A development seam: ?api=<url> points the page at another API, such as the
 // in-memory host tools/fake-git-host.mjs serves. The editor has no such seam.
 const API = new URLSearchParams(location.search).get("api") || undefined;
+/** signin.json's entry for this site, read once: the sign-in, and the renewal of a GitHub App's token. */
+const signinReady = loadSignin();
 /** tools/bridge.mjs, which runs GitHub's device flow for a page (app/app.js does the same). */
 const BRIDGE = "http://localhost:9000";
 /** A project's engine and compiler as the editor's menus name them. */
@@ -108,8 +111,27 @@ const banner = (text, kind) => show($("banner"), text, kind);
 function hostFor(auth, { account = false } = {}) {
   const [owner, repo] = (auth.repo || "").split("/");
   return createHost(auth.kind, account
-    ? { token: auth.token, account: true, endpoint: API }
-    : { token: auth.token, owner, repo, endpoint: API });
+    ? { token: auth.token, account: true, endpoint: API, ...renewal(auth) }
+    : { token: auth.token, owner, repo, endpoint: API, ...renewal(auth) });
+}
+
+/**
+ * A GitHub App sign-in's token expires after 8 hours: the host renews it
+ * (src/host/adapter.js) through the relay, under one lock for every tab
+ * (src/host/session.js), and this page's copy of the sign-in follows.
+ */
+function renewal(auth) {
+  if (!auth || !auth.app) return {};
+  return {
+    expiresAt: auth.expiresAt,
+    renew: async (current) => {
+      const signin = await signinReady;
+      const next = await githubAppRenewer({ signin, stores: stores(), readAuth, writeAuth })(current);
+      const stored = readAuth(stores());
+      if (state.auth && stored && stored.app) Object.assign(state.auth, stored);
+      return next;
+    }
+  };
 }
 
 function editorUrl(branch, { seed = null } = {}) {
@@ -258,7 +280,9 @@ $("hostKind").addEventListener("change", () => {
  * static site's), or the bridge on loopback when it runs and can do it.
  */
 async function checkBridge() {
-  state.signin = await loadSignin();
+  state.signin = await signinReady;
+  // With a GitHub App, the earlier OAuth App stays offered for now, one click away.
+  $("githubClassic").hidden = !(state.signin && state.signin.app && state.signin.web);
   if (state.signin) { $("oauthBox").hidden = false; return; }
   try {
     const status = await (await fetch(`${BRIDGE}/_bridge/status`, { signal: AbortSignal.timeout(1500) })).json();
@@ -269,15 +293,17 @@ async function checkBridge() {
 }
 
 /** A token in hand, from either way in: who it is, then which repository. */
-async function signedIn(kind, token) {
+async function signedIn(kind, token, extra = {}) {
   const host = createHost(kind, { token, account: true, endpoint: API });
   const { login } = await host.account();
-  state.auth = { kind, token: host.token, login, repo: "", remember: $("remember").checked };
+  state.auth = { kind, token: host.token, login, repo: "", remember: $("remember").checked, ...extra };
   writeAuth(stores(), state.auth);
   $("token").value = "";
   show($("signinMsg"), "");
   showSignin("repo");
-  loadRepositories(host);
+  // From the sign-in as kept, so a GitHub App's expiring token is renewed for
+  // the list as for everything after it (the host above only asked who it is).
+  loadRepositories(hostFor(state.auth, { account: true }));
 }
 
 $("tokenStep").addEventListener("submit", async (event) => {
@@ -312,17 +338,22 @@ function base64url(bytes) {
  * with "Keep me signed in" as it was ticked, which the page loses when it
  * leaves for GitHub.
  */
-async function webSignIn() {
+async function webSignIn({ classic = false } = {}) {
+  // The GitHub App when the site names one (repositories you install it on,
+  // tokens renewed), else, or when asked, the OAuth App (every repository).
+  const app = !classic && state.signin.app ? state.signin.app : null;
   const verifier = base64url(crypto.getRandomValues(new Uint8Array(32)));
   const challenge = base64url(new Uint8Array(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(verifier))));
   const st = base64url(crypto.getRandomValues(new Uint8Array(16)));
   const redirect = location.origin + location.pathname;
   sessionStorage.setItem(WEB_KEY, JSON.stringify({
-    state: st, verifier, redirect, remember: $("remember").checked, search: location.search, at: Date.now()
+    state: st, verifier, redirect, remember: $("remember").checked, search: location.search, at: Date.now(), app: !!app
   }));
   const url = new URL(state.signin.authorize);
+  // A GitHub App's reach is its permissions and installations; it takes no scope.
   url.search = new URLSearchParams({
-    client_id: state.signin.clientId, redirect_uri: redirect, scope: state.signin.scope,
+    client_id: app ? app.clientId : state.signin.clientId, redirect_uri: redirect,
+    ...(app ? {} : { scope: state.signin.scope }),
     state: st, code_challenge: challenge, code_challenge_method: "S256"
   }).toString();
   show($("signinMsg"), "Going to GitHub to sign in...");
@@ -345,7 +376,8 @@ async function finishWebSignIn({ code, state: st, error, saved }) {
     const response = await fetch(`${signin.relay}/login/oauth/access_token`, {
       method: "POST",
       headers: { "Content-Type": "application/x-www-form-urlencoded", Accept: "application/json" },
-      body: new URLSearchParams({ client_id: signin.clientId, code, redirect_uri: saved.redirect, code_verifier: saved.verifier })
+      body: new URLSearchParams({ client_id: saved.app && signin.app ? signin.app.clientId : signin.clientId,
+        code, redirect_uri: saved.redirect, code_verifier: saved.verifier })
     });
     const answer = await response.json().catch(() => ({}));
     if (!answer.access_token) {
@@ -355,11 +387,15 @@ async function finishWebSignIn({ code, state: st, error, saved }) {
           ? "The sign-in relay has no client secret yet, so it cannot finish a sign-in with GitHub."
           : `GitHub did not sign you in (${answer.error_description || answer.error || `HTTP ${response.status}`}).`);
     }
-    await signedIn("github", answer.access_token);
+    await signedIn("github", answer.access_token, appFields(answer));
   } catch (err) {
     show($("signinMsg"), err.message, "bad");
   }
 }
+
+$("githubClassic").addEventListener("click", () => {
+  webSignIn({ classic: true }).catch((err) => show($("signinMsg"), err.message, "bad"));
+});
 
 /**
  * GitHub's device flow, one of two ways: run in this page against the relay
@@ -430,6 +466,11 @@ let repositories = [];
 
 async function loadRepositories(host = hostFor(state.auth, { account: true })) {
   $("repoList").innerHTML = '<div class="empty">Loading your repositories...</div>';
+  // A GitHub App sees only the repositories it is installed on: where to add more.
+  const signin = await signinReady;
+  const install = state.auth.app && signin && signin.app ? signin.app.install : null;
+  $("repoInstall").hidden = !install;
+  if (install) $("repoInstallLink").href = install;
   $("repoFilter").value = state.auth.repo || "";
   $("repoFilter").focus();
   try {
@@ -454,7 +495,9 @@ function renderRepositories() {
     empty.className = "empty";
     empty.textContent = q.includes("/")
       ? `Press Open to use ${$("repoFilter").value.trim()}.`
-      : repositories.length ? "No repository matches." : "No repository you can write to was listed.";
+      : repositories.length ? "No repository matches."
+        : state.auth.app ? "Texbranch is not installed on a repository you can write to yet: add one with the link below."
+          : "No repository you can write to was listed.";
     box.append(empty);
     return;
   }

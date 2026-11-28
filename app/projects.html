@@ -147,6 +147,14 @@ svg.i { width: 16px; height: 16px; flex: none; fill: none; stroke: currentColor;
 .tag-pill.open { background: var(--warn-soft); color: var(--warn); }
 .linkish { display: block; margin: 8px auto 0; border: 0; background: none; color: var(--ink-3); font-size: 12px; text-decoration: underline; cursor: pointer; }
 .linkish:hover { color: var(--ink); }
+.signup { text-align: center; margin: 10px 0 0; }
+.repo-new .linkish { margin: -6px 0 12px; }
+.repo-create { border: 1px solid var(--rule); border-radius: 6px; padding: 12px; margin: -4px 0 14px; }
+.repo-create .hint { margin: 0 0 10px; }
+.repo-create .row { display: flex; align-items: center; gap: 10px; margin-bottom: 10px; }
+.repo-create .row .text { flex: 1; min-width: 0; }
+.repo-create .row .check { margin: 0; white-space: nowrap; }
+#repoInstall .linkish { display: inline; margin: 0; }
 /* Where a project compiles: GitHub, this tab or this machine. */
 .tag-pill.engine { background: var(--accent-soft); color: var(--accent); }
 
@@ -311,6 +319,7 @@ dialog p.body { margin: 0; color: var(--ink-2); }
           <a id="deviceLink" target="_blank" rel="noopener"></a>
         </div>
         <button class="linkish" type="button" id="githubAppSignIn" hidden title="The Texbranch GitHub App: it reaches only the repositories you install it on, and its sign-in renews itself every 8 hours.">Sign in with the Texbranch GitHub App instead (only the repositories you choose)</button>
+        <p class="hint signup">New to GitHub? <a href="https://github.com/signup" target="_blank" rel="noopener">Create a free account</a>, then come back and sign in.</p>
         <div class="or">or use an access token</div>
       </div>
       <div class="field">
@@ -340,7 +349,21 @@ dialog p.body { margin: 0; color: var(--ink-2); }
       <div id="repoMsg" class="msg" hidden></div>
       <input type="text" class="text" id="repoFilter" placeholder="Filter, or type owner/repo" spellcheck="false" autocomplete="off">
       <div class="repo-list" id="repoList"><div class="empty">Loading your repositories...</div></div>
-      <p class="hint" id="repoInstall" hidden>Texbranch reaches only the repositories you install it on. <a id="repoInstallLink" target="_blank" rel="noopener">Add or remove repositories</a>, then come back and refresh this list.</p>
+      <div class="repo-new">
+        <button class="linkish" type="button" id="repoNew">+ New repository</button>
+        <div class="repo-create" id="repoCreate" hidden>
+          <p class="hint" id="repoCreateLead">One repository holds all your projects, one branch each. Most people need only one.</p>
+          <div class="row">
+            <input type="text" class="text" id="repoNewName" value="latex-projects" spellcheck="false" autocomplete="off" aria-label="New repository's name">
+            <label class="check"><input type="checkbox" id="repoNewPrivate" checked><span>Private</span></label>
+          </div>
+          <div class="actions">
+            <button class="btn" type="button" id="repoCreateCancel">Cancel</button>
+            <button class="btn primary" type="button" id="repoCreateGo">Create and open</button>
+          </div>
+        </div>
+      </div>
+      <p class="hint" id="repoInstall" hidden>Texbranch reaches only the repositories you install it on. <a id="repoInstallLink" target="_blank" rel="noopener">Add or remove repositories</a>, then come back and <button class="linkish" type="button" id="repoRefresh">refresh this list</button>.</p>
       <div class="actions">
         <button class="btn" type="button" id="repoBack">Back</button>
         <button class="btn primary" type="submit" id="repoGo">Open repository</button>

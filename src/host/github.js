@@ -249,6 +249,26 @@ export class GitHubHost extends Host {
     return out.slice(0, limit);
   }
 
+  /**
+   * A new repository of the signed-in user's, for one who has none: private
+   * unless asked otherwise, and with a first commit (a README), since a
+   * project's branch starts from an existing commit and GitHub
+   * refuses most writes to a repository with no commits.
+   * @returns {Promise<{fullName: string, private: boolean}>}
+   */
+  async createRepository({ name, private: isPrivate = true } = {}) {
+    try {
+      const r = await this.request("POST", "/user/repos", { body: {
+        name, private: isPrivate, auto_init: true, description: "LaTeX projects, one branch each (Texbranch)" } });
+      return { fullName: r.full_name, private: !!r.private };
+    } catch (err) {
+      if (err.status === 422 || err.status === 409 || err.status === 400) {
+        err.message = `a repository named ${name} could not be created: ${err.message.replace(/^\S+ \S+ -> /, "")}`;
+      }
+      throw err;
+    }
+  }
+
   /** The repositories a GitHub App's installations reach, with the user's access, newest first. */
   async installedRepositories({ limit = 300 } = {}) {
     const out = [];

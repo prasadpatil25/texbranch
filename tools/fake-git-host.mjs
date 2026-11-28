@@ -59,6 +59,7 @@ export function createFakeGitHost({ owner = "smoke", repo = "rrd", login = "smok
   const contents = new Map();  // path -> Buffer, the default branch's files the contents API wrote
   const runs = [];             // GitHub Actions runs
   const builds = [];           // what the fake runner compiled: inputs and the main document's text
+  const created = [];          // what New repository asked for
 
   const prefix = `/repos/${owner}/${repo}`;
 
@@ -92,6 +93,16 @@ export function createFakeGitHost({ owner = "smoke", repo = "rrd", login = "smok
     if (method === "GET" && route === "/user") return json(res, 200, { login });
     if (method === "GET" && route === prefix) {
       return json(res, 200, { full_name: `${owner}/${repo}`, private: true, permissions: { push: true }, default_branch: "main" });
+    }
+    // The projects page's New repository. This host holds one repository, so
+    // making it under its own name answers as GitHub does for a new one
+    // (private, with a first commit on main: the fake's branch); any other
+    // name is refused as GitHub refuses one that is taken.
+    if (method === "POST" && route === "/user/repos") {
+      const asked = await body(req);
+      created.push(asked);
+      if (asked.name !== repo) return fail(res, 422, "Repository creation failed.");
+      return json(res, 201, { full_name: `${owner}/${repo}`, private: asked.private !== false, default_branch: "main" });
     }
     if (method === "GET" && route === "/user/repos") {
       return json(res, 200, Number(url.searchParams.get("page") || 1) > 1 ? [] : [{
@@ -371,7 +382,7 @@ export function createFakeGitHost({ owner = "smoke", repo = "rrd", login = "smok
     hold.ms = ms;
   }
 
-  return { handle, snapshot, log, owner, repo, holdRef, held: () => hold.open, contents, runs, builds };
+  return { handle, snapshot, log, owner, repo, holdRef, held: () => hold.open, contents, runs, builds, created };
 }
 
 /** A one-page PDF that says `text`, with a correct cross-reference table. */

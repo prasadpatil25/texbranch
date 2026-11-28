@@ -94,9 +94,9 @@ const TOKEN_HINTS = {
   // Contents for the projects; workflow (classic) or Workflows and Actions
   // (fine-grained) for the GitHub engine, which writes its workflow once and
   // then starts builds (src/tex/actions.js).
-  github: 'A <a href="https://github.com/settings/tokens/new?scopes=repo,workflow&amp;description=LaTeX%20on%20git" target="_blank" rel="noopener">classic token with <b>repo</b> and <b>workflow</b></a>, or a <a href="https://github.com/settings/personal-access-tokens/new" target="_blank" rel="noopener">fine-grained one</a> with <b>Contents</b>, <b>Workflows</b> and <b>Actions</b> set to read and write on the repository. The workflow permission is only for compiling on GitHub.',
-  forgejo: "An access token with repository read and write. On Codeberg: Settings, then Applications.",
-  gitlab: "A personal access token with the <b>api</b> scope, Developer access or more."
+  github: 'A <a href="https://github.com/settings/tokens/new?scopes=repo,workflow&amp;description=LaTeX%20on%20git" target="_blank" rel="noopener">classic token with <b>repo</b> and <b>workflow</b></a>, or a <a href="https://github.com/settings/personal-access-tokens/new" target="_blank" rel="noopener">fine-grained one</a> with <b>Contents</b>, <b>Workflows</b> and <b>Actions</b> set to read and write on the repository. The workflow permission is only for compiling on GitHub. No account? <a href="https://github.com/signup" target="_blank" rel="noopener">Create one at GitHub</a>, free.',
+  forgejo: 'An access token with repository read and write. On Codeberg: Settings, then Applications. No account? <a href="https://codeberg.org/user/sign_up" target="_blank" rel="noopener">Sign up at Codeberg</a>, free.',
+  gitlab: 'A personal access token with the <b>api</b> scope, Developer access or more. No account? <a href="https://gitlab.com/users/sign_up" target="_blank" rel="noopener">Sign up at GitLab</a>, free.'
 };
 
 // ------------------------------------------------------------------ helpers
@@ -468,6 +468,7 @@ let repositories = [];
 
 async function loadRepositories(host = hostFor(state.auth, { account: true })) {
   $("repoList").innerHTML = '<div class="empty">Loading your repositories...</div>';
+  closeCreate();
   // A GitHub App sees only the repositories it is installed on: where to add more.
   const signin = await signinReady;
   const install = state.auth.app && signin && signin.app ? signin.app.install : null;
@@ -483,9 +484,73 @@ async function loadRepositories(host = hostFor(state.auth, { account: true })) {
   } catch (err) {
     repositories = [];
     show($("repoMsg"), `Could not list repositories (${err.message}). Type owner/repo instead.`, "idle");
+    renderRepositories();
+    return;
   }
   renderRepositories();
+  // Nothing to choose from: the way to make one, open already.
+  if (!repositories.length && !state.auth.app) {
+    openCreate("You have no repository yet. Make one here: it holds all your projects, one branch each, and most people need only one.");
+  }
 }
+
+// ------------------------------------------------------------------ a new repository
+
+// Where a GitHub App sign-in makes one: the app cannot create a repository it
+// would then reach, unless it is installed on all of the user's.
+const NEW_REPO_PAGE = "https://github.com/new";
+
+function openCreate(lead = "One repository holds all your projects, one branch each. Most people need only one.") {
+  $("repoCreateLead").textContent = lead;
+  $("repoCreate").hidden = false;
+  $("repoNew").hidden = true;
+  // One green button at a time: the form's own.
+  $("repoGo").hidden = true;
+  $("repoNewName").focus();
+  $("repoNewName").select();
+}
+
+function closeCreate() {
+  $("repoCreate").hidden = true;
+  $("repoNew").hidden = false;
+  $("repoGo").hidden = false;
+}
+
+$("repoNew").addEventListener("click", () => {
+  if (state.auth.app) {
+    window.open(NEW_REPO_PAGE, "_blank", "noopener");
+    show($("repoMsg"), "Make it on GitHub, then add Texbranch to it with \u201cAdd or remove repositories\u201d below and refresh this list.");
+    return;
+  }
+  openCreate();
+});
+$("repoCreateCancel").addEventListener("click", closeCreate);
+$("repoRefresh").addEventListener("click", () => loadRepositories());
+// Enter in the name makes the repository; left alone it would submit the
+// step's form, which opens whatever the filter names.
+$("repoNewName").addEventListener("keydown", (event) => {
+  if (event.key === "Enter") { event.preventDefault(); $("repoCreateGo").click(); }
+});
+$("repoCreateGo").addEventListener("click", async () => {
+  const name = $("repoNewName").value.trim();
+  if (!/^[A-Za-z0-9._-]+$/.test(name) || /^\.+$/.test(name)) {
+    show($("repoMsg"), "A repository's name is letters, digits, dots, dashes and underscores.", "bad");
+    return;
+  }
+  $("repoCreateGo").disabled = true;
+  show($("repoMsg"), `Making ${name}...`);
+  try {
+    const made = await hostFor(state.auth, { account: true }).createRepository({ name, private: $("repoNewPrivate").checked });
+    repositories.unshift({ fullName: made.fullName, private: made.private, canWrite: true, when: new Date().toISOString() });
+    closeCreate();
+    renderRepositories();
+    await chooseRepository(made.fullName);
+  } catch (err) {
+    show($("repoMsg"), err.message, "bad");
+  } finally {
+    $("repoCreateGo").disabled = false;
+  }
+});
 
 /** Yours first, then the ones someone else owns and lets you write to: Overleaf's "Shared with you". */
 function renderRepositories() {
@@ -500,7 +565,7 @@ function renderRepositories() {
       ? `Press Open to use ${$("repoFilter").value.trim()}.`
       : repositories.length ? "No repository matches."
         : state.auth.app ? "Texbranch is not installed on a repository you can write to yet: add one with the link below."
-          : "No repository you can write to was listed.";
+          : "No repository you can write to yet: make one below.";
     box.append(empty);
     return;
   }

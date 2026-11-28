@@ -175,6 +175,27 @@ export class ForgejoHost extends Host {
     return { login: user.login };
   }
 
+  /**
+   * A new repository of the signed-in user's, for one who has none: private
+   * unless asked otherwise, and with a first commit (a README), since a
+   * project's branch starts from an existing commit and Forgejo
+   * refuses most writes to a repository with no commits.
+   * @returns {Promise<{fullName: string, private: boolean}>}
+   */
+  async createRepository({ name, private: isPrivate = true } = {}) {
+    try {
+      const r = await this.request("POST", "/user/repos", { body: {
+        name, private: isPrivate, auto_init: true, default_branch: "main", readme: "Default",
+        description: "LaTeX projects, one branch each (Texbranch)" } });
+      return { fullName: r.full_name, private: !!r.private };
+    } catch (err) {
+      if (err.status === 422 || err.status === 409 || err.status === 400) {
+        err.message = `a repository named ${name} could not be created: ${err.message.replace(/^\S+ \S+ -> /, "")}`;
+      }
+      throw err;
+    }
+  }
+
   async repositories({ limit = 300 } = {}) {
     const out = [];
     for (let page = 1; out.length < limit; page++) {

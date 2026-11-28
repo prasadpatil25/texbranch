@@ -70,6 +70,9 @@ const webReturn = takeWebReturn();
 const API = new URLSearchParams(location.search).get("api") || undefined;
 /** tools/bridge.mjs, which runs GitHub's device flow for a page (app/app.js does the same). */
 const BRIDGE = "http://localhost:9000";
+/** A project's engine and compiler as the editor's menus name them. */
+const ENGINE_NAMES = { github: "GitHub", wasm: "this tab", machine: "this machine" };
+const COMPILER_NAMES = { pdflatex: "pdfLaTeX", xelatex: "XeLaTeX", lualatex: "LuaLaTeX", latex: "LaTeX (DVI)" };
 
 const state = {
   auth: readAuth(stores()),
@@ -764,6 +767,15 @@ function row(p, now) {
   a.title = p.message ? `Last change: ${p.message}` : "";
   const cell = tr.querySelector(".title-cell");
   for (const t of p.tags) cell.append(chip(t));
+  // Where it was last compiled (the projects record, src/tex/meta.js): it opens that way.
+  if (p.engine && ENGINE_NAMES[p.engine]) {
+    const pill = document.createElement("span");
+    pill.className = `tag-pill engine ${p.engine}`;
+    pill.textContent = ENGINE_NAMES[p.engine];
+    pill.title = `Compiles on ${ENGINE_NAMES[p.engine]}${p.compiler ? ` with ${COMPILER_NAMES[p.compiler] || p.compiler}` : ""}` +
+      `${p.main ? `, ${p.main} as the main document` : ""}; it opens that way`;
+    cell.append(pill);
+  }
   if (p.open) {
     const pill = document.createElement("span");
     pill.className = "tag-pill open";

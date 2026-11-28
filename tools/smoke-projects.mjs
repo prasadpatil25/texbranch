@@ -702,15 +702,21 @@ async function leaseSection(branch) {
   record("Take over makes this tab the writer", took && await until(async () => (await holderNow()) === first));
   await page(`(() => { const v = window.__smoke.view; v.dispatch({ changes: { from: v.state.doc.length, insert: "% written after a take-over\\n" } }); return true; })()`);
   await click("#sync");
-  const synced = await waitFor("synced", `document.getElementById("syncstate").textContent === "synced"`, 120000);
+  // The sync line is redrawn once a second: read right after the click it
+  // still said "synced" from before the edit. The sync's own flag is not.
+  await waitFor("the sync to start", `window.__smoke.state.syncing || !document.getElementById("sync").disabled`, 30000);
+  const synced = await waitFor("synced", `!window.__smoke.state.syncing && !document.getElementById("sync").disabled &&
+    document.getElementById("syncstate").textContent === "synced"`, REAL ? 240000 : 120000);
   const onBranch = await until(async () => {
     const ref = await host.resolveRef(branch);
     const entry = ref && (await host.readTree(ref.tree)).find((e) => e.path === "project/main.tex");
     return !!entry && new TextDecoder().decode(await host.readObject(entry.id)).includes("% written after a take-over");
-  });
+  }, REAL ? 60000 : 5000);
   const errorLines = (await page(`[...document.querySelectorAll("#log div")].map((d) => d.textContent).filter((t) => /ERROR/.test(t)).join(" | ")`));
+  const lastLines = synced && onBranch ? "" : await page(`[...document.querySelectorAll("#log div")].slice(-8).map((d) => d.textContent).join(" | ")`);
   record("and an edit syncs from it", synced && onBranch && !errorLines,
-    `synced ${synced}, on the branch ${onBranch}, sync line "${await page(`document.getElementById("syncstate").textContent`)}"${errorLines ? `, ${errorLines}` : ""}`);
+    `synced ${synced}, on the branch ${onBranch}, sync line "${await page(`document.getElementById("syncstate").textContent`)}"` +
+    `${errorLines ? `, ${errorLines}` : ""}${lastLines ? `; console: ${lastLines}` : ""}`);
 
   // 3. This browser's tab crashes holding it; the project is opened in a new tab.
   ws.send(JSON.stringify({ id: ++nextId, method: "Page.crash" })); // no answer comes from a crashed page

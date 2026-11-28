@@ -1,4 +1,4 @@
-<img src="app/favicon.svg" width="72" height="72" alt="Texbranch logo: a T drawn as a git graph">
+<img src="app/favicon.svg" width="72" height="72" alt="Texbranch logo: a backslash with a git branch growing from it">
 
 # Texbranch
 

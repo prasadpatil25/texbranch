@@ -22,6 +22,7 @@ import { toggleWrap } from "../src/tex/assist.js";
 import { insertion, INSERTIONS, HEADINGS, STYLES } from "../src/tex/insert.js";
 import { titleOf, readAuth } from "../src/tex/projects.js";
 import { isBuildOutput } from "../src/tex/project.js";
+import { isDocument } from "../src/tex/maindoc.js";
 import { storageReport, keepStorage, clearBusytexCopy } from "../src/tex/busytex-cache.js";
 
 const $ = (id) => document.getElementById(id);
@@ -201,20 +202,110 @@ document.addEventListener("click", (event) => {
   else runEditor((v) => wrap(v, el.dataset.style));
 });
 
-// The open file's name on the editor's tab. tex.js says it two ways: the
-// tree's highlighted row, drawn when the tree is, and the save line, which
-// names the file the moment it opens: the bare name, or the name followed by
-// a dash and "unsaved" or "preview", or "opening" before it. Whichever
-// spoke last wins; the save line's text is a file only if the tree has it.
+// ------------------------------------------------------------- file tabs
+
+// Every file opened stays a tab until closed, as in Overleaf; clicking one
+// opens it again from where it was left (tex.js keeps each file's editor
+// state: its undo history, cursor and scroll). The tabs are this page's
+// alone: tex.js is told to open a file by path (its "rrd-open" event, for a
+// file in a collapsed folder has no tree row to click) and says what files
+// there are ("rrd-files"), so a deleted file's tab closes. Which tabs are
+// open is kept per project in this browser.
+//
+// Which file is open, tex.js says two ways: the tree's highlighted row,
+// drawn when the tree is, and the save line, which names the file the
+// moment it opens: the bare name, or the name followed by a dash and
+// "unsaved" or "preview", or "opening" before it. Whichever spoke last wins.
+
 /** The dash tex.js puts between a file name and what it says of it. */
 const DASH = String.fromCharCode(0x2014);
+const TABS_KEY = `editor.tabs:${params.get("repo") || ""}:${params.get("branch") || ""}`;
 let openPath = "";
-function showFileTab() {
-  $("fileTabName").textContent = openPath ? openPath.split("/").pop() : "No file open";
-  $("fileTab").title = openPath;
+let tabs = [];
+let files = null;
+try {
+  const kept = JSON.parse(localStorage.getItem(TABS_KEY) || "[]");
+  if (Array.isArray(kept)) tabs = kept.filter((path) => typeof path === "string").slice(0, 30);
+} catch { /* none kept */ }
+
+function keepTabs() {
+  try { localStorage.setItem(TABS_KEY, JSON.stringify(tabs)); } catch { /* ignore */ }
+}
+const known = (path) => (files ? files.has(path) : false) ||
+  !!$("filetree").querySelector(`.tree-file[data-path="${CSS.escape(path)}"]`);
+
+function openTab(path) {
+  if (path && path !== openPath) document.dispatchEvent(new CustomEvent("rrd-open", { detail: { path } }));
+}
+
+function closeTab(path) {
+  const at = tabs.indexOf(path);
+  if (at < 0 || tabs.length < 2) return;
+  tabs.splice(at, 1);
+  keepTabs();
+  // The open file's tab closed: its right-hand neighbour opens, else its left.
+  if (path === openPath) openTab(tabs[Math.min(at, tabs.length - 1)]);
+  renderTabs();
+}
+
+function renderTabs() {
+  const strip = $("fileTabs");
+  const unsaved = / unsaved$/.test($("savestate").textContent);
+  const main = $("mainDoc").value;
+  const shown = tabs.length ? tabs : [""];
+  strip.replaceChildren(...shown.map((path) => {
+    const tab = document.createElement("span");
+    const on = path === openPath;
+    tab.className = "filetab" + (on ? " on" : "") + (path && path === main ? " main" : "");
+    tab.dataset.path = path;
+    tab.setAttribute("role", "tab");
+    tab.setAttribute("aria-selected", String(on));
+    tab.title = path ? path + (path === main ? " (the main document: Compile builds it)" : "") : "";
+    const name = document.createElement("button");
+    name.type = "button";
+    name.className = "name";
+    name.textContent = path ? path.split("/").pop() : "No file open";
+    if (on) name.id = "fileTabName";
+    name.addEventListener("click", () => openTab(path));
+    tab.append(name);
+    if (on && unsaved) {
+      const dot = document.createElement("span");
+      dot.className = "dot";
+      dot.title = "Unsaved edits";
+      tab.append(dot);
+    }
+    if (path && tabs.length > 1) {
+      const close = document.createElement("button");
+      close.type = "button";
+      close.className = "close";
+      close.title = `Close ${path}`;
+      close.setAttribute("aria-label", close.title);
+      close.textContent = "×";
+      close.addEventListener("click", (event) => { event.stopPropagation(); closeTab(path); });
+      tab.append(close);
+    }
+    // A middle click closes, as in a browser's tabs.
+    tab.addEventListener("auxclick", (event) => { if (event.button === 1 && path) { event.preventDefault(); closeTab(path); } });
+    return tab;
+  }));
+  strip.querySelector(".filetab.on")?.scrollIntoView({ block: "nearest", inline: "nearest" });
   // The save line repeating the tab says nothing; its other words stay.
   $("savestate").style.visibility = $("savestate").textContent === openPath ? "hidden" : "";
 }
+
+/** The open file changed: its tab, after the one it was opened from. */
+function fileOpened(path) {
+  if (!path || path === openPath) { renderTabs(); return; }
+  const from = tabs.indexOf(openPath);
+  openPath = path;
+  if (!tabs.includes(path)) {
+    tabs.splice(from < 0 ? tabs.length : from + 1, 0, path);
+    keepTabs();
+  }
+  renderTabs();
+  followMain(path);
+}
+
 function fromTree() {
   // Build outputs (.aux, .log and the rest, isBuildOutput()) are marked, so
   // the View menu can keep them out of the tree as Overleaf does.
@@ -222,16 +313,46 @@ function fromTree() {
     file.parentElement.classList.toggle("build", isBuildOutput(file.dataset.path));
   }
   const on = $("filetree").querySelector(".tree-file.on");
-  if (on) openPath = on.dataset.path;
-  showFileTab();
+  if (on) fileOpened(on.dataset.path); else renderTabs();
 }
 function fromSaveLine() {
   const named = $("savestate").textContent.replace(/^opening /, "").split(` ${DASH} `)[0];
-  if (named && $("filetree").querySelector(`.tree-file[data-path="${CSS.escape(named)}"]`)) openPath = named;
-  showFileTab();
+  if (named && known(named)) fileOpened(named); else renderTabs();
 }
+document.addEventListener("rrd-files", (event) => {
+  files = new Set(event.detail.files);
+  // A file gone (deleted, renamed, removed on the branch) takes its tab.
+  const kept = tabs.filter((path) => files.has(path));
+  if (kept.length !== tabs.length) { tabs = kept; keepTabs(); }
+  renderTabs();
+});
 new MutationObserver(fromTree).observe($("filetree"), { subtree: true, childList: true, attributes: true, attributeFilter: ["class"] });
 new MutationObserver(fromSaveLine).observe($("savestate"), { childList: true, characterData: true, subtree: true });
+// The main document's tab is marked: whichever way the menu changes.
+new MutationObserver(renderTabs).observe($("mainDoc"), { childList: true, subtree: true, attributes: true });
+$("mainDoc").addEventListener("change", renderTabs);
+
+// The main document follows the open tab, when that tab is a document of its
+// own (a .tex at the project's root that has \documentclass): a chapter, a
+// .bib or a .sty open keeps the last one, which is what a chapter is
+// compiled through. Unticked in the Compile menu, the main document stays
+// put. The choice is this browser's.
+const FOLLOW_KEY = "editor.mainFollowsTab";
+try { $("mainFollows").checked = localStorage.getItem(FOLLOW_KEY) !== "0"; } catch { /* ignore */ }
+$("mainFollows").addEventListener("change", () => {
+  try { localStorage.setItem(FOLLOW_KEY, $("mainFollows").checked ? "1" : "0"); } catch { /* ignore */ }
+  if ($("mainFollows").checked) followMain(openPath);
+});
+function followMain(path) {
+  if (!$("mainFollows").checked || !path || path.includes("/") || !/\.tex$/i.test(path)) return;
+  const select = $("mainDoc");
+  if (select.disabled || select.value === path || ![...select.options].some((o) => o.value === path)) return;
+  // The editor shows the file by the time the save line names it.
+  const view = editorView();
+  if (!view || !isDocument(view.state.doc.toString())) return;
+  select.value = path;
+  select.dispatchEvent(new Event("change"));
+}
 
 // ------------------------------------------------------------------ layout
 

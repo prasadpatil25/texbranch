@@ -46,7 +46,7 @@ import { readAuth } from "../src/tex/projects.js";
 import { asset, partsUrl } from "../src/tex/assets.js";
 import { idbSeedStore, takeSeed, dropSeed } from "../src/tex/seed.js";
 import { labelsFromAux, plan as xrefPlan } from "../src/tex/xref.js";
-import { ENGINES, COMPILERS as PROJECT_COMPILERS, updateMeta, setSettings } from "../src/tex/meta.js";
+import { ENGINES, COMPILERS as PROJECT_COMPILERS, mainName, updateMeta, setSettings } from "../src/tex/meta.js";
 import { shellEscapeNotes, machineReason, engineMismatch, collapseRepeats, parse as parseTexLog } from "../src/tex/log.js";
 import { ActionsBuilder, BuildError, supportsActions, WORKFLOW_PATH } from "../src/tex/actions.js";
 import { chktexCommand, parseChktex, REPORT_ON_DISK } from "../src/tex/lint.js";
@@ -147,6 +147,9 @@ const state = {
   // The running compile's stop token, a compile asked for while one ran, and
   // the last compile that wrote a PDF (shown when a later one writes none).
   compileToken: null, compileBackend: null, compileAgain: false, lastGood: null,
+  // Each document's last compile with a PDF this session, and the document
+  // whose PDF the viewer shows: the pane follows the main document (showMainPdf()).
+  pdfs: new Map(), shownJob: null,
   // Whether boot has finished, and BusyTeX's background pack load: its
   // pending start and, once started, its promise.
   bootDone: false, busytexTimer: null, busytexPreload: null,
@@ -465,12 +468,17 @@ async function openFromUrl() {
   // holds, so a compile with anything else writes it (keepSettings()).
   const engine = ENGINES.includes(params.get("engine")) ? params.get("engine") : null;
   const compiler = PROJECT_COMPILERS.includes(params.get("compiler")) ? params.get("compiler") : null;
-  state.projectSettings = { branch, compiler, saved: { engine, compiler } };
+  const main = mainName(params.get("main"));
+  state.projectSettings = { branch, compiler, saved: { engine, compiler, main } };
   if (engine === "github") state.wantGithubEngine = true;
   else if (engine) { state.wantGithubEngine = false; $("engineKind").value = engine; }
   $("hostKind").value = kind;
   $("repo").value = repo;
   $("branch").value = branch;
+  // The record's main document, ahead of this browser's (resolveMain() reads it from here).
+  if (state.projectSettings.saved.main) {
+    try { localStorage.setItem(mainKey(), state.projectSettings.saved.main); } catch { /* ignore */ }
+  }
   if (!auth || auth.kind !== kind) {
     status(`Enter a token for ${repo}, then Connect and Boot to open ${branch}.`, "idle");
     return;
@@ -745,6 +753,7 @@ async function presentPdf(seen) {
   const last = await seen.pdf();
   if (!last || state.lastResult) return;
   await showPdf(last.pdf);
+  if (seen.main) state.shownJob = jobOf(seen.main);
   log(`showing the last GitHub build's PDF${last.current ? "" : " (of an earlier version)"}`);
   pdfNotice(`The last GitHub build's PDF${last.current ? "" : ", from an earlier version of the files"}.`);
 }
@@ -822,20 +831,23 @@ let settingsWrite = Promise.resolve();
 function keepSettings(compiler) {
   const project = state.projectSettings;
   if (!project || !state.host) return;
-  const settings = { engine: engineKind(), compiler };
-  if (settings.engine === project.saved.engine && settings.compiler === project.saved.compiler) return;
+  const settings = { engine: engineKind(), compiler, main: mainName(state.mainDoc) };
+  if (settings.engine === project.saved.engine && settings.compiler === project.saved.compiler &&
+      settings.main === project.saved.main) return;
   project.saved = settings;
   try {
     const url = new URL(location.href);
     url.searchParams.set("engine", settings.engine);
     url.searchParams.set("compiler", settings.compiler);
+    if (settings.main) url.searchParams.set("main", settings.main);
     // window's: `history` here is CodeMirror's undo extension.
     window.history.replaceState(window.history.state, "", url);
   } catch { /* the URL stays */ }
   const host = state.host;
   settingsWrite = settingsWrite.then(() => updateMeta(host, (meta) => setSettings(meta, project.branch, settings),
-    { message: `projects: ${project.branch} compiles with ${settings.engine}, ${settings.compiler}` }))
-    .then(() => log(`${project.branch} now opens with this engine and ${settings.compiler}, on any device`),
+    { message: `projects: ${project.branch} compiles ${settings.main || "its main document"} with ${settings.engine}, ${settings.compiler}` }))
+    .then(() => log(`${project.branch} now opens with this engine, ${settings.compiler}` +
+        `${settings.main ? ` and ${settings.main} as its main document` : ""}, on any device`),
       (err) => log(`could not keep ${project.branch}'s engine and compiler in the projects record: ${err.message}`, "warn"));
 }
 
@@ -3085,7 +3097,54 @@ $("mainDoc").addEventListener("change", () => {
   setMain($("mainDoc").value);
   log(`main document set to ${state.mainDoc}; Compile builds it whichever file is open`);
   status(`Main document: ${state.mainDoc}.`, "idle");
+  showMainPdf().catch(report);
 });
+
+/**
+ * The PDF pane follows the main document. Switched to another, it shows
+ * that document's last compile this session -- its result, so Download,
+ * Publish, SyncTeX and the diagnostics follow it -- else the PDF the
+ * machine's disk holds for it, else says there is none yet. A compile
+ * running is left alone: its answer is the next thing shown.
+ */
+async function showMainPdf() {
+  if (state.compiling) return;
+  let job;
+  try { job = jobName(); } catch { return; }
+  if (state.shownJob === job) return;
+  state.shownJob = job;
+  const kept = state.pdfs.get(job);
+  if (kept) {
+    state.lastResult = kept.result;
+    state.synctexDoc = kept.result.synctex;
+    pdfNotice(`The last compile of ${job}.tex, from ${kept.at.toLocaleTimeString()}; edits since then show once you compile.`);
+    await showPdf(kept.result.pdf);
+    showDiagnostics(kept.result.log, job);
+    enable(["downloadPdf"], true);
+    enable(["showInPdf"], !!state.synctexDoc);
+    return;
+  }
+  // Download and Publish follow a compile of this document, which there is none of yet.
+  state.lastResult = null;
+  state.synctexDoc = null;
+  enable(["downloadPdf", "showInPdf"], false);
+  if (state.booted) {
+    const outputs = await guestLock.run(() =>
+      texFiles.readMany(guestRun, state.emulator, [`${job}.pdf`, `${job}.synctex.gz`]));
+    if (state.compiling || state.shownJob !== job) return;
+    const pdf = outputs.get(`${job}.pdf`);
+    if (pdf) {
+      const synctexBytes = outputs.get(`${job}.synctex.gz`);
+      state.synctexDoc = synctexBytes ? await parseSynctex(synctexBytes).catch(() => null) : null;
+      pdfNotice(`The PDF of ${job}.tex as the machine's last compile left it; edits since then show once you compile.`);
+      await showPdf(pdf);
+      enable(["showInPdf"], !!state.synctexDoc);
+      return;
+    }
+  }
+  pdfNotice(`No PDF of ${job}.tex yet: Compile builds it.`);
+  await showPdf(null);
+}
 
 // --- file operations ----------------------------------------------------------------
 
@@ -3221,6 +3280,10 @@ function applySidebar() {
 }
 
 function renderTree() {
+  // The editor page's file tabs (editor-shell.js) close the tab of a file
+  // that is gone; the tree alone cannot say, a collapsed folder's files
+  // having no rows.
+  document.dispatchEvent(new CustomEvent("rrd-files", { detail: { files: state.files.slice() } }));
   const box = $("filetree");
   box.innerHTML = "";
   if (!state.files.length) {
@@ -3286,6 +3349,13 @@ function renderLevel(node, prefix, depth, box) {
     ]));
   }
 }
+
+// A file opened by path, as a tree row's click opens it: the editor page's
+// tabs ask this way, since a file in a collapsed folder has no row to click.
+document.addEventListener("rrd-open", (event) => {
+  const path = event.detail && event.detail.path;
+  if (path && path !== state.currentFile && state.files.includes(path)) openFile(path).catch(report);
+});
 
 /**
  * A tree row: the row's own button and its actions beside it (a button cannot
@@ -5164,6 +5234,7 @@ async function runCompile({ onlyIfCurrent = false } = {}) {
     // and Publish follow this compile only: a stale PDF is never handed on.
     if (result.pdf) {
       state.lastGood = { pdf: result.pdf, synctex: result.synctex, job: result.job, at: new Date() };
+      state.pdfs.set(result.job, { result, at: state.lastGood.at });
       state.synctexDoc = result.synctex;
       pdfNotice(null);
       await showPdf(result.pdf);
@@ -5176,6 +5247,7 @@ async function runCompile({ onlyIfCurrent = false } = {}) {
       pdfNotice("This compile wrote no PDF.");
       await showPdf(null);
     }
+    state.shownJob = result.job;
 
     const pages = result.log.pages === null ? "no pages" : `${result.log.pages} pages`;
     const errors = result.log.errors.length;
@@ -5516,6 +5588,7 @@ async function showLastPdf() {
   const synctex = synctexBytes ? await parseSynctex(synctexBytes).catch(() => null) : null;
   if (state.compiling || state.lastResult || viewer.doc) return;
   state.synctexDoc = synctex;
+  state.shownJob = job;
   pdfNotice(`The PDF of ${job}.tex as the machine's last compile left it; edits since then show once you compile.`);
   await showPdf(pdf);
   enable(["showInPdf"], !!state.synctexDoc);

@@ -804,7 +804,8 @@ async function githubSection(branch) {
 
   // The project remembers where it was compiled (src/tex/meta.js), so it opens that way anywhere.
   const kept = await until(async () => (await meta()).projects[branch]?.engine === "github", REAL ? 60000 : 10000);
-  record("the projects record keeps its engine and compiler", kept && (await meta()).projects[branch].compiler === "pdflatex",
+  record("the projects record keeps its engine, compiler and main document",
+    kept && (await meta()).projects[branch].compiler === "pdflatex" && (await meta()).projects[branch].main === "main.tex",
     JSON.stringify((await meta()).projects[branch] || null));
   record("and the page's URL, for a reload", /[?&]engine=github&compiler=pdflatex/.test(await page(`location.search`)),
     await page(`location.search`));
@@ -940,10 +941,64 @@ async function branchSessionSection(branch) {
     `window.__smoke.view.state.doc.toString() === ${JSON.stringify(deviceMain)} && !document.querySelector("#conflictbar .conflict")`, 15000));
   record("the session made no lease commit", ((await host.resolveRef(`${branch}-lease`))?.commit ?? null) === leaseBefore);
 
+  // Theirs is one comment line: a document again, for the build and for the
+  // tabs below, where only a document of its own takes the main document.
+  await page(`(() => { const v = window.__smoke.view; v.dispatch({ changes: { from: v.state.doc.length,
+    insert: "\\\\documentclass{article}\\n\\\\begin{document}Main.\\\\end{document}\\n" } }); return true; })()`);
+  await sleep(2500);
   await click("#compile");
   const built = await waitFor("the GitHub build", `/GitHub build: [0-9.]+ s from the dispatch/.test(document.getElementById("log").textContent) && document.getElementById("compile").textContent !== "Stop"`, REAL ? 900000 : 120000);
   record("GitHub compiles it, the machine still off", built && !(await page(`window.__smoke.state.booted`)) &&
     (await page(`document.getElementById("pdfpages").childElementCount`)) > 0, await page(`document.getElementById("compilestate").textContent`));
+
+  // File tabs (editor-shell.js), and the main document following a tab
+  // that is a document of its own, the PDF pane with it.
+  const second = `second-${RUN}.tex`;
+  await page(`(() => {
+    const dt = new DataTransfer();
+    dt.items.add(new File(["\\\\documentclass{article}\\n\\\\begin{document}A second document.\\\\end{document}\\n"], ${JSON.stringify(second)}, { type: "text/plain" }));
+    const input = document.getElementById("uploadFilesInput");
+    input.files = dt.files;
+    input.dispatchEvent(new Event("change"));
+    return true;
+  })()`);
+  await waitFor("the second document", `[...document.querySelectorAll("#filetree .tree-file")].some((f) => f.dataset.path === ${JSON.stringify(second)})`, 15000);
+  const tabsNow = () => page(`[...document.querySelectorAll("#fileTabs .filetab")].map((t) =>
+    (t.classList.contains("on") ? "*" : "") + t.dataset.path + (t.classList.contains("main") ? " (main)" : "")).join(", ")`);
+  const mainNow = () => page(`document.getElementById("mainDoc").value`);
+  await page(`document.dispatchEvent(new CustomEvent("rrd-open", { detail: { path: ${JSON.stringify(uploaded)} } })); true`);
+  await waitFor("the appendix", `window.__smoke.view.state.doc.toString().startsWith("An appendix")`, 15000);
+  const twoTabs = await tabsNow();
+  record("a second file opens in a tab of its own beside main.tex",
+    twoTabs.includes("main.tex (main)") && twoTabs.includes(`*${uploaded}`), twoTabs);
+  record("a file with no \\documentclass leaves the main document as it was", (await mainNow()) === "main.tex", await mainNow());
+  await click(`#filetree .tree-file[data-path="${second}"]`);
+  const followed = await waitFor("the main document to follow", `document.getElementById("mainDoc").value === ${JSON.stringify(second)}`, 15000);
+  record("a document of its own becomes the main document, its tab marked",
+    followed && (await tabsNow()).includes(`*${second} (main)`), await tabsNow());
+  record("and the PDF pane follows: no PDF of it yet", await waitFor("the notice",
+    `/No PDF of second-/.test(document.getElementById("pdfnotice").textContent) && document.getElementById("downloadPdf").disabled`, 10000),
+    await page(`document.getElementById("pdfnotice").textContent`));
+  await click(`#fileTabs .filetab[data-path="main.tex"] .name`);
+  const back = await waitFor("main.tex again", `document.getElementById("mainDoc").value === "main.tex"`, 15000);
+  record("main.tex's tab makes it the main document again, with its last compile's PDF",
+    back && await waitFor("its PDF", `/last compile of main\\.tex/.test(document.getElementById("pdfnotice").textContent) &&
+      document.getElementById("pdfpages").childElementCount > 0 && !document.getElementById("downloadPdf").disabled`, 10000),
+    await page(`document.getElementById("pdfnotice").textContent`));
+  await click(`#fileTabs .filetab[data-path="${uploaded}"] .close`);
+  const left = await tabsNow();
+  record("a tab closes, the others stay", !left.includes(uploaded) && left.includes("*main.tex") && left.includes(second), left);
+  record("and the open tabs are kept for the project, in order",
+    (await page(`localStorage.getItem("editor.tabs:" + ${JSON.stringify(`${owner}/${repo}`)} + ":" + ${JSON.stringify(branch)})`)) ===
+      JSON.stringify(["main.tex", second]));
+  await page(`(() => { const f = document.getElementById("mainFollows"); f.checked = false; f.dispatchEvent(new Event("change")); return true; })()`);
+  await click(`#fileTabs .filetab[data-path="${second}"] .name`);
+  await waitFor("the second tab", `window.__smoke.view.state.doc.toString().includes("A second document")`, 15000);
+  await sleep(500);
+  record("unticked, the main document stays put", (await mainNow()) === "main.tex", await mainNow());
+  await page(`(() => { const f = document.getElementById("mainFollows"); f.checked = true; f.dispatchEvent(new Event("change")); return true; })()`);
+  await click(`#fileTabs .filetab[data-path="main.tex"] .name`);
+  await waitFor("main.tex", `document.getElementById("mainDoc").value === "main.tex" && window.__smoke.view.state.doc.toString().includes("the other device")`, 15000);
 
   // The terminal needs the machine: it starts, and its disk has what the
   // session settled on -- the other device's main.tex, and this tab's

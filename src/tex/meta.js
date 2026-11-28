@@ -1,7 +1,8 @@
 // What the projects page knows about projects beyond their branches: titles,
-// tags, archived and trashed, and where each compiles: its engine and
-// compiler, so a project opens on any device as it was last compiled (the
-// editor reads them from its URL, which the projects page writes from here).
+// tags, archived and trashed, and how each compiles: its engine, compiler
+// and main document, so a project opens on any device as it was last
+// compiled (the editor reads them from its URL, which the projects page
+// writes from here).
 //
 // None of it can live on a project's own branch. GitHub replaces a commit's
 // tree with the files the commit lists, so a file neither lane writes would
@@ -32,6 +33,11 @@ export const META_FILE = "projects.json";
 export const ENGINES = ["machine", "wasm", "github"];
 /** Its compiler, under the names the editor's menu uses; each engine runs some. */
 export const COMPILERS = ["pdflatex", "xelatex", "lualatex", "latex"];
+/** A main document: a .tex at the project's root, as the editor's menu offers them (maindoc.js). */
+export function mainName(value) {
+  return typeof value === "string" && value.length <= 200 && /^[^/\\]+\.tex$/i.test(value) &&
+    value !== ".tex" && !value.startsWith(".") ? value : null;
+}
 
 export const TAG_COLORS = ["#2F7D6D", "#3D6FB6", "#9A5BB5", "#B5654A", "#A88A2A", "#4F8A3C", "#B04A6E", "#5A6F7E"];
 
@@ -70,6 +76,7 @@ export function normalizeMeta(input) {
     if (Number.isFinite(p.trashed) && p.trashed > 0) entry.trashed = p.trashed;
     if (ENGINES.includes(p.engine)) entry.engine = p.engine;
     if (COMPILERS.includes(p.compiler)) entry.compiler = p.compiler;
+    if (mainName(p.main)) entry.main = p.main;
     if (Object.keys(entry).length) out.projects[branch] = entry;
   }
   return out;
@@ -182,20 +189,22 @@ export function setTagged(meta, branch, name, on) {
 }
 
 /**
- * Where a project compiles: `engine` and `compiler`, each kept only when it
- * is one the editor knows (undefined leaves it as it is, null removes it).
+ * How a project compiles: `engine`, `compiler` and `main`, each kept only
+ * when it is one the editor knows (undefined leaves it as it is, null
+ * removes it).
  */
-export function setSettings(meta, branch, { engine, compiler } = {}) {
+export function setSettings(meta, branch, { engine, compiler, main } = {}) {
   return edit(meta, branch, (e) => {
     if (engine === null) delete e.engine; else if (ENGINES.includes(engine)) e.engine = engine;
     if (compiler === null) delete e.compiler; else if (COMPILERS.includes(compiler)) e.compiler = compiler;
+    if (main === null) delete e.main; else if (mainName(main)) e.main = main;
   });
 }
 
 /** A copy compiles where its original does. */
 export function copySettings(meta, from, to) {
-  const { engine, compiler } = meta.projects[from] || {};
-  return setSettings(meta, to, { engine, compiler });
+  const { engine, compiler, main } = meta.projects[from] || {};
+  return setSettings(meta, to, { engine, compiler, main });
 }
 
 /** A project gone for good takes its entry with it. */
@@ -221,7 +230,8 @@ export function withMeta(rows, meta) {
       archived: !!entry.archived,
       trashed: entry.trashed || null,
       engine: entry.engine || null,
-      compiler: entry.compiler || null
+      compiler: entry.compiler || null,
+      main: entry.main || null
     };
   });
 }

@@ -97,6 +97,7 @@ function editorUrl(branch, { seed = null } = {}) {
   const entry = state.meta.projects[branch] || {};
   if (entry.engine) params.set("engine", entry.engine);
   if (entry.compiler) params.set("compiler", entry.compiler);
+  if (entry.main) params.set("main", entry.main);
   if (seed) params.set("seed", seed);
   return `./editor.html?${params}`;
 }
@@ -856,7 +857,7 @@ async function copy(p) {
     // Its title, and where it compiles: the original's engine and compiler.
     const settled = (m) => copySettings(m, p.branch, branch);
     const named = answer.text !== titleOf(branch);
-    if (named || p.engine || p.compiler) {
+    if (named || p.engine || p.compiler || p.main) {
       await changeMeta((m) => named ? setTitle(settled(m), branch, answer.text, titleOf(branch)) : settled(m), `projects: name ${branch}`);
     }
     banner(`Copied ${p.title} to ${answer.text}.`, "ok");

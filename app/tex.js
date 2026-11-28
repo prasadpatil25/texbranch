@@ -449,7 +449,7 @@ $("engineKind").addEventListener("change", () => {
  */
 function tokenRenewal(token) {
   const auth = state.authRecord;
-  if (!auth || !auth.app || auth.token !== token) return {};
+  if (!auth || !auth.refresh || auth.token !== token) return {};
   const stores = { session: sessionStorage, local: localStorage };
   return {
     expiresAt: auth.expiresAt,

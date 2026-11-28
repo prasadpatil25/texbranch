@@ -163,7 +163,7 @@ Get-ChildItem src/test*.mjs | ForEach-Object { node $_.FullName }   # all of the
 Each prints `N passed, 0 failed` and exits non-zero on failure. There is no
 shared test library: each file defines its own `check(name, ok, detail)` /
 `eq` / `same` helpers and a header comment saying why the suite exists. Follow
-that shape when adding one. Current state: 52 suites, 3929 assertions, no
+that shape when adding one. Current state: 52 suites, 3931 assertions, no
 network, no tokens (`test-fake-github.mjs` self-skips with a reason when there
 is no POSIX shell; `test-tex-xz.mjs` compares with the system's `xz` -- Git
 Bash has one, PowerShell's PATH usually not -- and without it runs 5 of its
@@ -1084,12 +1084,17 @@ in `src/tex/projects.js`), and every host request renews it
 (`renewToken()` in `src/host/adapter.js`): 5 minutes before it expires (at
 most half a short token's life), and once on a 401, one renewal shared by
 the requests that need it. The renewal itself (`src/host/session.js`) asks
-the relay with `grant_type=refresh_token` (the relay adds
-`APP_CLIENT_SECRET`, for the app's client only) under one Web Lock for the
+the relay with `grant_type=refresh_token` through the client that signed
+in (the relay adds that client's secret) under one Web Lock for the
 site's tabs, reading the stored sign-in again first: a refresh token works
 once, and another tab may have spent it. Both pages pass the renewal to
 their hosts (`renewal()` in `app/projects.js`, `tokenRenewal()` in
-`app/tex.js`, for the token the page opened with). The repository step
+`app/tex.js`, for the token the page opened with). **Which app signed in is
+recorded, never guessed** (`appFields(answer, now, app)`): the OAuth App
+has opted into expiring tokens, so its answer carries a refresh token too;
+taken for the GitHub App's, its token was sent to `/user/installations`
+(403, on the live site). An expiring OAuth sign-in is renewed through the
+OAuth App's client, and lists `/user/repos`. The repository step
 lists the app's installations' repositories (`installedRepositories()` in
 `src/host/github.js`; `/user/repos` answers an app token with every
 repository the user can reach, measured: 16 listed, the app installed on 1)

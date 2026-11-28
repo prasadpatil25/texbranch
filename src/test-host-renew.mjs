@@ -180,10 +180,27 @@ console.log("renewing across tabs (src/host/session.js)");
   await rejects("so does one past its own expiry, without asking", () => renew({ token: "ghu_r2", force: true }),
     (err) => err.signedOut === true && asked.length === 2);
 
-  eq("an exchange's answer as the stored sign-in's fields",
-     appFields({ access_token: "ghu_a", refresh_token: "ghr_a", expires_in: 100, refresh_token_expires_in: 1000 }, 0),
+  eq("an exchange's answer as the stored sign-in's fields, the GitHub App's",
+     appFields({ access_token: "ghu_a", refresh_token: "ghr_a", expires_in: 100, refresh_token_expires_in: 1000 }, 0, true),
      { app: true, refresh: "ghr_a", expiresAt: 100e3, refreshExpiresAt: 1000e3 });
-  eq("an answer without a refresh token (an OAuth App's) adds none", appFields({ access_token: "gho_a" }, 0), {});
+  // Measured on the live site: the OAuth App's answer carried a refresh token,
+  // was taken for the GitHub App, and its token was sent to /user/installations (403).
+  eq("an OAuth App's answer with a refresh token expires, and is not the GitHub App",
+     appFields({ access_token: "gho_a", refresh_token: "ghr_o", expires_in: 100 }, 0, false),
+     { refresh: "ghr_o", expiresAt: 100e3, refreshExpiresAt: 0 });
+  eq("an answer without a refresh token adds nothing but who signed in",
+     [appFields({ access_token: "gho_a" }, 0), appFields({ access_token: "ghu_a" }, 0, true)], [{}, { app: true }]);
+
+  // An expiring OAuth App sign-in is renewed through the OAuth App's client.
+  const oauthStores = { session: new Store(), local: new Store() };
+  writeAuth(oauthStores, { kind: "github", token: "gho_0", remember: true, refresh: "ghr_o0", expiresAt: clock + 10e3, refreshExpiresAt: clock + 100 * 86400e3 });
+  const oauthAsked = [];
+  const oauthFetch = async (url, init) => { oauthAsked.push(Object.fromEntries(new URLSearchParams(init.body)));
+    return new Response(JSON.stringify({ access_token: "gho_1", refresh_token: "ghr_o1", expires_in: 28800 }), { status: 200 }); };
+  const renewed = await githubAppRenewer({ signin: { ...signin, clientId: "Ov23oauth" }, stores: oauthStores, readAuth, writeAuth,
+    fetchImpl: oauthFetch, locks, now: () => clock })({ token: "gho_0", force: true });
+  eq("an expiring OAuth App sign-in renews through the OAuth App's client, and stays one",
+     [oauthAsked[0]?.client_id, renewed.token, readAuth(oauthStores).app], ["Ov23oauth", "gho_1", undefined]);
 }
 
 console.log(`\n${passed} passed, ${failed} failed`);

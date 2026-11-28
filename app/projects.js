@@ -121,14 +121,14 @@ function hostFor(auth, { account = false } = {}) {
  * (src/host/session.js), and this page's copy of the sign-in follows.
  */
 function renewal(auth) {
-  if (!auth || !auth.app) return {};
+  if (!auth || !auth.refresh) return {};
   return {
     expiresAt: auth.expiresAt,
     renew: async (current) => {
       const signin = await signinReady;
       const next = await githubAppRenewer({ signin, stores: stores(), readAuth, writeAuth })(current);
       const stored = readAuth(stores());
-      if (state.auth && stored && stored.app) Object.assign(state.auth, stored);
+      if (state.auth && stored && stored.refresh) Object.assign(state.auth, stored);
       return next;
     }
   };
@@ -387,7 +387,8 @@ async function finishWebSignIn({ code, state: st, error, saved }) {
           ? "The sign-in relay has no client secret yet, so it cannot finish a sign-in with GitHub."
           : `GitHub did not sign you in (${answer.error_description || answer.error || `HTTP ${response.status}`}).`);
     }
-    await signedIn("github", answer.access_token, appFields(answer));
+    // The GitHub App only if it was its client that signed in.
+    await signedIn("github", answer.access_token, appFields(answer, Date.now(), !!(saved.app && signin.app)));
   } catch (err) {
     show($("signinMsg"), err.message, "bad");
   }

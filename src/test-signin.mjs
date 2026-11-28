@@ -223,8 +223,13 @@ console.log("the GitHub App: its own client and secret, and renewing its tokens"
     const r = await relay(post("/login/oauth/access_token", fields), env, github);
     return [r.status, (await r.json()).error];
   };
-  eq("an OAuth App token is not renewed: it does not expire",
-     await refuse({ client_id: ENV.CLIENT_ID, grant_type: "refresh_token", refresh_token: "ghr_old" }), [400, "refresh_not_allowed"]);
+  // An OAuth App that opted into expiring tokens answers a refresh token too:
+  // it is renewed with its own secret, never the app's.
+  const oauth = await relay(post("/login/oauth/access_token",
+    { client_id: ENV.CLIENT_ID, grant_type: "refresh_token", refresh_token: "ghr_oauth" }), APP, github);
+  eq("an OAuth App's expiring token is renewed with the OAuth App's own secret",
+     [oauth.status, seen[0]?.client_secret, seen[0]?.client_id], [200, "oauth-secret", ENV.CLIENT_ID]);
+  seen.length = 0;
   eq("a renewal without a refresh token is refused",
      await refuse({ client_id: "Iv23appclient", grant_type: "refresh_token" }), [400, "refresh_token_required"]);
   eq("without the app's secret, nothing is renewed",

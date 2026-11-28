@@ -91,7 +91,8 @@ the token reaches only the repositories the user installed the app on,
 with its four permissions (Contents, Actions and Workflows write, Metadata
 read), and expires after 8 hours; a refresh token (6 months) renews it
 through the relay, which holds the app's secret (`APP_CLIENT_SECRET`) and
-renews for the app's client alone. A renewal retires the refresh token it
+renews each client's tokens with that client's own secret (the OAuth App's
+too, which has opted into expiring tokens). A renewal retires the refresh token it
 spends, so a leaked token goes stale; the page renews under one Web Lock
 for the site's tabs, so two tabs never spend the same one. The refresh
 token is stored where the token is (this tab, or the browser with "Keep me

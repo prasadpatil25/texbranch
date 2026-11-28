@@ -411,6 +411,18 @@ async function run() {
       await page(`!document.getElementById("repoInstall").hidden && document.getElementById("repoInstallLink").href.includes("/apps/texbranch-test/installations/new")`));
     record("the token, 40 s long, was renewed through the relay before the list was read",
       await until(async () => relayRenewals > 0, 15000), `${relayRenewals} renewals`);
+    // The earlier sign-in, the OAuth App: listed by /user/repos, never as the GitHub App
+    // (live, its token was taken for the app's and sent to /user/installations: 403).
+    await page(`localStorage.clear(); sessionStorage.clear(); true`);
+    await go(`http://localhost:${PORT}/app/projects.html?api=${encodeURIComponent(`http://localhost:${PORT}/__github`)}`);
+    await waitFor("the earlier sign-in", `!document.getElementById("githubClassic").hidden`, 6000);
+    await page(`document.getElementById("githubClassic").click(); true`);
+    const classic = await waitFor("repository step", `!document.getElementById("repoStep").hidden &&
+      document.querySelectorAll("#repoList button").length > 0`, 30000);
+    const classicAuth = await page(`(() => { const a = JSON.parse(sessionStorage.getItem("rrd.auth") || localStorage.getItem("rrd.auth") || "null") || {};
+      return { app: a.app === true, msg: document.getElementById("repoMsg").hidden ? "" : document.getElementById("repoMsg").textContent }; })()`);
+    record("the earlier sign-in (the OAuth App) lists your repositories, not the app's installations",
+      classic && !classicAuth.app && !classicAuth.msg, JSON.stringify(classicAuth));
     // A return this tab did not start (a forged link) is refused.
     await go(`http://localhost:${PORT}/app/projects.html?code=stolen&state=forged&api=${encodeURIComponent(`http://localhost:${PORT}/__github`)}`);
     record("a return this tab did not start is refused", await waitFor("refusal",

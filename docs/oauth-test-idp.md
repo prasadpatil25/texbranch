@@ -58,7 +58,7 @@ is fine, and it must stay obviously fine:
 
 - `kid` is `test-key-do-not-trust`, not `key-1`.
 - `iss` carries the word `test` in the path.
-- The `README` sentence next to it says the key is public.
+- The sentence next to it in `repo-as-root-disk.md` says the key is public.
 
 A fixture that can be mistaken for a real IdP is the only way this design hurts
 anyone. Make it unmistakable.
@@ -138,7 +138,7 @@ const idp = await restore({
 
 The error it raises when the digest does not match (`machine.js:492`) is the
 whole value proposition of this design, stated by the code rather than by a
-README: *this is either a different state than the one pinned or a substituted
+`repo-as-root-disk.md`: *this is either a different state than the one pinned or a substituted
 one; nothing has been written to the disk.*
 
 And the question no other test IdP can answer -- *which change to the fixture
@@ -167,7 +167,7 @@ every keystroke.
 
 ## What is built
 
-The skeleton exists. `README.md` has the commands; this is what is where.
+The skeleton exists. `repo-as-root-disk.md` (beside this) has the commands; this is what is where.
 
 | | |
 |---|---|
@@ -259,7 +259,7 @@ What it costs, measured end to end through the bridge on this machine:
     token, a code exchanged and signed  616 ms
     token, a replay refused           260 ms
 
-which is the fork-per-request cost the README already quotes for CGI under
+which is the fork-per-request cost `repo-as-root-disk.md` already quotes for CGI under
 emulation, plus a signature. A login is under a second and a half. An
 integration test, not a unit test.
 

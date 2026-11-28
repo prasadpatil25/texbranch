@@ -254,8 +254,8 @@ a token -- of its own.
 static host, the page holding the token came from the internet. That is the same
 trust anyone places in a web application, and the mitigations are the ordinary
 ones: a fine-grained token, one repository, the shortest expiry the workflow
-tolerates. Rotation is the only revocation this design offers, which the README
-has always said.
+tolerates. Rotation is the only revocation this design offers, which the engine's
+documentation (`docs/repo-as-root-disk.md`, once the README) has always said.
 
 **Machines in one browser profile are not isolated from each other.** They share
 an origin per host arrangement, and a service worker that will serve whichever

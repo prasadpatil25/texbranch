@@ -11,7 +11,7 @@
 // minutes a pass on the machine, 45 s in the tab) and the Inria poster
 // under XeLaTeX.
 //
-// It writes to a repository kept for tests (RRD_REPO, never rrd-app):
+// It writes to a repository kept for tests (RRD_REPO, never the app's own, texbranch, once rrd-app):
 // the workflow on its default branch, then one throwaway
 // opencode-ci-<sample>-<run> branch per sample holding project/ alone,
 // which it deletes with its -pdf ref unless --keep. The token comes from
@@ -59,7 +59,7 @@ if (!token || !repo) {
   console.error("needs GH_TOKEN (or GITHUB_TOKEN) and RRD_REPO=owner/repo in the environment");
   process.exit(2);
 }
-if (/\/rrd-app$/i.test(repo)) {
+if (/\/(texbranch|rrd-app)$/i.test(repo)) {
   console.error("refusing to write the app's own repository; point RRD_REPO at a sandbox");
   process.exit(2);
 }

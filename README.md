@@ -1,5 +1,10 @@
 # Repo as Root Disk
 
+The LaTeX app built on it is **Texbranch**, at
+<https://prasadpatil25.github.io/texbranch/> (the repository was `rrd-app`;
+the engine's own names, `rrd-*` branches and storage keys included, keep
+`rrd`, since they are written into users' repositories and browsers).
+
 A browser-native Linux VM whose disk is committed into a git repository. The
 guest's dirty block set becomes a commit, so a machine's state has a version
 history and can be rebuilt on any device from a reference alone. There is no
@@ -863,7 +868,7 @@ node tools/idp-login.mjs --user alice   # no browser, for a script or CI
     subject     alice
     name        Alice Example
     email       alice@example.test
-    issuer      https://prasadpatil25.github.io/rrd-app/idp-test
+    issuer      https://prasadpatil25.github.io/texbranch/idp-test
     audience    test-client
     expires     2026-09-10T00:26:52.000Z
 

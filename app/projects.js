@@ -474,7 +474,8 @@ async function loadRepositories(host = hostFor(state.auth, { account: true })) {
   $("repoFilter").value = state.auth.repo || "";
   $("repoFilter").focus();
   try {
-    repositories = (await host.repositories())
+    // A GitHub App sign-in: only where the app is installed (GitHubHost.repositories()).
+    repositories = (await host.repositories({ installed: !!state.auth.app }))
       .filter((r) => r.canWrite)
       .sort((a, b) => String(b.when || "").localeCompare(String(a.when || "")));
   } catch (err) {

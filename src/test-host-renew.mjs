@@ -105,6 +105,32 @@ console.log("the adapter renews a token that expires");
   await rejects("a renewal that fails is the request's failure, said plainly", () => failing.account(), (err) => err.signedOut === true);
 }
 
+console.log("a GitHub App's repositories are where it is installed");
+{
+  // Shaped as github.com answered a GitHub App's token: /user/repos lists
+  // every repository the user can reach (16), the installation one.
+  globalThis.fetch = async (url) => {
+    const path = new URL(url).pathname;
+    const body = path === "/user/repos"
+      ? Array.from({ length: 3 }, (_, i) => ({ full_name: `me/other-${i}`, permissions: { push: true } }))
+      : path === "/user/installations"
+        ? { total_count: 1, installations: [{ id: 7, account: { login: "me" }, repository_selection: "selected" }] }
+        : path === "/user/installations/7/repositories"
+          ? { total_count: 2, repositories: [
+              { full_name: "me/papers", private: true, permissions: { push: true }, pushed_at: "2026-11-01T00:00:00Z" },
+              { full_name: "team/shared", private: false, permissions: { push: false }, pushed_at: "2026-11-20T00:00:00Z" }] }
+          : { message: "Not Found" };
+    return new Response(JSON.stringify(body), { status: body.message ? 404 : 200 });
+  };
+  const host = new GitHubHost({ token: "ghu_x", account: true });
+  eq("an app sign-in lists the installation's repositories, newest first, with the user's own access",
+     await host.repositories({ installed: true }),
+     [{ fullName: "team/shared", private: false, canWrite: false, when: "2026-11-20T00:00:00Z" },
+      { fullName: "me/papers", private: true, canWrite: true, when: "2026-11-01T00:00:00Z" }]);
+  eq("not every repository the user can reach, as /user/repos answers",
+     (await host.repositories()).map((r) => r.fullName), ["me/other-0", "me/other-1", "me/other-2"]);
+}
+
 console.log("renewing across tabs (src/host/session.js)");
 {
   class Store {

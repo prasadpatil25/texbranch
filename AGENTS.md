@@ -161,7 +161,7 @@ Get-ChildItem src/test*.mjs | ForEach-Object { node $_.FullName }   # all of the
 Each prints `N passed, 0 failed` and exits non-zero on failure. There is no
 shared test library: each file defines its own `check(name, ok, detail)` /
 `eq` / `same` helpers and a header comment saying why the suite exists. Follow
-that shape when adding one. Current state: 51 suites, 3975 assertions, no
+that shape when adding one. Current state: 51 suites, 3990 assertions, no
 network, no tokens (`test-fake-github.mjs` self-skips with a reason when there
 is no POSIX shell; `test-tex-xz.mjs` compares with the system's `xz` -- Git
 Bash has one, PowerShell's PATH usually not -- and without it runs 5 of its
@@ -1121,7 +1121,22 @@ signs in through the relay's own code on `localhost` in front of
 wrapper: kept as a property and called as a method, Chrome refused it
 ("Illegal invocation"), which Node does not. Changing the client id or the
 site's origin means `wrangler deploy` from that folder after editing
-`wrangler.toml`.
+`wrangler.toml`. **With `"web": true` in its `signin.json` entry the
+site signs in with GitHub's web flow instead** (`webSignIn()`,
+`finishWebSignIn()` in `app/projects.js`): the tab goes to GitHub's own
+sign-in page with a random `state` and a PKCE challenge (S256), both kept in
+its sessionStorage with "Keep me signed in" as ticked; GitHub sends it back
+to the projects page with a code, which comes off the address before
+anything reads it (the page's own query goes back on, the `?api=` seam
+included); and the relay exchanges the code, adding the OAuth App's client
+secret, a Worker secret (`CLIENT_SECRET`, `wrangler secret put`), which
+GitHub requires even with PKCE. The relay exchanges only with a verifier
+and a `redirect_uri` on an allowed origin, and never carries one flow's
+fields in the other's request. The OAuth App's callback URL must be the
+projects page (GitHub allows one per OAuth App, so a local run keeps the
+device flow through the bridge). The smoke test drives it against the fake
+GitHub in `app/idp.js`, which requires the secret and the verifier, with
+the smoke's projects page registered by `tools/fake-github.mjs --callback`.
 
 **Deploying on a static host.** GitHub Pages publishes the code (at most
 1 GB, no file over 100 MB); the files under `spikes/tex/` (about 2.3 GB with

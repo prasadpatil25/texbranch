@@ -170,7 +170,8 @@ const server = http.createServer(async (req, res) => {
     // own code in front of tools/fake-github.mjs.
     if (RELAY && url === "/signin.json") {
       res.writeHead(200, { "content-type": "application/json", "cache-control": "no-store" });
-      return res.end(JSON.stringify({ github: { localhost: { clientId: RELAY_CLIENT, relay: `http://localhost:${PORT}/__relay` } } }));
+      return res.end(JSON.stringify({ github: { localhost: { clientId: RELAY_CLIENT, relay: `http://localhost:${PORT}/__relay`,
+        web: true, authorize: `${FAKE_GITHUB}/login/oauth/authorize` } } }));
     }
     if (RELAY && url.startsWith("/__relay/")) {
       const chunks = [];
@@ -179,7 +180,7 @@ const server = http.createServer(async (req, res) => {
       for (const name of ["origin", "content-type", "accept"]) if (req.headers[name]) headers[name] = req.headers[name];
       const answer = await relay(new Request(`http://localhost:${PORT}${url.slice("/__relay".length)}`, {
         method: req.method, headers, body: req.method === "POST" ? Buffer.concat(chunks) : undefined
-      }), { CLIENT_ID: RELAY_CLIENT, ALLOWED_ORIGINS: `http://localhost:${PORT}`, GITHUB_BASE: FAKE_GITHUB });
+      }), { CLIENT_ID: RELAY_CLIENT, CLIENT_SECRET: "test-client-secret-do-not-trust", ALLOWED_ORIGINS: `http://localhost:${PORT}`, GITHUB_BASE: FAKE_GITHUB });
       res.writeHead(answer.status, Object.fromEntries(answer.headers));
       return res.end(Buffer.from(await answer.arrayBuffer()));
     }
@@ -238,7 +239,8 @@ let bridge = false;
 let RELAY = false;
 const RELAY_CLIENT = "Iv1.test-client-do-not-trust";
 if (!REAL && await bridgeFree()) {
-  helpers.push(spawn(process.execPath, [join(ROOT, "tools/fake-github.mjs"), "--port", "9100"], { stdio: "ignore" }));
+  helpers.push(spawn(process.execPath, [join(ROOT, "tools/fake-github.mjs"), "--port", "9100",
+    "--callback", `http://localhost:${PORT}/app/projects.html`], { stdio: "ignore" }));
   helpers.push(spawn(process.execPath, [join(ROOT, "tools/bridge.mjs"), "--github-client-id", "Iv1.test-client-do-not-trust", "--github-base", FAKE_GITHUB], { stdio: "ignore" }));
   bridge = true;
   RELAY = !REMOTE_ASSETS;
@@ -375,12 +377,23 @@ async function run() {
     await go(`http://localhost:${PORT}/app/projects.html?api=${encodeURIComponent(`http://localhost:${PORT}/__github`)}`);
     record("signin.json's relay offers Sign in with GitHub (the static site's way)",
       await waitFor("relay sign-in", `!document.getElementById("oauthBox").hidden`, 6000));
-    await page(`window.open = () => null; document.getElementById("githubSignIn").click(); true`);
-    await waitFor("device code", `document.getElementById("deviceUserCode").textContent.length > 3`, 15000);
-    const relayCode = await page(`document.getElementById("deviceUserCode").textContent`);
-    await fetch(`${FAKE_GITHUB}/login/device?user_code=${encodeURIComponent(relayCode)}&outcome=approve`).catch(() => null);
-    record("and signs in through the relay, the page asking GitHub itself", await waitFor("repository step",
-      `!document.getElementById("repoStep").hidden`, 30000), await page(`document.getElementById("signinMsg").textContent`));
+    // The web flow: to GitHub's sign-in page (the fake approves at once) and
+    // back with a code, which the relay exchanges with the app's secret.
+    await page(`(() => { const r = document.getElementById("remember"); r.checked = true; document.getElementById("githubSignIn").click(); return true; })()`);
+    const back = await waitFor("repository step", `!document.getElementById("repoStep").hidden`, 30000);
+    record("Sign in with GitHub goes to GitHub's sign-in page and back, signed in, no code to type", back,
+      await page(`document.getElementById("signinMsg").textContent`));
+    const address = await page(`location.search`);
+    record("GitHub's code and state are off the address, the page's own query back on",
+      !/[?&](code|state)=/.test(address) && /[?&]api=/.test(address), address);
+    record("Keep me signed in, ticked before leaving for GitHub, holds after", await page(`(() => {
+      const a = JSON.parse(localStorage.getItem("rrd.auth") || "null"); return !!a && a.kind === "github" && !!a.token; })()`));
+    record("and the tab's record of the sign-in is gone", await page(`sessionStorage.getItem("rrd.signin.web") === null`));
+    // A return this tab did not start (a forged link) is refused.
+    await go(`http://localhost:${PORT}/app/projects.html?code=stolen&state=forged&api=${encodeURIComponent(`http://localhost:${PORT}/__github`)}`);
+    record("a return this tab did not start is refused", await waitFor("refusal",
+      `/did not start in this tab/.test(document.getElementById("signinMsg").textContent)`, 15000),
+      await page(`document.getElementById("signinMsg").textContent`));
   }
   await go(projectsUrl);
   await page(`localStorage.clear(); sessionStorage.clear(); true`);

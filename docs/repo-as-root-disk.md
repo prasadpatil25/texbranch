@@ -1074,8 +1074,8 @@ idp-test/       its JWKS and discovery document, served by the static host
 src/ui/         terminal renderer and keyboard mapping
 src/analysis/   the measurement harnesses behind the paper's tables
 src/tex/        the LaTeX app's engine-side pieces: project lane, compile chain,
-                and the WASM engine lanes (wasm.js over vendored Tectonic,
-                busytex.js over the TL2026 packs beside the TeX image)
+                and the WASM engine lane (busytex.js over the TL2026 packs
+                beside the TeX image; a Tectonic lane before it, removed)
 traces/         captured write traces
 vendor/         redistributed third-party material; see NOTICE
 ```

@@ -39,7 +39,6 @@ src/tex/           project.js (the project lane), files.js (workspace), compile,
                   (the engine runs a BusyTeX compile leaves out), bibtex8 (pdfTeX's
                   .aux escapes for BusyTeX's BibTeX), biber (BusyTeX's
                   standalone biber runner, used by both compile lanes),
-                  wasm (Tectonic XeLaTeX, no longer routed),
                   preamble (a document's preamble dumped as a format),
                   opentype (what a font file says its family and face are),
                   zip (the project as a .zip, and a .zip into the project),
@@ -94,7 +93,7 @@ spikes/tex/       TeX image pipeline: prepare.mjs, tlnet.mjs (the TeX Live 2026
                   boot-state.mjs (the machine saved at its prompt),
                   pack-image.mjs (the image as zstd parts, booted when current); busytex.mjs
                   fetches the BusyTeX packs; extras/ holds the Lato and
-                  Font Awesome 5 APKs vendor/tex-wasm's addons came from
+                  Font Awesome 5 APKs (test-tex-busytex reads Lato's faces from it)
 texs/             sample documents baked into the TeX image's /project;
                   local only (ignored, not in the repository: some are
                   personal or the paper's), so suites that read them skip
@@ -106,9 +105,7 @@ tools/            bridge.mjs (loopback reach into a machine), fake-github.mjs;
                   signin-worker/ (the static site's GitHub sign-in relay, a
                   Cloudflare Worker: relay.js, deployed with wrangler)
 traces/, spikes/*.csv   captured measurements; do not regenerate casually
-vendor/           redistributed third-party material; see NOTICE, keep licenses;
-                  vendor/tex-wasm/ is the WASM TeX engine and its offline
-                  assets (bundle, packs, fonts), see its NOTICE
+vendor/           redistributed third-party material; see NOTICE, keep licenses
 paper/            the manuscript, gitignored, under review -- never publish or move it
 ```
 
@@ -166,11 +163,11 @@ Get-ChildItem src/test*.mjs | ForEach-Object { node $_.FullName }   # all of the
 Each prints `N passed, 0 failed` and exits non-zero on failure. There is no
 shared test library: each file defines its own `check(name, ok, detail)` /
 `eq` / `same` helpers and a header comment saying why the suite exists. Follow
-that shape when adding one. Current state: 52 suites, 4015 assertions, no
+that shape when adding one. Current state: 51 suites, 3888 assertions, no
 network, no tokens (`test-fake-github.mjs` self-skips with a reason when there
 is no POSIX shell; `test-tex-xz.mjs` compares with the system's `xz` -- Git
 Bash has one, PowerShell's PATH usually not -- and without it runs 5 of its
-30, skipping the rest with the reason; `test-tex-wasm.mjs` reads the vendored archives from disk;
+30, skipping the rest with the reason;
 `test-tex-biber.mjs` drives a fake worker, and runs the worker script once on
 BusyTeX's real biber when its assets are beside the image -- five of the
 count, skipped with a reason without them;
@@ -727,19 +724,19 @@ about four minutes.
 The rest of this section is the machine and WASM.
 **WASM is BusyTeX** (`src/tex/busytex.js`), its driver picked by the compiler
 menu: pdfLaTeX runs its pdfTeX (`pdftex_bibtex8`), XeLaTeX its XeTeX
-(`xetex_bibtex8_dvipdfmx`). XeLaTeX ran on Tectonic (`src/tex/wasm.js`,
-`vendor/tex-wasm/`) until a side-by-side measurement in one headless Chrome:
+(`xetex_bibtex8_dvipdfmx`). XeLaTeX ran on Tectonic until a side-by-side measurement in one headless Chrome:
 Tectonic was 10-20 times faster on small documents (0.15-0.6 s against
 2.7-3 s) and a 41 MB download, but its `\XeTeXglyphname` traps the engine
 (Known gaps), so fontawesome7 and the Inria poster crashed it, where
 BusyTeX's XeTeX compiled both (the poster in 22.6 s); and BusyTeX is TeX Live
 2026, the machine's release, where Tectonic's bundle, addons and packs were
-releases of their own. The Tectonic lane and its suite are kept, routed by
-nothing; the paragraphs on it below describe that lane. Under XeLaTeX,
+releases of their own. The Tectonic lane (`src/tex/wasm.js`, its suite and
+`vendor/tex-wasm/`, 41 MB) was routed by nothing after that and was removed
+on 2026-11-28; git history keeps it, and this file's notes on it. Under XeLaTeX,
 BusyTeX's fontconfig finds a family its packs carry by name (TeX Gyre Termes,
 Latin Modern); a family whose files come from the project or the machine it
-does not see, and that family gets the same `<Family>.fontspec` naming them
-the Tectonic lane wrote (`families()` in `compile()`; `fonts()` in the page's
+does not see, and that family gets a `<Family>.fontspec` naming them
+(`families()` in `compile()`; `fonts()` in the page's
 `machineTree()` for the files, looked up as `xelatex`), also when only the
 log names it. A failure of the engine itself -- the worker crashing,
 throwing or silent for ten minutes -- is marked (`engineCrashed`), and the
@@ -821,81 +818,7 @@ tar's did, map included; that is verified for Lato only. A project's own
 copy of a name wins. The machine still holds
 the project; both WASM lanes read and write files through the same 9p share
 helpers as the VM chain, so the viewer, lanes and history do not know which
-engine ran. Four Tectonic behaviours are load-bearing and easy to break: it
-honors `pdftex.map` (and dies on an entry whose `.enc` is missing, which is why
-`map-extra.map` -- T1 psnfss rows, xy-pic rows -- is appended to the bundle's
-map and `t1-wgl4.enc`/`8r.enc` ship in the addons); the map must never name
-`ptmrc8t`/`ptmbc8t` themselves -- they are small-caps virtual fonts, and a
-physical row under the VF name silently renders lowercase (measured on fqdoa
-against the machine's PDF; map the raw constituent `ptmr8r`-family with
-`8r.enc` instead, as the image's own updmap map does); addons must not
-overwrite bundle files (first file wins, project files are added last); and a
-failed compile poisons a reused engine, so every pack is loaded before the
-first compile. It truncates a jobname at the last dot, so dots become
-underscores and outputs are written back under the project's name.
-
-Tectonic's fontconfig cannot see the virtual filesystem, so a font named by
-family (`\setmainfont{Lato}`) fails unless it is mapped. **Every family a
-source names is mapped by its files** (`src/tex/wasm.js`): which file is a
-family's regular, bold, italic and bold italic face is read from the files'
-own `name` and `OS/2` tables (`src/tex/opentype.js`), and a
-`<Family>.fontspec` -- fontspec's own per-family defaults file, which every
-setter reads, spaces dropped from the name -- names them as files. The
-addons' `fontspec.cfg` mapped Lato alone, by patching two fontspec setters;
-that alias section is cut at load (`stockFontspecCfg()`), so Lato goes the
-same way as the rest. Measured in the engine: Lato, Inria Sans and Fira Mono
-each loaded the four right files, through `\setmainfont`, `\setmonofont` and
-`\newfontfamily`. A family whose files the namespace lacks is asked of the
-machine by its owner-map files (`familyFiles()`, `fonts()` in the page's
-`machineTree()`). **What else the namespace lacks comes from the machine's
-TeX tree too**, as for BusyTeX: what the sources load, what that loads, and
-what the log names missing, looked up as `xelatex` (`treeFiles()`'s
-`progname`; XeTeX-only files sit under `tex/xelatex/`). Rules, each from a
-measured failure on the Inria poster (reproduced in Node against the image's
-own TL2026 `texmf-dist` APKs as the tree):
-- **A package comes whole** (`treeFiles()`'s `packages`, Tectonic's only): a
-  file found in `tex/<format>/<package>/` brings that directory. File by file,
-  tcolorbox's libraries -- `\input` by name as `\tcbuselibrary` needs them --
-  came one fatal stop at a time.
-- **Only a file the compile stopped on replaces the namespace's copy**, with
-  its package: a vendored pack carries a partial tcolorbox (6.10.0, three of
-  its libraries), and the machine's 6.9.0 libraries beside it were refused by
-  tcolorbox's own version check. What the *scan* asks for only fills absent
-  names: a package's embedded documentation naming `ltxdoc.cls` brought the
-  kernel's `tex/latex/base`, and its 48 files over the namespace's crashed the
-  engine.
-- **Stops come from the log and the engine's message**: the log's missing
-  files and fonts, and `failed to open input file "x"` (TeX's `\input`
-  primitive; `messageMissing()`), which no log line says. The engine's own
-  `missingFiles` is every name kpathsea tried (`main.aux.cls`, a font's
-  `/rsrc` forks) and is neither reported nor retried.
-- **A font named without an extension is asked for as `<name>.tfm` too**,
-  besides as a family: latexsym's `lasy10`, whose Type 1 file and map line the
-  namespace has and whose metric not.
-- **A font package's map fragment joins the engine's `pdftex.map`**
-  (`_mapFile()`; which names are fragments is repo.json's `mapFiles`,
-  `maps()` in `machineTree()`), as the machine's installer appends them:
-  without MnSymbol's lines, xdvipdfmx had its metrics and no physical font.
-- **A job's outputs are read by its own names.** The engine keeps every
-  job's outputs between compiles and lists them all, and its `log()`
-  defaults to whichever job's came first: in a session that compiled the
-  starter document first, the poster was judged by the starter's clean log
-  -- no missing file, so no retry -- and the lane could hand the viewer the
-  starter's PDF. Any session compiling two documents through Tectonic had it.
-- A retry after a compile that **failed** runs on a fresh engine
-  (`_reload()`), for the poisoning above; after one with errors only, on the
-  same. **Any trap** (`WebAssembly.RuntimeError`, "memory access out of
-  bounds" as well as "unreachable") is a crash that reloads the next compile.
-With those, and with fontawesome7's scan (below) left out, the whole poster
-compiled in Node through Tectonic: four runs, one page, every citation
-resolved. The project's own copy of a file still wins because project files
-are added last, a project's own `<Family>.fontspec` included. The addons also carry
-extsizes, pdfx/xmpincl and their dependencies, with two load-time patches:
-pdfx gets the constant creation date it otherwise only gets with shell escape,
-and it loads xmpincl at top level because current kernels refuse a package in a
-group. `psdextra.def` must be the version matching the bundle's hyperref -- a
-stale one is a hard error -- so `src/test-tex-wasm.mjs` compares them.
-
+engine ran.
 No shell-escape under WASM. BusyTeX ships the biber assets, and both compile
 lanes use them through the page's own worker (`src/tex/biber.js`,
 `src/tex/biber-worker.js`); BusyTeX's built-in biber is never sent a job. When
@@ -988,16 +911,8 @@ differ only in a closing parenthetical merge with a count -- one family that
 never loaded under a `\url` made some three hundred `\textfont 0 is
 undefined (character h)` errors of the upstream poster's log, each a row.
 
-Compiling fqdoa through Tectonic and the machine (the parity check the SC fix
-came from) shows the remaining gap is the engine core, not the assets: same
-page count, same fonts, same text; but Tectonic's XeTeX-core microtype uses
-the xetex def while the machine's pdfTeX uses the pdftex def, so a rare line
-breaks differently and long documents can shift pagination in the last few
-pages (fqdoa: pages 11-13 by ~6 lines); there is also a constant ~0.09pt
-page-origin offset and ligature glyphs are absent from xdv-written ToUnicode
-maps, so text extraction without visual loss drops "ffi" and friends. Do not
-chase these with map or package pins -- microtype 3.1a vs 3.2d was measured to
-change nothing. BusyTeX is pdfTeX, so it has none of that gap: on fqdoa it
+BusyTeX's pdfLaTeX is pdfTeX, as the machine's is (Tectonic's XeTeX-core
+microtype broke a rare line differently and shifted fqdoa's last pages): on fqdoa it
 matches the machine page for page (13/13 identical extracted text, identical
 line counts and column bounds, sampled glyph positions 0.00 pt apart; the PDF
 is 730,242 B against the machine's 734,518 B).
@@ -1180,7 +1095,7 @@ own server is asked for nothing under spikes/tex/.
 
 It serves the repo with Range support, boots the page in headless Chrome from
 the local TeX image, edits, waits for the autosave lanes, compiles through the
-machine and Tectonic, syncs and opens history, checking the branch after each
+machine, syncs and opens history, checking the branch after each
 step; then it reloads the page and boots the same branch again, the only boot
 that hydrates an existing machine, and checks that every chunk came from the
 browser's copy, the project pull rewrote and kept nothing and read the disk's
@@ -1249,8 +1164,7 @@ through shell escape"). `--real` uses a throwaway
 `opencode-smoke-*` branch and deletes it (and its `-lease`) at the end. It needs
 `spikes/tex/image/tex-disk.img` and Chrome (`CHROME` to override the path).
 It ends with a `timings` block -- boot click-to-running, the first and second
-machine compile click-to-PDF beside the chain's own total and pass times, and
-the Tectonic compile (the session's first, so the engine's load is in it).
+machine compile click-to-PDF beside the chain's own total and pass times.
 Each boot also logs its own `booted in N s: ...` line, step by step. Those are the numbers a boot or compile change is judged
 by; the host's load moves them by tens of percent, so compare runs made on a
 quiet machine, not one with an image build running.
@@ -1503,11 +1417,11 @@ Measured, so do not undo these without measuring again:
   about 3 s for a forty-file project before the engine started. Now one
   `scan()` (one round trip, as `list()` is, with each file's size and
   nanosecond mtime) decides which files to re-read; the rest come from a
-  cache keyed by the emulator, shared by Tectonic and BusyTeX, and a deleted
+  cache keyed by the emulator, BusyTeX's, and a deleted
   file drops out of it. A rewrite that keeps size and mtime (`touch -r`,
-  `cp -p`) is not seen -- make's trade. Both engines copy what they are
-  given (Tectonic into WASM memory, BusyTeX through a `postMessage` with no
-  transfer list), so the cached buffers are never detached; keep it that way.
+  `cp -p`) is not seen -- make's trade. BusyTeX copies what it is given (a
+  `postMessage` with no transfer list), so the cached buffers are never
+  detached; keep it that way.
   The files that moved come back as **one archive** (`readMany()`), where
   the first compile of a session read them a file at a time, and the PDF,
   log and synctex go back as one (`apply()`). A file the scan listed and
@@ -1801,19 +1715,6 @@ how to shrink them. Use a repo you do not mind filling with junk.
   assets (`spikes/tex/image/busytex/`, built by `node spikes/tex/busytex.mjs`)
   still gets the old answer: biber exits 127 and the page names it missing
   with the machine's reason; the BusyTeX lane cannot start at all.
-- **Tectonic's `\XeTeXglyphname` traps** ("memory access out of bounds"),
-  and fontawesome7 calls it on every glyph as it loads. Measured one call per
-  fresh engine: Latin Modern trapped on glyphs 1 and 5, academicons' TrueType
-  on 1 and not on 5, Font Awesome 5 on neither -- but a loop over its glyphs
-  always; Lato, whose file holds no glyph names, never. So it is the engine's
-  memory, not a property of a font file, and no font transform or TeX-level
-  stand-in for the primitive avoids it (the primitive is expanded once by
-  `\tl_set:No`). The vendored `fontawesome5-utex-helper.sty` has the scan
-  commented out by hand; patching fontawesome7's the same way leaves the
-  `\faXxx` commands the scan defines undefined. This is why XeLaTeX no longer
-  runs on Tectonic: BusyTeX's XeTeX compiles fontawesome7 and the Inria
-  poster (see the engine menu above). The crash marking and the fallback to
-  the machine built for it now serve the BusyTeX lane.
 - BusyTeX compiles with what the machine has or the mirror's containers
   carry, and no more. On the `texs/` samples: `uniTS`'s physics and
   interval and `inria`'s multiobjective are in the image's tree; `inria`'s

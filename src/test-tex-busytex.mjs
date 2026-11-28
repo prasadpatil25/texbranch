@@ -698,8 +698,10 @@ console.log("\nwhat the packs lack comes from the machine's TeX tree");
 console.log("\nXeLaTeX on BusyTeX's XeTeX, and its families by their files");
 {
   // Real Lato files, for their tables: which face is which is read from them.
-  const addons = untar(gunzipSync(readFileSync(fileURLToPath(new URL("../vendor/tex-wasm/addons.tar.gz", import.meta.url)))));
-  const lato = new Map([...addons].filter(([name]) => /^Lato-.*\.ttf$/.test(name)));
+  // From the tracked Lato package under spikes/tex/extras/ (they came from
+  // Tectonic's addons before that lane was removed), keyed by file name.
+  const apk = untar(gunzipSync(readFileSync(fileURLToPath(new URL("../spikes/tex/extras/texmf-dist-lato-2024.0-r0.apk", import.meta.url)))));
+  const lato = new Map([...apk].filter(([name]) => /\/Lato-[^/]*\.ttf$/.test(name)).map(([name, data]) => [name.split("/").pop(), data]));
   const fonts = (families) => families.includes("Lato") ? lato : new Map();
   const doc = (body) => new Map([["/disk/project/main.tex", new TextEncoder().encode(
     `\\documentclass{article}\n\\usepackage{fontspec}\n${body}\n\\begin{document}x\\end{document}\n`)]]);

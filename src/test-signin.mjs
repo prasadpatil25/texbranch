@@ -140,7 +140,7 @@ console.log("the web flow: GitHub's own sign-in page, the relay holding the secr
 {
   const SECRET = "the-apps-client-secret";
   const WEB = { ...ENV, CLIENT_SECRET: SECRET };
-  const back = SITE + "/rrd-app/app/projects.html";
+  const back = SITE + "/texbranch/app/projects.html";
   const verifier = "v".repeat(43);
   const exchange = { client_id: ENV.CLIENT_ID, code: "c0de", redirect_uri: back, code_verifier: verifier };
   const seen = [];

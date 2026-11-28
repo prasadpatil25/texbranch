@@ -42,7 +42,7 @@ export const ALG = "ES256";
  * the issuer. A test suite runs on the same computer as the machine it tests, so
  * `localhost:9000` is a convention rather than an ephemeral tunnel name.
  */
-export const ISSUER = "https://prasadpatil25.github.io/rrd-app/idp-test";
+export const ISSUER = "https://prasadpatil25.github.io/texbranch/idp-test";
 
 /** Published on purpose. See the header. */
 export const PRIVATE_JWK = {

@@ -6,8 +6,8 @@
 // those lands, the edit lives in this tab and nowhere else. The page asks
 // before it is closed or reloaded with work owed ("Leave site?"), which covers
 // a deliberate close; a crash, a killed tab or a laptop lid closing in that
-// window took the edit with it. TODOs.md item 1, from the TeXlyre comparison:
-// TeXlyre keeps its project in IndexedDB, and this keeps only what is owed.
+// window took the edit with it. From a comparison with TeXlyre, which keeps
+// its project in IndexedDB: this keeps only what is owed.
 //
 // What it is, and is not:
 //

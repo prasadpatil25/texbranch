@@ -46,6 +46,7 @@ import { readAuth } from "../src/tex/projects.js";
 import { asset, partsUrl } from "../src/tex/assets.js";
 import { idbSeedStore, takeSeed, dropSeed } from "../src/tex/seed.js";
 import { labelsFromAux, plan as xrefPlan } from "../src/tex/xref.js";
+import { ENGINES, COMPILERS as PROJECT_COMPILERS, updateMeta, setSettings } from "../src/tex/meta.js";
 import { shellEscapeNotes, machineReason, engineMismatch, collapseRepeats, parse as parseTexLog } from "../src/tex/log.js";
 import { ActionsBuilder, BuildError, supportsActions, WORKFLOW_PATH } from "../src/tex/actions.js";
 import { chktexCommand, parseChktex, REPORT_ON_DISK } from "../src/tex/lint.js";
@@ -240,9 +241,14 @@ function storedCompiler(kind) {
 function showCompiler(kind) {
   const select = $("compiler");
   const choices = compilerChoices(kind);
-  const value = compilerLane === kind && choices.some((choice) => choice.value === select.value)
+  // A project opened from its URL has one compiler, whichever engine runs
+  // it (the record's, else the first lane's): with each lane's own memory,
+  // GitHub ran XeLaTeX where the tab ran pdfLaTeX for the same project.
+  if (state.projectSettings && !state.projectSettings.compiler && compilerLane) state.projectSettings.compiler = select.value;
+  const own = state.projectSettings && choices.some((choice) => choice.value === state.projectSettings.compiler) ? state.projectSettings.compiler : null;
+  const value = own ?? (compilerLane === kind && choices.some((choice) => choice.value === select.value)
     ? select.value
-    : storedCompiler(kind);
+    : storedCompiler(kind));
   select.replaceChildren(...choices.map(({ value, label }) => {
     const option = document.createElement("option");
     option.value = value;
@@ -289,6 +295,7 @@ try {
 $("compiler").addEventListener("change", () => {
   const value = $("compiler").value;
   try { localStorage.setItem(compilerKey(engineKind()), value); } catch { /* ignore */ }
+  if (state.projectSettings) state.projectSettings.compiler = value;
   const label = $("compiler").selectedOptions[0].textContent;
   log(`compiler set to ${label}; the next compile uses it`);
   status(`Compiler: ${label}.`, "idle");
@@ -452,6 +459,15 @@ async function openFromUrl() {
   try { auth = readAuth({ session: sessionStorage, local: localStorage }); } catch { /* no storage */ }
   const kind = params.get("host") || (auth && auth.kind) || $("hostKind").value;
   const repo = params.get("repo") || (auth && auth.repo) || "";
+  // Where this project was last compiled (src/tex/meta.js, the projects
+  // page puts it in the URL): ahead of this browser's choice, and before
+  // the open decides whether the machine boots. `saved` is what the record
+  // holds, so a compile with anything else writes it (keepSettings()).
+  const engine = ENGINES.includes(params.get("engine")) ? params.get("engine") : null;
+  const compiler = PROJECT_COMPILERS.includes(params.get("compiler")) ? params.get("compiler") : null;
+  state.projectSettings = { branch, compiler, saved: { engine, compiler } };
+  if (engine === "github") state.wantGithubEngine = true;
+  else if (engine) { state.wantGithubEngine = false; $("engineKind").value = engine; }
   $("hostKind").value = kind;
   $("repo").value = repo;
   $("branch").value = branch;
@@ -793,6 +809,34 @@ async function xrefPlanFor(job) {
   const sources = [...await diskReadMany(roots)].map(([path, bytes]) =>
     ({ name: path.replace(/\.tex$/i, ""), text: decoder.decode(bytes) }));
   return xrefPlan(sources, job);
+}
+
+/**
+ * A project remembers the engine and compiler it was last compiled with,
+ * in the projects record (src/tex/meta.js), so it opens that way on any
+ * device, and in this page's URL, so a reload does too. Written when a
+ * compile runs with anything else, in the background, one write at a
+ * time: a failure leaves this browser's choice, and says so.
+ */
+let settingsWrite = Promise.resolve();
+function keepSettings(compiler) {
+  const project = state.projectSettings;
+  if (!project || !state.host) return;
+  const settings = { engine: engineKind(), compiler };
+  if (settings.engine === project.saved.engine && settings.compiler === project.saved.compiler) return;
+  project.saved = settings;
+  try {
+    const url = new URL(location.href);
+    url.searchParams.set("engine", settings.engine);
+    url.searchParams.set("compiler", settings.compiler);
+    // window's: `history` here is CodeMirror's undo extension.
+    window.history.replaceState(window.history.state, "", url);
+  } catch { /* the URL stays */ }
+  const host = state.host;
+  settingsWrite = settingsWrite.then(() => updateMeta(host, (meta) => setSettings(meta, project.branch, settings),
+    { message: `projects: ${project.branch} compiles with ${settings.engine}, ${settings.compiler}` }))
+    .then(() => log(`${project.branch} now opens with this engine and ${settings.compiler}, on any device`),
+      (err) => log(`could not keep ${project.branch}'s engine and compiler in the projects record: ${err.message}`, "warn"));
 }
 
 async function diskReadMany(paths) {
@@ -4724,6 +4768,7 @@ async function runCompile({ onlyIfCurrent = false } = {}) {
     state.compileBackend = backend;
     const job = jobName();
     if (job !== "main" && !onlyIfCurrent) log(`compiling ${job}.tex, the main document`, "ok");
+    if (!onlyIfCurrent) keepSettings(compiler);
     // The machine's chain makes its own xref files (src/tex/compile.js).
     const xref = github || wasm ? await xrefPlanFor(job) : [];
     if (xref.length && !onlyIfCurrent) {

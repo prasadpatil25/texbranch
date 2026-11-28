@@ -1,7 +1,8 @@
 # AGENTS.md
 
 Instructions for working in this repository. Read this before touching code.
-`README.md` explains what the project is and how to run it by hand; this file is
+`README.md` explains the app (Texbranch) to its users, and `docs/repo-as-root-disk.md` the
+engine and the paper's artifact and how to run them by hand; this file is
 the operating manual: what the invariants are, how to verify a change, and the
 things that have already gone wrong once.
 
@@ -110,7 +111,7 @@ paper/            the manuscript, gitignored, under review -- never publish or m
 ## Environment and commands
 
 - Windows + PowerShell 7 is the development environment (the shell documented in
-  the README is Unix-style; translate when needed).
+  `docs/repo-as-root-disk.md` is Unix-style; translate when needed).
 - Node 20+ (developed on 22). Python 3 only to serve.
 - Serve the project: `python serve.py --open` -- port 8000 is the app, port 8001
   is machine origins. `--open` opens `/app/projects.html`, the starting page;
@@ -1738,8 +1739,8 @@ offline tests earn trust. Recipe that worked (GitHub):
    live branch state (message, parents, tree).
 
 The credentialed analysis harnesses (`src/analysis/batch-commit.mjs`,
-`cas-probe.mjs`) write real data and spend real rate limit; the README says how
-to shrink them. Use a repo you do not mind filling with junk.
+`cas-probe.mjs`) write real data and spend real rate limit; `docs/repo-as-root-disk.md` says
+how to shrink them. Use a repo you do not mind filling with junk.
 
 ## Style and conventions
 

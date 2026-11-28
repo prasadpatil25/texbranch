@@ -1,5 +1,5 @@
 # Blank disk images: 288 MB of zeros across three files, recreated in one
-# command each (see README). The v86 kernel and ISO beside them are NOT ignored,
+# command each (see docs/repo-as-root-disk.md). The v86 kernel and ISO beside them are NOT ignored,
 # because they are only 25 MB and reproducing the exact build a measurement ran
 # against is harder than storing it.
 # A pattern containing a slash is anchored to this file's directory, so

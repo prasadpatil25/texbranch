@@ -47,7 +47,8 @@ src/tex/           project.js (the project lane), files.js (workspace), compile,
                   their helper refs, copy/delete/.zip, the stored sign-in),
                   insert (the editor page's Insert menu: figure, table, lists,
                   math, references, each with what it leaves selected),
-                  meta (titles, tags, archive and trash: projects.json on the
+                  meta (titles, tags, archive and trash, engine and
+                  compiler: projects.json on the
                   `rrd-projects` branch), templates (the starter documents a
                   new project can begin from), seed (a new project's first
                   files, handed from the projects page to the editor in
@@ -160,7 +161,7 @@ Get-ChildItem src/test*.mjs | ForEach-Object { node $_.FullName }   # all of the
 Each prints `N passed, 0 failed` and exits non-zero on failure. There is no
 shared test library: each file defines its own `check(name, ok, detail)` /
 `eq` / `same` helpers and a header comment saying why the suite exists. Follow
-that shape when adding one. Current state: 51 suites, 3957 assertions, no
+that shape when adding one. Current state: 51 suites, 3966 assertions, no
 network, no tokens (`test-fake-github.mjs` self-skips with a reason when there
 is no POSIX shell; `test-tex-xz.mjs` compares with the system's `xz` -- Git
 Bash has one, PowerShell's PATH usually not -- and without it runs 5 of its
@@ -226,7 +227,8 @@ Mechanics (`src/host/adapter.js` capabilities, `src/host/github.js:20`):
   `src/analysis/publish-cost.mjs` models the adapter (a fake that stores
   `skipUpload` bytes would hide re-uploads).
 - The projects record (`src/tex/meta.js`, ref `rrd-projects`) is a branch of
-  its own too, holding `projects.json` alone: titles, tags, archived, trashed.
+  its own too, holding `projects.json` alone: titles, tags, archived, trashed,
+  and where each project compiles (`engine`, `compiler`).
   Nothing about a project is written to the project's branch, and a rename
   changes the record, never the branch (the journal, kept formats and digests
   are keyed by branch name). It commits as the lease does (`replaces`,
@@ -383,7 +385,17 @@ machine on it, the boot pulls the files onto the new disk, and the
 machine's first commit follows the branch's head carrying them (see the
 `_branchCarry()` rule above). editor.html starts a browser that has not
 chosen an engine on the tab's (the classic page stays on the machine's), so
-no project boots until something asks for the machine. The page
+no project boots until something asks for the machine. **A project remembers
+the engine and compiler it was last compiled with** (`keepSettings()`): in
+the projects record, written when a compile runs with anything else, and in
+the page's URL (`engine=`, `compiler=`), which the projects page writes from
+the record, as it does the title. `openFromUrl()` takes them ahead of the
+browser's choice and before it decides whether the machine boots, so a
+project compiled on GitHub opens on any device without its machine; the
+browser's choice is the default for a project with none. A project's
+compiler is the same on every engine that runs it (`showCompiler()`):
+with each engine's own memory, GitHub ran XeLaTeX where the tab ran
+pdfLaTeX for one project. A copy takes its original's. The page
 says whether the machine runs (`setMachineState()`: `data-machine` on the
 root element, off / starting / on): editor.html's rail draws it as a dot,
 the terminal offers **Start the machine** while it is off, the boot log

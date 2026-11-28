@@ -796,6 +796,13 @@ async function githubSection(branch) {
   record("the project branch holds no build output of it", !!projectPaths && !projectPaths.some((p) => /^project\/main\.(pdf|log)$/.test(p)));
   if (fake) record("one build was dispatched", fake.builds.length === 1, String(fake.builds.length));
 
+  // The project remembers where it was compiled (src/tex/meta.js), so it opens that way anywhere.
+  const kept = await until(async () => (await meta()).projects[branch]?.engine === "github", REAL ? 60000 : 10000);
+  record("the projects record keeps its engine and compiler", kept && (await meta()).projects[branch].compiler === "pdflatex",
+    JSON.stringify((await meta()).projects[branch] || null));
+  record("and the page's URL, for a reload", /[?&]engine=github&compiler=pdflatex/.test(await page(`location.search`)),
+    await page(`location.search`));
+
   // Opened again with the machine's engine (with GitHub's it opens without
   // the machine, branchSessionSection()): the build's PDF is on screen
   // before the machine is up.
@@ -815,6 +822,18 @@ async function githubSection(branch) {
   await narrow();
   const titles = await rowTitles();
   record("the projects page does not list the build's ref", titles.length > 0 && !titles.some((t) => / pdf$/i.test(t)), titles.join(" | "));
+  // Changing the menu without compiling keeps the record as it was.
+  const link = await page(`[...document.querySelectorAll("#rows a.title")].map((a) => a.href)
+    .find((h) => new URL(h).searchParams.get("branch") === ${JSON.stringify(branch)}) || ""`);
+  record("and opens the project with its engine and compiler", /[?&]engine=github&compiler=pdflatex/.test(link), link);
+  // As on another device: this browser's own choice is the machine, the project's GitHub.
+  await page(`localStorage.setItem("tex.engineKind", "machine"); true`);
+  await go(link);
+  const opened = await waitFor("the session", `/opened .* without its machine/.test(document.getElementById("log").textContent)`, REAL ? 120000 : 60000);
+  const onGithub = await page(`({ engine: document.getElementById("engineKind").value, compiler: document.getElementById("compiler").value,
+    machine: document.documentElement.dataset.machine })`);
+  record("opened from it, the project is on GitHub without the machine, though the browser chose the machine",
+    opened && onGithub.engine === "github" && onGithub.compiler === "pdflatex" && onGithub.machine === "off", JSON.stringify(onGithub));
 }
 
 /**

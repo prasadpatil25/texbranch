@@ -332,7 +332,7 @@ export async function readDiskMany(run, emulator, paths, {
  * result, as is any the guest could not read; a machine with no TeX, or no
  * distribution at all, finds nothing. Names are file names only (a word with
  * an extension), so none can reach kpsewhich as an option or a path. The
- * XeLaTeX lane (src/tex/wasm.js) asks the same way, as `xelatex`, and with
+ * XeLaTeX lane (Tectonic, removed) asked the same way, as `xelatex`, and with
  * `packages`: a file found in its package's directory of the tree
  * (tex/latex/tcolorbox/) comes with every file of that directory, so the
  * package reaches the engine whole and in one version. File by file, it came

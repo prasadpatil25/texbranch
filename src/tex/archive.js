@@ -1,6 +1,6 @@
 // Pure archive helpers shared by the two WASM lanes.
 //
-// Tectonic's bundle and BusyTeX's extra pack travel as gzipped GNU tar. These
+// TeX Live's containers and BusyTeX's packs travel as tar archives. These
 // functions only decode the platform's own bytes: the browser and Node 22 both
 // have DecompressionStream("gzip"), and the engine namespaces are flat, so a
 // path is reduced to its name and stored with its bytes. The tar reader carries

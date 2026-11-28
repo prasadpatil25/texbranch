@@ -1,6 +1,6 @@
 // Where v86 should run: measured, before anyone moves it.
 //
-// TODOs.md item 11 proposed moving v86 into a Web Worker on the guess that
+// An earlier plan proposed moving v86 into a Web Worker on the guess that
 // Chrome runs the guest ~2x slower than Node because v86's JIT compiles
 // WebAssembly synchronously on the main thread. It does not: libv86's
 // codegen_finalize compiles each block with the async WebAssembly.instantiate.

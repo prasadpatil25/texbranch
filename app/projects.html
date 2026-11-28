@@ -145,6 +145,8 @@ svg.i { width: 16px; height: 16px; flex: none; fill: none; stroke: currentColor;
 .repo-list .empty { padding: 12px; color: var(--ink-3); font-size: 13px; }
 .tag-pill { font-size: 11px; padding: 1px 7px; border-radius: 999px; background: var(--surface-2); color: var(--ink-2); white-space: nowrap; }
 .tag-pill.open { background: var(--warn-soft); color: var(--warn); }
+/* Where a project compiles: GitHub, this tab or this machine. */
+.tag-pill.engine { background: var(--accent-soft); color: var(--accent); }
 
 /* --- the app shell -------------------------------------------------------- */
 #app { display: grid; grid-template-columns: 248px minmax(0, 1fr); min-height: 100%; }

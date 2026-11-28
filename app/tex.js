@@ -46,6 +46,7 @@ import { readAuth } from "../src/tex/projects.js";
 import { asset, partsUrl } from "../src/tex/assets.js";
 import { idbSeedStore, takeSeed, dropSeed } from "../src/tex/seed.js";
 import { labelsFromAux, plan as xrefPlan } from "../src/tex/xref.js";
+import { ContainerCache, idbContainerStore, indexDigest } from "../src/tex/container-cache.js";
 import { ENGINES, COMPILERS as PROJECT_COMPILERS, mainName, updateMeta, setSettings } from "../src/tex/meta.js";
 import { shellEscapeNotes, machineReason, engineMismatch, collapseRepeats, parse as parseTexLog } from "../src/tex/log.js";
 import { ActionsBuilder, BuildError, supportsActions, WORKFLOW_PATH } from "../src/tex/actions.js";
@@ -174,11 +175,30 @@ function biberRunner() {
 
 // --- small comforts -----------------------------------------------------------
 
+// A github.com address in a line -- a GitHub build's run or job -- is a link
+// to it. Nothing else is: a line can quote a host's or a document's text, and
+// a link to anywhere would be a way to mislead.
+const GITHUB_ADDRESS = /https:\/\/github\.com\/[^\s)"'<>]+/g;
+
 function log(message, kind = "") {
   const el = $("log");
   const line = document.createElement("div");
   if (kind) line.className = kind;
-  line.textContent = message;
+  const text = String(message);
+  let at = 0;
+  for (const match of text.matchAll(GITHUB_ADDRESS)) {
+    // A sentence's own punctuation after the address stays text.
+    const href = match[0].replace(/[.,;:]+$/, "");
+    if (match.index > at) line.append(text.slice(at, match.index));
+    const link = document.createElement("a");
+    link.href = href;
+    link.textContent = href;
+    link.target = "_blank";
+    link.rel = "noopener";
+    line.append(link);
+    at = match.index + href.length;
+  }
+  if (at < text.length) line.append(text.slice(at));
   el.appendChild(line);
   el.scrollTop = el.scrollHeight;
 }
@@ -4921,7 +4941,10 @@ async function runCompile({ onlyIfCurrent = false } = {}) {
               const named = e.files.filter((name) => /\.(?:sty|cls|bst|bib|tex|def|cfg)$/i.test(name));
               const rest = e.files.length - named.length;
               log(`BusyTeX takes ${named.join(", ") || "files"}${rest ? ` and ${rest} font and support files` : ""} ` +
-                  "from the machine -- its TeX tree, or a mirror container unpacked in its memory -- which its packs lack" +
+                  (state.booted
+                    ? "from the machine -- its TeX tree, or a mirror container unpacked in its memory -- which its packs lack"
+                    // Without the machine, pageTree(): TeX Live's mirror, unpacked in this tab or kept by this browser.
+                    : "from TeX Live's mirror, which its packs lack") +
                   (e.missing ? `; the log named ${e.missing.join(", ")} missing, so it compiles again` : ""));
             }
             if (e.type === "fonts" || (e.type === "tree" && e.families && e.families.length)) {
@@ -4993,6 +5016,11 @@ async function runCompile({ onlyIfCurrent = false } = {}) {
           log(`GitHub build: ${e.type === "queued" ? "waiting for a runner" : e.type === "running"
             ? "compiling on the runner" : "fetching its outputs"}${e.url ? ` (${e.url})` : ""}`);
         }
+      }).catch((err) => {
+        // A workflow older than the page, kept when the update was declined:
+        // the next compile asks again (ensureWorkflow()), as the error says.
+        if (err.outdated) builder.ready = false;
+        throw err;
       });
       const ms = Date.now() - started;
       release = await guestLock.acquire();
@@ -5451,9 +5479,10 @@ function pageTree({ engine = "BusyTeX" } = {}) {
         if (!entry || !entry.tl || !entry.file) continue;
         try {
           const started = performance.now();
-          const unpacked = await containerInPage(entry.file);
+          const { files: unpacked, kept } = await containerInPage(entry.file, installer.indexId);
           for (const [name, data] of unpacked) if (!found.has(name) && (whole || names.includes(name))) found.set(name, data);
-          log(`${engine} unpacked ${entry.file} (${unpacked.size} files) in this tab for ` +
+          log(`${engine} ${kept ? "took" : "unpacked"} ${entry.file} (${unpacked.size} files) ` +
+              `${kept ? "from this browser's copy" : "in this tab"} for ` +
               `${(plan.reasons.get(pkg) || []).join(", ")} (${((performance.now() - started) / 1000).toFixed(1)} s)`);
         } catch (err) {
           log(`unpacking ${entry.file} for ${engine} failed: ${err.message}`, "bad");
@@ -5474,31 +5503,55 @@ function pageTree({ engine = "BusyTeX" } = {}) {
   };
 }
 
-/** A container's files, fetched and unpacked once a session (src/tex/container-worker.js). */
+/**
+ * A container's files: this browser's copy when it has one (src/tex/
+ * container-cache.js, keyed by the mirror index's digest, `index`), else
+ * fetched and unpacked (src/tex/container-worker.js) and then kept, so a
+ * later session does not unpack it again (Lato: about 7 s). Once a session
+ * either way. `kept`: it came from the copy.
+ */
 const unpackedContainers = new Map();
 let containerWorker = null;
 let containerSeq = 0;
-function containerInPage(file) {
+let containerCache;
+function containerStore() {
+  if (containerCache === undefined) {
+    try { containerCache = globalThis.indexedDB ? new ContainerCache(idbContainerStore()) : null; } catch { containerCache = null; }
+  }
+  return containerCache;
+}
+function containerInPage(file, index = null) {
   if (!unpackedContainers.has(file)) {
     const pending = (async () => {
-      const bytes = await fetchArrayBuffer(asset(PROFILE.tlnetPackagesUrl) + file);
-      containerWorker ??= new Worker(new URL("../src/tex/container-worker.js", import.meta.url), { type: "module" });
-      const id = ++containerSeq;
-      return new Promise((resolve, reject) => {
-        const listen = ({ data }) => {
-          if (data.id !== id) return;
-          containerWorker.removeEventListener("message", listen);
-          if (data.error) reject(new Error(data.error));
-          else resolve(new Map(data.entries));
-        };
-        containerWorker.addEventListener("message", listen);
-        containerWorker.postMessage({ id, bytes }, [bytes]);
-      });
+      const store = index ? containerStore() : null;
+      const copy = store ? await store.get(index, file).catch(() => null) : null;
+      if (copy) return { files: copy, kept: true };
+      const unpacked = await unpackContainer(file);
+      // Kept behind the compile: a store that fails is a session that unpacks again.
+      if (store) store.put(index, file, unpacked).catch(() => {});
+      return { files: unpacked, kept: false };
     })();
     pending.catch(() => unpackedContainers.delete(file));
     unpackedContainers.set(file, pending);
   }
   return unpackedContainers.get(file);
+}
+
+/** A container fetched from the mirror and unpacked in the container worker: name -> bytes. */
+async function unpackContainer(file) {
+  const bytes = await fetchArrayBuffer(asset(PROFILE.tlnetPackagesUrl) + file);
+  containerWorker ??= new Worker(new URL("../src/tex/container-worker.js", import.meta.url), { type: "module" });
+  const id = ++containerSeq;
+  return new Promise((resolve, reject) => {
+    const listen = ({ data }) => {
+      if (data.id !== id) return;
+      containerWorker.removeEventListener("message", listen);
+      if (data.error) reject(new Error(data.error));
+      else resolve(new Map(data.entries));
+    };
+    containerWorker.addEventListener("message", listen);
+    containerWorker.postMessage({ id, bytes }, [bytes]);
+  });
 }
 
 /** The page's copy of the branch's files, as BusyTeX reads a project (a branch session). */
@@ -5772,8 +5825,13 @@ async function loadInstaller() {
       // Containers known to be on the disk: learned from the guest, never
       // assumed from the index, which lists what can be installed.
       const onDisk = new Set();
+      // The mirror index's digest: what this browser's copies of unpacked
+      // packages are kept under (containerInPage()), so a new mirror unpacks afresh.
+      const indexText = (servedText && servedText.repo) || (diskText && diskText.repo) || "";
+      const indexId = indexText ? await indexDigest(indexText).catch(() => null) : null;
       return {
         map,
+        indexId,
         maxRounds: 3,
         installable: new Set(repo.keys()),
         // A TeX Live package that brings map files: its fonts travel with it

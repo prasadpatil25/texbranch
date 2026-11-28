@@ -827,6 +827,8 @@ async function githubSection(branch) {
     JSON.stringify((await meta()).projects[branch] || null));
   record("and the page's URL, for a reload", /[?&]engine=github&compiler=pdflatex/.test(await page(`location.search`)),
     await page(`location.search`));
+  const runLink = await page(`(() => { const a = document.querySelector('#log a[href^="https://github.com/"]'); return a ? a.href : ""; })()`);
+  record("the build's run is a link in the console", /\/actions\/runs\/\d+/.test(runLink), runLink);
 
   // Opened again with the machine's engine (with GitHub's it opens without
   // the machine, branchSessionSection()): the build's PDF is on screen
@@ -851,6 +853,9 @@ async function githubSection(branch) {
   const link = await page(`[...document.querySelectorAll("#rows a.title")].map((a) => a.href)
     .find((h) => new URL(h).searchParams.get("branch") === ${JSON.stringify(branch)}) || ""`);
   record("and opens the project with its engine and compiler", /[?&]engine=github&compiler=pdflatex/.test(link), link);
+  const pill = await page(`(() => { const a = [...document.querySelectorAll("#rows a.title")].find((x) => new URL(x.href).searchParams.get("branch") === ${JSON.stringify(branch)});
+    const p = a && a.closest("tr").querySelector(".tag-pill.engine"); return p ? p.textContent : ""; })()`);
+  record("and its row says where it compiles", pill === "GitHub", pill);
   // As on another device: this browser's own choice is the machine, the project's GitHub.
   await page(`localStorage.setItem("tex.engineKind", "machine"); true`);
   await go(link);
@@ -1098,6 +1103,18 @@ async function tabSessionSection(branch) {
   const unpacked = text.match(/BusyTeX unpacked lato\.tar\.xz \([0-9]+ files\) in this tab[^\n]*/);
   record("Lato came from its container, unpacked in the page", !!unpacked, unpacked ? unpacked[0] : text.slice(-300));
   record("and the PDF has no errors", !/error/i.test(await page(`document.getElementById("compilestate").textContent`)));
+
+  // A new session: Lato comes from this browser's copy (src/tex/container-cache.js), not unpacked again.
+  const firstMs = unpacked ? Number((unpacked[0].match(/\(([0-9.]+) s\)$/) || [])[1]) : NaN;
+  await sleep(2000); // the copy is kept behind the compile
+  await go(editorUrl);
+  await waitFor("the session again", `/without its machine/.test(document.getElementById("log").textContent)`, 60000);
+  await click("#compile");
+  const again = await waitFor("the second session's compile", `!!window.__smoke.state.lastResult && window.__smoke.state.lastResult.backend === "busytex" && document.getElementById("compile").textContent !== "Stop"`, 600000);
+  const kept = (await consoleText()).match(/BusyTeX took lato\.tar\.xz \([0-9]+ files\) from this browser's copy[^\n]*/);
+  console.log(`      | ${unpacked ? unpacked[0] : "no unpack line"} | ${kept ? kept[0] : "no copy line"}`);
+  record("a new session takes Lato from this browser's copy, not unpacked again", again && !!kept,
+    kept ? `${kept[0]} (unpacked: ${firstMs} s)` : (await consoleText()).slice(-300));
   await page(`localStorage.setItem("tex.engineKind", "machine"); true`);
   await click("#home");
   await waitFor("projects page", `location.pathname.endsWith("/projects.html")`, 120000);

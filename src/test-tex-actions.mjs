@@ -105,6 +105,10 @@ function fakeGitHub({ workflow = null, writable = true, runDetails = true, concl
       if (method === "POST" && path.endsWith(`/actions/workflows/${WORKFLOW_FILE}/dispatches`)) {
         if (!files.has(WORKFLOW_PATH)) throw httpError(404, "Not Found");
         if (body.return_run_details && !runDetails) throw httpError(422, "Invalid request: return_run_details is not a permitted key");
+        // GitHub refuses an input the default branch's workflow does not declare.
+        const declared = new Set([...files.get(WORKFLOW_PATH).text.matchAll(/^ {6}([a-z]+):\n {8}description:/gm)].map((m) => m[1]));
+        const unexpected = Object.keys(body.inputs).filter((name) => !declared.has(name));
+        if (unexpected.length) throw httpError(422, `Unexpected inputs provided: ${JSON.stringify(unexpected)}`);
         for (const run of runs) if (run.inputs.branch === body.inputs.branch && run.status !== "completed") {
           // The workflow's concurrency group: a newer build cancels an older one.
           run.status = "completed"; run.conclusion = "cancelled";
@@ -259,6 +263,65 @@ console.log("setting up the workflow");
              /example\.test/.test(err.message));
 }
 
+console.log("the repository's TeX Live stays under its limit");
+{
+  // The own-copy rebuild's script, run as the runner runs it, on a small
+  // tree: units unused longest go first past the limit; a unit this
+  // rebuild's traces opened, and the configuration, never go.
+  const dedent = (text) => text.split("\n").map((line) => line.replace(/^ {10}/, "")).join("\n");
+  const script = dedent(WORKFLOW.match(/<<'NODE'\n([\s\S]*?)\n {10}NODE\n/)[1]);
+  const { mkdtempSync, mkdirSync, writeFileSync: write, readFileSync: read, rmSync } = await import("node:fs");
+  const { tmpdir } = await import("node:os");
+  const { join, dirname } = await import("node:path");
+  const { spawnSync } = await import("node:child_process");
+  const temp = mkdtempSync(join(tmpdir(), "rrd-own-"));
+  try {
+    const whole = join(temp, "texlive");
+    const put = (rel, size) => { mkdirSync(dirname(join(whole, rel)), { recursive: true }); write(join(whole, rel), Buffer.alloc(size)); };
+    put("texmf.cnf", 10);
+    put("texmf-dist/web2c/texmf.cnf", 10);
+    put("texmf-dist/tex/latex/fresh/fresh.sty", 400);      // opened by this rebuild's trace
+    put("texmf-dist/tex/latex/stale/stale.sty", 400);      // last used on day 100
+    put("texmf-dist/tex/latex/stale/stale2.sty", 100);
+    put("texmf-dist/fonts/type1/public/older/older.pfb", 400);  // last used on day 200
+    put("texmf-dist/fonts/tfm/public/older/older.tfm", 50);
+    put("bin/x86_64-linux/pdftex", 300);                  // a program: reached through a link, never dropped
+    const ROOT = "/usr/local/texlive/2026";
+    mkdirSync(join(temp, "traces", "1"), { recursive: true });
+    write(join(temp, "traces", "1", "trace.txt"),
+      `openat(AT_FDCWD, "${ROOT}/texmf-dist/tex/latex/fresh/fresh.sty", O_RDONLY) = 3\n`);
+    const old = join(temp, "files.txt");
+    write(old, ["texmf-dist/tex/latex/stale/stale.sty", "texmf-dist/tex/latex/stale/stale2.sty",
+      "texmf-dist/fonts/type1/public/older/older.pfb", "texmf-dist/fonts/tfm/public/older/older.tfm", "bin/x86_64-linux/pdftex"].join("\n") + "\n");
+    const oldUsed = join(temp, "used.old.tsv");
+    write(oldUsed, "50\tbin/x86_64-linux/pdftex\n100\ttexmf-dist/tex/latex/stale\n200\tfont:older\n");
+    const run = (limitBytes) => spawnSync(process.execPath, ["-", ROOT, whole, join(temp, "traces"), old, oldUsed], {
+      input: script, cwd: temp, encoding: "utf8", env: { ...process.env, OWN_LIMIT_MB: String(limitBytes / 1048576) }
+    });
+    const roomy = run(10 * 1048576);
+    check("under the limit, the copy keeps everything", roomy.status === 0 &&
+      roomy.stdout.includes("stale/stale.sty") && roomy.stdout.includes("older/older.pfb") && roomy.stdout.includes("fresh/fresh.sty"),
+      roomy.stderr);
+    const days = Object.fromEntries(read(join(temp, "used.tsv"), "utf8").trim().split("\n").map((l) => l.split("\t").reverse()));
+    const today = Math.floor(Date.now() / 86400000);
+    eq("and records the day each unit was last opened", [days["texmf-dist/tex/latex/fresh"], days["texmf-dist/tex/latex/stale"], days["font:older"]],
+       [String(today), "100", "200"]);
+    const tight = run(900);
+    const kept = tight.stdout.trim().split("\n");
+    eq("past it, the unit unused longest goes, a package whole", kept.filter((r) => r.includes("/stale/")), []);
+    check("then the next oldest, a font family in every form", !kept.some((r) => r.includes("/older/")), tight.stdout);
+    check("never what this rebuild's trace opened, nor the configuration",
+      kept.includes("texmf-dist/tex/latex/fresh/fresh.sty") && kept.includes("texmf.cnf") && kept.includes("texmf-dist/web2c/texmf.cnf"), tight.stdout);
+    // pdftex, xetex and latexmk.pl went once: reached only through links the trace named.
+    check("nor a program, however long unused", kept.includes("bin/x86_64-linux/pdftex"), tight.stdout);
+    check("and it says what went", /2 unused longest went \(texmf-dist\/tex\/latex\/stale, font:older\)/.test(tight.stderr), tight.stderr);
+  } finally {
+    rmSync(temp, { recursive: true, force: true });
+  }
+  check("the copy is kept again when only the days moved, under a key that names them",
+    WORKFLOW.includes("cmp -s used.tsv ~/texlive-own/rrd/used.tsv") && WORKFLOW.includes("cat files.txt known.txt used.tsv | sha256sum"));
+}
+
 console.log("the workflow's xref files");
 {
   // The workflow makes each xref file with its own copy of xref.js's two
@@ -343,6 +406,16 @@ console.log("a build");
   eq("a document reading another's labels names it in the dispatch", JSON.parse(pointing.dispatched.inputs.xref), xref);
   check("and one that does not leaves the input out, which an older workflow refuses",
         !("xref" in host.dispatched.inputs));
+  // A repository whose workflow predates the input, the update declined.
+  const olderWorkflow = WORKFLOW.replace(/\n {6}xref:\n {8}description:[^\n]*\n {8}default: ""/, "");
+  check("(the older workflow declares no xref)", !/^ {6}xref:/m.test(olderWorkflow));
+  await rejects("GitHub refusing the input says the workflow is older than the page, and what to do",
+    () => quick(fakeGitHub({ workflow: olderWorkflow })).build({ branch: "paper", main: "main.tex", compiler: "pdflatex", xref }),
+    (err) => err.kind === "setup" && err.outdated === true &&
+      /is older than this page and does not take the xref input this build needs \(cross-document references\): compile again and let the page update the workflow/.test(err.message));
+  const plain = fakeGitHub({ workflow: olderWorkflow });
+  await quick(plain).build({ branch: "paper", main: "main.tex", compiler: "pdflatex" });
+  check("while a document without cross-references still builds with it", !!plain.dispatched);
   const cleaning = fakeGitHub({ workflow: WORKFLOW });
   await quick(cleaning).build({ branch: "paper", main: "main.tex", compiler: "pdflatex", clean: true });
   eq("Clean asks for a clean build", cleaning.dispatched.inputs.clean, "1");

@@ -451,6 +451,68 @@ function mockResponse(status, json, headers = {}) {
   check("commit messages are numbered", commits.every((r, i) => r.body.commit_message === `big (${i + 1}/2)`));
 }
 
+// Forgejo: the same split. A 46 MB sync to Codeberg was refused on every try
+// ("over the 32 MB ceiling ... Split the sync into several commits").
+console.log("\nforgejo splits a sync over the ceiling");
+{
+  const seen = mockFetch([
+    [/\/contents$/, () => ({ status: 201, json: { commit: { sha: "fj" + seen.length } } })],
+    [/\/repos\/o\/r$/, () => ({ json: { default_branch: "main", empty: false } })]
+  ]);
+  const host = createHost("forgejo", { token: "t", owner: "o", repo: "r", maxBodyBytes: 1024 * 1024 });
+  const chunk = (i) => ({ path: `objects/0${i}/x`, bytes: new Uint8Array(300 * 1024).fill(i), create: true });
+  const files = [chunk(1), chunk(2), chunk(3), chunk(4), { path: "manifest.json", bytes: enc.encode("{}"), replaces: "oldsha" }];
+  const removed = [{ path: "objects/ee/a", id: "eea" }];
+  const result = await host.commit({ branch: "m", message: "big", parent: "p", branchExists: true, files, removed });
+  const commits = seen.filter((r) => r.url.endsWith("/contents"));
+  eq("two commits for what would have been one", [result.requests, result.commits, result.commit], [2, 2, "fj2"]);
+  check("every commit fits the ceiling", commits.every((r) => JSON.stringify(r.body).length <= 1024 * 1024));
+  eq("the manifest, with its lock, and the deletion are in the last commit only",
+     commits.map((r) => r.body.files.filter((f) => f.path === "manifest.json" && f.sha === "oldsha" || f.operation === "delete").length), [0, 2]);
+  eq("every file went exactly once", commits.reduce((a, r) => a + r.body.files.length, 0), 6);
+  check("commit messages are numbered", commits.every((r, i) => r.body.message === `big (${i + 1}/2)`));
+
+  // A new branch: only the first commit makes it, from the default branch.
+  seen.length = 0;
+  await host.commit({ branch: "fresh", message: "first", parent: null, branchExists: false, files });
+  const made = seen.filter((r) => r.url.endsWith("/contents")).map((r) => [r.body.branch, r.body.new_branch || null]);
+  eq("a new branch is made by the first commit, the rest commit onto it", made, [["main", "fresh"], ["fresh", null]]);
+}
+{
+  // The split sync failed part-way: its first commit is on the branch, and
+  // the next sync sends the same files. Creates of what landed are refused,
+  // so those the branch holds byte for byte are dropped and the rest sent.
+  const landed = new Uint8Array(300 * 1024).fill(1);
+  const landedId = await blobId(landed);
+  const tries = [];
+  const seen = mockFetch([
+    [/\/contents$/, (m, url, body) => {
+      tries.push(body.files.map((f) => f.path));
+      return tries.length === 1 ? { status: 422, json: { message: "repository file already exists [path: objects/01/x]" } }
+        : { status: 201, json: { commit: { sha: "fjok" } } };
+    }],
+    [/\/branches\/m$/, () => ({ json: { commit: { id: "headc", message: "big (1/2)" } } })],
+    [/\/git\/trees\//, () => ({ json: { tree: [{ type: "blob", path: "objects/01/x", sha: landedId }], truncated: false } })]
+  ]);
+  const host = createHost("forgejo", { token: "t", owner: "o", repo: "r" });
+  const files = [{ path: "objects/01/x", bytes: landed, create: true }, { path: "objects/02/x", bytes: enc.encode("new"), create: true },
+    { path: "manifest.json", bytes: enc.encode("{}"), replaces: "oldsha" }];
+  const result = await host.commit({ branch: "m", message: "again", parent: "p", branchExists: true, files });
+  eq("the landed object is dropped and the rest committed", [tries[1], result.commit],
+     [["objects/02/x", "manifest.json"], "fjok"]);
+
+  const other = mockFetch([
+    [/\/contents$/, () => ({ status: 422, json: { message: "repository file already exists" } })],
+    [/\/branches\/m$/, () => ({ json: { commit: { id: "headc" } } })],
+    [/\/git\/trees\//, () => ({ json: { tree: [{ type: "blob", path: "objects/01/x", sha: "someone-elses" }], truncated: false } })]
+  ]);
+  let refusal = "";
+  try { await host.commit({ branch: "m", message: "again", parent: "p", branchExists: true, files }); }
+  catch (err) { refusal = err.message; }
+  check("a path the branch holds with other bytes is the refusal it was", /422/.test(refusal) &&
+        other.filter((r) => r.url.endsWith("/contents")).length === 1, refusal);
+}
+
 // The batch hosts: only what the inherited tree lacks is created, and what the
 // next manifest no longer names is deleted, in the same commit as the manifest
 console.log("\ndeletions on the batch-commit hosts");

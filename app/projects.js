@@ -43,6 +43,28 @@ function stores() {
   return out;
 }
 
+// Back from GitHub's sign-in page (the web flow, webSignIn()): GitHub sends
+// the page back with ?code=&state= (or ?error=). They come off the address
+// before anything reads it, so the code is in no history entry and no
+// bookmark, and the page's own query as it was when the sign-in started
+// goes back on (the ?api= seam below). The tab's record of the sign-in --
+// its state and PKCE verifier -- is read once and dropped.
+const WEB_KEY = "rrd.signin.web";
+function takeWebReturn() {
+  const query = new URLSearchParams(location.search);
+  if (!query.get("state") || !(query.get("code") || query.get("error"))) return null;
+  let saved = null;
+  try {
+    saved = JSON.parse(sessionStorage.getItem(WEB_KEY) || "null");
+    sessionStorage.removeItem(WEB_KEY);
+  } catch { /* no record: refused below */ }
+  const answer = { code: query.get("code"), state: query.get("state"), error: query.get("error"), saved };
+  const search = saved && typeof saved.search === "string" && !/[?&](code|state)=/.test(saved.search) ? saved.search : "";
+  try { window.history.replaceState(window.history.state, "", location.pathname + search); } catch { /* the address stays */ }
+  return answer;
+}
+const webReturn = takeWebReturn();
+
 // A development seam: ?api=<url> points the page at another API, such as the
 // in-memory host tools/fake-git-host.mjs serves. The editor has no such seam.
 const API = new URLSearchParams(location.search).get("api") || undefined;
@@ -271,6 +293,71 @@ $("tokenStep").addEventListener("submit", async (event) => {
   }
 });
 
+/** Bytes as base64url, without padding (PKCE's and state's alphabet). */
+function base64url(bytes) {
+  return btoa(String.fromCharCode(...bytes)).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+}
+
+/**
+ * The web flow: this tab goes to GitHub's own sign-in page (a password and
+ * two-factor there, or nothing when already signed in at github.com, then
+ * Authorize once) and GitHub sends it back here with a code. The tab keeps
+ * a random state, which the answer must carry back (no other page can
+ * start a sign-in that ends in this one), and a PKCE verifier, whose hash
+ * goes to GitHub: the relay exchanges a code only with its verifier, so a
+ * code seen on the way is useless. Both stay in this tab's sessionStorage,
+ * with "Keep me signed in" as it was ticked, which the page loses when it
+ * leaves for GitHub.
+ */
+async function webSignIn() {
+  const verifier = base64url(crypto.getRandomValues(new Uint8Array(32)));
+  const challenge = base64url(new Uint8Array(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(verifier))));
+  const st = base64url(crypto.getRandomValues(new Uint8Array(16)));
+  const redirect = location.origin + location.pathname;
+  sessionStorage.setItem(WEB_KEY, JSON.stringify({
+    state: st, verifier, redirect, remember: $("remember").checked, search: location.search, at: Date.now()
+  }));
+  const url = new URL(state.signin.authorize);
+  url.search = new URLSearchParams({
+    client_id: state.signin.clientId, redirect_uri: redirect, scope: state.signin.scope,
+    state: st, code_challenge: challenge, code_challenge_method: "S256"
+  }).toString();
+  show($("signinMsg"), "Going to GitHub to sign in...");
+  location.assign(url.href);
+}
+
+/** Back from GitHub: the answer checked against this tab's record, then the code exchanged at the relay. */
+async function finishWebSignIn({ code, state: st, error, saved }) {
+  showSignin("token");
+  $("hostKind").value = "github";
+  if (saved && typeof saved.remember === "boolean") $("remember").checked = saved.remember;
+  try {
+    if (!saved || saved.state !== st || !(Date.now() - saved.at < 15 * 60 * 1000)) {
+      throw new Error("This sign-in did not start in this tab, or took too long. Press Sign in with GitHub again.");
+    }
+    if (error) throw new Error(error === "access_denied" ? "You declined it at GitHub." : `GitHub did not sign you in (${error}).`);
+    show($("signinMsg"), "Finishing the sign-in with GitHub...");
+    const signin = state.signin || await loadSignin();
+    if (!signin || !signin.web) throw new Error("This site cannot finish a sign-in with GitHub. Press Sign in with GitHub again.");
+    const response = await fetch(`${signin.relay}/login/oauth/access_token`, {
+      method: "POST",
+      headers: { "Content-Type": "application/x-www-form-urlencoded", Accept: "application/json" },
+      body: new URLSearchParams({ client_id: signin.clientId, code, redirect_uri: saved.redirect, code_verifier: saved.verifier })
+    });
+    const answer = await response.json().catch(() => ({}));
+    if (!answer.access_token) {
+      throw new Error(answer.error === "bad_verification_code"
+        ? "GitHub's sign-in code had expired. Press Sign in with GitHub again."
+        : answer.error === "web_flow_not_configured"
+          ? "The sign-in relay has no client secret yet, so it cannot finish a sign-in with GitHub."
+          : `GitHub did not sign you in (${answer.error_description || answer.error || `HTTP ${response.status}`}).`);
+    }
+    await signedIn("github", answer.access_token);
+  } catch (err) {
+    show($("signinMsg"), err.message, "bad");
+  }
+}
+
 /**
  * GitHub's device flow, one of two ways: run in this page against the relay
  * (DeviceLogin, the same client the bridge runs), or asked of the bridge.
@@ -292,6 +379,11 @@ function deviceFlow() {
 // A code to type at github.com, and this page asks until GitHub says yes,
 // no, or the code expires.
 $("githubSignIn").addEventListener("click", async () => {
+  // GitHub's own sign-in page, when the relay holds the secret for it.
+  if (state.signin && state.signin.web) {
+    webSignIn().catch((err) => show($("signinMsg"), err.message, "bad"));
+    return;
+  }
   const button = $("githubSignIn");
   button.disabled = true;
   const flow = deviceFlow();
@@ -1078,6 +1170,7 @@ addEventListener("pageshow", (event) => { if (event.persisted && state.host) ref
 
 // ------------------------------------------------------------------ start
 
-if (!state.auth) showSignin("token");
+if (webReturn) finishWebSignIn(webReturn);
+else if (!state.auth) showSignin("token");
 else if (!state.auth.repo) { showSignin("repo"); loadRepositories(); }
 else openProjects();

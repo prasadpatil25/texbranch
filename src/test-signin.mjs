@@ -107,7 +107,8 @@ console.log("the page's choice of relay");
     "query.example": { clientId: ENV.CLIENT_ID, relay: "https://r.example/?to=evil" }
   } };
   eq("the site's own", signinFor(config, "prasadpatil25.github.io"),
-     { clientId: ENV.CLIENT_ID, relay: "https://rrd-signin.example.workers.dev", scope: "repo workflow" });
+     { clientId: ENV.CLIENT_ID, relay: "https://rrd-signin.example.workers.dev", scope: "repo workflow",
+       web: false, authorize: "https://github.com/login/oauth/authorize" });
   eq("a hostname the file does not name: none (the bridge, if it runs)", signinFor(config, "example.com"), null);
   eq("plain HTTP is refused", signinFor(config, "plain.example"), null);
   eq("except on loopback, for a test", signinFor(config, "localhost")?.relay, "http://localhost:8019/__relay");
@@ -133,6 +134,57 @@ console.log("a sign-in through the relay, end to end");
   const done = await login.poll(started.handle);
   eq("then the token", [done.status, done.token], ["done", "gho_token"]);
   eq("with the scope asked for", github.seen[0].fields.scope, "repo workflow");
+}
+
+console.log("the web flow: GitHub's own sign-in page, the relay holding the secret");
+{
+  const SECRET = "the-apps-client-secret";
+  const WEB = { ...ENV, CLIENT_SECRET: SECRET };
+  const back = SITE + "/rrd-app/app/projects.html";
+  const verifier = "v".repeat(43);
+  const exchange = { client_id: ENV.CLIENT_ID, code: "c0de", redirect_uri: back, code_verifier: verifier };
+  const seen = [];
+  const github = async (url, init) => {
+    seen.push({ url, fields: Object.fromEntries(new URLSearchParams(init.body)) });
+    return new Response(JSON.stringify({ access_token: "gho_web", token_type: "bearer", scope: "repo,workflow" }), { status: 200 });
+  };
+  const ok = await relay(post("/login/oauth/access_token", exchange), WEB, github);
+  eq("a code is exchanged for the page", [ok.status, (await ok.json()).access_token], [200, "gho_web"]);
+  eq("with the secret added by the relay, the verifier and the return address passed on",
+     seen[0]?.fields, { client_id: ENV.CLIENT_ID, code: "c0de", redirect_uri: back, code_verifier: verifier,
+       grant_type: "authorization_code", client_secret: SECRET });
+  check("and the secret is not in the answer", !JSON.stringify(seen).includes(SECRET) || !(await (await relay(post("/login/oauth/access_token", exchange), WEB, github)).text()).includes(SECRET));
+  seen.length = 0;
+  const refused = async (fields, env = WEB) => {
+    const r = await relay(post("/login/oauth/access_token", fields), env, github);
+    return [r.status, (await r.json()).error];
+  };
+  eq("without a secret, the web flow is not configured", await refused(exchange, ENV), [501, "web_flow_not_configured"]);
+  eq("no verifier: no exchange (a stolen code is useless without it)", await refused({ ...exchange, code_verifier: "" }), [400, "pkce_required"]);
+  eq("a verifier too short", await refused({ ...exchange, code_verifier: "short" }), [400, "pkce_required"]);
+  eq("a return address on another origin", await refused({ ...exchange, redirect_uri: "https://evil.example/cb" }), [400, "redirect_not_allowed"]);
+  eq("no return address", await refused({ ...exchange, redirect_uri: "" }), [400, "redirect_not_allowed"]);
+  eq("another app's client id", await refused({ ...exchange, client_id: "someone-else" }), [403, "client_not_allowed"]);
+  eq("none of them reached GitHub", seen.length, 0);
+  const foreign = await relay(post("/login/oauth/access_token", exchange, { origin: "https://evil.example" }), WEB, github);
+  eq("and another origin is refused before anything", foreign.status, 403);
+
+  // The device flow never carries the web flow's fields, nor the secret.
+  await relay(post("/login/oauth/access_token", { client_id: ENV.CLIENT_ID, device_code: "dc-1",
+    grant_type: "urn:ietf:params:oauth:grant-type:device_code", redirect_uri: back, code_verifier: verifier }), WEB, github);
+  eq("a device-flow poll is relayed as one, the secret never added",
+     seen[0]?.fields, { client_id: ENV.CLIENT_ID, device_code: "dc-1", grant_type: "urn:ietf:params:oauth:grant-type:device_code" });
+
+  const config = { github: {
+    "site.example": { clientId: ENV.CLIENT_ID, relay: "https://r.example", web: true },
+    "localhost": { clientId: ENV.CLIENT_ID, relay: "http://localhost:1/__relay", web: true, authorize: "http://127.0.0.1:9100/login/oauth/authorize" },
+    "phish.example": { clientId: ENV.CLIENT_ID, relay: "https://r.example", web: true, authorize: "https://github-login.example/login/oauth/authorize" },
+    "path.example": { clientId: ENV.CLIENT_ID, relay: "https://r.example", web: true, authorize: "http://localhost:9100/somewhere" }
+  } };
+  eq("web: true sends the page to GitHub's own sign-in page", [signinFor(config, "site.example").web, signinFor(config, "site.example").authorize],
+     [true, "https://github.com/login/oauth/authorize"]);
+  eq("a loopback sign-in page, for a test's fake GitHub", signinFor(config, "localhost").authorize, "http://127.0.0.1:9100/login/oauth/authorize");
+  eq("any other sign-in page is refused, the whole entry with it", [signinFor(config, "phish.example"), signinFor(config, "path.example")], [null, null]);
 }
 
 console.log(`\n${passed} passed, ${failed} failed`);

@@ -1,6 +1,7 @@
 # The sign-in relay (relay.js). `wrangler deploy` from this folder.
-# CLIENT_ID is the GitHub OAuth App's client id (public; the device flow has
-# no secret). ALLOWED_ORIGINS are the origins that may read its answers,
+# CLIENT_ID is the GitHub OAuth App's client id (public). The web flow's
+# client secret is not here: `wrangler secret put CLIENT_SECRET` keeps it in
+# Cloudflare, encrypted, and the relay reads it as env.CLIENT_SECRET. ALLOWED_ORIGINS are the origins that may read its answers,
 # comma-separated: the static site's, no path.
 name = "rrd-signin"
 main = "worker.js"

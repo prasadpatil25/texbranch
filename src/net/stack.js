@@ -25,7 +25,7 @@ import {
   ARP_OP, BROADCAST_MAC, ETHERTYPE, FLAG, ICMP, MSS, PROTO,
   decodeArp, decodeEthernet, decodeIcmp, decodeIp, decodeTcp,
   encodeArp, encodeEthernet, encodeIp, encodeTcp,
-  icmpEchoReply, seqAdd, seqGt, seqGte, seqLt, seqLte, tcpChecksumValid
+  icmpEchoReply, seqAdd, seqGt, seqGte, seqLte, tcpChecksumValid
 } from "./wire.js";
 
 export const STATE = {

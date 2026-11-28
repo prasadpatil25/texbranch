@@ -12,7 +12,7 @@ import {
   installPackages, warmEngine, ensureTexmfFontconfig, installedTl, archivesPresent, registerMapFiles,
   RELEASE, TL_CACHE, TL_ARCHIVE, TL_LOCAL_DB
 } from "./guest/alpine.js";
-import { MountError, MISSING, UNKNOWN } from "./guest/fs.js";
+import { MountError, MISSING } from "./guest/fs.js";
 import { MAX_LINE_BYTES } from "./guest/runner.js";
 import { spawnSync } from "node:child_process";
 import { mkdtempSync, rmSync } from "node:fs";

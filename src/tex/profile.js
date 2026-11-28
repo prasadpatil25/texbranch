@@ -51,13 +51,6 @@ export const PROFILE = {
 export const ROOTFS_URL = "../vendor/alpine/alpine-minirootfs-3.24.0-x86.tar.gz";
 export const ROOTFS_NAME = "alpine-minirootfs-3.24.0-x86.tar.gz";
 
-/**
- * Which TeX a job needs is decided by the spike's coverage pass, not by hand:
- * the packages that made the paper's .fls resolve, minus the ones pdflatex
- * generates at install time. The list lives with the spike because that is
- * where it was measured and where prepare.mjs regenerates the files.
- */
-export const TEX_PACKAGES_MANIFEST = "../spikes/tex/manifest.json";
 
 /**
  * The prebuilt TeX disk image.

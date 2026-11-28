@@ -16,7 +16,7 @@
 // fast-forward-only enforcement on the branch, so as with Forgejo the
 // compare-and-swap in P7 has no direct equivalent.
 
-import { Host, toBase64, fromBase64 } from "./adapter.js";
+import { Host, toBase64 } from "./adapter.js";
 
 export class GitLabHost extends Host {
   static get defaultEndpoint() { return "https://gitlab.com/api/v4"; }

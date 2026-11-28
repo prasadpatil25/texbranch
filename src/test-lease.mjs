@@ -11,7 +11,7 @@
 //
 // Run with: node src/test-lease.mjs
 
-import { Lease, LeaseError, LeaseKeeper, holderName, uniqueHolderName, FILE, TTL_MS, rememberHolder, isOwnHolder, holderAlive, claimLease } from "./core/lease.js";
+import { Lease, LeaseError, LeaseKeeper, holderName, uniqueHolderName, TTL_MS, rememberHolder, isOwnHolder, holderAlive, claimLease } from "./core/lease.js";
 
 let passed = 0, failed = 0;
 const failures = [];

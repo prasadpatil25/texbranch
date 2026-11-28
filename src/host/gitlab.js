@@ -187,6 +187,27 @@ export class GitLabHost extends Host {
     return { login: user.username };
   }
 
+  /**
+   * A new repository of the signed-in user's, for one who has none: private
+   * unless asked otherwise, and with a first commit (a README), since a
+   * project's branch starts from an existing commit and GitLab
+   * refuses most writes to a repository with no commits.
+   * @returns {Promise<{fullName: string, private: boolean}>}
+   */
+  async createRepository({ name, private: isPrivate = true } = {}) {
+    try {
+      const p = await this.request("POST", "/projects", { body: {
+        name, path: name, visibility: isPrivate ? "private" : "public", initialize_with_readme: true,
+        description: "LaTeX projects, one branch each (Texbranch)" } });
+      return { fullName: p.path_with_namespace, private: p.visibility !== "public" };
+    } catch (err) {
+      if (err.status === 422 || err.status === 409 || err.status === 400) {
+        err.message = `a repository named ${name} could not be created: ${err.message.replace(/^\S+ \S+ -> /, "")}`;
+      }
+      throw err;
+    }
+  }
+
   async repositories({ limit = 300 } = {}) {
     const out = [];
     for (let page = 1; out.length < limit; page++) {

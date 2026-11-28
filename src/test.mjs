@@ -451,6 +451,31 @@ function mockResponse(status, json, headers = {}) {
   check("commit messages are numbered", commits.every((r, i) => r.body.commit_message === `big (${i + 1}/2)`));
 }
 
+// A user with no repository makes one from the projects page: private, with
+// a first commit, since a project's branch starts from an existing commit.
+console.log("\ncreating a repository");
+{
+  const gh = mockFetch([[/\/user\/repos$/, () => ({ status: 201, json: { full_name: "me/latex-projects", private: true } })]]);
+  eq("github: private, with a README, as the user's own",
+     [await createHost("github", { token: "t", account: true }).createRepository({ name: "latex-projects" }),
+      gh[0].method, gh[0].body.private, gh[0].body.auto_init],
+     [{ fullName: "me/latex-projects", private: true }, "POST", true, true]);
+  const fj = mockFetch([[/\/user\/repos$/, () => ({ status: 201, json: { full_name: "me/papers", private: false } })]]);
+  eq("forgejo: the same, on main",
+     [await createHost("forgejo", { token: "t", account: true }).createRepository({ name: "papers", private: false }),
+      fj[0].body.private, fj[0].body.auto_init, fj[0].body.default_branch],
+     [{ fullName: "me/papers", private: false }, false, true, "main"]);
+  const gl = mockFetch([[/\/projects$/, () => ({ status: 201, json: { path_with_namespace: "me/papers", visibility: "private" } })]]);
+  eq("gitlab: a private project with a README",
+     [await createHost("gitlab", { token: "t", account: true }).createRepository({ name: "papers" }),
+      gl[0].body.visibility, gl[0].body.initialize_with_readme],
+     [{ fullName: "me/papers", private: true }, "private", true]);
+  mockFetch([[/\/user\/repos$/, () => ({ status: 422, json: { message: "Repository creation failed.", errors: [{ message: "name already exists on this account" }] } })]]);
+  let refusal = "";
+  try { await createHost("github", { token: "t", account: true }).createRepository({ name: "papers" }); } catch (err) { refusal = err.message; }
+  check("a name that is taken is said with the name", /^a repository named papers could not be created: 422/.test(refusal), refusal);
+}
+
 // Forgejo: the same split. A 46 MB sync to Codeberg was refused on every try
 // ("over the 32 MB ceiling ... Split the sync into several commits").
 console.log("\nforgejo splits a sync over the ceiling");

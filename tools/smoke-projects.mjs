@@ -455,8 +455,29 @@ async function run() {
   record("the token stays in this tab, not the browser's storage", await page(`!localStorage.getItem("rrd.auth") && !!sessionStorage.getItem("rrd.auth")`));
   await waitFor("repositories", `document.querySelectorAll("#repoList button").length > 0`, 30000);
   record("the repositories are listed in groups", (await page(`document.querySelectorAll("#repoList .grp").length`)) >= 1);
-  await typeInto("#repoFilter", `${owner}/${repo}`);
-  await click("#repoGo");
+  record("a new GitHub user is shown where to make an account", await page(`(() => {
+    const a = document.querySelector("#oauthBox .signup a"); return !!a && a.href === "https://github.com/signup"; })()`));
+  if (REAL) {
+    // Never make repositories on github.com: the one kept for tests is typed.
+    await typeInto("#repoFilter", `${owner}/${repo}`);
+    await click("#repoGo");
+  } else {
+    // New repository: the form, then the repository made and opened.
+    await click("#repoNew");
+    record("New repository opens a form: a name, private ticked", await page(`!document.getElementById("repoCreate").hidden &&
+      document.getElementById("repoNewName").value === "latex-projects" && document.getElementById("repoNewPrivate").checked`));
+    await typeInto("#repoNewName", "taken-name");
+    await click("#repoCreateGo");
+    record("a name the host refuses is said, and nothing opens", await waitFor("refusal",
+      `/could not be created/.test(document.getElementById("repoMsg").textContent) && !document.getElementById("repoStep").hidden`, 15000),
+      await page(`document.getElementById("repoMsg").textContent`));
+    await typeInto("#repoNewName", repo);
+    await click("#repoCreateGo");
+    const opened = await waitFor("the new repository opened", `!document.getElementById("app").hidden`, 30000);
+    const made = fake.created.at(-1) || {};
+    record("Create and open makes a private repository with a first commit, and opens it",
+      opened && made.name === repo && made.private === true && made.auto_init === true, JSON.stringify(made));
+  }
   await waitFor("the list", `document.querySelectorAll("#rows a.title").length > 0 || !!document.querySelector(".empty-state")`, 30000);
   await narrow();
   const listed = await until(async () => {

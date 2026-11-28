@@ -9,7 +9,7 @@
 //
 // Run with: node src/test-tex-xref.mjs
 
-import { readFileSync } from "node:fs";
+import { readFileSync, existsSync } from "node:fs";
 import { labelsFromAux, xrefFile, references, targets, dependencies, plan } from "./tex/xref.js";
 
 let passed = 0, failed = 0;
@@ -22,6 +22,12 @@ function eq(name, actual, expected) {
   check(name, JSON.stringify(actual) === JSON.stringify(expected),
         `got ${JSON.stringify(actual)}, want ${JSON.stringify(expected)}`);
 }
+// The texs/rrd pair is the paper's main text and supplement: local files,
+// not in the repository (texs/ is ignored). Without them, the checks that
+// read them are skipped and say so; the rest run on sources written here.
+const SAMPLES = ["repo-as-root-disk", "supplement"].every((name) =>
+  existsSync(new URL(`../texs/rrd/${name}.tex`, import.meta.url)));
+if (!SAMPLES) console.log("  SKIP  the checks on texs/rrd: its .tex files are not here (texs/ is not in the repository)");
 const source = (name) => ({
   name,
   text: readFileSync(new URL(`../texs/rrd/${name}.tex`, import.meta.url), "utf8")
@@ -68,7 +74,7 @@ console.log("\nthe xref file is one definition per label, in the reader's namesp
 // ------------------------------------------------------------- the readers
 
 console.log("\nthe real pair names its probes and namespaces");
-{
+if (SAMPLES) {
   const main = source("repo-as-root-disk");
   const supplement = source("supplement");
 
@@ -96,7 +102,7 @@ console.log("\na namespace belongs to the macro nearest before the probe");
 // -------------------------------------------------------- what to write when
 
 console.log("\ncompiling a document writes the xref files its readers name");
-{
+if (SAMPLES) {
   const sources = [source("repo-as-root-disk"), source("supplement")];
 
   eq("compiling the supplement serves the main text",
@@ -110,7 +116,7 @@ console.log("\ncompiling a document writes the xref files its readers name");
 }
 
 console.log("\ncompiling a document reads the other one's numbers first");
-{
+if (SAMPLES) {
   const sources = [source("repo-as-root-disk"), source("supplement")];
 
   eq("the supplement is the main text's dependency",
@@ -125,7 +131,7 @@ console.log("\ncompiling a document reads the other one's numbers first");
 }
 
 console.log("\nthe pair beside a starter main.tex");
-{
+if (SAMPLES) {
   // A new project begins with a starter main.tex; the pair uploaded beside it
   // left the supplement's "main" naming the starter, and every \Mref printed ??.
   const starter = { name: "main", text: "\\documentclass{article}\n\\begin{document}\nHello.\n\\end{document}\n" };
@@ -157,7 +163,7 @@ console.log("\nthe pair beside a starter main.tex");
 }
 
 console.log("\nthe pair beside a main.tex of the user's own");
-{
+if (SAMPLES) {
   // A real document with labels of its own, none of which the supplement asks
   // for: the names said main.tex, and every \Mref printed ?? all the same.
   const theirs = { name: "main", text:
@@ -200,12 +206,13 @@ console.log("\na one-way reference is the named document's, whoever else points 
 {
   // plan(): what GitHub's runner and BusyTeX compile first, with the
   // namespace each xref file defines -- the reader's own.
-  const read = (name) => readFileSync(new URL(`../texs/rrd/${name}.tex`, import.meta.url), "utf8");
-  const rrd = [{ name: "repo-as-root-disk", text: read("repo-as-root-disk") }, { name: "supplement", text: read("supplement") }];
-  eq("the main text compiles the supplement first, for xref-supplement.tex under S", plan(rrd, "repo-as-root-disk"),
-     [{ job: "supplement", file: "xref-supplement.tex", prefix: "S" }]);
-  eq("the supplement compiles the main text first, for xref-main.tex under M", plan(rrd, "supplement"),
-     [{ job: "repo-as-root-disk", file: "xref-main.tex", prefix: "M" }]);
+  if (SAMPLES) {
+    const rrd = [source("repo-as-root-disk"), source("supplement")];
+    eq("the main text compiles the supplement first, for xref-supplement.tex under S", plan(rrd, "repo-as-root-disk"),
+       [{ job: "supplement", file: "xref-supplement.tex", prefix: "S" }]);
+    eq("the supplement compiles the main text first, for xref-main.tex under M", plan(rrd, "supplement"),
+       [{ job: "repo-as-root-disk", file: "xref-main.tex", prefix: "M" }]);
+  }
   const sources = [
     { name: "appendix", text: "\\documentclass{article}\\begin{document}\\section{X}\\label{sec:x}\\end{document}" },
     { name: "notes", text: "\\@ifundefined{xr@A@#1}{}{}\\InputIfFileExists{xref-appendix.tex}{}{}" },

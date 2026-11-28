@@ -331,7 +331,8 @@ function githubEngineOption() {
     option = document.createElement("option");
     option.value = "github";
     option.textContent = "GitHub (Actions)";
-    select.append(option);
+    // First on the editor page (GitHub, this tab, the machine); the classic page keeps its order.
+    if (document.getElementById("opening")) select.prepend(option); else select.append(option);
     if (state.wantGithubEngine) select.value = "github";
   } else if (!offered && option) {
     if (select.value === "github") select.value = "machine";

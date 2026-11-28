@@ -1,3 +1,5 @@
+<img src="app/favicon.svg" width="72" height="72" alt="Texbranch logo: a T drawn as a git graph">
+
 # Texbranch
 
 Write LaTeX in the browser, keep every project in your own git repository,

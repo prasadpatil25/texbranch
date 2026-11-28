@@ -29,7 +29,7 @@ import {
 } from "../src/tex/projects.js";
 import {
   emptyMeta, normalizeMeta, readMeta, updateMeta, withMeta, tagCounts, tagName, TAG_COLORS,
-  setTitle, setArchived, setTrashed, setTagged, addTag, renameTag, deleteTag, setTagColor, forget
+  setTitle, setArchived, setTrashed, setTagged, addTag, renameTag, deleteTag, setTagColor, forget, copySettings
 } from "../src/tex/meta.js";
 import { TEMPLATES, templateFiles } from "../src/tex/templates.js";
 import { idbSeedStore, putSeed } from "../src/tex/seed.js";
@@ -92,6 +92,11 @@ function editorUrl(branch, { seed = null } = {}) {
   const row = state.rows.find((r) => r.branch === branch);
   const title = row ? row.title : state.meta.projects[branch]?.title;
   if (title && title !== titleOf(branch)) params.set("title", title);
+  // Where it was last compiled (src/tex/meta.js), ahead of the browser's
+  // own choice: the editor decides from it whether the machine boots.
+  const entry = state.meta.projects[branch] || {};
+  if (entry.engine) params.set("engine", entry.engine);
+  if (entry.compiler) params.set("compiler", entry.compiler);
   if (seed) params.set("seed", seed);
   return `./editor.html?${params}`;
 }
@@ -848,8 +853,11 @@ async function copy(p) {
   banner(`Copying ${p.title}...`);
   try {
     await copyProject(state.host, p.branch, branch);
-    if (answer.text !== titleOf(branch)) {
-      await changeMeta((m) => setTitle(m, branch, answer.text, titleOf(branch)), `projects: name ${branch}`);
+    // Its title, and where it compiles: the original's engine and compiler.
+    const settled = (m) => copySettings(m, p.branch, branch);
+    const named = answer.text !== titleOf(branch);
+    if (named || p.engine || p.compiler) {
+      await changeMeta((m) => named ? setTitle(settled(m), branch, answer.text, titleOf(branch)) : settled(m), `projects: name ${branch}`);
     }
     banner(`Copied ${p.title} to ${answer.text}.`, "ok");
     await refresh();

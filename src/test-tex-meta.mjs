@@ -16,7 +16,8 @@
 import http from "node:http";
 import {
   META_REF, META_FILE, emptyMeta, normalizeMeta, tagName, setTitle, setArchived, setTrashed,
-  addTag, renameTag, deleteTag, setTagged, setTagColor, forget, withMeta, tagCounts, readMeta, updateMeta
+  addTag, renameTag, deleteTag, setTagged, setTagColor, forget, withMeta, tagCounts, readMeta, updateMeta,
+  setSettings, copySettings
 } from "./tex/meta.js";
 import { projectsOf, branchProblem } from "./tex/projects.js";
 import { TEMPLATES, templateFiles } from "./tex/templates.js";
@@ -237,6 +238,29 @@ console.log("seeds");
   await throws("a path no tree holds is refused", () => putSeed(store, { branch: "p", files: [{ path: ".git/config", bytes: new Uint8Array() }] }), /cannot be a project file/);
   await throws("a seed without files is refused", () => putSeed(store, { branch: "p", files: [] }), /needs files/);
   eq("no id, no seed", await takeSeed(store, null, "paper"), null);
+}
+
+console.log("where a project compiles");
+{
+  // A project remembers the engine and compiler it was last compiled with,
+  // so it opens that way on any device (the editor's keepSettings()).
+  let meta = setSettings(emptyMeta(), "paper", { engine: "github", compiler: "xelatex" });
+  eq("an engine and a compiler are kept", meta.projects.paper, { engine: "github", compiler: "xelatex" });
+  meta = setSettings(meta, "paper", { engine: "wasm" });
+  eq("one changed, the other left as it was", meta.projects.paper, { engine: "wasm", compiler: "xelatex" });
+  eq("a name the editor does not know changes nothing",
+     setSettings(meta, "paper", { engine: "cloud", compiler: "context" }).projects.paper, { engine: "wasm", compiler: "xelatex" });
+  eq("null removes, and an entry left empty goes", setSettings(meta, "paper", { engine: null, compiler: null }).projects.paper, undefined);
+  eq("a record read back keeps them, and drops what it does not know",
+     normalizeMeta({ projects: { a: { engine: "machine", compiler: "latex" }, b: { engine: "cloud", compiler: 3, title: "B" } } }).projects,
+     { a: { engine: "machine", compiler: "latex" }, b: { title: "B" } });
+  const titled = setTitle(meta, "paper", "My paper", "paper");
+  eq("beside the title", titled.projects.paper, { engine: "wasm", compiler: "xelatex", title: "My paper" });
+  eq("a copy compiles where its original does", copySettings(titled, "paper", "paper-2").projects["paper-2"],
+     { engine: "wasm", compiler: "xelatex" });
+  eq("a copy of a project with none has none", copySettings(titled, "other", "other-2").projects["other-2"], undefined);
+  const [row, bare] = withMeta([{ branch: "paper", title: "paper" }, { branch: "x", title: "x" }], titled);
+  eq("the projects page's rows carry them", [row.engine, row.compiler, bare.engine, bare.compiler], ["wasm", "xelatex", null, null]);
 }
 
 console.log(`\n${passed} passed, ${failed} failed`);

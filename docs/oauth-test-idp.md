@@ -80,8 +80,8 @@ that only exists while a tab is open. The resolution is that `iss` and
 
 ```json
 {
-  "issuer":                 "https://prasadpatil25.github.io/rrd-app/idp-test",
-  "jwks_uri":               "https://prasadpatil25.github.io/rrd-app/idp-test/jwks.json",
+  "issuer":                 "https://prasadpatil25.github.io/texbranch/idp-test",
+  "jwks_uri":               "https://prasadpatil25.github.io/texbranch/idp-test/jwks.json",
   "authorization_endpoint": "http://localhost:9000/authorize",
   "token_endpoint":         "http://localhost:9000/token"
 }

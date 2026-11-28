@@ -38,7 +38,7 @@ const title = params.get("title") || titleOf(branch || "");
 $("projTitle").textContent = title;
 $("projBranch").textContent = branch && branch !== title ? branch : "";
 $("openingTitle").textContent = `Opening ${title}`;
-document.title = `${title} - LaTeX on git`;
+document.title = `${title} - Texbranch`;
 $("classicLink").href = `./tex.html?${params}`;
 $("pdfEmpty").hidden = true;
 

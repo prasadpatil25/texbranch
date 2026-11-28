@@ -758,9 +758,10 @@ dialog form { text-align: right; margin-top: 8px; }
                       <option value="lualatex">LuaLaTeX</option>
                     </select></div>
                   <div class="row"><label for="engineKind">Runs on</label>
-                    <select id="engineKind" disabled title="The machine's own LaTeX over the guest, or BusyTeX (WebAssembly) in this tab. The machine's disk holds the project either way.">
-                      <option value="machine" selected>the machine</option>
+                    <select id="engineKind" disabled title="GitHub's runner (offered on a GitHub repository), BusyTeX (WebAssembly) in this tab, or the machine's own LaTeX over the guest.">
+                      <!-- GitHub (Actions) is added first by tex.js once the host is known to be GitHub. -->
                       <option value="wasm">this tab (WASM)</option>
+                      <option value="machine" selected>this machine</option>
                     </select></div>
                 </div>
               </span>

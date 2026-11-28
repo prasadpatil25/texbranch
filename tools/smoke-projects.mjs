@@ -769,6 +769,8 @@ async function githubSection(branch) {
   record("and the editor is editable once it is", (await page(`window.__smoke.view.state.readOnly`)) === false);
   record("the engine menu offers GitHub, the host being GitHub",
     await page(`[...document.getElementById("engineKind").options].some((o) => o.value === "github")`));
+  const engines = await page(`[...document.getElementById("engineKind").options].map((o) => o.value).join()`);
+  record("in the order GitHub, this tab, the machine", engines === "github,wasm,machine", engines);
   await page(`(() => { const s = document.getElementById("engineKind"); s.value = "github"; s.dispatchEvent(new Event("change")); return true; })()`);
   const compilers = await page(`[...document.getElementById("compiler").options].map((o) => o.value).join()`);
   record("its compilers are pdfLaTeX, XeLaTeX and LuaLaTeX", compilers === "pdflatex,xelatex,lualatex", compilers);

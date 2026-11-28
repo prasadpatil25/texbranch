@@ -70,14 +70,22 @@ Sign out removes it. That is a choice for a computer only its user reaches; the
 storage is the app origin's, which the machine origin cannot read (above).
 
 **The static site's GitHub sign-in passes through a relay.** On a static
-host the projects page signs in with GitHub's device flow through a
-Cloudflare Worker (`tools/signin-worker/`), because GitHub's two device-flow
-endpoints answer no CORS. The access token passes through the Worker on its
-way to the page, so the Worker is trusted like the app: it keeps, logs and
-reads nothing, relays only those two endpoints and the flow's own fields,
-only for this app's client id, and gives its answers CORS headers only for
-the origins it is configured with, so no other page can read one. There is
-no client secret anywhere (the device flow has none). The token asks for
+host the projects page signs in with GitHub through a Cloudflare Worker
+(`tools/signin-worker/`), because GitHub's sign-in endpoints answer no
+CORS: the device flow (a code to type), or, when `signin.json` says `web`,
+the web flow (GitHub's own sign-in page, then back to the site with a
+code). The access token passes through the Worker on its way to the page,
+so the Worker is trusted like the app: it keeps, logs and reads nothing,
+relays only those endpoints and the flows' own fields, only for this app's
+client id, and gives its answers CORS headers only for the origins it is
+configured with, so no other page can read one. The web flow's exchange
+needs the OAuth App's client secret (GitHub requires it even with PKCE):
+it is a Worker secret (`wrangler secret put CLIENT_SECRET`), in no file
+and never sent to a page. The Worker exchanges a code only with a PKCE
+verifier and only for a return address on an allowed origin, so a code
+seen on its way back (in a log, a history entry) is useless without the
+verifier its own tab kept; the page takes the code off the address at
+once, and refuses an answer whose `state` is not the one its tab sent. The token asks for
 `repo` and `workflow`: an OAuth App token reaches every repository the user
 can, which is what an OAuth App is; a user who wants less uses a
 fine-grained token instead. Where the relay is comes only from `signin.json`,

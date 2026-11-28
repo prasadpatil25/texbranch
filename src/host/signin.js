@@ -1,5 +1,7 @@
-// Where the page signs in to GitHub from: a relay for GitHub's device flow,
-// named for the page's hostname by signin.json at the site's root.
+// Where the page signs in to GitHub from: a relay for GitHub's sign-in,
+// named for the page's hostname by signin.json at the site's root, and
+// whether it does the web flow (`web`: GitHub's own sign-in page and back,
+// the relay holding the client secret) or the device flow (a code to type).
 //
 // GitHub's device-flow endpoints answer no CORS, so a page needs something
 // to relay them: the bridge on loopback when one runs (tools/bridge.mjs),
@@ -16,9 +18,13 @@
 
 export const SCOPE = "repo workflow";
 
+/** GitHub's sign-in page. */
+export const AUTHORIZE = "https://github.com/login/oauth/authorize";
+
 /**
- * The sign-in for a hostname, or null.
- * @returns {{clientId: string, relay: string, scope: string} | null}
+ * The sign-in for a hostname, or null. `authorize` is GitHub's page unless
+ * the entry names a loopback one (a test's fake GitHub); any other is refused.
+ * @returns {{clientId: string, relay: string, scope: string, web: boolean, authorize: string} | null}
  */
 export function signinFor(config, hostname) {
   const entry = config && config.github && typeof config.github === "object" ? config.github[hostname] : null;
@@ -30,7 +36,15 @@ export function signinFor(config, hostname) {
   // HTTPS, or plain HTTP on loopback only (a relay a test serves beside the page).
   const loopback = relay.hostname === "localhost" || relay.hostname === "127.0.0.1";
   if (!(relay.protocol === "https:" || (relay.protocol === "http:" && loopback)) || relay.search || relay.hash) return null;
-  return { clientId, relay: relay.href.replace(/\/$/, ""), scope: SCOPE };
+  let authorize = AUTHORIZE;
+  if (entry.authorize) {
+    let page;
+    try { page = new URL(String(entry.authorize)); } catch { return null; }
+    const local = page.protocol === "http:" && (page.hostname === "localhost" || page.hostname === "127.0.0.1");
+    if (!(page.href === AUTHORIZE || local) || !page.pathname.endsWith("/login/oauth/authorize") || page.search || page.hash) return null;
+    authorize = page.href;
+  }
+  return { clientId, relay: relay.href.replace(/\/$/, ""), scope: SCOPE, web: entry.web === true, authorize };
 }
 
 /** The page's sign-in, from signin.json at the site's root; null when it names none. */

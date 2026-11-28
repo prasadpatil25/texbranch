@@ -137,7 +137,7 @@ function parseCgi(text) {
  * @param {(event: Object) => void} [options.onEvent]
  */
 export async function serveFakeGitHub({
-  port = 0, root = ".fake-github", shell = null, onEvent = () => {}
+  port = 0, root = ".fake-github", shell = null, onEvent = () => {}, callbacks = []
 } = {}) {
   const sh = shell || findShell();
   if (!sh) throw new Error("no POSIX shell with awk: set RRD_SH to one");
@@ -156,7 +156,9 @@ export async function serveFakeGitHub({
   writeFileSync(script, GITHUB.replace(/__ROOT__/g, state));
   writeFileSync(busybox, BUSYBOX_SHIM);
   for (const [id, client] of Object.entries(GITHUB_CLIENTS)) {
-    writeFileSync(`${state}/gh-clients/${id}`, githubClientFile(client));
+    // A page that signs in through the web flow returns to an address of its
+    // own (the smoke test's projects page): registered beside the bridge's.
+    writeFileSync(`${state}/gh-clients/${id}`, githubClientFile({ ...client, callbacks: [...client.callbacks, ...callbacks] }));
   }
 
   const server = createServer((request, response) => {
@@ -261,6 +263,7 @@ if (invokedDirectly) {
   const fake = await serveFakeGitHub({
     port,
     root: flag("--root") || ".fake-github",
+    callbacks: process.argv.flatMap((arg, i) => arg === "--callback" && process.argv[i + 1] ? [process.argv[i + 1]] : []),
     onEvent: ({ path, status, stderr }) => {
       console.log(`  ${status}  ${path}${stderr ? `\n  stderr: ${stderr}` : ""}`);
     }

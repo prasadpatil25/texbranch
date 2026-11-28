@@ -603,6 +603,9 @@ async function run() {
   section("a project compiled on GitHub opens without its machine");
   await branchSessionSection(articleBranch);
 
+  section("the opening screen's Open, with no sign-in kept");
+  await openButtonSection(articleBranch);
+
   section("a new project made without the machine");
   await newProjectSection();
 
@@ -1020,6 +1023,37 @@ async function branchSessionSection(branch) {
   await page(`localStorage.setItem("tex.engineKind", "machine"); true`);
   await click("#home");
   await waitFor("projects page", `location.pathname.endsWith("/projects.html")`, 120000);
+}
+
+/**
+ * The editor page opened with no sign-in kept shows a form; its Open, pressed
+ * by a person, connects and opens the project as the projects page's link
+ * does: without the machine for GitHub's engine. It booted the machine
+ * whatever the engine, and said "Connect first." before a Connect (found
+ * on the live site).
+ */
+async function openButtonSection(branch) {
+  const editorUrl = `${origin}/app/editor.html?host=github&repo=${encodeURIComponent(`${owner}/${repo}`)}&branch=${encodeURIComponent(branch)}`;
+  const auth = await page(`sessionStorage.getItem("rrd.auth")`);
+  await page(`localStorage.setItem("tex.engineKind", "github"); sessionStorage.removeItem("rrd.auth"); localStorage.removeItem("rrd.auth"); true`);
+  await go(editorUrl);
+  record("with no sign-in kept, the editor asks for a token",
+    await waitFor("the form", `/Enter a token/.test(document.getElementById("status").textContent)`, 30000));
+  await page(`document.getElementById("token").value = ${JSON.stringify(token)}; true`);
+  // A person's click (isTrusted), not the page's own .click().
+  const box = await page(`(() => { const r = document.getElementById("boot").getBoundingClientRect(); return { x: r.x + r.width / 2, y: r.y + r.height / 2 }; })()`);
+  for (const type of ["mousePressed", "mouseReleased"]) {
+    await send("Input.dispatchMouseEvent", { type, x: box.x, y: box.y, button: "left", clickCount: 1 });
+  }
+  const opened = await waitFor("the session", `/without its machine/.test(document.getElementById("log").textContent)`, REAL ? 120000 : 60000);
+  await sleep(2000);
+  const log = await page(`document.getElementById("log").textContent`);
+  record("Open connects and opens it without the machine, GitHub's engine chosen",
+    opened && !(await page(`window.__smoke.state.booted`)) && !/booted in|booting a/.test(log) &&
+    !/Connect first/.test(await page(`document.getElementById("status").textContent`)),
+    (await page(`[...document.querySelectorAll("#log div")].map((d) => d.textContent).slice(-4).join(" | ")`)));
+  // Signed in again as before, for the sections that follow.
+  await page(`sessionStorage.setItem("rrd.auth", ${JSON.stringify(auth)}); localStorage.setItem("tex.engineKind", "machine"); true`);
 }
 
 /**

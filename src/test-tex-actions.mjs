@@ -217,7 +217,12 @@ console.log("the workflow file and what the page sends");
         /actions\/artifacts\?name=rrd-trace/.test(WORKFLOW) && !/download-artifact/.test(WORKFLOW));
   check("and runs in a queue of its own, never cancelled by a newer build",
         /group: rrd-own-texlive-[^\n]+\n\s+cancel-in-progress: false/.test(WORKFLOW));
-  eq("the page asks for the full image, from the Actions cache", [IMAGE, SOURCE], ["latest", "cache"]);
+  eq("the page asks for the full image, from the Actions cache", [IMAGE.split("@")[0], SOURCE], ["latest", "cache"]);
+  // latest becomes TeX Live 2027 in a few months; the machine and the tab are 2026.
+  check("pinned by digest, so a release does not move it", /^latest@sha256:[0-9a-f]{64}$/.test(IMAGE), IMAGE);
+  const tagCheck = new RegExp(WORKFLOW.match(/grep -Eq '(\^\[A-Za-z0-9\._-\][^']*)'/)[1]);
+  check("which the workflow accepts", tagCheck.test(IMAGE) && tagCheck.test("latest") && tagCheck.test("TL2026-historic"));
+  check("and nothing else", !tagCheck.test("latest@sha256:abc") && !tagCheck.test("x;rm -rf") && !tagCheck.test("a/b"));
   check("a build id is URL- and name-safe", /^[a-z0-9]+-[a-z0-9]{4}$/.test(buildId(Date.UTC(2026, 10, 27), () => 0.5)));
   eq("pdfRef", pdfRef("My-CV"), "My-CV-pdf");
   check("GitHub runs workflows", supportsActions(createHost("github", { token: "t", owner: "o", repo: "r" })));

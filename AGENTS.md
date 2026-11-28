@@ -161,7 +161,7 @@ Get-ChildItem src/test*.mjs | ForEach-Object { node $_.FullName }   # all of the
 Each prints `N passed, 0 failed` and exits non-zero on failure. There is no
 shared test library: each file defines its own `check(name, ok, detail)` /
 `eq` / `same` helpers and a header comment saying why the suite exists. Follow
-that shape when adding one. Current state: 51 suites, 3966 assertions, no
+that shape when adding one. Current state: 51 suites, 3969 assertions, no
 network, no tokens (`test-fake-github.mjs` self-skips with a reason when there
 is no POSIX shell; `test-tex-xz.mjs` compares with the system's `xz` -- Git
 Bash has one, PowerShell's PATH usually not -- and without it runs 5 of its
@@ -635,7 +635,10 @@ The engine menu (machine/WASM/GitHub, `#engineKind`) picks where a compile
 runs. **GitHub is GitHub's runner** (`src/tex/actions.js`), offered only
 when the host is GitHub (tex.js adds the option, so neither page's markup
 names it): a native 64-bit TeX Live 2026 from the official texlive/texlive
-image, kept in the repository's Actions cache, running latexmk with
+image, pinned by digest (`IMAGE`, `latest@sha256:...` of 2026-11-22: `latest`
+is rebuilt weekly and becomes TeX Live 2027 on its release, while the
+machine and the tab are 2026; a new pin is a new cache key, so each
+repository copies the tree again once), kept in the repository's Actions cache, running latexmk with
 pdfLaTeX, XeLaTeX or LuaLaTeX, biber and Python included, no network. The
 workflow (`tools/actions/rrd-compile.yml`) must be on the repository's
 default branch; the first GitHub compile asks before writing it there

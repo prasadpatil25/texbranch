@@ -40,6 +40,7 @@ import { fileURLToPath } from "node:url";
 import { isBuildOutput, isTreePath } from "../src/tex/project.js";
 import { templateFiles } from "../src/tex/templates.js";
 import { plan as xrefPlan } from "../src/tex/xref.js";
+import { IMAGE } from "../src/tex/actions.js";
 
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), "..");
 const WORKFLOW = "rrd-compile.yml";
@@ -107,9 +108,10 @@ const ALL = [
 ];
 const SAMPLES = (flag("--all") ? ALL : FIVE).filter((sample) => !only.length || only.includes(sample.name));
 
-// latest is TeX Live 2026 full (2.8 GB compressed); latest-medium is
-// 0.9 GB and lacks much of what these samples load, which is the question.
-const IMAGES = flag("--medium") ? ["latest", "latest-medium"] : ["latest"];
+// IMAGE is the page's: TeX Live 2026 full (2.8 GB compressed), pinned;
+// latest-medium is 0.9 GB and lacks much of what these samples load, which
+// is the question.
+const IMAGES = flag("--medium") ? [IMAGE, "latest-medium"] : [IMAGE];
 // image pulls the image every run; cache restores its TeX Live tree from
 // the repository's Actions cache (the first run copies it there).
 const SOURCE = option("--source", "image");
@@ -260,7 +262,7 @@ async function pdfSize(branch, job) {
 
 async function oneBuild(sample, image, round, defaultBranch, made) {
   // One branch a sample: round 1 makes it, each later round edits it.
-  const branch = `opencode-ci-${sample.name}-${run}-${image.replace(/^latest-?/, "") || "full"}`;
+  const branch = `opencode-ci-${sample.name}-${run}-${image.split("@")[0].replace(/^latest-?/, "") || "full"}`;
   const files = sampleFiles(sample);
   made.add(branch);
   const bytes = round === 1 ? await makeBranch(branch, files) : (await editBranch(branch, sample, round), 0);
@@ -328,7 +330,7 @@ async function main() {
       const jobs = [];
       for (const image of IMAGES) {
         for (const sample of SAMPLES) {
-          if (image !== "latest" && !["starter", "etsii"].includes(sample.name)) continue;
+          if (image !== IMAGE && !["starter", "etsii"].includes(sample.name)) continue;
           // Started apart: 36 branches made at once tripped GitHub's secondary rate limit.
           if (jobs.length) await wait(2000);
           jobs.push((async () => {

@@ -163,7 +163,7 @@ Get-ChildItem src/test*.mjs | ForEach-Object { node $_.FullName }   # all of the
 Each prints `N passed, 0 failed` and exits non-zero on failure. There is no
 shared test library: each file defines its own `check(name, ok, detail)` /
 `eq` / `same` helpers and a header comment saying why the suite exists. Follow
-that shape when adding one. Current state: 52 suites, 3931 assertions, no
+that shape when adding one. Current state: 52 suites, 3939 assertions, no
 network, no tokens (`test-fake-github.mjs` self-skips with a reason when there
 is no POSIX shell; `test-tex-xz.mjs` compares with the system's `xz` -- Git
 Bash has one, PowerShell's PATH usually not -- and without it runs 5 of its
@@ -218,7 +218,14 @@ Mechanics (`src/host/adapter.js` capabilities, `src/host/github.js:20`):
 - Costs on GitHub (exact, from the E2E): a project save is N+6 requests
   (2 resolveRef + 1 tree read + N blobs + tree + commit + ref); a steady machine
   sync is also N+6 where N is dirty chunks + manifest; establishing costs N+4
-  (the ref check is a single 404). On a batch host each is one request.
+  (the ref check is a single 404). On a batch host each is one request,
+  or several when the body is over the host's ceiling (32 MB, our own
+  figure): files first in commits that fit, the manifest and the deletions
+  in the last, on GitLab and Forgejo alike. Forgejo refused a 46 MB sync on
+  every try before it split. A split sync that failed part-way leaves its
+  first commits on the branch; the retry's creates for those paths are
+  refused, and Forgejo drops the ones the branch holds byte for byte
+  (`_notYetThere()`) and sends the rest.
 - The publish lane (`src/core/publish.js`, ref `<branch>-site`) never shares a
   ref with a machine. It reads the branch's tree once on every host: a
   `replaceTree` host to carry unchanged paths as `skipUpload` (bytes not sent,

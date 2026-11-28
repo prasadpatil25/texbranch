@@ -9,7 +9,7 @@
 // The catch is body size rather than request count. Every object travels inline,
 // so a sync moving 1.8 MB becomes a request body of roughly 2.4 MB once base64
 // encoded, and compaction of a populated machine would be hundreds of megabytes
-// in one request. Callers should split against maxBodyBytes.
+// in one request. A sync over maxBodyBytes is split into several commits.
 //
 // Two capabilities are missing. There is no parentless commit, so compaction has
 // to delete and recreate the branch rather than orphaning it. And there is no
@@ -18,6 +18,7 @@
 // direct equivalent and multi-writer safety must be re-established differently.
 
 import { Host, toBase64, fromBase64 } from "./adapter.js";
+import { blobId } from "../core/objectid.js";
 
 export class ForgejoHost extends Host {
   static get defaultEndpoint() { return "https://codeberg.org/api/v1"; }
@@ -245,38 +246,56 @@ export class ForgejoHost extends Host {
     // that keep it to the objects the next manifest names.
     const toCommit = files.filter((file) => (file.create !== undefined ? file.create : !file.skipUpload));
 
-    const payload = {
-      branch,
-      message,
-      files: [
-        ...toCommit.map((file) => ({
-          operation: file.replaces ? "update" : "create",
-          path: file.path,
-          content: toBase64(file.bytes),
-          // Unlike GitLab, this API does take the blob it expects to replace, so
-          // an update carries an optimistic lock on that one file.
-          ...(file.replaces ? { sha: file.replaces } : {})
-        })),
-        // A deletion names the blob it removes, which is the object's id.
-        ...removed.map((r) => ({ operation: "delete", path: r.path, sha: r.id }))
-      ]
-    };
-
-    const estimated = estimateBody(payload);
+    const toOperation = (file) => ({
+      operation: file.replaces ? "update" : "create",
+      path: file.path,
+      content: toBase64(file.bytes),
+      // Unlike GitLab, this API does take the blob it expects to replace, so
+      // an update carries an optimistic lock on that one file.
+      ...(file.replaces ? { sha: file.replaces } : {})
+    });
+    const operations = toCommit.map(toOperation);
+    // The bytes of each create, by path, for a retry that finds it landed.
+    const bytesOf = new Map(toCommit.filter((f) => !f.replaces).map((f) => [f.path, f.bytes]));
     const limit = this.maxBodyBytes;
-    if (estimated > limit) {
-      throw new Error(
-        `batch commit body is about ${(estimated / 1048576).toFixed(1)} MB, over the ` +
-        `${(limit / 1048576).toFixed(0)} MB ceiling we set for this host, which is ` +
-        `our own figure and not something the service told us. Split the sync into ` +
-        `several commits, or raise it to find out what the service really accepts.`
-      );
+
+    // One commit when it fits. A sync larger than the ceiling becomes several,
+    // as on GitLab: the files go first, in commits that each fit, and the
+    // manifest -- the caller's last file, by the engine's convention -- goes
+    // last, so the branch's machine changes only when everything it names is
+    // there. A machine's first sync after a large install, or a project of
+    // fonts and images, was 46 MB in one body and was refused on every try.
+    const batches = [];
+    let current = [];
+    let size = 256;
+    for (const operation of operations) {
+      const cost = operation.content.length + operation.path.length + 64;
+      if (cost + 256 > limit) {
+        throw new Error(
+          `${operation.path} is about ${(cost / 1048576).toFixed(1)} MB as a request body, over the ` +
+          `${(limit / 1048576).toFixed(0)} MB ceiling we set for this host, which is our own figure ` +
+          `and not something the service told us; raise it to find out what the service accepts.`
+        );
+      }
+      if (current.length && size + cost > limit) { batches.push(current); current = []; size = 256; }
+      current.push(operation);
+      size += cost;
+    }
+    if (current.length) batches.push(current);
+    // A deletion names the blob it removes, which is the object's id. They go
+    // with the manifest, in the last commit, so the tree never lacks an object
+    // the branch's current manifest names.
+    const deletions = removed.map((r) => ({ operation: "delete", path: r.path, sha: r.id }));
+    if (deletions.length) {
+      if (batches.length) batches[batches.length - 1].push(...deletions);
+      else batches.push(deletions);
     }
 
     // This API commits onto `branch` and, given `new_branch`, creates that from
     // it. Sending only `branch` for a branch that does not exist yet cannot work,
     // which meant a machine's first commit never had a path here.
-    const exists = branchExists === undefined ? parent !== null : branchExists;
+    let exists = branchExists === undefined ? parent !== null : branchExists;
+    let from = null;
     if (!exists) {
       const repo = await this.repository();
       if (repo.empty) {
@@ -291,22 +310,47 @@ export class ForgejoHost extends Host {
           `nothing to start ${branch} from.`
         );
       }
-      payload.branch = repo.defaultBranch;
-      payload.new_branch = branch;
+      from = repo.defaultBranch;
     }
 
-
-    const result = await this.governed(() =>
-      this.request("POST", this.base("/contents"), { body: payload })
-    );
-
+    let result = null;
+    for (let i = 0; i < batches.length; i++) {
+      const send = (files) => this.governed(() => this.request("POST", this.base("/contents"), { body: {
+        branch: exists ? branch : from,
+        ...(exists ? {} : { new_branch: branch }),
+        message: batches.length === 1 ? message : `${message} (${i + 1}/${batches.length})`,
+        files
+      } }));
+      try {
+        result = await send(batches[i]);
+      } catch (err) {
+        // A split sync that failed part-way left its first commits on the
+        // branch, and the caller sends the same files again, so their creates
+        // are refused for paths that exist. Those the branch holds with the
+        // same bytes are dropped and the rest sent; anything else is the
+        // refusal it was.
+        const left = exists && (err.status === 422 || err.status === 409) ? await this._notYetThere(branch, batches[i], bytesOf) : null;
+        if (!left) throw err;
+        if (left.length) result = await send(left);
+      }
+      exists = true;
+    }
     const sha = (result && result.commit && (result.commit.sha || result.commit.id)) || null;
-    return { commit: sha, requests: this.requestCount - before };
+    return { commit: sha, requests: this.requestCount - before, commits: batches.length };
+  }
+
+  /** A refused batch's files less the creates the branch already holds byte for byte, or null if none are. */
+  async _notYetThere(branch, files, bytesOf) {
+    const creates = files.filter((f) => f.operation === "create");
+    if (!creates.length) return null;
+    const head = await this.resolveRef(branch);
+    if (!head) return null;
+    const held = new Map((await this.readTree(head.tree)).map((e) => [e.path, e.id]));
+    const landed = new Set();
+    for (const f of creates) {
+      if (held.has(f.path) && held.get(f.path) === await blobId(bytesOf.get(f.path))) landed.add(f.path);
+    }
+    return landed.size ? files.filter((f) => !landed.has(f.path)) : null;
   }
 }
 
-function estimateBody(payload) {
-  let total = 256;
-  for (const file of payload.files) total += (file.content || "").length + file.path.length + 64;
-  return total;
-}

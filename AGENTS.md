@@ -161,7 +161,7 @@ Get-ChildItem src/test*.mjs | ForEach-Object { node $_.FullName }   # all of the
 Each prints `N passed, 0 failed` and exits non-zero on failure. There is no
 shared test library: each file defines its own `check(name, ok, detail)` /
 `eq` / `same` helpers and a header comment saying why the suite exists. Follow
-that shape when adding one. Current state: 51 suites, 3969 assertions, no
+that shape when adding one. Current state: 51 suites, 3975 assertions, no
 network, no tokens (`test-fake-github.mjs` self-skips with a reason when there
 is no POSIX shell; `test-tex-xz.mjs` compares with the system's `xz` -- Git
 Bash has one, PowerShell's PATH usually not -- and without it runs 5 of its
@@ -386,16 +386,33 @@ machine's first commit follows the branch's head carrying them (see the
 `_branchCarry()` rule above). editor.html starts a browser that has not
 chosen an engine on the tab's (the classic page stays on the machine's), so
 no project boots until something asks for the machine. **A project remembers
-the engine and compiler it was last compiled with** (`keepSettings()`): in
+the engine, compiler and main document it was last compiled with** (`keepSettings()`): in
 the projects record, written when a compile runs with anything else, and in
-the page's URL (`engine=`, `compiler=`), which the projects page writes from
+the page's URL (`engine=`, `compiler=`, `main=`), which the projects page writes from
 the record, as it does the title. `openFromUrl()` takes them ahead of the
 browser's choice and before it decides whether the machine boots, so a
 project compiled on GitHub opens on any device without its machine; the
 browser's choice is the default for a project with none. A project's
 compiler is the same on every engine that runs it (`showCompiler()`):
 with each engine's own memory, GitHub ran XeLaTeX where the tab ran
-pdfLaTeX for one project. A copy takes its original's. The page
+pdfLaTeX for one project. A copy takes its original's.
+**editor.html keeps every opened file as a tab** (editor-shell.js; each
+file's undo, cursor and scroll were already kept, `Buffers` in
+`src/tex/editing.js`), remembered per project in this browser. The shell
+asks tex.js to open a file by path (`rrd-open`: a file in a collapsed
+folder has no tree row to click) and hears the file list (`rrd-files`,
+from `renderTree()`), so a deleted file's tab closes; neither needs
+markup, so tex.html is unchanged. **The main document follows the open
+tab** when that tab is a document of its own (a root `.tex` that
+`isDocument()`): a chapter, `.bib` or `.sty` keeps the last one, which
+is what a chapter compiles through; the Compile menu's "Main document
+follows the open tab" turns it off. The PDF pane follows the main
+document (`showMainPdf()`): that document's last compile this session
+(`state.pdfs`, its result, so Download, Publish, SyncTeX and the
+diagnostics follow), else the disk's PDF of it, else a notice that
+there is none yet. On GitHub a build carries only the last document's
+state (`state/` on `<branch>-pdf`), so alternating two documents costs
+each build its carried files. The page
 says whether the machine runs (`setMachineState()`: `data-machine` on the
 root element, off / starting / on): editor.html's rail draws it as a dot,
 the terminal offers **Start the machine** while it is off, the boot log

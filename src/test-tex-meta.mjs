@@ -261,6 +261,19 @@ console.log("where a project compiles");
   eq("a copy of a project with none has none", copySettings(titled, "other", "other-2").projects["other-2"], undefined);
   const [row, bare] = withMeta([{ branch: "paper", title: "paper" }, { branch: "x", title: "x" }], titled);
   eq("the projects page's rows carry them", [row.engine, row.compiler, bare.engine, bare.compiler], ["wasm", "xelatex", null, null]);
+
+  // The main document too: a .tex at the project's root, as the editor's menu offers.
+  const mained = setSettings(titled, "paper", { main: "supplement.tex" });
+  eq("the main document is kept beside them", mained.projects.paper.main, "supplement.tex");
+  eq("one in a folder, not a .tex, or a dot file is not",
+     ["ch/one.tex", "refs.bib", ".tex", "../x.tex"].map((main) => setSettings(mained, "paper", { main }).projects.paper.main),
+     ["supplement.tex", "supplement.tex", "supplement.tex", "supplement.tex"]);
+  eq("a name with spaces and accents is", setSettings(mained, "paper", { main: "Résumé v2.tex" }).projects.paper.main, "Résumé v2.tex");
+  eq("read back, kept; and dropped when it is no main document",
+     [normalizeMeta({ projects: { a: { main: "main.tex" } } }).projects.a, normalizeMeta({ projects: { a: { main: "x/y.tex" } } }).projects.a],
+     [{ main: "main.tex" }, undefined]);
+  eq("a copy takes it", copySettings(mained, "paper", "paper-3").projects["paper-3"].main, "supplement.tex");
+  eq("and the row has it", withMeta([{ branch: "paper", title: "paper" }], mained)[0].main, "supplement.tex");
 }
 
 console.log(`\n${passed} passed, ${failed} failed`);

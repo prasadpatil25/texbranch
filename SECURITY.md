@@ -85,10 +85,21 @@ and never sent to a page. The Worker exchanges a code only with a PKCE
 verifier and only for a return address on an allowed origin, so a code
 seen on its way back (in a log, a history entry) is useless without the
 verifier its own tab kept; the page takes the code off the address at
-once, and refuses an answer whose `state` is not the one its tab sent. The token asks for
-`repo` and `workflow`: an OAuth App token reaches every repository the user
-can, which is what an OAuth App is; a user who wants less uses a
-fine-grained token instead. Where the relay is comes only from `signin.json`,
+once, and refuses an answer whose `state` is not the one its tab sent.
+**With a GitHub App** (`app` in `signin.json`, the site's default sign-in)
+the token reaches only the repositories the user installed the app on,
+with its four permissions (Contents, Actions and Workflows write, Metadata
+read), and expires after 8 hours; a refresh token (6 months) renews it
+through the relay, which holds the app's secret (`APP_CLIENT_SECRET`) and
+renews for the app's client alone. A renewal retires the refresh token it
+spends, so a leaked token goes stale; the page renews under one Web Lock
+for the site's tabs, so two tabs never spend the same one. The refresh
+token is stored where the token is (this tab, or the browser with "Keep me
+signed in"), so it is as exposed as the token was before, and lives
+longer. **The earlier OAuth App** stays offered for now: its token asks
+for `repo` and `workflow` and reaches every repository the user can, which
+is what an OAuth App is, and does not expire; a user who wants less uses
+the GitHub App or a fine-grained token. Where the relay is comes only from `signin.json`,
 a committed file keyed by hostname, never from a URL.
 
 **An asset host is trusted like the app.** A static deployment fetches the

@@ -137,11 +137,11 @@ function smokePage() {
 }
 function smokeScript() {
   let js = readFileSync(join(ROOT, "app/tex.js"), "utf8");
-  const create = "state.host = createHost(kind, { token, owner, repo, governor: state.governor });";
+  const create = "state.host = createHost(kind, { token, owner, repo, governor: state.governor, ...tokenRenewal(token) });";
   if (!js.includes(create)) throw new Error("tex.js no longer creates its host where the smoke test expects");
   if (!REAL) {
     js = js.replace(create,
-      "state.host = createHost(kind, { token, owner, repo, governor: state.governor, endpoint: `${location.origin}/__github` });");
+      "state.host = createHost(kind, { token, owner, repo, governor: state.governor, ...tokenRenewal(token), endpoint: `${location.origin}/__github` });");
   }
   // The starter's preamble dumps in seconds, under the page's bar for keeping
   // a format between sessions; the copy keeps any, so a reload can bring one back.

@@ -81,7 +81,8 @@ export class Host {
    *   each, since Chrome then skips its preflight cache too. "all" and "none"
    *   exist for the harness that measures both.
    */
-  constructor({ token, owner, repo, endpoint, governor, maxBodyBytes, bypassCache = "reads", account = false }) {
+  constructor({ token, owner, repo, endpoint, governor, maxBodyBytes, bypassCache = "reads", account = false,
+                renew = null, expiresAt = 0, renewMarginMs = 5 * 60 * 1000, now = () => Date.now() }) {
     if (!token) throw new Error("a token is required");
     // `account`: a host for the token alone, before a repository is chosen --
     // the projects page asks it who the token is and which repositories it
@@ -101,6 +102,38 @@ export class Host {
     this.requestCount = 0;
     /** The first pause before asking again; each later one is longer by as much. */
     this.retryDelayMs = 2000;
+    // A token that expires (a GitHub App's user token, 8 hours): `renew`
+    // returns the next {token, expiresAt}. It is asked shortly before the
+    // token expires, and once when the host answers 401 -- an editor can be
+    // open for longer than a token lives, and a clock can be wrong. One
+    // renewal at a time: requests that need it wait for the same one
+    // (src/host/session.js does the renewing, across tabs).
+    this.renew = renew;
+    this.expiresAt = Number(expiresAt) || 0;
+    this.renewMarginMs = renewMarginMs;
+    this.now = now;
+    this._renewing = null;
+  }
+
+  /**
+   * Renew the token when it is about to expire, or now with `force`. Resolves
+   * whether it renewed; a host without `renew` never does.
+   */
+  renewToken({ force = false } = {}) {
+    if (!this.renew) return Promise.resolve(false);
+    const due = this.expiresAt && this.now() >= this.expiresAt - this.renewMarginMs;
+    if (!force && !due) return Promise.resolve(false);
+    this._renewing ??= (async () => {
+      const next = await this.renew({ token: this.token, force });
+      this.token = cleanToken(next.token);
+      this.expiresAt = Number(next.expiresAt) || 0;
+      // A token that lives less than the margin (a test's, a short-lived
+      // one) would otherwise be renewed before every request: at most half
+      // of its life.
+      if (this.expiresAt) this.renewMarginMs = Math.min(this.renewMarginMs, Math.max(0, (this.expiresAt - this.now()) / 2));
+      return true;
+    })().finally(() => { this._renewing = null; });
+    return this._renewing;
   }
 
   static get defaultEndpoint() {
@@ -217,6 +250,17 @@ export class Host {
    * Each attempt counts as a request, since each one was made.
    */
   async request(method, path, { body, headers = {}, binary = false, raw = false, retryOn5xx = false } = {}) {
+    await this.renewToken();
+    let response = await this._send(method, path, { body, headers, retryOn5xx });
+    // An expired or revoked token: renewed once, and the request asked again
+    // (a 401 is no answer to the request, so asking again cannot repeat it).
+    if (response.status === 401 && this.renew && await this.renewToken({ force: true })) {
+      response = await this._send(method, path, { body, headers, retryOn5xx });
+    }
+    return this._answer(response, method, path, { binary, raw });
+  }
+
+  async _send(method, path, { body, headers = {}, retryOn5xx = false } = {}) {
     const url = path.startsWith("http") ? path : this.endpoint + path;
     // A machine's state is a mutable reference read at one URL and written at
     // another, so no read may be answered from a browser's cache. Node has none.
@@ -250,7 +294,10 @@ export class Host {
       if (response.status < 500 || !retryOn5xx || attempt >= 4) break;
       await new Promise((r) => setTimeout(r, this.retryDelayMs * attempt));
     }
+    return response;
+  }
 
+  async _answer(response, method, path, { binary = false, raw = false } = {}) {
     // 429 is a refusal to be waited out. 403 is one only when the service
     // says so: GitHub's secondary limit answers 403 with retry-after or an
     // exhausted budget, but so does a token without the scope, and waiting a

@@ -42,7 +42,9 @@ import {
   countWords, nonProse, foldEnd, toggleWrap, COMMANDS, ENVIRONMENTS
 } from "../src/tex/assist.js";
 import { zip, unzip, projectEntries } from "../src/tex/zip.js";
-import { readAuth } from "../src/tex/projects.js";
+import { readAuth, writeAuth } from "../src/tex/projects.js";
+import { githubAppRenewer } from "../src/host/session.js";
+import { loadSignin } from "../src/host/signin.js";
 import { asset, partsUrl } from "../src/tex/assets.js";
 import { idbSeedStore, takeSeed, dropSeed } from "../src/tex/seed.js";
 import { labelsFromAux, plan as xrefPlan } from "../src/tex/xref.js";
@@ -438,6 +440,27 @@ $("engineKind").addEventListener("change", () => {
   status(`Engine: ${$("engineKind").selectedOptions[0].textContent}.`, "idle");
 });
 
+/**
+ * A GitHub App sign-in's token expires after 8 hours, and an editor can be
+ * open longer: the host renews it (src/host/adapter.js) through the relay,
+ * under one lock for every tab of the site (src/host/session.js). Only for
+ * the token the page was opened with; a token typed into the form does not
+ * expire.
+ */
+function tokenRenewal(token) {
+  const auth = state.authRecord;
+  if (!auth || !auth.app || auth.token !== token) return {};
+  const stores = { session: sessionStorage, local: localStorage };
+  return {
+    expiresAt: auth.expiresAt,
+    renew: async (current) => {
+      const next = await githubAppRenewer({ signin: await loadSignin(), stores, readAuth, writeAuth })(current);
+      log("renewed the GitHub sign-in (its token lasts 8 hours)");
+      return next;
+    }
+  };
+}
+
 async function connectRepository() {
   const token = $("token").value.trim();
   const [owner, repo] = $("repo").value.trim().split("/");
@@ -450,9 +473,12 @@ async function connectRepository() {
   state.governor = new Governor({ ratePerMin: 150, concurrency: 8 });
 
   try {
-    state.host = createHost(kind, { token, owner, repo, governor: state.governor });
+    state.host = createHost(kind, { token, owner, repo, governor: state.governor, ...tokenRenewal(token) });
     const info = await state.host.validate();
-    if (!info.canWrite) throw new Error(`the token cannot write to ${owner}/${repo}`);
+    if (!info.canWrite) {
+      throw new Error(`the token cannot write to ${owner}/${repo}` + (state.authRecord && state.authRecord.app
+        ? " (Texbranch reaches only the repositories it is installed on: add this one from the projects page)" : ""));
+    }
     status(`Connected as ${info.login}.`, "ok");
     try {
       localStorage.setItem("machine.repo", `${owner}/${repo}`);
@@ -481,6 +507,8 @@ async function openFromUrl() {
   if (!branch) return;
   let auth = null;
   try { auth = readAuth({ session: sessionStorage, local: localStorage }); } catch { /* no storage */ }
+  // Kept for connectRepository(): a GitHub App sign-in's token is renewed there.
+  state.authRecord = auth;
   const kind = params.get("host") || (auth && auth.kind) || $("hostKind").value;
   const repo = params.get("repo") || (auth && auth.repo) || "";
   // Where this project was last compiled (src/tex/meta.js, the projects

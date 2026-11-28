@@ -298,6 +298,34 @@ console.log("\nthe web flow, which is where a client secret starts mattering");
 
 // ------------------------------------------------------------- the machinery
 
+console.log("\na GitHub App: tokens that expire, and refresh tokens good once");
+{
+  const APP = "Iv23.test-app-do-not-trust";
+  const APP_SECRET = GITHUB_CLIENTS[APP].secret;
+  const { verifier, challenge } = await pkcePair();
+  const authorized = await fetch(
+    `${fake.url}/login/oauth/authorize?response_type=code&client_id=${APP}` +
+    `&redirect_uri=${encodeURIComponent(CALLBACK)}&state=st-app&code_challenge=${challenge}&code_challenge_method=S256`,
+    { redirect: "manual" });
+  const code = new URL(authorized.headers.get("location")).searchParams.get("code");
+  const first = await post("/login/oauth/access_token",
+    { grant_type: "authorization_code", client_id: APP, client_secret: APP_SECRET, code, redirect_uri: CALLBACK, code_verifier: verifier });
+  check("the exchange answers a token, a refresh token and when each expires",
+    /^ghu_/.test(first.body.access_token || "") && /^ghr_[0-9a-f]{40}$/.test(first.body.refresh_token || "") &&
+    first.body.expires_in === 40 && first.body.refresh_token_expires_in === 15897600, JSON.stringify(first.body));
+  const renew = (refresh, secret = APP_SECRET, client = APP) => post("/login/oauth/access_token",
+    { grant_type: "refresh_token", client_id: client, client_secret: secret, refresh_token: refresh });
+  const second = await renew(first.body.refresh_token);
+  check("the refresh token renews it: a new token and a new refresh token",
+    /^ghu_/.test(second.body.access_token || "") && second.body.access_token !== first.body.access_token &&
+    /^ghr_/.test(second.body.refresh_token || "") && second.body.refresh_token !== first.body.refresh_token, JSON.stringify(second.body));
+  eq("the spent one is refused, as GitHub retires it", (await renew(first.body.refresh_token)).body.error, "bad_refresh_token");
+  eq("a renewal without the secret is refused", (await renew(second.body.refresh_token, "not-it")).body.error, "incorrect_client_credentials");
+  eq("and another client's renewal of it", (await renew(second.body.refresh_token, SECRET, CLIENT)).body.error, "bad_refresh_token");
+  const plain = await post("/login/oauth/access_token", { grant_type: "authorization_code", client_id: CLIENT, client_secret: SECRET, code: "x" });
+  check("an OAuth App's tokens still come without one", !("refresh_token" in (plain.body || {})));
+}
+
 console.log("\nthe fake itself");
 {
   const missing = await fetch(`${fake.url}/login/nope`);

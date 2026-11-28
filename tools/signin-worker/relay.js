@@ -18,6 +18,13 @@
 // redirect_uri on an allowed origin; without a secret it says the web flow
 // is not configured.
 //
+// Two clients may sign in through it: the OAuth App (CLIENT_ID, with
+// CLIENT_SECRET) and the GitHub App (APP_CLIENT_ID, with APP_CLIENT_SECRET),
+// which reaches only the repositories it is installed on and whose user
+// tokens expire after 8 hours. Renewing one -- grant_type=refresh_token --
+// needs that client's secret too, so the relay does it, for the GitHub
+// App's client only: an OAuth App token does not expire.
+//
 // What it will relay, so it is no open proxy and no one else's sign-in:
 // - those two paths, POST, form-encoded, at most 2 KB;
 // - only the fields the flows have (client_id, scope, device_code,
@@ -31,7 +38,7 @@
 // kept, logged or looked at here.
 
 export const PATHS = new Set(["/login/device/code", "/login/oauth/access_token"]);
-const FIELDS = new Set(["client_id", "scope", "device_code", "grant_type", "code", "redirect_uri", "code_verifier"]);
+const FIELDS = new Set(["client_id", "scope", "device_code", "grant_type", "code", "redirect_uri", "code_verifier", "refresh_token"]);
 /** The web flow's fields: a device-flow request carries none of them. */
 const WEB_FIELDS = ["code", "redirect_uri", "code_verifier"];
 /** RFC 7636: 43 to 128 of these. */
@@ -47,7 +54,7 @@ function respond(status, body, headers) {
 
 /**
  * @param {Request} request
- * @param {{CLIENT_ID: string, ALLOWED_ORIGINS: string}} env
+ * @param {{CLIENT_ID: string, CLIENT_SECRET?: string, APP_CLIENT_ID?: string, APP_CLIENT_SECRET?: string, ALLOWED_ORIGINS: string}} env
  * @param {typeof fetch} [doFetch]
  */
 export async function relay(request, env, doFetch = fetch) {
@@ -74,12 +81,23 @@ export async function relay(request, env, doFetch = fetch) {
   if (text.length > MAX_BODY) return respond(413, { error: "too_large" }, cors);
   const fields = new URLSearchParams();
   for (const [key, value] of new URLSearchParams(text)) if (FIELDS.has(key)) fields.set(key, value);
-  if (fields.get("client_id") !== env.CLIENT_ID) return respond(403, { error: "client_not_allowed" }, cors);
+  const client = fields.get("client_id");
+  const app = !!env.APP_CLIENT_ID && client === env.APP_CLIENT_ID;
+  if (client !== env.CLIENT_ID && !app) return respond(403, { error: "client_not_allowed" }, cors);
+  const secret = app ? env.APP_CLIENT_SECRET : env.CLIENT_SECRET;
 
-  if (pathname === "/login/oauth/access_token" && fields.has("code")) {
+  if (pathname === "/login/oauth/access_token" && fields.get("grant_type") === "refresh_token") {
+    // Renewing a GitHub App user token: its refresh token and the secret,
+    // nothing of either sign-in flow.
+    if (!app) return respond(400, { error: "refresh_not_allowed" }, cors);
+    if (!secret) return respond(501, { error: "web_flow_not_configured" }, cors);
+    if (!fields.get("refresh_token")) return respond(400, { error: "refresh_token_required" }, cors);
+    for (const name of [...WEB_FIELDS, "device_code", "scope"]) fields.delete(name);
+    fields.set("client_secret", secret);
+  } else if (pathname === "/login/oauth/access_token" && fields.has("code")) {
     // The web flow's exchange: a verifier, a return address on an allowed
     // origin, and the secret, added here and nowhere else.
-    if (!env.CLIENT_SECRET) return respond(501, { error: "web_flow_not_configured" }, cors);
+    if (!secret) return respond(501, { error: "web_flow_not_configured" }, cors);
     if (!VERIFIER.test(fields.get("code_verifier") || "")) return respond(400, { error: "pkce_required" }, cors);
     let back = null;
     try { back = new URL(fields.get("redirect_uri") || ""); } catch { /* none */ }
@@ -87,9 +105,10 @@ export async function relay(request, env, doFetch = fetch) {
     fields.delete("device_code");
     fields.delete("scope");
     fields.set("grant_type", "authorization_code");
-    fields.set("client_secret", env.CLIENT_SECRET);
+    fields.delete("refresh_token");
+    fields.set("client_secret", secret);
   } else {
-    for (const name of WEB_FIELDS) fields.delete(name);
+    for (const name of [...WEB_FIELDS, "refresh_token"]) fields.delete(name);
   }
 
   // GITHUB_BASE is the tests' seam (tools/fake-github.mjs); the Worker's

@@ -22,9 +22,24 @@ export const SCOPE = "repo workflow";
 export const AUTHORIZE = "https://github.com/login/oauth/authorize";
 
 /**
+ * A GitHub App the entry names (`app: {clientId, slug}`): signing in through
+ * it reaches only the repositories it is installed on, and its user tokens
+ * expire after 8 hours and are renewed through the relay. `install` is
+ * where a user picks those repositories. Null when the entry names none.
+ */
+function appOf(entry) {
+  const app = entry.app;
+  if (!app || typeof app !== "object") return null;
+  const clientId = String(app.clientId || "");
+  const slug = String(app.slug || "");
+  if (!/^[A-Za-z0-9._-]{8,64}$/.test(clientId) || !/^[a-z0-9][a-z0-9-]{0,99}$/.test(slug)) return null;
+  return { clientId, slug, install: `https://github.com/apps/${slug}/installations/new` };
+}
+
+/**
  * The sign-in for a hostname, or null. `authorize` is GitHub's page unless
  * the entry names a loopback one (a test's fake GitHub); any other is refused.
- * @returns {{clientId: string, relay: string, scope: string, web: boolean, authorize: string} | null}
+ * @returns {{clientId: string, relay: string, scope: string, web: boolean, authorize: string, app: object | null} | null}
  */
 export function signinFor(config, hostname) {
   const entry = config && config.github && typeof config.github === "object" ? config.github[hostname] : null;
@@ -44,7 +59,7 @@ export function signinFor(config, hostname) {
     if (!(page.href === AUTHORIZE || local) || !page.pathname.endsWith("/login/oauth/authorize") || page.search || page.hash) return null;
     authorize = page.href;
   }
-  return { clientId, relay: relay.href.replace(/\/$/, ""), scope: SCOPE, web: entry.web === true, authorize };
+  return { clientId, relay: relay.href.replace(/\/$/, ""), scope: SCOPE, web: entry.web === true, authorize, app: appOf(entry) };
 }
 
 /** The page's sign-in, from signin.json at the site's root; null when it names none. */

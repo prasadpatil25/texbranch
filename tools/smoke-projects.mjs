@@ -85,9 +85,9 @@ const RUN = Date.now().toString(36).slice(-5);
 
 function testScript() {
   let js = readFileSync(join(ROOT, "app/tex.js"), "utf8");
-  const create = "state.host = createHost(kind, { token, owner, repo, governor: state.governor });";
+  const create = "state.host = createHost(kind, { token, owner, repo, governor: state.governor, ...tokenRenewal(token) });";
   if (!js.includes(create)) throw new Error("tex.js no longer creates its host where the smoke test expects");
-  if (!REAL) js = js.replace(create, "state.host = createHost(kind, { token, owner, repo, governor: state.governor, endpoint: `${location.origin}/__github` });");
+  if (!REAL) js = js.replace(create, "state.host = createHost(kind, { token, owner, repo, governor: state.governor, ...tokenRenewal(token), endpoint: `${location.origin}/__github` });");
   return js + "\nwindow.__smoke = { view, state };\n";
 }
 
@@ -171,16 +171,21 @@ const server = http.createServer(async (req, res) => {
     if (RELAY && url === "/signin.json") {
       res.writeHead(200, { "content-type": "application/json", "cache-control": "no-store" });
       return res.end(JSON.stringify({ github: { localhost: { clientId: RELAY_CLIENT, relay: `http://localhost:${PORT}/__relay`,
-        web: true, authorize: `${FAKE_GITHUB}/login/oauth/authorize` } } }));
+        web: true, authorize: `${FAKE_GITHUB}/login/oauth/authorize`,
+        // The GitHub App (app/idp.js's test app: tokens that expire after 40 s).
+        app: { clientId: RELAY_APP, slug: "texbranch-test" } } } }));
     }
     if (RELAY && url.startsWith("/__relay/")) {
       const chunks = [];
       for await (const chunk of req) chunks.push(chunk);
+      if (new URLSearchParams(Buffer.concat(chunks).toString()).get("grant_type") === "refresh_token") relayRenewals++;
       const headers = {};
       for (const name of ["origin", "content-type", "accept"]) if (req.headers[name]) headers[name] = req.headers[name];
       const answer = await relay(new Request(`http://localhost:${PORT}${url.slice("/__relay".length)}`, {
         method: req.method, headers, body: req.method === "POST" ? Buffer.concat(chunks) : undefined
-      }), { CLIENT_ID: RELAY_CLIENT, CLIENT_SECRET: "test-client-secret-do-not-trust", ALLOWED_ORIGINS: `http://localhost:${PORT}`, GITHUB_BASE: FAKE_GITHUB });
+      }), { CLIENT_ID: RELAY_CLIENT, CLIENT_SECRET: "test-client-secret-do-not-trust",
+        APP_CLIENT_ID: RELAY_APP, APP_CLIENT_SECRET: "test-app-secret-do-not-trust",
+        ALLOWED_ORIGINS: `http://localhost:${PORT}`, GITHUB_BASE: FAKE_GITHUB });
       res.writeHead(answer.status, Object.fromEntries(answer.headers));
       return res.end(Buffer.from(await answer.arrayBuffer()));
     }
@@ -200,7 +205,9 @@ const server = http.createServer(async (req, res) => {
     if (url.startsWith(BUSYTEX_DIR)) busytexServed.push(url.slice(BUSYTEX_DIR.length));
     sendFile(req, res, url, path);
   } catch (err) {
-    res.writeHead(500); res.end(String(err.message));
+    // A request that failed after its answer began (a client gone mid-stream) cannot take a 500 as well.
+    if (!res.headersSent) res.writeHead(500);
+    res.end(String(err.message));
   }
 });
 await new Promise((r) => server.listen(PORT, "127.0.0.1", r));
@@ -238,6 +245,10 @@ let bridge = false;
 /** The static site's sign-in relay, played on localhost when the fake GitHub runs (and the app is on 127.0.0.1). */
 let RELAY = false;
 const RELAY_CLIENT = "Iv1.test-client-do-not-trust";
+/** The fake's GitHub App, whose user tokens expire after 40 s (app/idp.js). */
+const RELAY_APP = "Iv23.test-app-do-not-trust";
+/** Renewals of an app token the relay has passed on. */
+let relayRenewals = 0;
 if (!REAL && await bridgeFree()) {
   helpers.push(spawn(process.execPath, [join(ROOT, "tools/fake-github.mjs"), "--port", "9100",
     "--callback", `http://localhost:${PORT}/app/projects.html`], { stdio: "ignore" }));
@@ -377,6 +388,8 @@ async function run() {
     await go(`http://localhost:${PORT}/app/projects.html?api=${encodeURIComponent(`http://localhost:${PORT}/__github`)}`);
     record("signin.json's relay offers Sign in with GitHub (the static site's way)",
       await waitFor("relay sign-in", `!document.getElementById("oauthBox").hidden`, 6000));
+    record("with the earlier sign-in (the OAuth App) still offered, one click away",
+      await page(`!document.getElementById("githubClassic").hidden`));
     // The web flow: to GitHub's sign-in page (the fake approves at once) and
     // back with a code, which the relay exchanges with the app's secret.
     await page(`(() => { const r = document.getElementById("remember"); r.checked = true; document.getElementById("githubSignIn").click(); return true; })()`);
@@ -389,6 +402,15 @@ async function run() {
     record("Keep me signed in, ticked before leaving for GitHub, holds after", await page(`(() => {
       const a = JSON.parse(localStorage.getItem("rrd.auth") || "null"); return !!a && a.kind === "github" && !!a.token; })()`));
     record("and the tab's record of the sign-in is gone", await page(`sessionStorage.getItem("rrd.signin.web") === null`));
+    // Through the GitHub App: a token that expires, renewed through the relay.
+    const appAuth = await page(`(() => { const a = JSON.parse(localStorage.getItem("rrd.auth") || "null") || {};
+      return { app: a.app === true, refresh: /^ghr_/.test(a.refresh || ""), expires: a.expiresAt > Date.now() }; })()`);
+    record("it signed in through the GitHub App: a token that expires and a refresh token kept",
+      appAuth.app && appAuth.refresh && appAuth.expires, JSON.stringify(appAuth));
+    record("the repository list says the app reaches only where it is installed, with where to add more",
+      await page(`!document.getElementById("repoInstall").hidden && document.getElementById("repoInstallLink").href.includes("/apps/texbranch-test/installations/new")`));
+    record("the token, 40 s long, was renewed through the relay before the list was read",
+      await until(async () => relayRenewals > 0, 15000), `${relayRenewals} renewals`);
     // A return this tab did not start (a forged link) is refused.
     await go(`http://localhost:${PORT}/app/projects.html?code=stolen&state=forged&api=${encodeURIComponent(`http://localhost:${PORT}/__github`)}`);
     record("a return this tab did not start is refused", await waitFor("refusal",

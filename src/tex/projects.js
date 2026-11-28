@@ -243,8 +243,14 @@ export function readAuth({ session, local } = {}) {
       if (!text) continue;
       const auth = JSON.parse(text);
       if (auth && typeof auth.token === "string" && auth.token && typeof auth.kind === "string") {
-        return { kind: auth.kind, token: auth.token, repo: auth.repo || "", login: auth.login || "",
-                 remember: store === local };
+        const read = { kind: auth.kind, token: auth.token, repo: auth.repo || "", login: auth.login || "",
+                       remember: store === local };
+        // A GitHub App sign-in: the token expires, and the refresh token renews it.
+        if (auth.app === true && typeof auth.refresh === "string" && auth.refresh) {
+          Object.assign(read, { app: true, refresh: auth.refresh,
+            expiresAt: Number(auth.expiresAt) || 0, refreshExpiresAt: Number(auth.refreshExpiresAt) || 0 });
+        }
+        return read;
       }
     } catch { /* unreadable: as if absent */ }
   }
@@ -253,7 +259,8 @@ export function readAuth({ session, local } = {}) {
 
 /** Keep the sign-in in one store and take it out of the other. */
 export function writeAuth({ session, local } = {}, auth) {
-  const record = JSON.stringify({ kind: auth.kind, token: auth.token, repo: auth.repo || "", login: auth.login || "" });
+  const record = JSON.stringify({ kind: auth.kind, token: auth.token, repo: auth.repo || "", login: auth.login || "",
+    ...(auth.app ? { app: true, refresh: auth.refresh, expiresAt: auth.expiresAt || 0, refreshExpiresAt: auth.refreshExpiresAt || 0 } : {}) });
   const [keep, drop] = auth.remember ? [local, session] : [session, local];
   try { drop && drop.removeItem(AUTH_KEY); } catch { /* ignore */ }
   keep.setItem(AUTH_KEY, record);

@@ -145,6 +145,8 @@ svg.i { width: 16px; height: 16px; flex: none; fill: none; stroke: currentColor;
 .repo-list .empty { padding: 12px; color: var(--ink-3); font-size: 13px; }
 .tag-pill { font-size: 11px; padding: 1px 7px; border-radius: 999px; background: var(--surface-2); color: var(--ink-2); white-space: nowrap; }
 .tag-pill.open { background: var(--warn-soft); color: var(--warn); }
+.linkish { display: block; margin: 8px auto 0; border: 0; background: none; color: var(--ink-3); font-size: 12px; text-decoration: underline; cursor: pointer; }
+.linkish:hover { color: var(--ink); }
 /* Where a project compiles: GitHub, this tab or this machine. */
 .tag-pill.engine { background: var(--accent-soft); color: var(--accent); }
 
@@ -308,6 +310,7 @@ dialog p.body { margin: 0; color: var(--ink-2); }
           <div class="code" id="deviceUserCode"></div>
           <a id="deviceLink" target="_blank" rel="noopener"></a>
         </div>
+        <button class="linkish" type="button" id="githubClassic" hidden title="The earlier sign-in: an OAuth App that reaches every repository you can, with a token that does not expire.">Use the earlier GitHub sign-in (all your repositories)</button>
         <div class="or">or use an access token</div>
       </div>
       <div class="field">
@@ -337,6 +340,7 @@ dialog p.body { margin: 0; color: var(--ink-2); }
       <div id="repoMsg" class="msg" hidden></div>
       <input type="text" class="text" id="repoFilter" placeholder="Filter, or type owner/repo" spellcheck="false" autocomplete="off">
       <div class="repo-list" id="repoList"><div class="empty">Loading your repositories...</div></div>
+      <p class="hint" id="repoInstall" hidden>Texbranch reaches only the repositories you install it on. <a id="repoInstallLink" target="_blank" rel="noopener">Add or remove repositories</a>, then come back and refresh this list.</p>
       <div class="actions">
         <button class="btn" type="button" id="repoBack">Back</button>
         <button class="btn primary" type="submit" id="repoGo">Open repository</button>

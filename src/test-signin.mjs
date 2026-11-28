@@ -108,7 +108,16 @@ console.log("the page's choice of relay");
   } };
   eq("the site's own", signinFor(config, "prasadpatil25.github.io"),
      { clientId: ENV.CLIENT_ID, relay: "https://rrd-signin.example.workers.dev", scope: "repo workflow",
-       web: false, authorize: "https://github.com/login/oauth/authorize" });
+       web: false, authorize: "https://github.com/login/oauth/authorize", app: null });
+  {
+    const withApp = { github: { "a.example": { clientId: ENV.CLIENT_ID, relay: "https://r.example", web: true,
+      app: { clientId: "Iv23liPp6U07wzZpQk6h", slug: "texbranch" } },
+      "b.example": { clientId: ENV.CLIENT_ID, relay: "https://r.example", app: { clientId: "Iv23x", slug: "Bad Slug" } } } };
+    eq("a GitHub App the entry names, with where to install it", signinFor(withApp, "a.example").app,
+       { clientId: "Iv23liPp6U07wzZpQk6h", slug: "texbranch", install: "https://github.com/apps/texbranch/installations/new" });
+    eq("a malformed one is no app (the OAuth App still signs in)", [signinFor(withApp, "b.example").app, signinFor(withApp, "b.example").clientId],
+       [null, ENV.CLIENT_ID]);
+  }
   eq("a hostname the file does not name: none (the bridge, if it runs)", signinFor(config, "example.com"), null);
   eq("plain HTTP is refused", signinFor(config, "plain.example"), null);
   eq("except on loopback, for a test", signinFor(config, "localhost")?.relay, "http://localhost:8019/__relay");
@@ -185,6 +194,45 @@ console.log("the web flow: GitHub's own sign-in page, the relay holding the secr
      [true, "https://github.com/login/oauth/authorize"]);
   eq("a loopback sign-in page, for a test's fake GitHub", signinFor(config, "localhost").authorize, "http://127.0.0.1:9100/login/oauth/authorize");
   eq("any other sign-in page is refused, the whole entry with it", [signinFor(config, "phish.example"), signinFor(config, "path.example")], [null, null]);
+}
+
+console.log("the GitHub App: its own client and secret, and renewing its tokens");
+{
+  const APP = { ...ENV, CLIENT_SECRET: "oauth-secret", APP_CLIENT_ID: "Iv23appclient", APP_CLIENT_SECRET: "app-secret" };
+  const seen = [];
+  const github = async (url, init) => {
+    seen.push(Object.fromEntries(new URLSearchParams(init.body)));
+    return new Response(JSON.stringify({ access_token: "ghu_new", refresh_token: "ghr_new", expires_in: 28800 }), { status: 200 });
+  };
+  const back = SITE + "/texbranch/app/projects.html";
+  const verifier = "w".repeat(43);
+  const ok = await relay(post("/login/oauth/access_token",
+    { client_id: "Iv23appclient", code: "c0de", redirect_uri: back, code_verifier: verifier }), APP, github);
+  eq("the app's code is exchanged with the app's own secret", [ok.status, seen[0]?.client_secret], [200, "app-secret"]);
+  await relay(post("/login/oauth/access_token",
+    { client_id: ENV.CLIENT_ID, code: "c0de", redirect_uri: back, code_verifier: verifier }), APP, github);
+  eq("and the OAuth App's with its own", seen[1]?.client_secret, "oauth-secret");
+  seen.length = 0;
+
+  const renewed = await relay(post("/login/oauth/access_token",
+    { client_id: "Iv23appclient", grant_type: "refresh_token", refresh_token: "ghr_old", code: "x", redirect_uri: back, device_code: "d" }), APP, github);
+  eq("the app's token is renewed with its refresh token and the secret, nothing else",
+     [renewed.status, seen[0]], [200, { client_id: "Iv23appclient", grant_type: "refresh_token", refresh_token: "ghr_old", client_secret: "app-secret" }]);
+  seen.length = 0;
+  const refuse = async (fields, env = APP) => {
+    const r = await relay(post("/login/oauth/access_token", fields), env, github);
+    return [r.status, (await r.json()).error];
+  };
+  eq("an OAuth App token is not renewed: it does not expire",
+     await refuse({ client_id: ENV.CLIENT_ID, grant_type: "refresh_token", refresh_token: "ghr_old" }), [400, "refresh_not_allowed"]);
+  eq("a renewal without a refresh token is refused",
+     await refuse({ client_id: "Iv23appclient", grant_type: "refresh_token" }), [400, "refresh_token_required"]);
+  eq("without the app's secret, nothing is renewed",
+     await refuse({ client_id: "Iv23appclient", grant_type: "refresh_token", refresh_token: "ghr_old" }, { ...APP, APP_CLIENT_SECRET: "" }), [501, "web_flow_not_configured"]);
+  eq("another client is still refused", await refuse({ client_id: "Iv23someoneelse", grant_type: "refresh_token", refresh_token: "r" }), [403, "client_not_allowed"]);
+  eq("none of those reached GitHub", seen.length, 0);
+  await relay(post("/login/oauth/access_token", { client_id: ENV.CLIENT_ID, device_code: "dc", grant_type: "urn:ietf:params:oauth:grant-type:device_code", refresh_token: "ghr_x" }), APP, github);
+  eq("a device-flow poll never carries a refresh token", "refresh_token" in (seen[0] || {}), false);
 }
 
 console.log(`\n${passed} passed, ${failed} failed`);

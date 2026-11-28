@@ -9,4 +9,7 @@ compatibility_date = "2026-11-01"
 
 [vars]
 CLIENT_ID = "Ov23ctYQD4Jgu6L9PKV1"
+# The GitHub App (texbranch): installed on chosen repositories, its user
+# tokens expiring. Its secret: `wrangler secret put APP_CLIENT_SECRET`.
+APP_CLIENT_ID = "Iv23liPp6U07wzZpQk6h"
 ALLOWED_ORIGINS = "https://prasadpatil25.github.io"

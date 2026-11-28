@@ -1074,10 +1074,11 @@ projects page (GitHub allows one per OAuth App, so a local run keeps the
 device flow through the bridge). The smoke test drives it against the fake
 GitHub in `app/idp.js`, which requires the secret and the verifier, with
 the smoke's projects page registered by `tools/fake-github.mjs --callback`.
-**With `app` in the entry (`{clientId, slug}`), the web flow signs in
-through the GitHub App** (`texbranch`, client `Iv23liPp6U07wzZpQk6h`;
-Contents, Actions and Workflows write, Metadata read; installed on chosen
-repositories), and the OAuth App stays one click away (`#githubClassic`).
+**With `app` in the entry (`{clientId, slug}`), a link under Sign in with
+GitHub signs in through the GitHub App** (`#githubAppSignIn`; `texbranch`,
+client `Iv23liPp6U07wzZpQk6h`; Contents, Actions and Workflows write,
+Metadata read; installed on chosen repositories). The button itself stays
+the OAuth App (every repository), the user's choice of default.
 Its user token expires after 8 hours, so the sign-in record keeps `app`,
 `refresh`, `expiresAt` and `refreshExpiresAt` (`readAuth()`/`writeAuth()`
 in `src/tex/projects.js`), and every host request renews it

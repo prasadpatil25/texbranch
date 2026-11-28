@@ -388,13 +388,13 @@ async function run() {
     await go(`http://localhost:${PORT}/app/projects.html?api=${encodeURIComponent(`http://localhost:${PORT}/__github`)}`);
     record("signin.json's relay offers Sign in with GitHub (the static site's way)",
       await waitFor("relay sign-in", `!document.getElementById("oauthBox").hidden`, 6000));
-    record("with the earlier sign-in (the OAuth App) still offered, one click away",
-      await page(`!document.getElementById("githubClassic").hidden`));
-    // The web flow: to GitHub's sign-in page (the fake approves at once) and
-    // back with a code, which the relay exchanges with the app's secret.
-    await page(`(() => { const r = document.getElementById("remember"); r.checked = true; document.getElementById("githubSignIn").click(); return true; })()`);
+    record("with the GitHub App offered as a link below it",
+      await page(`!document.getElementById("githubAppSignIn").hidden`));
+    // The web flow through the GitHub App's link: to GitHub's sign-in page (the
+    // fake approves at once) and back with a code, which the relay exchanges.
+    await page(`(() => { const r = document.getElementById("remember"); r.checked = true; document.getElementById("githubAppSignIn").click(); return true; })()`);
     const back = await waitFor("repository step", `!document.getElementById("repoStep").hidden`, 30000);
-    record("Sign in with GitHub goes to GitHub's sign-in page and back, signed in, no code to type", back,
+    record("the GitHub App's link goes to GitHub's sign-in page and back, signed in, no code to type", back,
       await page(`document.getElementById("signinMsg").textContent`));
     const address = await page(`location.search`);
     record("GitHub's code and state are off the address, the page's own query back on",
@@ -411,17 +411,17 @@ async function run() {
       await page(`!document.getElementById("repoInstall").hidden && document.getElementById("repoInstallLink").href.includes("/apps/texbranch-test/installations/new")`));
     record("the token, 40 s long, was renewed through the relay before the list was read",
       await until(async () => relayRenewals > 0, 15000), `${relayRenewals} renewals`);
-    // The earlier sign-in, the OAuth App: listed by /user/repos, never as the GitHub App
+    // Sign in with GitHub, the OAuth App: listed by /user/repos, never as the GitHub App
     // (live, its token was taken for the app's and sent to /user/installations: 403).
     await page(`localStorage.clear(); sessionStorage.clear(); true`);
     await go(`http://localhost:${PORT}/app/projects.html?api=${encodeURIComponent(`http://localhost:${PORT}/__github`)}`);
-    await waitFor("the earlier sign-in", `!document.getElementById("githubClassic").hidden`, 6000);
-    await page(`document.getElementById("githubClassic").click(); true`);
+    await waitFor("Sign in with GitHub", `!document.getElementById("oauthBox").hidden`, 6000);
+    await page(`document.getElementById("githubSignIn").click(); true`);
     const classic = await waitFor("repository step", `!document.getElementById("repoStep").hidden &&
       document.querySelectorAll("#repoList button").length > 0`, 30000);
     const classicAuth = await page(`(() => { const a = JSON.parse(sessionStorage.getItem("rrd.auth") || localStorage.getItem("rrd.auth") || "null") || {};
       return { app: a.app === true, msg: document.getElementById("repoMsg").hidden ? "" : document.getElementById("repoMsg").textContent }; })()`);
-    record("the earlier sign-in (the OAuth App) lists your repositories, not the app's installations",
+    record("Sign in with GitHub (the OAuth App) lists your repositories, not the app's installations",
       classic && !classicAuth.app && !classicAuth.msg, JSON.stringify(classicAuth));
     // A return this tab did not start (a forged link) is refused.
     await go(`http://localhost:${PORT}/app/projects.html?code=stolen&state=forged&api=${encodeURIComponent(`http://localhost:${PORT}/__github`)}`);

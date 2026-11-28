@@ -281,8 +281,8 @@ $("hostKind").addEventListener("change", () => {
  */
 async function checkBridge() {
   state.signin = await signinReady;
-  // With a GitHub App, the earlier OAuth App stays offered for now, one click away.
-  $("githubClassic").hidden = !(state.signin && state.signin.app && state.signin.web);
+  // Sign in with GitHub is the OAuth App; the GitHub App, where the site names one, is a link below it.
+  $("githubAppSignIn").hidden = !(state.signin && state.signin.app && state.signin.web);
   if (state.signin) { $("oauthBox").hidden = false; return; }
   try {
     const status = await (await fetch(`${BRIDGE}/_bridge/status`, { signal: AbortSignal.timeout(1500) })).json();
@@ -338,10 +338,11 @@ function base64url(bytes) {
  * with "Keep me signed in" as it was ticked, which the page loses when it
  * leaves for GitHub.
  */
-async function webSignIn({ classic = false } = {}) {
-  // The GitHub App when the site names one (repositories you install it on,
-  // tokens renewed), else, or when asked, the OAuth App (every repository).
-  const app = !classic && state.signin.app ? state.signin.app : null;
+async function webSignIn({ viaApp = false } = {}) {
+  // The OAuth App (every repository you can reach) unless asked for the
+  // GitHub App (only the repositories you install it on, tokens renewed),
+  // when the site names one.
+  const app = viaApp && state.signin.app ? state.signin.app : null;
   const verifier = base64url(crypto.getRandomValues(new Uint8Array(32)));
   const challenge = base64url(new Uint8Array(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(verifier))));
   const st = base64url(crypto.getRandomValues(new Uint8Array(16)));
@@ -394,8 +395,8 @@ async function finishWebSignIn({ code, state: st, error, saved }) {
   }
 }
 
-$("githubClassic").addEventListener("click", () => {
-  webSignIn({ classic: true }).catch((err) => show($("signinMsg"), err.message, "bad"));
+$("githubAppSignIn").addEventListener("click", () => {
+  webSignIn({ viaApp: true }).catch((err) => show($("signinMsg"), err.message, "bad"));
 });
 
 /**

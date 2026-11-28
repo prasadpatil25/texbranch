@@ -74,7 +74,7 @@ function stemOf(stem, needles) {
 /**
  * The OpenType and TrueType files the owner map lists for a font family, by
  * fontOwners()'s stem match: what the XeLaTeX lane asks the machine for when
- * a document names a family its engine has no file of (src/tex/wasm.js).
+ * a document names a family its engine has no file of (BusyTeX's XeTeX).
  * Which of them is the family's regular or bold face the files say
  * themselves (src/tex/opentype.js), so all of them are asked for.
  *

@@ -35,8 +35,8 @@
 // The compile runs in BusyTeX's own worker. The engine is a synchronous WASM
 // call that cannot be interrupted, and a 20-second compile on the page's
 // thread would freeze the editor. The worker's protocol is the upstream one;
-// the app gives it the project through the same 9p helpers src/tex/wasm.js
-// uses and writes the PDF, log and synctex back through them.
+// the app gives it the project through the 9p helpers (src/tex/files.js)
+// and writes the PDF, log and synctex back through them.
 //
 // A biblatex project whose first pass writes a .bcf is finished by the page's
 // biber (src/tex/biber.js), as the machine lane is, not by BusyTeX's built-in
@@ -62,9 +62,9 @@
 // 5 from tracked APKs -- and each paper beyond them stopped at its first
 // \usepackage they lacked. A project's own file of a name wins.
 //
-// The cross-document machinery is VM-only for now, as it is under Tectonic:
-// BusyTeX's worker can return the project's files after a compile, but the app
-// has not wired xref generation to this lane, so \Sref/\Mref print ?? here.
+// Cross-document pointers (\Sref/\Mref): compile({ xref }) compiles the
+// document whose labels this one reads first and hands its labels as the
+// xref file (src/tex/xref.js plan()), as the machine's chain makes them.
 
 import { readProject, apply } from "./files.js";
 import { parse as parseLog, missingName } from "./log.js";
@@ -629,7 +629,7 @@ export class BusytexCompiler {
   /**
    * Compile the project the machine holds and write the artifacts back.
    *
-   * Same contract as src/tex/wasm.js where the app touches it: a result with
+   * The contract the app's compile lanes share: a result with
    * the parsed log, the PDF bytes, the parsed synctex, and pass fields the
    * panel reads. BusyTeX runs its own passes and bibtex internally, so the
    * panel shows one row for the whole run.

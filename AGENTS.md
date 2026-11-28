@@ -166,7 +166,7 @@ Get-ChildItem src/test*.mjs | ForEach-Object { node $_.FullName }   # all of the
 Each prints `N passed, 0 failed` and exits non-zero on failure. There is no
 shared test library: each file defines its own `check(name, ok, detail)` /
 `eq` / `same` helpers and a header comment saying why the suite exists. Follow
-that shape when adding one. Current state: 51 suites, 3990 assertions, no
+that shape when adding one. Current state: 52 suites, 4015 assertions, no
 network, no tokens (`test-fake-github.mjs` self-skips with a reason when there
 is no POSIX shell; `test-tex-xz.mjs` compares with the system's `xz` -- Git
 Bash has one, PowerShell's PATH usually not -- and without it runs 5 of its
@@ -365,7 +365,12 @@ package's container, fetched from the mirror and unpacked in the page
 (`pageTree()`; `src/tex/xz.js`, an xz decoder of our own, run in
 `src/tex/container-worker.js` because Lato's container is seconds of work)
 where the machine's chroot unpacked it with its xz; a session keeps what it
-unpacked. There is no machine's TeX tree to ask first, so every such file
+unpacked, and **so does this browser** (`src/tex/container-cache.js`,
+IndexedDB `rrd-containers`, keyed by the mirror index's digest and the
+container's name, 512 MiB by least recent use): a new session takes it
+back instead of fetching and decoding it again (Lato for the resume in
+the smoke test: 26.8 s unpacked, 0.1 s from the copy; the compile 29.7 s
+then 1.3 s). A new mirror is a new index digest, so nothing stale is read. There is no machine's TeX tree to ask first, so every such file
 is a container, and an engine crash has no machine compile to fall back
 on: it says to choose the machine's compiler. The decoder is checked against
 `xz -d` byte for byte on every container of the mirror
@@ -681,7 +686,19 @@ traced builds opened -- each package's whole folder, each font family's
 folders in every form -- into a copy of its own (183 MB in the cache for
 the five `texs/` samples, 2-4.5 s to restore). A build on that copy whose
 log says something was not found that the whole tree found compiles again
-on the whole tree, traced, and the copy grows. **What the last compile
+on the whole tree, traced, and the copy grows. **It is kept under a limit**
+(`OWN_LIMIT_MB`, 1 GiB): each unit (a package's folder, a font family, a
+lone file) carries the day a trace last reached it (`rrd/used.tsv`), and
+past the limit the units unused longest go first, never one this
+rebuild's traces reached (a link's target included: `pdftex`, `xetex` and
+`latexmk.pl` went once, reached only through links) nor `bin/` and
+`texmf-dist/web2c/`. A build that needs a unit that went falls back to the
+whole tree, and its trace brings the unit back. Unbounded, the sandbox's
+copy reached 1.47 GB in the cache after its 36 samples, about as slow to
+restore as the whole tree. A dispatch the repository's workflow refuses
+for an input it does not declare (older than the page, the update
+declined) says so and makes the next compile ask again (`outdated` on
+`BuildError`). **What the last compile
 wrote** (`.aux`, `.bbl`, `.fdb_latexmk`, ...) is kept under `state/` on
 `<branch>-pdf` and put back beside the sources for the next build of the
 same document and compiler, never over a file the branch holds; a compile

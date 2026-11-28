@@ -2,7 +2,7 @@
 # GitHub's runner, and leaves the PDF on <branch>-pdf.
 #
 # This file is meant for the repository that holds the projects (it goes
-# in that repository's .github/workflows/). In rrd-app it is the copy the
+# in that repository's .github/workflows/). In texbranch it is the copy the
 # page installs there when its GitHub engine is first used, after asking
 # (src/tex/actions.js, ensureWorkflow() in app/tex.js), and the one
 # tools/actions-spike.mjs measures. It is option B of the GitHub engine: the
@@ -611,9 +611,11 @@ jobs:
           root=$(cat ~/texlive/rrd/root)
           old=""
           [ -f ~/texlive-own/rrd/files.txt ] && old=~/texlive-own/rrd/files.txt
-          node - "$root" ~/texlive traces "$old" > files.txt <<'NODE'
+          oldUsed=""
+          [ -f ~/texlive-own/rrd/used.tsv ] && oldUsed=~/texlive-own/rrd/used.tsv
+          node - "$root" ~/texlive traces "$old" "$oldUsed" > files.txt <<'NODE'
           const fs = require("fs"), path = require("path");
-          const [root, whole, traces, old] = process.argv.slice(2);
+          const [root, whole, traces, old, oldUsed] = process.argv.slice(2);
           const traceFiles = fs.readdirSync(traces, { recursive: true })
             .filter((f) => path.basename(String(f)) === "trace.txt").map((f) => path.join(traces, String(f)));
           const keep = new Set(old ? fs.readFileSync(old, "utf8").split("\n").filter(Boolean) : []);
@@ -630,6 +632,8 @@ jobs:
           const fontTypes = fs.readdirSync(path.join(whole, "texmf-dist/fonts"));
           const walked = new Set();
           const opened = new Set();
+          // What this rebuild's traces reached: what they opened, and the targets of the links among it.
+          const touched = new Set();
           for (const line of traceFiles.flatMap((f) => fs.readFileSync(f, "utf8").split("\n"))) {
             // A failed call is no use; an unfinished one (another thread's
             // line between) still names its path, and only paths in the
@@ -644,10 +648,12 @@ jobs:
             try { stat = fs.lstatSync(path.join(whole, rel)); } catch { continue; }
             if (stat.isDirectory()) continue;
             add(rel);
-            // A link's target comes with it (pdflatex is pdftex, latexmk a script).
+            touched.add(rel);
+            // A link's target comes with it (pdflatex is pdftex, latexmk a script),
+            // and counts as opened: the trace names only the link.
             if (stat.isSymbolicLink()) {
               const target = path.relative(whole, fs.realpathSync(path.join(whole, rel)));
-              if (!target.startsWith("..")) add(target);
+              if (!target.startsWith("..")) { add(target); touched.add(target); }
             }
             const p = rel.split("/");
             // A package comes whole: tex/<format>/<package>/, and bibtex's and scripts' alike.
@@ -664,18 +670,85 @@ jobs:
               }
             }
           }
-          for (const rel of ["texmf.cnf", "texmf-dist/web2c/texmf.cnf", "texmf-dist/web2c/fmtutil.cnf", "texmf-dist/web2c/updmap.cfg"]) add(rel);
-          console.log([...keep].filter((r) => !r.startsWith("rrd/")).sort().join("\n"));
+          const always = ["texmf.cnf", "texmf-dist/web2c/texmf.cnf", "texmf-dist/web2c/fmtutil.cnf", "texmf-dist/web2c/updmap.cfg"];
+          for (const rel of always) add(rel);
+          // BEGIN prune
+          // The copy only grew: every rebuild kept the last copy's files and
+          // added what the traces opened, so a repository that built many
+          // documents restored nearly the whole tree (1.47 GB in the cache,
+          // 45-50 s, measured on the sandbox after its 36 texs/ samples).
+          // Each unit -- a package's folder, a font family, a lone file, as
+          // the walks above take them whole -- now carries the day a trace
+          // last opened it (rrd/used.tsv), and past OWN_LIMIT_MB (1 GiB) the
+          // units unused longest go first; never one this rebuild's traces
+          // reached, nor the programs (bin/) and TeX's configuration. A
+          // build that needs a unit that went finds it lacking, compiles on
+          // the whole tree, and its trace brings the unit back: one slower
+          // build, not a wrong one.
+          const unitOf = (rel) => {
+            const p = rel.split("/");
+            if (p[0] === "texmf-dist" && ["tex", "bibtex", "scripts", "makeindex", "biber"].includes(p[1]) && p.length > 4) return p.slice(0, 4).join("/");
+            if (p[0] === "texmf-dist" && p[1] === "fonts" && p.length > 5) return `font:${p[4]}`;
+            return rel;
+          };
+          const today = Math.floor(Date.now() / 86400000);
+          const used = new Map();
+          if (oldUsed) {
+            for (const line of fs.readFileSync(oldUsed, "utf8").split("\n")) {
+              const [day, unit] = line.split("\t");
+              if (unit && Number.isFinite(Number(day))) used.set(unit, Number(day));
+            }
+          }
+          const fresh = new Set();
+          for (const rel of touched) fresh.add(unitOf(rel));
+          // The programs and TeX's own configuration never go: every build
+          // runs them, and a link's target went once before this rule
+          // (pdftex, xetex and latexmk.pl, measured on the sandbox).
+          const core = (unit) => always.includes(unit) || unit.startsWith("bin/") || unit.startsWith("texmf-dist/web2c/");
+          const units = new Map();
+          for (const rel of keep) {
+            if (rel.startsWith("rrd/")) continue;
+            const unit = unitOf(rel);
+            let size = 0;
+            try { size = fs.lstatSync(path.join(whole, rel)).size; } catch { /* gone from the tree */ }
+            const u = units.get(unit) || { files: [], bytes: 0 };
+            u.files.push(rel);
+            u.bytes += size;
+            units.set(unit, u);
+            // Opened today, or older than this record (a copy from before it): today.
+            if (fresh.has(unit) || !used.has(unit)) used.set(unit, today);
+          }
+          const limit = Number(process.env.OWN_LIMIT_MB || 1024) * 1048576;
+          let total = 0;
+          for (const u of units.values()) total += u.bytes;
+          const dropped = [];
+          if (total > limit) {
+            const oldest = [...units.keys()].filter((unit) => !fresh.has(unit) && !core(unit))
+              .sort((a, b) => used.get(a) - used.get(b));
+            for (const unit of oldest) {
+              if (total <= limit) break;
+              total -= units.get(unit).bytes;
+              dropped.push(unit);
+              units.delete(unit);
+            }
+          }
+          console.error(`the repository's TeX Live: ${units.size} units, ${(total / 1048576).toFixed(0)} MB` +
+            (dropped.length ? `; over ${limit / 1048576} MB, so ${dropped.length} unused longest went (${dropped.slice(0, 8).join(", ")}${dropped.length > 8 ? ", ..." : ""})` : ""));
+          fs.writeFileSync("used.tsv", [...units.keys()].sort().map((unit) => `${used.get(unit)}\t${unit}`).join("\n") + "\n");
+          console.log([...units.values()].flatMap((u) => u.files).sort().join("\n"));
+          // END prune
           NODE
           { find traces -name lacking.txt -exec cat {} +; cat ~/texlive-own/rrd/known.txt 2>/dev/null; } | sed '/^$/d' | sort -u > known.txt
-          if [ -n "$old" ] && cmp -s files.txt "$old" && cmp -s known.txt ~/texlive-own/rrd/known.txt; then
+          # The same files, the same known lacks and the same days of use: nothing to keep.
+          if [ -n "$old" ] && cmp -s files.txt "$old" && cmp -s known.txt ~/texlive-own/rrd/known.txt &&
+             cmp -s used.tsv ~/texlive-own/rrd/used.tsv; then
             echo "the repository's TeX Live already holds all of it"; exit 0
           fi
           rm -rf ~/texlive-own
           mkdir -p ~/texlive-own/rrd
           (cd ~/texlive && tar -cf - --no-recursion -T "$GITHUB_WORKSPACE/files.txt") | tar -xf - -C ~/texlive-own
           cp ~/texlive/rrd/root ~/texlive/rrd/09-texlive-fonts.conf ~/texlive-own/rrd/
-          cp files.txt known.txt ~/texlive-own/rrd/
+          cp files.txt known.txt used.tsv ~/texlive-own/rrd/
           # kpathsea searches the trees through ls-R; the copy needs its own.
           bin=$(echo ~/texlive/bin/*-linux)
           for t in texmf-dist texmf-var; do
@@ -691,7 +764,7 @@ jobs:
           cp -p /var/cache/fontconfig/* ~/texlive-own/rrd/fc-cache/
           sudo umount "$root"
           echo "the repository's TeX Live: $(wc -l < files.txt) files, $(du -sh ~/texlive-own | cut -f1)"
-          echo "OWN_NEW_KEY=${OWN_PREFIX}$(cat files.txt known.txt | sha256sum | cut -c1-16)" >> "$GITHUB_ENV"
+          echo "OWN_NEW_KEY=${OWN_PREFIX}$(cat files.txt known.txt used.tsv | sha256sum | cut -c1-16)" >> "$GITHUB_ENV"
           if [ -n "$OWN_KEY" ]; then echo "OWN_OLD_KEY=$OWN_KEY" >> "$GITHUB_ENV"; fi
 
       - name: Keep the repository's TeX Live in the cache

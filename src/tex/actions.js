@@ -77,10 +77,12 @@ export function buildId(now = Date.now(), random = Math.random) {
  * (a newer build of the branch cancelled it), "timeout", "cancelled".
  */
 export class BuildError extends Error {
-  constructor(message, { kind, url = null } = {}) {
+  constructor(message, { kind, url = null, outdated = false } = {}) {
     super(message);
     this.kind = kind;
     this.url = url;
+    // The repository's workflow is older than the page (dispatch()).
+    this.outdated = outdated;
     this.buildFailed = kind === "failed" || kind === "timeout";
     this.cancelled = kind === "cancelled";
   }
@@ -198,6 +200,16 @@ export class ActionsBuilder {
         throw new BuildError(`GitHub would not start ${WORKFLOW_FILE} on ${this.host.owner}/${this.host.repo} ` +
           `(${err.status}): the workflow is missing, Actions are off for the repository, or this sign-in ` +
           "may not run workflows", { kind: "setup" });
+      }
+      // An input the repository's workflow does not declare: a copy older
+      // than this page (one without `xref`, say), kept when the page asked
+      // to update it and was told no. GitHub's words name only the input.
+      if (err.status === 422 && /unexpected inputs/i.test(err.message || "")) {
+        const names = (err.message.match(/\[(.*)\]/) || [, ""])[1].replace(/"/g, "");
+        throw new BuildError(`${WORKFLOW_PATH} in ${this.host.owner}/${this.host.repo} is older than this page and ` +
+          `does not take ${names ? `the ${names} input this build needs` : "every input this build sends"}` +
+          (xref.length ? " (cross-document references)" : "") +
+          ": compile again and let the page update the workflow", { kind: "setup", outdated: true });
       }
       if (err.status === 422) {
         throw new BuildError(`GitHub does not take ${WORKFLOW_PATH} as a workflow it can start: ${err.message}`,

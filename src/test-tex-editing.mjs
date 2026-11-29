@@ -12,7 +12,7 @@
 
 import {
   SaveGate, DirtyPaths, Buffers, FileCopies, PendingSaves, isBinary, projectFile, placeDiagnostics,
-  previewKind, guestChanges, renames, filesUnder, checkNewPath
+  previewKind, guestChanges, renames, filesUnder, checkNewPath, isCompiledPdf
 } from "./tex/editing.js";
 import { candidates as mainCandidates, chooseMain, needsSources, isDocument, jobOf } from "./tex/maindoc.js";
 
@@ -343,6 +343,18 @@ console.log("\nwhat changed behind the editor");
        changed: ["figures/plot.pdf", "xref-S.tex"], removed: ["old.tex"]
      });
   eq("an unchanged scan names nothing", guestChanges(after, after, { index }), { changed: [], removed: [] });
+}
+
+console.log("\nwhich PDFs are a document's output");
+{
+  // The UCO thesis template: its logos, corner art and datasheet are PDFs a
+  // document includes; the first project commit left every PDF out, and
+  // GitHub's runner compiled without them.
+  const files = ["__memoria.tex", "__memoria.pdf", "Portada/Img/logoUCO.pdf", "Portada/cover.tex",
+    "HojasDeCaracteristicas/ejemplo_lm741.pdf", "logo.pdf", "Main.TEX", "main.pdf", "Portada/cover.pdf"];
+  eq("only a root PDF beside a root .tex of its name is output; every other PDF is a source",
+     files.filter((f) => isCompiledPdf(f, files)), ["__memoria.pdf", "main.pdf"]);
+  eq("a scan's Map answers the same", isCompiledPdf("__memoria.pdf", new Map(files.map((f) => [f, ""]))), true);
 }
 
 console.log(`\n${passed} passed, ${failed} failed`);

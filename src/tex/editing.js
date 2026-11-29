@@ -326,11 +326,19 @@ export function guestChanges(before, after, { index }) {
   return { changed: changed.sort(), removed: removed.sort() };
 }
 
-/** A root PDF with a root .tex of the same stem: that document's output. */
-function isCompiledPdf(path, files) {
+/**
+ * A root PDF with a root .tex of the same stem: that document's output. Any
+ * other PDF -- a logo, a figure, a datasheet a document includes -- is a
+ * source, and goes to the branch with the rest.
+ *
+ * @param {string} path
+ * @param {Map<string, *>|Iterable<string>} files the project's paths (a scan's keys, or a list)
+ */
+export function isCompiledPdf(path, files) {
   if (path.includes("/") || !/\.pdf$/i.test(path)) return false;
   const stem = path.slice(0, -4);
-  return [...files.keys()].some((f) => !f.includes("/") && f.toLowerCase() === `${stem.toLowerCase()}.tex`);
+  const paths = files instanceof Map ? files.keys() : files;
+  return [...paths].some((f) => !f.includes("/") && f.toLowerCase() === `${stem.toLowerCase()}.tex`);
 }
 
 /** The files under a folder (no trailing slash). */

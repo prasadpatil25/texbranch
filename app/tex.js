@@ -63,7 +63,7 @@ import {
 } from "../src/tex/viewer.js";
 import {
   SaveGate, DirtyPaths, Buffers, FileCopies, PendingSaves, isBinary, projectFile, placeDiagnostics,
-  previewKind, guestChanges, renames, filesUnder, checkNewPath
+  previewKind, guestChanges, renames, filesUnder, checkNewPath, isCompiledPdf
 } from "../src/tex/editing.js";
 import { candidates as mainCandidates, chooseMain, needsSources, isDocument, jobOf } from "../src/tex/maindoc.js";
 import { glance } from "../src/tex/glance.js";
@@ -6699,10 +6699,14 @@ async function readProjectChanges() {
   // disk and off project/: GitHub refused the whole commit for it, on every
   // retry (project.js isTreePath()).
   noteOffBranch([...paths].filter((path) => !projectModule.isTreePath(path)));
-  // An artifact, not a source: publishing is the lane that carries PDFs.
+  // A document's compiled PDF is an artifact, not a source: publishing is
+  // the lane that carries it. Only that one, as the scan decides
+  // (isCompiledPdf()): adoption used to leave out every PDF, so a
+  // template's logos, corner art and datasheets never reached the branch,
+  // and GitHub's runner, which compiles the branch, set none of them.
   const sent = [...paths].filter((path) => projectModule.isTreePath(path) &&
     !projectModule.isBuildOutput(path) &&
-    !(adopting && path.toLowerCase().endsWith(".pdf")));
+    !(adopting && isCompiledPdf(path, state.files)));
   // Every path in one command (files.js readMany()): two round trips a file,
   // read one by one, made the adoption of a whole workspace seconds of boot.
   // A path the archive lacks is asked about once more on its own before it

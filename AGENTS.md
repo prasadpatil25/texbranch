@@ -103,7 +103,10 @@ texs/             sample documents baked into the TeX image's /project;
                   like need them in place
 tools/            bridge.mjs (loopback reach into a machine), fake-github.mjs;
                   actions/rrd-compile.yml (the GitHub engine's workflow, the
-                  copy the page installs) and actions-spike.mjs (what it costs);
+                  copy the page installs; rrd-compile.previous.yml is the
+                  version before the font-scan rule, byte for byte, to copy
+                  back over it if the new one misbehaves) and
+                  actions-spike.mjs (what it costs);
                   signin-worker/ (the static site's GitHub sign-in relay, a
                   Cloudflare Worker: relay.js, deployed with wrangler)
 traces/, spikes/*.csv   captured measurements; do not regenerate casually
@@ -165,7 +168,7 @@ Get-ChildItem src/test*.mjs | ForEach-Object { node $_.FullName }   # all of the
 Each prints `N passed, 0 failed` and exits non-zero on failure. There is no
 shared test library: each file defines its own `check(name, ok, detail)` /
 `eq` / `same` helpers and a header comment saying why the suite exists. Follow
-that shape when adding one. Current state: 52 suites, 3945 assertions, no
+that shape when adding one. Current state: 52 suites, 3954 assertions, no
 network, no tokens (`test-fake-github.mjs` self-skips with a reason when there
 is no POSIX shell; `test-tex-xz.mjs` compares with the system's `xz` -- Git
 Bash has one, PowerShell's PATH usually not -- and without it runs 5 of its
@@ -701,7 +704,21 @@ rebuild's traces reached (a link's target included: `pdftex`, `xetex` and
 `texmf-dist/web2c/`. A build that needs a unit that went falls back to the
 whole tree, and its trace brings the unit back. Unbounded, the sandbox's
 copy reached 1.47 GB in the cache after its 36 samples, about as slow to
-restore as the whole tree. A dispatch the repository's workflow refuses
+restore as the whole tree. **A font scan is not a use**: one XeLaTeX build
+of a thesis opened all 15,937 font files of the tree (each twice in a row),
+the limit could drop none of what a trace reached, and a real repository's
+copy was 2.86 GB, 45 s to restore for a CV whose compile took 2 s. A
+process that opens fonts of 64 or more families is scanning (no other
+process of that repository's traces passed 12), and of the font types
+fontconfig reads, a file counts as opened by it only when the same process
+opened it again apart from the scan, or another process opened it
+(xdvipdfmx embedding it); a unit the day's traces reached only by a scan
+leaves the copy even under the limit. Past the limit, units last used the
+same day go largest first. The copy records the limit it was pruned under
+(`rrd/limit`), and a build that restores a copy without it starts the
+rebuild once, traced or not, so a copy made before the rule shrinks by
+itself. Run on that repository's twelve traces, the rule kept 21 font
+families where the old one kept 423. A dispatch the repository's workflow refuses
 for an input it does not declare (older than the page, the update
 declined) says so and makes the next compile ask again (`outdated` on
 `BuildError`). **What the last compile

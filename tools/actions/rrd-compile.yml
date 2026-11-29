@@ -97,6 +97,8 @@ env:
   XREF: ${{ inputs.xref }}
   FULL_KEY: rrd-texlive-${{ inputs.image }}-v4
   OWN_PREFIX: rrd-texlive-${{ inputs.image }}-own-v1-
+  # The most the repository's copy may hold, in MiB of files; see the rebuild.
+  OWN_LIMIT_MB: 1024
   GH_TOKEN: ${{ github.token }}
   REPO: ${{ github.repository }}
 
@@ -112,6 +114,7 @@ jobs:
       cancel-in-progress: true
     outputs:
       traced: ${{ steps.publish.outputs.traced }}
+      prune: ${{ steps.get.outputs.prune }}
     steps:
       - name: Check the inputs
         run: |
@@ -419,6 +422,7 @@ jobs:
           key: ${{ env.FULL_KEY }}
 
       - name: Get TeX Live
+        id: get
         env:
           OWN_KEY: ${{ steps.own.outputs.cache-matched-key }}
         run: |
@@ -431,6 +435,13 @@ jobs:
             mount_tree ~/texlive-own
             setenv TREE own
             du -sh ~/texlive-own
+            # A copy not pruned under this limit (one a rebuild made before
+            # the limit held, 2.86 GB on a real repository) is rebuilt once
+            # after this build, traced or not. A file read, not a du: this
+            # is on the way to the PDF.
+            if [ "$(cat ~/texlive-own/rrd/limit 2>/dev/null)" != "$OWN_LIMIT_MB" ]; then
+              echo "prune=1" >> "$GITHUB_OUTPUT"
+            fi
           else
             whole_tree
           fi
@@ -567,7 +578,7 @@ jobs:
   own:
     name: the repository's TeX Live
     needs: compile
-    if: needs.compile.outputs.traced == '1' && inputs.source == 'cache'
+    if: (needs.compile.outputs.traced == '1' || needs.compile.outputs.prune == '1') && inputs.source == 'cache'
     runs-on: ubuntu-latest
     timeout-minutes: 30
     concurrency:
@@ -634,15 +645,65 @@ jobs:
           const opened = new Set();
           // What this rebuild's traces reached: what they opened, and the targets of the links among it.
           const touched = new Set();
-          for (const line of traceFiles.flatMap((f) => fs.readFileSync(f, "utf8").split("\n"))) {
-            // A failed call is no use; an unfinished one (another thread's
-            // line between) still names its path, and only paths in the
-            // tree are kept.
-            if (/ = -1 /.test(line)) continue;
-            for (const m of line.matchAll(/"([^"]+)"/g)) {
-              if (m[1].startsWith(root + "/")) opened.add(m[1].slice(root.length + 1));
+          // A font scan is not a use. One XeLaTeX build of a thesis opened
+          // 15,937 font files of 866 families, every font fontconfig is
+          // pointed at, each opened twice in a row; walked whole in every
+          // form, they made the copy 2.86 GB (1.47 GB in the cache, 45 s to
+          // restore for a CV whose compile took 2 s), and the limit below
+          // could drop none of it: a unit a trace reached never goes. No
+          // other process of that repository's twelve traces opened fonts of
+          // more than 12 families. So a process that opens fonts of
+          // SCAN_FAMILIES or more is scanning, and of the font types
+          // fontconfig reads, a file counts as opened by it only when it was
+          // opened again apart from the scan's own opens of it (the scan
+          // opens a file and opens it again at once; a font XeTeX or
+          // luaotfload then loads is opened later, with other files between)
+          // or when another process opened it (xdvipdfmx opens what it
+          // embeds). A font this misses lacks on the copy, the build
+          // compiles on the whole tree, and xdvipdfmx's trace brings it.
+          const SCAN_FAMILIES = 64;
+          const scanTypes = new Set(["opentype", "truetype", "type1", "afm"]);
+          const familyOf = (rel) => {
+            const p = rel.split("/");
+            return p[0] === "texmf-dist" && p[1] === "fonts" && scanTypes.has(p[2]) && p.length > 5 ? p[4] : null;
+          };
+          const runs = new Map();     // per traced process: the paths it opened, in order, a path opened again at once counted once
+          let traceNo = 0;
+          for (const file of traceFiles) {
+            traceNo++;
+            for (const line of fs.readFileSync(file, "utf8").split("\n")) {
+              // A failed call is no use; an unfinished one (another thread's
+              // line between) still names its path, and only paths in the
+              // tree are kept.
+              if (/ = -1 /.test(line)) continue;
+              const pid = `${traceNo}:${(line.match(/^(\d+)\s/) || [])[1] || 0}`;
+              for (const m of line.matchAll(/"([^"]+)"/g)) {
+                if (!m[1].startsWith(root + "/")) continue;
+                const rel = m[1].slice(root.length + 1);
+                let run = runs.get(pid);
+                if (!run) runs.set(pid, run = []);
+                if (run[run.length - 1] !== rel) run.push(rel);
+              }
             }
           }
+          const scanned = new Set();  // font files only a scan opened
+          let scans = 0;
+          for (const run of runs.values()) {
+            const families = new Set(run.map(familyOf).filter(Boolean));
+            if (families.size < SCAN_FAMILIES) { run.forEach((rel) => opened.add(rel)); continue; }
+            scans++;
+            // Separate opens within this one process: the thesis build's
+            // two passes each scanned, and counted together every file had two.
+            const visits = new Map();
+            for (const rel of run) {
+              if (familyOf(rel)) visits.set(rel, (visits.get(rel) || 0) + 1);
+              else opened.add(rel);
+            }
+            for (const [rel, n] of visits) if (n > 1) opened.add(rel); else scanned.add(rel);
+          }
+          // Another process's open is a use (xdvipdfmx embedding the font).
+          for (const rel of opened) scanned.delete(rel);
+          if (scans) console.error(`${scans} font scans: ${scanned.size} font files only they opened are left out`);
           for (let rel of opened) {
             let stat;
             try { stat = fs.lstatSync(path.join(whole, rel)); } catch { continue; }
@@ -701,6 +762,11 @@ jobs:
           }
           const fresh = new Set();
           for (const rel of touched) fresh.add(unitOf(rel));
+          // A unit the day's traces reached only by a scan was the scan's: a
+          // copy a rebuild made before the rule above took every scanned
+          // family as used today, so its days cannot tell them apart.
+          const scanOnly = new Set();
+          for (const rel of scanned) if (!fresh.has(unitOf(rel))) scanOnly.add(unitOf(rel));
           // The programs and TeX's own configuration never go: every build
           // runs them, and a link's target went once before this rule
           // (pdftex, xetex and latexmk.pl, measured on the sandbox).
@@ -721,34 +787,43 @@ jobs:
           const limit = Number(process.env.OWN_LIMIT_MB || 1024) * 1048576;
           let total = 0;
           for (const u of units.values()) total += u.bytes;
+          const drop = (unit) => { total -= units.get(unit).bytes; units.delete(unit); };
+          // What only a scan reached goes under the limit too: the copy is
+          // what builds use, and a build that did use one finds it lacking
+          // and brings it back.
+          const unscanned = [...units.keys()].filter((unit) => scanOnly.has(unit) && !core(unit));
+          unscanned.forEach(drop);
           const dropped = [];
           if (total > limit) {
+            // Of units last used the same day, the largest first: fewer go.
             const oldest = [...units.keys()].filter((unit) => !fresh.has(unit) && !core(unit))
-              .sort((a, b) => used.get(a) - used.get(b));
+              .sort((a, b) => used.get(a) - used.get(b) || units.get(b).bytes - units.get(a).bytes);
             for (const unit of oldest) {
               if (total <= limit) break;
-              total -= units.get(unit).bytes;
+              drop(unit);
               dropped.push(unit);
-              units.delete(unit);
             }
           }
           console.error(`the repository's TeX Live: ${units.size} units, ${(total / 1048576).toFixed(0)} MB` +
+            (unscanned.length ? `; ${unscanned.length} only a font scan reached went (${unscanned.slice(0, 8).join(", ")}${unscanned.length > 8 ? ", ..." : ""})` : "") +
             (dropped.length ? `; over ${limit / 1048576} MB, so ${dropped.length} unused longest went (${dropped.slice(0, 8).join(", ")}${dropped.length > 8 ? ", ..." : ""})` : ""));
           fs.writeFileSync("used.tsv", [...units.keys()].sort().map((unit) => `${used.get(unit)}\t${unit}`).join("\n") + "\n");
           console.log([...units.values()].flatMap((u) => u.files).sort().join("\n"));
           // END prune
           NODE
           { find traces -name lacking.txt -exec cat {} +; cat ~/texlive-own/rrd/known.txt 2>/dev/null; } | sed '/^$/d' | sort -u > known.txt
-          # The same files, the same known lacks and the same days of use: nothing to keep.
+          echo "$OWN_LIMIT_MB" > limit
+          # The same files, the same known lacks, the same days of use and
+          # the same limit: nothing to keep.
           if [ -n "$old" ] && cmp -s files.txt "$old" && cmp -s known.txt ~/texlive-own/rrd/known.txt &&
-             cmp -s used.tsv ~/texlive-own/rrd/used.tsv; then
+             cmp -s used.tsv ~/texlive-own/rrd/used.tsv && cmp -s limit ~/texlive-own/rrd/limit; then
             echo "the repository's TeX Live already holds all of it"; exit 0
           fi
           rm -rf ~/texlive-own
           mkdir -p ~/texlive-own/rrd
           (cd ~/texlive && tar -cf - --no-recursion -T "$GITHUB_WORKSPACE/files.txt") | tar -xf - -C ~/texlive-own
           cp ~/texlive/rrd/root ~/texlive/rrd/09-texlive-fonts.conf ~/texlive-own/rrd/
-          cp files.txt known.txt used.tsv ~/texlive-own/rrd/
+          cp files.txt known.txt used.tsv limit ~/texlive-own/rrd/
           # kpathsea searches the trees through ls-R; the copy needs its own.
           bin=$(echo ~/texlive/bin/*-linux)
           for t in texmf-dist texmf-var; do
@@ -764,7 +839,7 @@ jobs:
           cp -p /var/cache/fontconfig/* ~/texlive-own/rrd/fc-cache/
           sudo umount "$root"
           echo "the repository's TeX Live: $(wc -l < files.txt) files, $(du -sh ~/texlive-own | cut -f1)"
-          echo "OWN_NEW_KEY=${OWN_PREFIX}$(cat files.txt known.txt used.tsv | sha256sum | cut -c1-16)" >> "$GITHUB_ENV"
+          echo "OWN_NEW_KEY=${OWN_PREFIX}$(cat files.txt known.txt used.tsv limit | sha256sum | cut -c1-16)" >> "$GITHUB_ENV"
           if [ -n "$OWN_KEY" ]; then echo "OWN_OLD_KEY=$OWN_KEY" >> "$GITHUB_ENV"; fi
 
       - name: Keep the repository's TeX Live in the cache

@@ -315,11 +315,68 @@ console.log("the repository's TeX Live stays under its limit");
     // pdftex, xetex and latexmk.pl went once: reached only through links the trace named.
     check("nor a program, however long unused", kept.includes("bin/x86_64-linux/pdftex"), tight.stdout);
     check("and it says what went", /2 unused longest went \(texmf-dist\/tex\/latex\/stale, font:older\)/.test(tight.stderr), tight.stderr);
+
+    // A font scan, shaped like the XeLaTeX thesis build that opened every
+    // font of the tree (866 families, each file twice in a row) and made a
+    // real repository's copy 2.86 GB.
+    const scanTemp = join(temp, "scan");
+    const tree = join(scanTemp, "texlive");
+    const put2 = (rel, size = 100) => { mkdirSync(dirname(join(tree, rel)), { recursive: true }); write(join(tree, rel), Buffer.alloc(size)); };
+    put2("texmf.cnf", 10);
+    put2("texmf-dist/web2c/texmf.cnf", 10);
+    const families = Array.from({ length: 70 }, (_, i) => `fam${i}`);
+    for (const f of families) { put2(`texmf-dist/fonts/type1/public/${f}/${f}.pfb`); put2(`texmf-dist/fonts/afm/public/${f}/${f}.afm`); }
+    put2("texmf-dist/fonts/opentype/public/lm/lmroman10-regular.otf");      // loaded before the scan, by the scanner
+    put2("texmf-dist/fonts/opentype/public/lm/lmmono10-regular.otf");       // scanned, then loaded after it
+    put2("texmf-dist/fonts/opentype/public/embedded/embedded.otf");         // scanned; xdvipdfmx embeds it
+    put2("texmf-dist/fonts/tfm/public/cm/cmr10.tfm");                       // a metric the scanner reads once: not a scan's type
+    put2("texmf-dist/fonts/type1/public/oldscan/oldscan.pfb", 5000);        // the old copy's, from an earlier scan
+    put2("texmf-dist/fonts/type1/public/fewfam/fewfam.pfb");                // one open by a process that scans nothing
+    put2("texmf-dist/tex/latex/kept/kept.sty");
+    const at = (pid, rel) => `${pid}  openat(AT_FDCWD, "${ROOT}/${rel}", O_RDONLY) = 8`;
+    const scanLines = [at(10, "texmf-dist/fonts/opentype/public/lm/lmroman10-regular.otf"), at(10, "texmf-dist/tex/latex/kept/kept.sty")];
+    const scanFiles = [...families.flatMap((f) => [`texmf-dist/fonts/type1/public/${f}/${f}.pfb`, `texmf-dist/fonts/afm/public/${f}/${f}.afm`]),
+      "texmf-dist/fonts/opentype/public/lm/lmroman10-regular.otf", "texmf-dist/fonts/opentype/public/lm/lmmono10-regular.otf",
+      "texmf-dist/fonts/opentype/public/embedded/embedded.otf", "texmf-dist/fonts/type1/public/oldscan/oldscan.pfb"];
+    for (const rel of scanFiles) scanLines.push(at(10, rel), at(10, rel), `10  openat(AT_FDCWD, ".", O_RDONLY|O_DIRECTORY) = 8`);
+    // The second pass scans again: counted across processes, every file had two opens and none was left out.
+    for (const rel of scanFiles) scanLines.push(at(20, rel), at(20, rel));
+    scanLines.push(at(10, "texmf-dist/fonts/tfm/public/cm/cmr10.tfm"), at(10, "texmf-dist/fonts/opentype/public/lm/lmmono10-regular.otf"));
+    scanLines.push(at(11, "texmf-dist/fonts/opentype/public/embedded/embedded.otf"), at(12, "texmf-dist/fonts/type1/public/fewfam/fewfam.pfb"));
+    mkdirSync(join(scanTemp, "traces", "1"), { recursive: true });
+    write(join(scanTemp, "traces", "1", "trace.txt"), scanLines.join("\n") + "\n");
+    const scanOld = join(scanTemp, "files.txt");
+    write(scanOld, "texmf-dist/fonts/type1/public/oldscan/oldscan.pfb\n");
+    const scanUsed = join(scanTemp, "used.old.tsv");
+    write(scanUsed, `${today}\tfont:oldscan\n`);    // stamped today by a rebuild that took the scan for use
+    const scan = spawnSync(process.execPath, ["-", ROOT, tree, join(scanTemp, "traces"), scanOld, scanUsed], {
+      input: script, cwd: scanTemp, encoding: "utf8", env: { ...process.env, OWN_LIMIT_MB: "10" }
+    });
+    const got = scan.stdout.trim().split("\n");
+    check("a font scan's files are not the copy's", scan.status === 0 && !got.some((r) => /\/fam\d+\//.test(r)), scan.stderr + scan.stdout);
+    check("a font the scanner opened again apart from the scan is", got.includes("texmf-dist/fonts/opentype/public/lm/lmmono10-regular.otf") &&
+          got.includes("texmf-dist/fonts/opentype/public/lm/lmroman10-regular.otf"), scan.stdout);
+    check("and one another process opened (xdvipdfmx embedding it)", got.includes("texmf-dist/fonts/opentype/public/embedded/embedded.otf"), scan.stdout);
+    check("the scanner's other opens count as ever: a metric, a package",
+          got.includes("texmf-dist/fonts/tfm/public/cm/cmr10.tfm") && got.includes("texmf-dist/tex/latex/kept/kept.sty"), scan.stdout);
+    check("a process that scans nothing keeps a font opened once", got.includes("texmf-dist/fonts/type1/public/fewfam/fewfam.pfb"), scan.stdout);
+    check("an old copy's family only a scan reached goes, though it is under the limit and dated today",
+          !got.includes("texmf-dist/fonts/type1/public/oldscan/oldscan.pfb"), scan.stdout);
+    check("and it says so", /2 font scans: 141 font files only they opened are left out/.test(scan.stderr) &&
+          /1 only a font scan reached went \(font:oldscan\)/.test(scan.stderr), scan.stderr);
+    check("past the limit, of units last used the same day, the largest goes first",
+          /\.sort\(\(a, b\) => used\.get\(a\) - used\.get\(b\) \|\| units\.get\(b\)\.bytes - units\.get\(a\)\.bytes\)/.test(WORKFLOW));
   } finally {
     rmSync(temp, { recursive: true, force: true });
   }
-  check("the copy is kept again when only the days moved, under a key that names them",
-    WORKFLOW.includes("cmp -s used.tsv ~/texlive-own/rrd/used.tsv") && WORKFLOW.includes("cat files.txt known.txt used.tsv | sha256sum"));
+  check("the copy is kept again when only the days or the limit moved, under a key that names them",
+    WORKFLOW.includes("cmp -s used.tsv ~/texlive-own/rrd/used.tsv") && WORKFLOW.includes("cmp -s limit ~/texlive-own/rrd/limit") &&
+    WORKFLOW.includes("cat files.txt known.txt used.tsv limit | sha256sum") && WORKFLOW.includes("cp files.txt known.txt used.tsv limit ~/texlive-own/rrd/"));
+  check("a copy not pruned under this limit is rebuilt after the build that restored it, traced or not",
+    WORKFLOW.includes(`[ "$(cat ~/texlive-own/rrd/limit 2>/dev/null)" != "$OWN_LIMIT_MB" ]`) &&
+    WORKFLOW.includes("prune: ${{ steps.get.outputs.prune }}") &&
+    WORKFLOW.includes("if: (needs.compile.outputs.traced == '1' || needs.compile.outputs.prune == '1') && inputs.source == 'cache'") &&
+    /^ {2}OWN_LIMIT_MB: 1024$/m.test(WORKFLOW));
 }
 
 console.log("the workflow's xref files");

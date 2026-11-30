@@ -168,7 +168,7 @@ Get-ChildItem src/test*.mjs | ForEach-Object { node $_.FullName }   # all of the
 Each prints `N passed, 0 failed` and exits non-zero on failure. There is no
 shared test library: each file defines its own `check(name, ok, detail)` /
 `eq` / `same` helpers and a header comment saying why the suite exists. Follow
-that shape when adding one. Current state: 52 suites, 3954 assertions, no
+that shape when adding one. Current state: 52 suites, 3960 assertions, no
 network, no tokens (`test-fake-github.mjs` self-skips with a reason when there
 is no POSIX shell; `test-tex-xz.mjs` compares with the system's `xz` -- Git
 Bash has one, PowerShell's PATH usually not -- and without it runs 5 of its
@@ -725,7 +725,12 @@ declined) says so and makes the next compile ask again (`outdated` on
 wrote** (`.aux`, `.bbl`, `.fdb_latexmk`, ...) is kept under `state/` on
 `<branch>-pdf` and put back beside the sources for the next build of the
 same document and compiler, never over a file the branch holds; a compile
-that fails on one of those files runs once more without them. Clean
+that fails on one of those files runs once more without them -- but not
+for a font or file missing (`not loadable`, `cannot be found`, `not
+found`), which no carried file causes wherever TeX reports it: a thesis
+asking for Tahoma and Georgia met them first in its `.toc`, and every
+build after an edit compiled twice (37 s and 24 s where 19 s was the
+whole compile; `compile_carried`, run through a shell by the suite). Clean
 (`clean`) carries neither. Measured on a private sandbox
 (`tools/actions-spike.mjs --rounds 3`, five samples): the first round on
 the whole tree 55-104 s from the click to the PDF, every later round on

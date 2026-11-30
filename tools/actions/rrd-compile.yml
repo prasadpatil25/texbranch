@@ -365,10 +365,15 @@ jobs:
           }
 
           # A compile that failed on a file the last build left: from the sources alone.
+          # A font or file missing is not that file's doing, wherever TeX
+          # reports it: a thesis asking for Tahoma and Georgia (not in TeX
+          # Live) met them first in its .toc, and every build after an edit
+          # compiled twice, 37 s where 19 s was the whole compile.
           compile_carried() {
             compile_once
             if [ "$LATEXMK_CODE" != 0 ] && [ -s "$RUNNER_TEMP/carried.txt" ] &&
-               grep -Eq '\.(aux|toc|lof|lot|out|bbl|nav|snm|bcf|ind|gls|acr):[0-9]+:' latexmk.out; then
+               grep -E '\.(aux|toc|lof|lot|out|bbl|nav|snm|bcf|ind|gls|acr):[0-9]+:' latexmk.out |
+                 grep -Evq 'not loadable|cannot be found|not found'; then
               echo "a file the last build left broke this one; compiling from the sources alone"
               while IFS= read -r f; do rm -f "work/project/$f"; done < "$RUNNER_TEMP/carried.txt"
               : > "$RUNNER_TEMP/carried.txt"

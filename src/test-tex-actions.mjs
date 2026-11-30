@@ -379,6 +379,63 @@ console.log("the repository's TeX Live stays under its limit");
     /^ {2}OWN_LIMIT_MB: 1024$/m.test(WORKFLOW));
 }
 
+console.log("a build that failed on what the last build left");
+{
+  // The workflow's compile_carried, run through a shell with compile_once
+  // stubbed: which failures compile again from the sources alone.
+  const { findShell } = await import("../tools/fake-github.mjs");
+  const shell = findShell();
+  const fn = WORKFLOW.match(/\n( {10}compile_carried\(\) \{\n[\s\S]*?\n {10}\}\n)/)[1]
+    .split("\n").map((line) => line.replace(/^ {10}/, "")).join("\n");
+  if (!shell) {
+    console.log("  SKIP  no POSIX shell here to run compile_carried on");
+  } else {
+    const { mkdtempSync, writeFileSync: write, readFileSync: read, existsSync, rmSync } = await import("node:fs");
+    const { tmpdir } = await import("node:os");
+    const { join } = await import("node:path");
+    const { spawnSync } = await import("node:child_process");
+    // Relative paths only: WSL's bash cannot open a C:/ path.
+    const attempt = (code, out) => {
+      const dir = mkdtempSync(join(tmpdir(), "rrd-carried-"));
+      try {
+        write(join(dir, "fixture.out"), out.join("\n") + "\n");
+        const script = [
+          "RUNNER_TEMP=.",
+          "n=0",
+          `setenv() { echo "$1=$2" >> env.out; }`,
+          `compile_once() { n=$((n + 1)); echo "run $n \${1:-}" >> runs.out; LATEXMK_CODE=${code}; cp fixture.out latexmk.out; }`,
+          fn,
+          "mkdir -p work/project && : > work/project/thesis.aux && echo thesis.aux > carried.txt",
+          "compile_carried"
+        ].join("\n") + "\n";
+        const r = spawnSync(shell, [], { cwd: dir, input: script, encoding: "utf8" });
+        const lines = (f) => (existsSync(join(dir, f)) ? read(join(dir, f), "utf8").split("\n").map((l) => l.trim()).filter(Boolean) : []);
+        return { status: r.status, err: r.stderr, runs: lines("runs.out"), env: lines("env.out"),
+                 carried: lines("carried.txt"), kept: existsSync(join(dir, "work/project/thesis.aux")) };
+      } finally {
+        // WSL's bash (PowerShell's PATH) holds the folder a moment after it exits.
+        try { rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }); } catch { /* left in tmp */ }
+      }
+    };
+    const fontInToc = "./thesis.toc:2: Font TU/Georgia(0)/b/n/10.95=Georgia at 10.95pt not loadable: Metric (TFM) file or installed font not found.";
+    const broken = "./thesis.aux:12: Undefined control sequence.";
+    const font = attempt(12, ["Latexmk: Errors, in force_mode", fontInToc]);
+    eq("a font missing, met first in the .toc, is not the carried files' doing: one compile",
+       [font.status, font.runs, font.env, font.kept], [0, ["run 1"], [], true]);
+    const file = attempt(12, ["./thesis.lof:3: LaTeX Error: File `missing.sty' not found."]);
+    eq("nor a file missing", file.runs, ["run 1"]);
+    const fontspec = attempt(12, ["./thesis.toc:4: Package fontspec Error: The font \"Tahoma\" cannot be found."]);
+    eq("nor fontspec's own words for a font missing", fontspec.runs, ["run 1"]);
+    const bad = attempt(12, [broken]);
+    eq("an error in a carried file compiles again from the sources alone, the carried files gone",
+       [bad.runs, bad.env, bad.carried, bad.kept], [["run 1", "run 2 again"], ["STATE_RETRY=1"], [], false]);
+    const both = attempt(12, [fontInToc, broken]);
+    eq("and still does beside a font missing", both.runs, ["run 1", "run 2 again"]);
+    const ok = attempt(0, [broken]);
+    eq("a compile that worked is not run again", ok.runs, ["run 1"]);
+  }
+}
+
 console.log("the workflow's xref files");
 {
   // The workflow makes each xref file with its own copy of xref.js's two

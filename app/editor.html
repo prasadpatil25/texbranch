@@ -216,11 +216,12 @@ button.hint { background: var(--warn-soft) !important; border-color: var(--warn)
 .rail .spacer { flex: 1; }
 /* The machine's state (tex.js setMachineState(), data-machine on the root):
    a ring while it is off, amber while it starts, filled while it runs. */
-#machineDot .mdot { width: 10px; height: 10px; border-radius: 50%; border: 2px solid var(--ink-3); }
-:root[data-machine="starting"] #machineDot .mdot { border-color: var(--warn); background: var(--warn-soft); animation: mpulse 1.2s ease-in-out infinite; }
-:root[data-machine="on"] #machineDot .mdot { border-color: var(--accent); background: var(--accent); }
+#machineDot .mdot, #sbMachine .mdot { width: 10px; height: 10px; border-radius: 50%; border: 2px solid var(--ink-3); }
+#sbMachine .mdot { width: 8px; height: 8px; }
+:root[data-machine="starting"] :is(#machineDot, #sbMachine) .mdot { border-color: var(--warn); background: var(--warn-soft); animation: mpulse 1.2s ease-in-out infinite; }
+:root[data-machine="on"] :is(#machineDot, #sbMachine) .mdot { border-color: var(--accent); background: var(--accent); }
 @keyframes mpulse { 50% { opacity: .35; } }
-@media (prefers-reduced-motion: reduce) { :root[data-machine="starting"] #machineDot .mdot { animation: none; } }
+@media (prefers-reduced-motion: reduce) { :root[data-machine="starting"] :is(#machineDot, #sbMachine) .mdot { animation: none; } }
 .rail .badge {
   position: absolute; top: 3px; right: 3px; min-width: 14px; height: 14px; padding: 0 3px; border-radius: 7px;
   background: var(--crit); color: #fff; font-size: 9.5px; line-height: 14px; font-weight: 600;
@@ -533,6 +534,46 @@ button.link { border: 0; background: none; padding: 0; color: var(--accent); fon
 #panel .tabs button.ghost { background: none; border: 0; color: var(--ink-3); padding: 4px 8px; font-size: 12.5px; }
 #panel .tabs button.ghost:hover { color: var(--ink); }
 #panel.collapsed { height: auto; }
+/* Collapsed, the panel takes no room here: the rail's buttons open each of
+   its tabs, as the File tree button does the tree (tex.html keeps its strip). */
+#panel.collapsed { display: none; }
+
+/* --- the status bar ----------------------------------------------------------- */
+.statusbar {
+  flex: none; display: flex; align-items: center; gap: 2px; height: 24px; padding: 0 6px;
+  border-top: 1px solid var(--rule); background: var(--chrome); color: var(--chrome-ink);
+  font-size: 12px; white-space: nowrap; overflow: hidden; position: relative; z-index: 18;
+}
+.statusbar .sb-item {
+  display: inline-flex; align-items: center; gap: 4px; height: 20px; padding: 0 6px; flex: none;
+  border: 0; border-radius: 4px; background: none; color: inherit; font: inherit; line-height: 20px;
+  max-width: 320px; overflow: hidden; text-overflow: ellipsis;
+}
+.statusbar .sb-item[hidden], .statusbar .sb-item:empty { display: none; }
+.statusbar button.sb-item { cursor: pointer; }
+.statusbar button.sb-item:hover { background: var(--chrome-hover); }
+.statusbar .sb-item .i { width: 13px; height: 13px; flex: none; }
+.statusbar .sb-err, .statusbar .sb-warn { display: inline-flex; align-items: center; gap: 3px; }
+.statusbar .sb-warn { margin-left: 6px; }
+.statusbar .sb-err.some { color: var(--crit); }
+.statusbar .sb-warn.some { color: var(--warn); }
+.statusbar .sb-err b, .statusbar .sb-warn b { font-weight: 600; }
+/* The message: the status line's text, coloured by its kind, not a pill here. */
+.statusbar #status {
+  flex: 1 1 auto; min-width: 0; max-width: none; margin: 0 6px; padding: 0 6px; border-radius: 4px;
+  background: none; color: var(--chrome-ink); overflow: hidden; text-overflow: ellipsis;
+}
+.statusbar #status.ok { color: var(--accent); background: none; }
+.statusbar #status.bad { color: var(--crit); background: none; }
+.statusbar #status.warn { color: var(--warn); background: none; }
+.statusbar #syncstate { padding: 0; font-size: inherit; color: inherit; }
+.statusbar #syncstate.owed { color: var(--warn); }
+.statusbar #compilestate { cursor: pointer; min-width: 0; }
+.statusbar #compilestate:hover { background: var(--chrome-hover); text-decoration: none; }
+.statusbar #savestate { color: var(--ink-3); }
+@media (max-width: 820px) {
+  .statusbar #sbBranch, .statusbar #sbCompile, .statusbar #sbPasses, .statusbar #savestate { display: none; }
+}
 #panel.collapsed .grip { display: none; }
 #panel .body { flex: 1; min-height: 0; display: flex; }
 #panel.collapsed .body { display: none; }
@@ -726,8 +767,6 @@ dialog form { text-align: right; margin-top: 8px; }
   <div class="title"><span id="projTitle">Project</span><span class="branch mono" id="projBranch"></span></div>
   <span class="spacer"></span>
 
-  <div id="status" class="status" title="">Opening the project.</div>
-  <span id="syncstate" class="syncstate"></span>
   <button id="sync" class="topbtn" disabled title="Commit everything this tab has not put on the branch yet">
     <svg class="i" viewBox="0 0 24 24"><path d="M4 12a8 8 0 0 1 14-5.3M20 12a8 8 0 0 1-14 5.3M18 3v4h-4M6 21v-4h4"/></svg><span class="label">Sync</span>
   </button>
@@ -811,7 +850,6 @@ dialog form { text-align: right; margin-top: 8px; }
               <span class="filetab on" role="tab" aria-selected="true"><button type="button" class="name" id="fileTabName">No file open</button></span>
             </div>
             <span class="spacer"></span>
-            <span id="savestate"></span>
           </div>
           <div class="edtools" id="edtools">
             <button data-cmd="undo" title="Undo (Ctrl+Z)"><svg class="i" viewBox="0 0 24 24"><path d="M9 14L4 9l5-5"/><path d="M4 9h11a5 5 0 0 1 0 10h-3"/></svg></button>
@@ -878,7 +916,6 @@ dialog form { text-align: right; margin-top: 8px; }
             </span>
             <button id="logsBtn" class="icon logs-btn" type="button" aria-pressed="false" title="Logs and problems: the last compile's errors, warnings and notes. Click again for the PDF."><svg class="i" viewBox="0 0 24 24"><path d="M7 4h7l4 4v12H7z"/><path d="M14 4v4h4M10 12h5M10 16h5"/></svg><span class="logs-badge" id="logsBadge" hidden></span></button>
             <button id="tryWasm" class="hint" hidden title="Compile this document with BusyTeX in this tab: TeX Live 2026's own pdfTeX and XeTeX as WebAssembly, many times faster than the machine on a heavy document. Its first use downloads about 340 MB, which the browser keeps.">Compile in the tab</button>
-            <span id="compilestate" title="Click for the last compile's full log"></span>
             <span class="spacer"></span>
             <button id="showInPdf" class="icon" disabled title="Show this line's place in the PDF"><svg class="i" viewBox="0 0 24 24"><path d="M5 12h14M13 6l6 6-6 6"/></svg></button>
             <button id="downloadPdf" class="icon" disabled title="Download the PDF (or the DVI, when the LaTeX compiler ran without a converter)"><svg class="i" viewBox="0 0 24 24"><path d="M12 4v11M7 10l5 5 5-5M5 20h14"/></svg></button>
@@ -918,7 +955,6 @@ dialog form { text-align: right; margin-top: 8px; }
           </div>
           <div id="pdfwrap" tabindex="-1"><div id="pdfpages"></div></div>
           <div class="pdf-empty" id="pdfEmpty">Compile to see the PDF here.<br>Ctrl+Enter in the editor does the same.</div>
-          <div id="passes"></div>
         </section>
       </main>
 
@@ -976,6 +1012,23 @@ dialog form { text-align: right; margin-top: 8px; }
     </section>
   </div>
 </div>
+
+<!-- The status bar, as VS Code has one (editor-shell.js). The message,
+     sync, save and compile states keep the ids tex.js writes to; the rest
+     the shell draws from what tex.js publishes. -->
+<footer class="statusbar" id="statusbar" aria-label="Status">
+  <span class="sb-item sb-branch" id="sbBranch" title="The project's branch" hidden><svg class="i" viewBox="0 0 24 24"><circle cx="6" cy="5" r="2"/><circle cx="6" cy="19" r="2"/><circle cx="18" cy="8" r="2"/><path d="M6 7v10M18 10c0 4-6 3-12 7"/></svg><span></span></span>
+  <button type="button" class="sb-item" id="sbSync" title="Sync: commit what this tab has not put on the branch yet"><svg class="i" viewBox="0 0 24 24"><path d="M4 12a8 8 0 0 1 14-5.3M20 12a8 8 0 0 1-14 5.3M18 3v4h-4M6 21v-4h4"/></svg><span id="syncstate" class="syncstate"></span></button>
+  <button type="button" class="sb-item" id="sbMachine" hidden><span class="mdot"></span><span class="sb-text"></span></button>
+  <button type="button" class="sb-item" id="sbProblems" title="The last compile's errors and warnings: open the logs"><span class="sb-err"><svg class="i" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M9 9l6 6M15 9l-6 6"/></svg><b>0</b></span><span class="sb-warn"><svg class="i" viewBox="0 0 24 24"><path d="M12 3l9 16H3z"/><path d="M12 10v4M12 17v.5"/></svg><b>0</b></span></button>
+  <div id="status" class="status" title="">Opening the project.</div>
+  <button type="button" class="sb-item" id="sbCursor" title="Go to a line (Ctrl+Alt+G)" hidden></button>
+  <span class="sb-item" id="savestate"></span>
+  <button type="button" class="sb-item" id="sbCompile" title="Where and how Compile builds: open the compile options"></button>
+  <span class="sb-item" id="compilestate" title="Click for the last compile's full log"></span>
+  <span class="sb-item" id="sbPasses" hidden></span>
+  <div id="passes" hidden></div>
+</footer>
 
 <dialog id="historyDialog">
   <div class="hist-head">

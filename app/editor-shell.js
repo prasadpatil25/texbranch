@@ -899,6 +899,97 @@ $("machineDot").addEventListener("click", () => {
   if (!(panelShown() && activeTab() === "term")) document.querySelector('[data-rail="term"]').click();
 });
 
+// ------------------------------------------------------------------ the status bar
+// VS Code's shape: the branch, sync, the machine and the compile's problems
+// on the left, the message in the middle, the cursor, the open file's save
+// state, where and how Compile builds and the last compile on the right.
+// The message, sync, save and compile states are tex.js's own elements
+// (#status, #syncstate, #savestate, #compilestate), moved here with their
+// ids; the rest is drawn from what tex.js publishes.
+const MACHINE_WORD = { off: "Machine off", starting: "Machine starting", on: "Machine on" };
+function showStatusMachine() {
+  const value = document.documentElement.dataset.machine;
+  $("sbMachine").hidden = !value;
+  $("sbMachine").querySelector(".sb-text").textContent = MACHINE_WORD[value] || "";
+  $("sbMachine").title = MACHINE[value] || "The machine";
+}
+new MutationObserver(showStatusMachine).observe(document.documentElement, { attributes: true, attributeFilter: ["data-machine"] });
+showStatusMachine();
+$("sbMachine").addEventListener("click", () => $("machineDot").click());
+$("sbSync").addEventListener("click", () => { if (!$("sync").disabled) $("sync").click(); });
+
+const showBranch = () => {
+  const branch = $("projBranch").textContent.trim();
+  $("sbBranch").hidden = !branch;
+  $("sbBranch").querySelector("span").textContent = branch;
+};
+new MutationObserver(showBranch).observe($("projBranch"), { childList: true, characterData: true, subtree: true });
+showBranch();
+
+// The problems: the log view's counts, opening it.
+function showProblems() {
+  const counts = diagnosticCounts(logs.items);
+  const err = $("sbProblems").querySelector(".sb-err");
+  const warn = $("sbProblems").querySelector(".sb-warn");
+  err.querySelector("b").textContent = String(counts.error);
+  warn.querySelector("b").textContent = String(counts.warning);
+  err.classList.toggle("some", counts.error > 0);
+  warn.classList.toggle("some", counts.warning > 0);
+  $("sbProblems").title = `The last compile: ${counts.error} error${counts.error === 1 ? "" : "s"}, ` +
+    `${counts.warning} warning${counts.warning === 1 ? "" : "s"}${counts.info ? `, ${counts.info} note${counts.info === 1 ? "" : "s"} on boxes` : ""}. Open the logs.`;
+}
+document.addEventListener("rrd-diagnostics", showProblems);
+showProblems();
+$("sbProblems").addEventListener("click", () => setLogs(true));
+
+// The cursor: where it is in the open file, and Go to line on a click.
+function showCursor() {
+  const view = editorView();
+  if (!view || !openPath) { $("sbCursor").hidden = true; return; }
+  const head = view.state.selection.main.head;
+  const line = view.state.doc.lineAt(head);
+  const selected = view.state.selection.main.to - view.state.selection.main.from;
+  $("sbCursor").textContent = `Ln ${line.number}, Col ${head - line.from + 1}${selected ? ` (${selected} selected)` : ""}`;
+  $("sbCursor").hidden = false;
+}
+document.addEventListener("selectionchange", showCursor);
+$("editor").addEventListener("keyup", showCursor);
+$("editor").addEventListener("pointerup", showCursor);
+new MutationObserver(showCursor).observe($("savestate"), { childList: true, characterData: true, subtree: true });
+$("sbCursor").addEventListener("click", () => {
+  const view = editorView();
+  if (!view) return;
+  view.focus();
+  gotoLine(view);
+});
+
+// Where and how Compile builds. tex.js sets these menus' values without a
+// change event, so they are read once a second; the bar is written only
+// when the text moves.
+const ENGINE_WORD = { github: "GitHub", wasm: "This tab", machine: "Machine" };
+function showCompileSetup() {
+  const engine = ENGINE_WORD[$("engineKind").value] || $("engineKind").selectedOptions[0]?.textContent || "";
+  const compiler = $("compiler").selectedOptions[0]?.textContent.replace(/\s*\(.*\)$/, "") || "";
+  const main = $("mainDoc").value || "";
+  const text = [engine, compiler, main].filter(Boolean).join(" · ");
+  if ($("sbCompile").textContent !== text) $("sbCompile").textContent = text;
+}
+setInterval(showCompileSetup, 1000);
+showCompileSetup();
+$("sbCompile").addEventListener("click", (event) => {
+  event.stopPropagation();
+  $("compileMenuBtn").click();
+});
+
+// The last compile's passes, summed up; each on its own line in the tooltip.
+new MutationObserver(() => {
+  const rows = [...$("passes").querySelectorAll(".p")].map((row) => row.textContent.replace(/\s+/g, " ").trim());
+  const passes = rows.filter((row) => /^pass \d/.test(row)).length;
+  $("sbPasses").hidden = !rows.length;
+  $("sbPasses").textContent = passes ? `${passes} pass${passes === 1 ? "" : "es"}` : rows[0] || "";
+  $("sbPasses").title = rows.join("\n");
+}).observe($("passes"), { childList: true, subtree: true });
+
 new MutationObserver(() => { if (booted()) opened(); })
   .observe($("switch"), { attributes: true, attributeFilter: ["disabled"] });
 

@@ -559,6 +559,85 @@ console.log("\nbiblatex's undefined citation, quoted 'so', with a key TeX wrappe
     parse("LaTeX Warning: Citation `a^^ffb' on page 1 undefined on input line 2.\n").citations[0].name, "a^^ffb");
 }
 
+console.log("\nerrors in -file-line-error form (GitHub's runner)");
+{
+  // Excerpts of two logs GitHub's runner wrote (TeX Live 2026, XeTeX), from
+  // the AAAI template compiled with XeLaTeX and a thesis template asking for
+  // Tahoma and Georgia. Read only in the `!` form, both parsed to no errors.
+  const aaai = [
+    "This is XeTeX, Version 3.141592653-2.6-0.999998 (TeX Live 2026) (preloaded format=xelatex 2026.11.22)  29 NOV 2026 06:42",
+    "entering extended mode",
+    "(./formatting-instructions-latex.tex",
+    "(/usr/local/texlive/2026/texmf-dist/tex/latex/psnfss/courier.sty",
+    "Package: courier 2020/03/25 PSNFSS-v9.3 (WaS) ",
+    ")",
+    "./formatting-instructions-latex.tex:10: Undefined control sequence.",
+    "l.10 \\pdfinfo",
+    "             {",
+    "The control sequence at the end of the top line",
+    "of your error message was never \\def'ed. If you have",
+    "",
+    "./formatting-instructions-latex.tex:11: LaTeX Error: Missing \\begin{document}.",
+    "",
+    "See the LaTeX manual or LaTeX Companion for explanation.",
+    "Type  H <return>  for immediate help.",
+    " ...                                              ",
+    "                                                  ",
+    "l.11 /",
+    "      Title (Insert Your Title Here)",
+    ")"
+  ].join("\n");
+  const a = parse(aaai);
+  eq("each error is read, with TeX's own file and line",
+     a.errors.map((e) => [e.message, e.file, e.line]),
+     [["Undefined control sequence.", "formatting-instructions-latex.tex", 10],
+      ["LaTeX Error: Missing \\begin{document}.", "formatting-instructions-latex.tex", 11]]);
+  eq("and the command the undefined control sequence stopped at", a.errors[0].command, "\\pdfinfo");
+  eq("the engine is still the banner's", a.engine, "XeTeX");
+
+  const thesis = [
+    "This is XeTeX, Version 3.141592653-2.6-0.999998 (TeX Live 2026) (preloaded format=xelatex 2026.11.22)  29 NOV 2026 05:51",
+    "(./thesis.tex (./uis-thesis.sty",
+    "./uis-thesis.sty:51: Package fontspec Error: ",
+    "(fontspec)                The font \"Tahoma\" cannot be found; this may be but",
+    "(fontspec)                usually is not a fontspec bug. Either there is a",
+    "(fontspec)                typo in the font name/file, the font is not",
+    "",
+    "For immediate help type H <return>.",
+    " ...                                              ",
+    "                                                  ",
+    "l.51   \\newfontfamily",
+    "                     \\authorfont{Tahoma Bold}",
+    ")",
+    "(./thesis.toc",
+    "./thesis.toc:2: Font TU/Georgia(0)/b/n/10.95=Georgia at 10.95pt not loadable: M",
+    "etric (TFM) file or installed font not found.",
+    "<to be read again> ",
+    "                   relax ",
+    "l.2 ...tsline {chapter}{Disclosure}{i}{chapter*.1}",
+    "                                                  %",
+    ")",
+    "./thesis.tex:52: Font TU/TahomaBold(0)/m/n/10.95=\"Tahoma Bold\" at 10.95pt not l",
+    "oadable: Metric (TFM) file or installed font not found.",
+    ")"
+  ].join("\n");
+  const t = parse(thesis);
+  eq("a package's error is charged to the package's file, a font's to the .toc that met it",
+     t.errors.map((e) => [e.file, e.line]), [["uis-thesis.sty", 51], ["thesis.toc", 2], ["thesis.tex", 52]]);
+  eq("the fonts are named as missing, wrapped or not", [...new Set(t.missingFiles)], ["Tahoma", "Georgia", "Tahoma Bold"]);
+  eq("and each font error carries its font", t.errors.map((e) => e.font), ["Tahoma", "Georgia", "Tahoma Bold"]);
+  eq("a missing file in this form is named too",
+     parse("./main.tex:3: LaTeX Error: File `booktabz.sty' not found.\n").missingFiles, ["booktabz.sty"]);
+  eq("a path with spaces", parse("./Resume v0.14.tex:7: Undefined control sequence.\nl.7 \\faGlobe\n").errors.map((e) => [e.file, e.line, e.command]),
+     [["Resume v0.14.tex", 7, "\\faGlobe"]]);
+  eq("lines that only look alike are not errors",
+     parse("Package: infwarerr 2019/12/03 v1.5 Providing info/warning/error messages (HO)\n" +
+           "File: t1cmr.fd 2024/01/01 v2.5 Standard LaTeX font definitions\n" +
+           "Document Class: article 2024/06/29 v1.4n Standard LaTeX document class\n").errors, []);
+  eq("an undefined command from inside a macro is the top line's, not l.N's",
+     parse("! Undefined control sequence.\n\\mymacro ->\\toprule \n                \nl.5 \\mymacro\n").errors[0].command, "\\toprule");
+}
+
 console.log(`\n${passed} passed, ${failed} failed`);
 if (failed) {
   console.log("failing: " + failures.join(", "));

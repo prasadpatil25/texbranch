@@ -253,19 +253,21 @@ export function projectFile(name, files) {
  * outside the project (a .sty) is shown on the compiled document without a
  * line: its line number counts lines of the package, not of anything here.
  *
- * @param {Array<{severity: string, message: string, file: string|null, line: number|null}>} items
+ * @param {Array<{severity: string, message: string, file: string|null, line: number|null, hint?: string}>} items
  * @param {{open: string|null, main: string, files: string[]}} where
- * @returns {Array<{severity: string, message: string, line: number|null}>}
+ * @returns {Array<{severity: string, message: string, line: number|null, hint?: string}>}
  */
 export function placeDiagnostics(items, { open, main, files }) {
   if (!open) return [];
   const placed = [];
+  // A hint (src/tex/hints.js) rides along for the gutter's tooltip.
+  const hint = (item) => (item.hint ? { hint: item.hint } : {});
   for (const item of items) {
     const file = projectFile(item.file, files);
     if (file) {
-      if (file === open) placed.push({ severity: item.severity, message: item.message, line: item.line });
+      if (file === open) placed.push({ severity: item.severity, message: item.message, line: item.line, ...hint(item) });
     } else if (open === main) {
-      placed.push({ severity: item.severity, message: item.message, line: item.file ? null : item.line });
+      placed.push({ severity: item.severity, message: item.message, line: item.file ? null : item.line, ...hint(item) });
     }
   }
   return placed;

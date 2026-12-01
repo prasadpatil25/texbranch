@@ -359,6 +359,9 @@ main.only-editor #editorGrip, main.only-pdf #editorGrip { display: none; }
 #diagnostics .d.error { color: var(--crit); }
 #diagnostics .d.warning { color: var(--warn); }
 #diagnostics .d .where { color: var(--ink-3); flex-shrink: 0; }
+#diagnostics .d .hint { display: block; margin-top: 2px; color: var(--ink-2); }
+#diagnostics .d .hint code { font-family: "IBM Plex Mono", ui-monospace, Consolas, monospace; background: var(--surface-2); padding: 0 3px; border-radius: 3px; }
+#diagnostics .d .hint button { font-size: 11px; padding: 0 6px; margin-left: 2px; cursor: pointer; }
 #editorGrip { position: absolute; top: 0; right: -3px; bottom: 0; width: 6px; cursor: ew-resize; z-index: 4; }
 #editorGrip:hover { background: var(--accent-soft); }
 

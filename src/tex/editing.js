@@ -258,7 +258,7 @@ export function projectFile(name, files) {
  *
  * @param {{errors: Array<Object>, warnings: Array<Object>}} log from log.js parse()
  * @returns {Array<{severity: "error"|"warning"|"info", message: string, file: string|null,
- *   line: number|null, count: number, hint?: string, add?: string}>}
+ *   line: number|null, count: number, hint?: string, add?: string, excerpt?: string}>}
  */
 export function listDiagnostics(log) {
   const items = [];
@@ -270,13 +270,16 @@ export function listDiagnostics(log) {
       : error.message;
     const hint = hintFor(error, log);
     items.push({ severity: "error", line: error.line, file: error.file, message,
-                 ...(hint ? { hint: hint.text, ...(hint.add ? { add: hint.add } : {}) } : {}) });
+                 ...(hint ? { hint: hint.text, ...(hint.add ? { add: hint.add } : {}) } : {}),
+                 ...(error.excerpt ? { excerpt: error.excerpt } : {}) });
   }
   for (const warning of log.warnings || []) {
     if (warning.kind === "rerun" || warning.kind === "undefined") continue;
     const severity = warning.kind === "overfull" || warning.kind === "underfull" ? "info" : "warning";
-    items.push({ severity, line: warning.line, file: warning.file, message: warning.message });
+    items.push({ severity, line: warning.line, file: warning.file, message: warning.message,
+                 ...(warning.excerpt ? { excerpt: warning.excerpt } : {}) });
   }
+  // A collapsed entry keeps its first one's excerpt: the repeats say the same.
   return collapseRepeats(items);
 }
 

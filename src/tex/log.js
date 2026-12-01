@@ -25,6 +25,37 @@ const MAX_PRINT_LINE = 79;
 const LINE_REF = /^l\.(\d+)\s?(.*)$/;
 
 /**
+ * The most lines of the log an entry's excerpt carries (`excerpt` on each
+ * error and warning): what the log view shows when a card is opened, the
+ * lines TeX wrote for that entry, as Overleaf's does.
+ */
+const EXCERPT_LINES = 20;
+
+/** A line that begins another entry, where an excerpt stops. */
+const ENTRY_START = /^(?:! |LaTeX (?:\w+ )?(?:Warning|Error|Info)|Package \S+ (?:Warning|Error|Info)|Class \S+ (?:Warning|Error)|Overfull |Underfull |pdfTeX (?:warning|error)|Output written|\(\.?\/|\[\d)/;
+
+/**
+ * The last line of the error starting at line i: its message, the `l.<n>`
+ * line and the source line's rest below it, then TeX's help text up to the
+ * blank line that ends it. LaTeX's own errors put blank lines before the
+ * `l.<n>` line (`See the LaTeX manual ...`), so the blank line that ends an
+ * error is the first after its `l.<n>`; an error with none (a fatal one, a
+ * log cut short) ends at its first blank line.
+ */
+function errorEnd(lines, i) {
+  let ref = -1;
+  for (let j = i + 1; j < lines.length && j <= i + 12; j++) {
+    if (LINE_REF.test(lines[j])) { ref = j; break; }
+    if (lines[j].startsWith("! ")) break;
+  }
+  let end = ref >= 0 ? ref : i;
+  if (ref >= 0 && ref + 1 < lines.length && /^ {4,}\S/.test(lines[ref + 1])) end = ref + 1;
+  while (end + 1 < lines.length && end - i < EXCERPT_LINES && lines[end + 1].trim() !== "" &&
+         !ENTRY_START.test(lines[end + 1])) end++;
+  return end;
+}
+
+/**
  * An error in `-file-line-error` form, which GitHub's runner compiles with:
  * `./main.tex:12: Undefined control sequence.` where the default is
  * `! Undefined control sequence.` Read only in the `!` form, no error of any
@@ -76,7 +107,7 @@ const FILE_OPEN_ALL = new RegExp(FILE_OPEN.source, "g");
  *   banner: string, engine: string, pages: number|null, outputBytes: number|null,
  *   noPages: boolean, fatal: boolean,
  *   errors: Array<{message: string, file: string|null, line: number|null, context: string,
- *                  more?: string, command?: string, font?: string}>,
+ *                  more?: string, command?: string, font?: string, excerpt: string}>,
  *   warnings: Array<{kind: string, message: string, file: string|null, line: number|null}>,
  *   citations: Array<{name: string, page: number|null, line: number|null}>,
  *   references: Array<{name: string, page: number|null, line: number|null}>,
@@ -88,12 +119,17 @@ export function parse(text) {
   // An error in file:line: form is read as the `!` form it stands for, with
   // its own file and line kept: everything below knows the `!` form.
   const at = new Map();
-  const lines = (text || "").split(/\r?\n/).map((line, i) => {
+  // The log's own lines, for each entry's excerpt: what TeX wrote, file:line
+  // form and all.
+  const raw = (text || "").split(/\r?\n/);
+  const lines = raw.map((line, i) => {
     const fle = line.match(FILE_LINE_ERROR);
     if (!fle) return line;
     at.set(i, { file: fle[1].replace(/^\.\//, ""), line: Number(fle[2]) });
     return `! ${fle[3]}`;
   });
+  const excerpt = (from, to) => raw.slice(from, Math.min(to, from + EXCERPT_LINES - 1) + 1)
+    .map((line) => line.replace(/\s+$/, "")).join("\n").replace(/\n+$/, "");
   const result = {
     banner: lines[0] || "",
     engine: engineName(lines[0] || ""),
@@ -274,6 +310,7 @@ export function parse(text) {
       // message's first line short (`...="Tahoma Bold" at 1` then `6.42pt not
       // loadable`), for the hint that names a replacement.
       if (font || fontspec) error.font = missingName(font || fontspec);
+      error.excerpt = excerpt(i, errorEnd(lines, i));
       result.errors.push(error);
       continue;
     }
@@ -291,8 +328,22 @@ export function parse(text) {
         }
       }
       while (stack.length && stack[stack.length - 1].depth > depth) stack.pop();
+      const start = i;
       i += consumed;
-      result.warnings.push(classifyWarning(message, currentFile(stack)));
+      const entry = classifyWarning(message, currentFile(stack));
+      // A box's warning goes on with the box itself (`[]\TU/lmr/m/n/10 x`)
+      // up to the blank line: part of what TeX said about it, not read here.
+      // Any warning goes on in lines shaped as continuations, `(name)` and a
+      // run of spaces, that the message did not join -- LaTeX's font
+      // warnings' `(Font)  using ... instead`.
+      let end = i;
+      while (end + 1 < lines.length && end - start < EXCERPT_LINES && /^\([^()\s]+\)\s{2,}\S/.test(lines[end + 1])) end++;
+      if (entry.kind === "overfull" || entry.kind === "underfull") {
+        while (end + 1 < lines.length && end - start < EXCERPT_LINES && lines[end + 1].trim() !== "" &&
+               !ENTRY_START.test(lines[end + 1])) end++;
+      }
+      entry.excerpt = excerpt(start, end);
+      result.warnings.push(entry);
       continue;
     }
   }

@@ -631,7 +631,8 @@ async function run() {
   // A failed compile, as tex.js announces one: errors and no PDF.
   await page(`document.dispatchEvent(new CustomEvent("rrd-diagnostics", { detail: { fresh: true, pdf: false, job: "main", items: [
     { severity: "error", message: "Undefined control sequence.", file: "main.tex", line: 3, count: 1,
-      hint: "\\\\toprule comes from the booktabs package, which is not loaded. Add it to the preamble.", add: "\\\\usepackage{booktabs}" },
+      hint: "\\\\toprule comes from the booktabs package, which is not loaded. Add it to the preamble.", add: "\\\\usepackage{booktabs}",
+      excerpt: "./main.tex:3: Undefined control sequence.\\nl.3 \\\\toprule" },
     { severity: "warning", message: "LaTeX Font Warning: Font shape undefined", file: "main.tex", line: null, count: 1 },
     { severity: "info", message: "Overfull \\\\hbox (1.9pt too wide) in paragraph at lines 5--5", file: "main.tex", line: 5, count: 2 }
   ] } })); true`);
@@ -642,6 +643,13 @@ async function run() {
   record("the error's card carries its hint and the line to copy",
     await page(`(() => { const c = document.querySelector("#logsList .log-card.error"); return !!c && /booktabs package/.test(c.querySelector(".hint").textContent) && c.querySelector(".hint code").textContent === "\\\\usepackage{booktabs}"; })()`));
   record("a repeat shows its count", await page(`document.querySelector("#logsList .log-card.info .count")?.textContent === "×2"`));
+  record("a card with lines of the log starts closed, a card without has no chevron",
+    await page(`(() => { const c = document.querySelector("#logsList .log-card.error"); return c.querySelector(".raw").hidden && c.querySelector(".chev").getAttribute("aria-expanded") === "false" && !document.querySelector("#logsList .log-card.warning .chev"); })()`));
+  await page(`document.querySelector("#logsList .log-card.error .chev").click(); true`);
+  record("its chevron opens it to the lines TeX wrote",
+    await page(`(() => { const r = document.querySelector("#logsList .log-card.error .raw"); return !r.hidden && r.textContent === "./main.tex:3: Undefined control sequence.\\nl.3 \\\\toprule"; })()`));
+  await page(`document.querySelector("#logsList .log-card.error .msg").click(); true`);
+  record("and its message closes it again", await page(`document.querySelector("#logsList .log-card.error .raw").hidden`));
   await page(`document.querySelector('#logsView [data-level="info"]').click(); true`);
   record("the Info tab lists the boxes alone", await page(`[...document.querySelectorAll("#logsList .log-card")].map(c => c.className).join() === "log-card info"`));
   await page(`document.querySelector('#logsView [data-level="all"]').click(); true`);

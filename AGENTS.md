@@ -169,7 +169,7 @@ Get-ChildItem src/test*.mjs | ForEach-Object { node $_.FullName }   # all of the
 Each prints `N passed, 0 failed` and exits non-zero on failure. There is no
 shared test library: each file defines its own `check(name, ok, detail)` /
 `eq` / `same` helpers and a header comment saying why the suite exists. Follow
-that shape when adding one. Current state: 53 suites, 4046 assertions, no
+that shape when adding one. Current state: 53 suites, 4057 assertions, no
 network, no tokens (`test-fake-github.mjs` self-skips with a reason when there
 is no POSIX shell; `test-tex-xz.mjs` compares with the system's `xz` -- Git
 Bash has one, PowerShell's PATH usually not -- and without it runs 5 of its
@@ -974,7 +974,13 @@ shows it as a log view in the PDF pane** (editor-shell.js): a button beside
 Compile whose badge is the error count (the warning count when there are
 none) swaps the PDF for All / Errors / Warnings / Info tabs and one card an
 entry (the message, its file and line, a jump to it, the hint with Copy),
-and back. tex.js publishes the list as an `rrd-diagnostics` event, with
+and back. **A card opens to the lines TeX wrote for it** (`excerpt` on each
+parsed error and warning, from the log's own lines, file:line form and
+all, at most 20): an error from its message through its `l.<n>` line and
+TeX's help up to the blank line after it (LaTeX's own errors have blank
+lines before `l.<n>`), a warning with the lines its message joined plus
+`(name)`-shaped continuations it did not (LaTeX's `(Font)  using ...`),
+a box with the box's own lines. tex.js publishes the list as an `rrd-diagnostics` event, with
 whether the compile left a PDF and whether it is a compile's own answer
 (`fresh`), and answers the jump's `rrd-goto` (`gotoDiagnostic()`, the
 strip's own click); the view opens by itself for a compile that failed with

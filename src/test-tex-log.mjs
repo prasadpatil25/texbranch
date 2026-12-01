@@ -638,6 +638,67 @@ console.log("\nerrors in -file-line-error form (GitHub's runner)");
      parse("! Undefined control sequence.\n\\mymacro ->\\toprule \n                \nl.5 \\mymacro\n").errors[0].command, "\\toprule");
 }
 
+console.log("\neach entry's lines of the log (the log view's opened card)");
+{
+  // The AAAI excerpt above, with TeX's help text after each error, as
+  // GitHub's runner wrote it.
+  const log = parse([
+    "This is XeTeX, Version 3.141592653-2.6-0.999998 (TeX Live 2026) (preloaded format=xelatex 2026.11.22)  29 NOV 2026 06:42",
+    "./formatting-instructions-latex.tex:10: Undefined control sequence.",
+    "l.10 \\pdfinfo",
+    "             {",
+    "The control sequence at the end of the top line",
+    "of your error message was never \\def'ed. If you have",
+    "",
+    "./formatting-instructions-latex.tex:11: LaTeX Error: Missing \\begin{document}.",
+    "",
+    "See the LaTeX manual or LaTeX Companion for explanation.",
+    "Type  H <return>  for immediate help.",
+    " ...                                              ",
+    "                                                  ",
+    "l.11 /",
+    "      Title (Insert Your Title Here)",
+    "You're in trouble here.  Try typing  <return>  to proceed.",
+    "If that doesn't work, type  X <return>  to quit.",
+    "",
+    "LaTeX Font Warning: Font shape `TU/ptm/m/n' undefined",
+    "(Font)              using `TU/lmr/m/n' instead on input line 14.",
+    "",
+    "Underfull \\hbox (badness 10000) in paragraph at lines 106--145",
+    "\\TU/ptm/m/it/9 \\setlength{\\pdfpagewidth}{8.5in}",
+    " []",
+    "",
+    "[1",
+    "",
+    "LaTeX Warning: Citation `knuth' on page 1 undefined on input line 20.",
+    "",
+    "! Emergency stop.",
+    "<*> main.tex"
+  ].join("\n"));
+  eq("an error runs from its message through l.N and TeX's help, as written", log.errors[0].excerpt.split("\n"), [
+    "./formatting-instructions-latex.tex:10: Undefined control sequence.",
+    "l.10 \\pdfinfo",
+    "             {",
+    "The control sequence at the end of the top line",
+    "of your error message was never \\def'ed. If you have"
+  ]);
+  const second = log.errors[1].excerpt.split("\n");
+  eq("a LaTeX error's blank lines before l.N stay inside it, its help after",
+     [second[0], second[1], second.at(-4), second.at(-1), second.length],
+     ["./formatting-instructions-latex.tex:11: LaTeX Error: Missing \\begin{document}.", "", "l.11 /",
+      "If that doesn't work, type  X <return>  to quit.", 10]);
+  eq("a font warning carries its (Font) line", log.warnings.find((w) => w.kind === "other").excerpt,
+     "LaTeX Font Warning: Font shape `TU/ptm/m/n' undefined\n(Font)              using `TU/lmr/m/n' instead on input line 14.");
+  eq("a box carries the box, up to the blank line", log.warnings.find((w) => w.kind === "underfull").excerpt.split("\n"),
+     ["Underfull \\hbox (badness 10000) in paragraph at lines 106--145", "\\TU/ptm/m/it/9 \\setlength{\\pdfpagewidth}{8.5in}", " []"]);
+  eq("a one-line warning is its line", log.citations.length && log.warnings.find((w) => w.kind === "citation").excerpt,
+     "LaTeX Warning: Citation `knuth' on page 1 undefined on input line 20.");
+  eq("an error with no l.N, the log ending, keeps what there is", log.errors[2].excerpt, "! Emergency stop.\n<*> main.tex");
+  const long = parse(["! Runaway argument?", ...Array.from({ length: 40 }, (_, k) => `line ${k}`)].join("\n"));
+  eq("and an excerpt is at most 20 lines", long.errors[0].excerpt.split("\n").length, 20);
+  check("every entry has one", [...log.errors, ...log.warnings].every((e) => typeof e.excerpt === "string" && e.excerpt.length > 0));
+}
+
 console.log(`\n${passed} passed, ${failed} failed`);
 if (failed) {
   console.log("failing: " + failures.join(", "));

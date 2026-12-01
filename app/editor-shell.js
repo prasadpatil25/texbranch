@@ -477,7 +477,35 @@ function logCard(item) {
   const where = document.createElement("div");
   where.className = "where";
   where.textContent = [item.file, item.line ? `line ${item.line}` : null].filter(Boolean).join(", ") || "the compile";
-  card.append(msg, where);
+  // The lines TeX wrote for this entry (`excerpt`, log.js parse()), behind
+  // a chevron; the message and its place open them too, as in Overleaf.
+  if (item.excerpt) {
+    const chev = document.createElement("button");
+    chev.type = "button";
+    chev.className = "icon chev";
+    chev.setAttribute("aria-expanded", "false");
+    chev.title = "Show the lines of the log for this entry";
+    chev.setAttribute("aria-label", chev.title);
+    chev.innerHTML = '<svg class="i" viewBox="0 0 24 24"><path d="M9 6l6 6-6 6"/></svg>';
+    const raw = document.createElement("pre");
+    raw.className = "raw";
+    raw.hidden = true;
+    raw.textContent = item.excerpt;
+    const toggle = () => {
+      const open = raw.hidden;
+      raw.hidden = !open;
+      chev.setAttribute("aria-expanded", String(open));
+      card.classList.toggle("open", open);
+    };
+    chev.addEventListener("click", toggle);
+    msg.addEventListener("click", toggle);
+    where.addEventListener("click", toggle);
+    msg.classList.add("toggles");
+    where.classList.add("toggles");
+    card.append(chev, msg, where, raw);
+  } else {
+    card.append(msg, where);
+  }
   if (item.file || item.line) {
     const go = document.createElement("button");
     go.type = "button";

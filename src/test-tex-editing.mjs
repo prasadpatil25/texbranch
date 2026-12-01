@@ -310,6 +310,9 @@ console.log("\nwhat a compile reported, as the panel and the log view list it");
   eq("overfull and underfull boxes are info, a repeat counted once",
      items.slice(3).map((i) => [i.message.split(" ")[0], i.count]), [["Overfull", 1], ["Underfull", 2]]);
   eq("the tabs' counts", diagnosticCounts(items), { all: 5, error: 2, warning: 1, info: 2 });
+  eq("each entry carries its lines of the log, for the opened card", items[0].excerpt, "./main.tex:9: Undefined control sequence.\nl.9 \\toprule");
+  eq("a box's lines include the box", items[3].excerpt, "Overfull \\hbox (1.98949pt too wide) in paragraph at lines 87--87\n[]\\TU/lmr/m/n/10 x");
+  eq("a repeat keeps the first one's", items[4].excerpt, "Underfull \\hbox (badness 10000) in paragraph at lines 90--91");
   eq("a clean compile lists nothing", [listDiagnostics(parseLog("This is pdfTeX\nOutput written on main.pdf (1 page, 9 bytes).\n")),
      diagnosticCounts([])], [[], { all: 0, error: 0, warning: 0, info: 0 }]);
 }

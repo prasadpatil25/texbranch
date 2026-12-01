@@ -428,7 +428,22 @@ file's undo, cursor and scroll were already kept, `Buffers` in
 asks tex.js to open a file by path (`rrd-open`: a file in a collapsed
 folder has no tree row to click) and hears the file list (`rrd-files`,
 from `renderTree()`), so a deleted file's tab closes; neither needs
-markup, so tex.html is unchanged. **The main document follows the open
+markup, so tex.html is unchanged. **The rail is the way to the file tree
+and the bottom panel**: collapsed, each takes no room in editor.html (the
+tree's column is 0 by an `!important` rule over tex.js's inline
+`--sidebar-w`, the tree kept a hidden grid item; the folded panel is not
+displayed), where tex.html keeps both strips for their toggles. **A status
+bar runs along the bottom of editor.html** (`#statusbar`, VS Code's
+shape): the branch, sync (a click syncs), the machine, the last compile's
+error and warning counts (a click opens the log view), the message, the
+cursor's line and column (a click is Go to line), the open file's save
+state, where and how Compile builds (engine, compiler, main document; a
+click opens the compile options), the last compile's state and its passes
+(each in the tooltip). The message, sync, save, compile states and the
+passes are tex.js's own elements (`#status`, `#syncstate`, `#savestate`,
+`#compilestate`, `#passes`, hidden and summed up), moved into the bar
+with their ids; the rest the shell draws, the compile setup read once a
+second because tex.js sets those menus without a change event. **The main document follows the open
 tab** when that tab is a document of its own (a root `.tex` that
 `isDocument()`): a chapter, `.bib` or `.sty` keeps the last one, which
 is what a chapter compiles through; the Compile menu's "Main document

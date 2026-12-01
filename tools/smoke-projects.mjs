@@ -628,18 +628,28 @@ async function run() {
   record("the strip under the editor is not shown here", await page(`getComputedStyle(document.getElementById("diagnostics")).display === "none"`));
   await click("#logsBack");
   record("Back to PDF shows the PDF again", await page(`document.getElementById("logsView").hidden && getComputedStyle(document.getElementById("pdfwrap")).display !== "none"`));
-  // A failed compile, as tex.js announces one: errors and no PDF.
-  await page(`document.dispatchEvent(new CustomEvent("rrd-diagnostics", { detail: { fresh: true, pdf: false, job: "main", items: [
+  // A failed compile, as tex.js announces one: errors and no PDF (kept, to send again).
+  await page(`window.__failed = () => document.dispatchEvent(new CustomEvent("rrd-diagnostics", { detail: { fresh: true, pdf: false, job: "main", items: [
     { severity: "error", message: "Undefined control sequence.", file: "main.tex", line: 3, count: 1,
       hint: "\\\\toprule comes from the booktabs package, which is not loaded. Add it to the preamble.", add: "\\\\usepackage{booktabs}",
       excerpt: "./main.tex:3: Undefined control sequence.\\nl.3 \\\\toprule" },
     { severity: "warning", message: "LaTeX Font Warning: Font shape undefined", file: "main.tex", line: null, count: 1 },
     { severity: "info", message: "Overfull \\\\hbox (1.9pt too wide) in paragraph at lines 5--5", file: "main.tex", line: 5, count: 2 }
-  ] } })); true`);
+  ] } })); window.__failed(); true`);
   record("a compile that failed with no PDF opens the log view by itself", await page(`!document.getElementById("logsView").hidden`));
   record("the badge says one error, in the error colour",
     await page(`(() => { const b = document.getElementById("logsBadge"); return !b.hidden && b.textContent === "1" && !b.classList.contains("warning"); })()`));
   record("the tabs count each level", (await page(`[...document.querySelectorAll("#logsView .logs-tabs span")].map(s => s.textContent).join()`)) === "3,1,1,1");
+  record("the status bar counts them too, in their colours",
+    await page(`(() => { const p = document.getElementById("sbProblems"); const e = p.querySelector(".sb-err"), w = p.querySelector(".sb-warn");
+      return e.querySelector("b").textContent === "1" && w.querySelector("b").textContent === "1" && e.classList.contains("some") && w.classList.contains("some"); })()`));
+  await click("#logsBack");
+  await click("#sbProblems");
+  record("and its click opens the logs", await page(`!document.getElementById("logsView").hidden`));
+  // Opened by hand, the view stays open past a compile that writes a PDF;
+  // the failed compile again opens it by itself, as the checks below expect.
+  await click("#logsBack");
+  await page(`window.__failed(); true`);
   record("the error's card carries its hint and the line to copy",
     await page(`(() => { const c = document.querySelector("#logsList .log-card.error"); return !!c && /booktabs package/.test(c.querySelector(".hint").textContent) && c.querySelector(".hint code").textContent === "\\\\usepackage{booktabs}"; })()`));
   record("a repeat shows its count", await page(`document.querySelector("#logsList .log-card.info .count")?.textContent === "×2"`));
@@ -746,6 +756,35 @@ async function run() {
   await click('[data-rail="files"]');
   await sleep(300);
   record("and brings it back", await page(`!document.getElementById("sidebar").classList.contains("collapsed") && document.getElementById("sidebar").getBoundingClientRect().width > 100`));
+  // The bottom panel, likewise: folded, it takes no room; the rail opens it.
+  await click('[data-rail="term"]');
+  await sleep(300);
+  record("the rail folds the bottom panel away, taking no room",
+    await page(`document.getElementById("panel").classList.contains("collapsed") && document.getElementById("panel").getBoundingClientRect().height === 0`));
+  await click('[data-rail="console"]');
+  await sleep(300);
+  record("and opens it at the tab asked for", await page(`!document.getElementById("panel").classList.contains("collapsed") && document.getElementById("panel").getBoundingClientRect().height > 50 && document.querySelector("#panel .tab.active").dataset.pane === "console"`));
+  await click('[data-rail="term"]');
+
+  section("the status bar");
+  const inBar = (id) => page(`!!document.getElementById(${JSON.stringify(id)})?.closest("#statusbar")`);
+  record("the message, sync, save and compile states are in it, not in the top bar or the panes",
+    (await inBar("status")) && (await inBar("syncstate")) && (await inBar("savestate")) && (await inBar("compilestate")) && (await inBar("passes")));
+  record("it sits along the bottom of the window",
+    await page(`(() => { const r = document.getElementById("statusbar").getBoundingClientRect(); return r.height >= 20 && r.height <= 28 && Math.abs(r.bottom - window.innerHeight) < 2; })()`));
+  record("the branch is the project's", await page(`document.querySelector("#sbBranch span").textContent === document.getElementById("projBranch").textContent.trim() && !document.getElementById("sbBranch").hidden`));
+  record("the machine says what it is", await page(`(() => { const m = document.getElementById("sbMachine"); return !m.hidden && m.textContent.trim() === ({ off: "Machine off", starting: "Machine starting", on: "Machine on" })[document.documentElement.dataset.machine]; })()`));
+  record("where and how Compile builds", await waitFor("compile setup", `(() => { const t = document.getElementById("sbCompile").textContent; return t.includes(document.getElementById("compiler").selectedOptions[0].textContent.replace(/\\s*\\(.*\\)$/, "")) && t.endsWith(document.getElementById("mainDoc").value); })()`, 3000),
+    await page(`document.getElementById("sbCompile").textContent`));
+  record("the last compile's passes, each in its tooltip",
+    await page(`(() => { const p = document.getElementById("sbPasses"); return !p.hidden && /pass/.test(p.textContent) && /pass 1/.test(p.title); })()`),
+    await page(`document.getElementById("sbPasses").textContent + " | " + document.getElementById("sbPasses").title`));
+  await page(`(() => { const v = window.__smoke.view; const l = v.state.doc.line(Math.min(5, v.state.doc.lines)); v.dispatch({ selection: { anchor: l.from + Math.min(2, l.length) } }); v.focus(); document.getElementById("editor").dispatchEvent(new KeyboardEvent("keyup", { bubbles: true })); return true; })()`);
+  record("the cursor's line and column", await waitFor("cursor", `/^Ln 5, Col 3$/.test(document.getElementById("sbCursor").textContent)`, 3000),
+    await page(`document.getElementById("sbCursor").textContent`));
+  await click("#sbCursor");
+  record("and its click asks for a line to go to", await waitFor("go to line", `!!document.querySelector("#editor .cm-goto-line")`, 3000));
+  await page(`(() => { const p = document.querySelector("#editor .cm-goto-line"); p?.querySelector("input")?.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true })); return true; })()`);
   await page(`document.getElementById("termInput").value = "ls"; document.getElementById("termInput").dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true })); true`);
   record("the terminal runs a command", await waitFor("ls", `document.getElementById("term").textContent.includes("references.bib")`, 15000));
   const visibleRows = () => page(`[...document.querySelectorAll("#filetree .tree-row")].filter(r => r.offsetParent).map(r => r.querySelector(".tree-file, .tree-head").textContent).join("|")`);

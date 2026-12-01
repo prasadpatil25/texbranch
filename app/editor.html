@@ -234,6 +234,13 @@ main {
 main.only-editor { grid-template-columns: var(--sidebar-w, 230px) minmax(0, 1fr) 0 !important; }
 main.only-pdf { grid-template-columns: var(--sidebar-w, 230px) 0 minmax(0, 1fr) !important; }
 main.only-editor #pdfpane, main.only-pdf #editorpane { visibility: hidden; overflow: hidden; border: 0; }
+/* A collapsed file tree takes no room here: the rail's File tree button
+   brings it back. tex.js keeps it a 36 px strip (--sidebar-w, inline on
+   main), which the classic page needs for its toggle; an !important rule
+   beats that inline value in every layout. The tree stays a grid item,
+   hidden, so the editor does not move into its column. */
+main:has(> #sidebar.collapsed) { --sidebar-w: 0px !important; }
+#sidebar.collapsed { visibility: hidden; overflow: hidden; border: 0; }
 main.only-editor #editorGrip, main.only-pdf #editorGrip { display: none; }
 .pane { display: flex; flex-direction: column; min-height: 0; min-width: 0; overflow: hidden; background: var(--surface); }
 .pane > .head {

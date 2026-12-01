@@ -24,6 +24,16 @@ const MAX_PRINT_LINE = 79;
 /** The `l.<n>` line that follows an error carries the source line number. */
 const LINE_REF = /^l\.(\d+)\s?(.*)$/;
 
+/**
+ * An error in `-file-line-error` form, which GitHub's runner compiles with:
+ * `./main.tex:12: Undefined control sequence.` where the default is
+ * `! Undefined control sequence.` Read only in the `!` form, no error of any
+ * GitHub build was ever parsed -- the panel said "No problems reported." under
+ * every failed build, and no missing file was named. The file is a path with
+ * an extension (spaces allowed, no parentheses or colons past a drive letter).
+ */
+const FILE_LINE_ERROR = /^((?:\.{1,2}\/|\/|[A-Za-z]:[\\/])?[^\s:()][^:()]*?\.[A-Za-z][A-Za-z0-9]*):(\d+): (.+)$/;
+
 /** `Output written on main.pdf (12 pages, 276357 bytes).` and its empty cousin. */
 // The name is quoted when it has a space -- `Output written on "Resume
 // v0.2.pdf" (1 page, ...)` -- and a bare \S+ missed the page count for it.
@@ -65,7 +75,8 @@ const FILE_OPEN_ALL = new RegExp(FILE_OPEN.source, "g");
  * @returns {{
  *   banner: string, engine: string, pages: number|null, outputBytes: number|null,
  *   noPages: boolean, fatal: boolean,
- *   errors: Array<{message: string, file: string|null, line: number|null, context: string}>,
+ *   errors: Array<{message: string, file: string|null, line: number|null, context: string,
+ *                  more?: string, command?: string, font?: string}>,
  *   warnings: Array<{kind: string, message: string, file: string|null, line: number|null}>,
  *   citations: Array<{name: string, page: number|null, line: number|null}>,
  *   references: Array<{name: string, page: number|null, line: number|null}>,
@@ -74,7 +85,15 @@ const FILE_OPEN_ALL = new RegExp(FILE_OPEN.source, "g");
  * }}
  */
 export function parse(text) {
-  const lines = (text || "").split(/\r?\n/);
+  // An error in file:line: form is read as the `!` form it stands for, with
+  // its own file and line kept: everything below knows the `!` form.
+  const at = new Map();
+  const lines = (text || "").split(/\r?\n/).map((line, i) => {
+    const fle = line.match(FILE_LINE_ERROR);
+    if (!fle) return line;
+    at.set(i, { file: fle[1].replace(/^\.\//, ""), line: Number(fle[2]) });
+    return `! ${fle[3]}`;
+  });
   const result = {
     banner: lines[0] || "",
     engine: engineName(lines[0] || ""),
@@ -246,7 +265,16 @@ export function parse(text) {
     }
 
     if (line.startsWith("! ")) {
-      result.errors.push(parseError(lines, i, stack));
+      const error = parseError(lines, i, stack);
+      // TeX's own file and line, where the stack can only guess (an error
+      // met in a .toc is the .toc's).
+      const where = at.get(i);
+      if (where) Object.assign(error, where);
+      // The font a font error names, joined across the wrap that cuts the
+      // message's first line short (`...="Tahoma Bold" at 1` then `6.42pt not
+      // loadable`), for the hint that names a replacement.
+      if (font || fontspec) error.font = missingName(font || fontspec);
+      result.errors.push(error);
       continue;
     }
 
@@ -433,6 +461,15 @@ function parseError(lines, i, stack) {
 
   const error = { message, file: currentFile(stack), line, context };
   if (more.length) error.more = more.join(" ");
+  // The command TeX did not know: "the control sequence at the end of the top
+  // line of your error message", the top line being the first after the
+  // message -- `l.10 \pdfinfo`, or a macro's expansion (`\foo ->\bar`) when
+  // the unknown one came out of another.
+  if (/^Undefined control sequence\.?$/.test(message) && i + 1 < lines.length) {
+    const top = lines[i + 1].replace(/^l\.\d+\s?/, "").trimEnd();
+    const command = top.match(/(\\(?:[A-Za-z@]+|[^A-Za-z@\s]))$/);
+    if (command) error.command = command[1];
+  }
   return error;
 }
 

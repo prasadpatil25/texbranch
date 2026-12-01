@@ -395,6 +395,23 @@ console.log("\na hard error stops after the pass that found it");
   eq("error's line number", result.log.errors[0].line, 4);
   eq("not converged", result.converged, false);
   check("but the PDF it still wrote came back", result.pdf instanceof Uint8Array);
+  check("a pass runs on past its errors unless asked to stop",
+        guest.seen.filter((c) => c.includes("pdflatex")).every((c) => !c.includes("-halt-on-error")));
+}
+
+console.log("\nstop on first error");
+{
+  const emulator = fakeEmulator({ "main.log": errLog, "main.pdf": new Uint8Array([1]) });
+  const guest = scriptedGuest([
+    [/pdflatex/, ["", 1]],
+    [/^grep -q .*citation/, ["", 1]],
+    [/^test -f /, (cmd) => { const p = tested(cmd); return ["", p && emulator.assets[p] ? 0 : 1]; }]
+  ], emulator);
+  const result = await compile(guest, emulator, { haltOnError: true });
+  const passes = guest.seen.filter((c) => c.includes("pdflatex -interaction"));
+  check("every pass is told to stop at its first error",
+        passes.length > 0 && passes.every((c) => c.includes("-interaction=nonstopmode -synctex=1 -halt-on-error")), passes.join(" | "));
+  eq("and the error is read as before", [result.passes.length, result.log.errors.length], [1, 1]);
 }
 
 console.log("\na failed compile asks the machine about the programs it ran");

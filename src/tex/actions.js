@@ -175,14 +175,17 @@ export class ActionsBuilder {
    * `xref`: the documents whose labels `main` reads (src/tex/xref.js
    * plan()), compiled first on the runner. Sent only when there are some:
    * a workflow older than the input refuses a dispatch that names it.
+   * `halt`: stop at the first error (latexmk -halt-on-error, without -f),
+   * sent only when asked, for the same reason.
    */
-  async dispatch({ branch, main, compiler, clean = false, xref = [], build = buildId(this.now()) }) {
+  async dispatch({ branch, main, compiler, clean = false, xref = [], halt = false, build = buildId(this.now()) }) {
     if (!BUILD_COMPILERS.includes(compiler)) {
       throw new BuildError(`GitHub builds run ${BUILD_COMPILERS.join(", ")}, not ${compiler}`, { kind: "setup" });
     }
     const ref = await this.defaultBranch();
     const body = { ref, inputs: { branch, main, compiler, image: IMAGE, build, source: SOURCE, clean: clean ? "1" : "" } };
     if (xref.length) body.inputs.xref = JSON.stringify(xref);
+    if (halt) body.inputs.halt = "1";
     const path = this.path(`/actions/workflows/${WORKFLOW_FILE}/dispatches`);
     const since = this.now() - 60_000;
     let answer;
@@ -206,9 +209,10 @@ export class ActionsBuilder {
       // to update it and was told no. GitHub's words name only the input.
       if (err.status === 422 && /unexpected inputs/i.test(err.message || "")) {
         const names = (err.message.match(/\[(.*)\]/) || [, ""])[1].replace(/"/g, "");
+        const why = [/\bxref\b/.test(names) && "cross-document references", /\bhalt\b/.test(names) && "stop on first error"].filter(Boolean);
         throw new BuildError(`${WORKFLOW_PATH} in ${this.host.owner}/${this.host.repo} is older than this page and ` +
           `does not take ${names ? `the ${names} input this build needs` : "every input this build sends"}` +
-          (xref.length ? " (cross-document references)" : "") +
+          (why.length ? ` (${why.join(", ")})` : xref.length && !names ? " (cross-document references)" : "") +
           ": compile again and let the page update the workflow", { kind: "setup", outdated: true });
       }
       if (err.status === 422) {
@@ -335,11 +339,11 @@ export class ActionsBuilder {
    * moment ago, and GitHub refuses a dispatch of a workflow it has not
    * registered yet, so a setup refusal is asked again a few times first.
    */
-  async build({ branch, main, compiler, cancelled = () => false, onStep, fresh = false, clean = false, xref = [] }) {
+  async build({ branch, main, compiler, cancelled = () => false, onStep, fresh = false, clean = false, xref = [], halt = false }) {
     let started;
     for (let attempt = 1; ; attempt++) {
       try {
-        started = await this.dispatch({ branch, main, compiler, clean, xref });
+        started = await this.dispatch({ branch, main, compiler, clean, xref, halt });
         break;
       } catch (err) {
         if (!fresh || err.kind !== "setup" || !BUILD_COMPILERS.includes(compiler) || attempt >= 6 || cancelled()) throw err;

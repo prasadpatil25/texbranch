@@ -79,6 +79,9 @@ on:
       xref:
         description: 'JSON: the documents whose labels this one reads (\Sref), each {job, file, prefix}'
         default: ""
+      halt:
+        description: Non-empty stops at the first error (latexmk -halt-on-error, without -f)
+        default: ""
 
 permissions:
   contents: write
@@ -95,6 +98,7 @@ env:
   CLEAN: ${{ inputs.clean }}
   DEBUG: ${{ inputs.debug }}
   XREF: ${{ inputs.xref }}
+  HALT: ${{ inputs.halt }}
   FULL_KEY: rrd-texlive-${{ inputs.image }}-v4
   OWN_PREFIX: rrd-texlive-${{ inputs.image }}-own-v1-
   # The most the repository's copy may hold, in MiB of files; see the rebuild.
@@ -327,13 +331,18 @@ jobs:
           # whole tree ended with the first attempt's failure). A retry drops
           # the record and forces the run (-g).
           # latexmk on <job>; traced into <trace> when that is not empty.
+          # On an error latexmk goes on through every pass (-f), as the page
+          # asks by default; with `halt`, TeX stops at the first error and
+          # latexmk after it (Overleaf's "Stop on first error"): the uis
+          # thesis template ran four passes past its missing fonts.
           run_latexmk() {
-            local job="$1" force="$2" trace="$3"
+            local job="$1" force="$2" trace="$3" on_error="-f"
+            [ -n "$HALT" ] && on_error="-halt-on-error"
             if [ -n "$trace" ]; then
               tex strace -f -qq --seccomp-bpf -e trace=open,openat,openat2,execve -o "$trace" \
-                latexmk "$LATEXMK_ENGINE" $force -f -interaction=nonstopmode -file-line-error -synctex=1 "$job.tex"
+                latexmk "$LATEXMK_ENGINE" $force "$on_error" -interaction=nonstopmode -file-line-error -synctex=1 "$job.tex"
             else
-              tex latexmk "$LATEXMK_ENGINE" $force -f -interaction=nonstopmode -file-line-error -synctex=1 "$job.tex"
+              tex latexmk "$LATEXMK_ENGINE" $force "$on_error" -interaction=nonstopmode -file-line-error -synctex=1 "$job.tex"
             fi
           }
 

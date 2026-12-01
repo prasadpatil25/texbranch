@@ -28,7 +28,8 @@ src/device/       the five-operation device contract + memory.js and nbd.js;
 src/guest/        driving a guest shell: runner, control (client), fs, alpine, net
 src/net/          the tab's TCP/IP stack and the allowlisted outbound gateway
 src/tex/           project.js (the project lane), files.js (workspace), compile,
-                  log, packages, profile (image geometry), synctex, editing
+                  log, hints (what an error means, and the line that fixes
+                  it), packages, profile (image geometry), synctex, editing
                   (editor bookkeeping, scan diffs), maindoc (main document),
                   viewer (PDF viewer layout, zoom, search), assist (completion,
                   outline, folding, word count, spellcheck exclusions), history (versions,
@@ -168,7 +169,7 @@ Get-ChildItem src/test*.mjs | ForEach-Object { node $_.FullName }   # all of the
 Each prints `N passed, 0 failed` and exits non-zero on failure. There is no
 shared test library: each file defines its own `check(name, ok, detail)` /
 `eq` / `same` helpers and a header comment saying why the suite exists. Follow
-that shape when adding one. Current state: 52 suites, 3960 assertions, no
+that shape when adding one. Current state: 53 suites, 4027 assertions, no
 network, no tokens (`test-fake-github.mjs` self-skips with a reason when there
 is no POSIX shell; `test-tex-xz.mjs` compares with the system's `xz` -- Git
 Bash has one, PowerShell's PATH usually not -- and without it runs 5 of its
@@ -941,6 +942,32 @@ panel (`collapseRepeats()`): neighbouring entries at one place whose messages
 differ only in a closing parenthetical merge with a count -- one family that
 never loaded under a `\url` made some three hundred `\textfont 0 is
 undefined (character h)` errors of the upstream poster's log, each a row.
+**Errors in `-file-line-error` form are errors** (`./main.tex:12: ...`, how
+GitHub's runner compiles): `parse()` reads such a line as the `!` form it
+stands for, with TeX's own file and line. Read only in the `!` form, no
+error of any GitHub build was ever parsed -- the panel said "No problems
+reported." under every failed build -- and no missing file was named.
+**Each error carries a hint** (`hintFor()` in `src/tex/hints.js`), shown
+under it in the panel and in the gutter's tooltip: the package a command or
+an environment needs (the command is the one TeX stopped at, `command` on
+the parsed error), with the `\usepackage` line to copy; a pdfTeX primitive
+under XeLaTeX or LuaLaTeX (the AAAI template's `\pdfinfo`); a Microsoft
+font TeX Live does not carry and the family that takes its place,
+metric-compatible where one exists (Georgia is Gelasio; `font` on the
+parsed error, joined across the wrap); and TeX's common messages in plain
+words. The idea is Overleaf's; its rules are AGPL-3.0 and this app MIT, so
+none of them were copied. **Stop on first error** (`#haltOnError`, in both
+pages; this browser's `tex.haltOnError`, off by default) stops every engine
+at the first error, with no PDF: the machine's passes run with
+`-halt-on-error` (`haltOnError` in `compile()`, the nested compile too),
+GitHub's latexmk with `-halt-on-error` and without `-f` (the workflow's
+`halt` input, sent only when on: an older workflow refuses it, and the
+error says so), and BusyTeX's XeTeX runs get the flag from the run hook
+(`halt` on `shapeRuns()`'s handle, set by the worker from the request's
+`halt_on_error`) -- its pdfTeX runs always halt already. Off, TeX goes on
+past errors. Measured on GitHub, a copy of the uis thesis template with its
+missing fonts: the compile 16 s off, 3 s on (35 s and 22 s from the
+dispatch).
 
 BusyTeX's pdfLaTeX is pdfTeX, as the machine's is (Tectonic's XeTeX-core
 microtype broke a rare line differently and shifted fqdoa's last pages): on fqdoa it

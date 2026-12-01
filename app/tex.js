@@ -51,6 +51,7 @@ import { labelsFromAux, plan as xrefPlan } from "../src/tex/xref.js";
 import { ContainerCache, idbContainerStore, indexDigest } from "../src/tex/container-cache.js";
 import { ENGINES, COMPILERS as PROJECT_COMPILERS, mainName, updateMeta, setSettings } from "../src/tex/meta.js";
 import { shellEscapeNotes, machineReason, engineMismatch, collapseRepeats, parse as parseTexLog } from "../src/tex/log.js";
+import { hintFor } from "../src/tex/hints.js";
 import { ActionsBuilder, BuildError, supportsActions, WORKFLOW_PATH } from "../src/tex/actions.js";
 import { chktexCommand, parseChktex, REPORT_ON_DISK } from "../src/tex/lint.js";
 import { SyncPlanner } from "../src/tex/syncplan.js";
@@ -4816,6 +4817,20 @@ $("autoCompile").addEventListener("change", () => {
   log(`auto-compile ${$("autoCompile").checked ? "on: each saved edit compiles" : "off"}`);
 });
 
+/**
+ * Stop on first error, as Overleaf offers it: every engine stops at the
+ * first error (the machine's passes and GitHub's latexmk with
+ * -halt-on-error, latexmk without -f; BusyTeX's XeTeX runs, its pdfTeX
+ * runs always halting already), so the error shows sooner, with no PDF.
+ * Off by default, kept in this browser like auto-compile.
+ */
+try { $("haltOnError").checked = localStorage.getItem("tex.haltOnError") === "1"; } catch { /* ignore */ }
+$("haltOnError").addEventListener("change", () => {
+  try { localStorage.setItem("tex.haltOnError", $("haltOnError").checked ? "1" : ""); } catch { /* ignore */ }
+  log(`stop on first error ${$("haltOnError").checked ? "on: a compile stops at its first error, with no PDF" : "off: TeX goes on past errors"}`);
+});
+const haltOnError = () => $("haltOnError").checked;
+
 function autoCompileAfterSave() {
   if (!$("autoCompile").checked || !(state.booted || state.branchSession) || !state.mainDoc) return;
   if (state.compiling) { state.compileAgain = true; return; }
@@ -4951,6 +4966,7 @@ async function runCompile({ onlyIfCurrent = false } = {}) {
           // Without the machine, the page's copy of the branch's files (a branch session).
           source: state.booted ? null : sessionSource(),
           xref,
+          haltOnError: haltOnError(),
           // A .bcf makes BusyTeX's compile hand the job to the page's biber;
           // the engine's own biber flattens nested .bib paths.
           biber: { run: (request) => biberRunner().run(request) },
@@ -5037,7 +5053,7 @@ async function runCompile({ onlyIfCurrent = false } = {}) {
       const clean = !!state.githubClean;
       state.githubClean = false;
       const out = await builder.build({
-        branch: currentBranch(), main: `${job}.tex`, compiler, fresh, clean, xref,
+        branch: currentBranch(), main: `${job}.tex`, compiler, fresh, clean, xref, halt: haltOnError(),
         cancelled: () => token.requested,
         onStep: (e) => {
           if (!token.requested) $("compilestate").textContent = words[e.type] || "GitHub…";
@@ -5139,6 +5155,7 @@ async function runCompile({ onlyIfCurrent = false } = {}) {
         biber: { run: (request) => biberRunner().run(request) },
         format,
         baseFormat,
+        haltOnError: haltOnError(),
         // A compile this long that ends with nothing owed is digested for
         // the next one (above); the smoke test lowers it for the starter.
         digestAfterMs: state.digestAfterMs ?? DIGEST_AFTER_MS,
@@ -6108,7 +6125,7 @@ function applyDiagnostics() {
     return { from, to: Math.min(Math.max(from + d.length, from), line.to), severity: d.severity, message: d.message, source: "chktex" };
   });
   view.dispatch(setDiagnostics(view.state, [
-    ...placed.map((d) => ({ ...rangeFor(d.line), severity: d.severity, message: d.message })),
+    ...placed.map((d) => ({ ...rangeFor(d.line), severity: d.severity, message: d.hint ? `${d.message}\n\n${d.hint}` : d.message })),
     ...lintRanges
   ]));
 }
@@ -6116,7 +6133,14 @@ function applyDiagnostics() {
 function showDiagnostics(logResult, job) {
   const items = [];
   for (const error of logResult.errors) {
-    items.push({ severity: "error", line: error.line, file: error.file, message: error.message });
+    // A package error whose first line ends at its colon (fontspec's) says
+    // what went wrong in its `(name)` lines: the first sentence of them.
+    const message = /:\s*$/.test(error.message) && error.more
+      ? `${error.message.trim()} ${error.more.split(/(?<=[.;])\s/)[0].replace(/;$/, ".")}`
+      : error.message;
+    const hint = hintFor(error, logResult);
+    items.push({ severity: "error", line: error.line, file: error.file, message,
+                 ...(hint ? { hint: hint.text, add: hint.add } : {}) });
   }
   for (const warning of logResult.warnings) {
     // A rerun request is the chain's business, and the undefined summary
@@ -6151,6 +6175,28 @@ function showDiagnostics(logResult, job) {
                         (item.file ? ` · ${item.file}` : "");
     const message = document.createElement("span");
     message.textContent = item.count > 1 ? `${item.message} ×${item.count}` : item.message;
+    // What the error means, and the line that fixes it (src/tex/hints.js).
+    if (item.hint) {
+      const hint = document.createElement("span");
+      hint.className = "hint";
+      hint.textContent = item.hint;
+      if (item.add) {
+        const code = document.createElement("code");
+        code.textContent = item.add;
+        const copy = document.createElement("button");
+        copy.type = "button";
+        copy.textContent = "Copy";
+        copy.title = "Copy this line, to paste into the preamble";
+        copy.addEventListener("click", (event) => {
+          // The row's own click opens the file; this one only copies.
+          event.stopPropagation();
+          navigator.clipboard?.writeText(item.add).then(() => { copy.textContent = "Copied"; },
+            () => { copy.textContent = "Select and copy"; });
+        });
+        hint.append(" ", code, " ", copy);
+      }
+      message.append(hint);
+    }
     row.append(where, message);
     row.addEventListener("click", async () => {
       // Same placement as the gutter: a project file opens at its line, a

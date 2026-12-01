@@ -650,7 +650,11 @@ export class BusytexCompiler {
   // machine's /project by default (readProject(), apply()), or, with no
   // machine running, the page's copy of the branch's files
   // (`{ read({ skip }) -> { paths, files }, write(writes) }`, app/tex.js).
-  async compile(run, emulator, { job, compiler = "pdflatex", onStep = () => {}, tree = null, biber = null, source = null, xref = [] } = {}) {
+  //
+  // `haltOnError`: stop each engine run at its first error. BusyTeX's
+  // pipeline already runs pdfTeX with --halt-on-error and XeTeX without; this
+  // asks the worker to add it to XeTeX's (busytex-runs.js shapeRuns()).
+  async compile(run, emulator, { job, compiler = "pdflatex", onStep = () => {}, tree = null, biber = null, source = null, xref = [], haltOnError = false } = {}) {
     if (!job) throw new Error("a job name is required");
     const driver = driverFor(compiler);
     if (!driver) {
@@ -706,7 +710,7 @@ export class BusytexCompiler {
       let known = this._xref.get(key);
       if (!known || known.signature !== signature) {
         const before = Date.now();
-        const built = await this.compile(run, emulator, { job: dep, compiler, tree, biber, source });
+        const built = await this.compile(run, emulator, { job: dep, compiler, tree, biber, source, haltOnError });
         cancelled();
         const aux = (this._carried.get(key) || new Map()).get(`${dep}.aux`);
         known = { signature, labels: aux ? labelsFromAux(new TextDecoder().decode(aux)) : new Map() };
@@ -869,6 +873,8 @@ export class BusytexCompiler {
       // The exit code and the engine's own log are the same either way.
       verbose: "silent",
       driver,
+      // Read by the page's worker wrapper (busytex-worker.js), not BusyTeX.
+      halt_on_error: !!haltOnError,
       ...overrides,
       data_packages_js: packUrls(this.assets)
     });

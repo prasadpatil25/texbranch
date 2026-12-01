@@ -421,6 +421,9 @@ button.small { padding: 2px 8px; font-size: 12px; }
 #diagnostics .d.error { color: var(--crit); }
 #diagnostics .d.warning { color: var(--warn); }
 #diagnostics .d .where { color: var(--ink-3); flex-shrink: 0; }
+#diagnostics .d .hint { display: block; margin-top: 2px; color: var(--ink-2); }
+#diagnostics .d .hint code { font-family: "IBM Plex Mono", ui-monospace, Consolas, monospace; background: var(--surface-2); padding: 0 3px; border-radius: 3px; }
+#diagnostics .d .hint button { font-size: 11px; padding: 0 6px; margin-left: 2px; cursor: pointer; }
 /* align-items: flex-start keeps the canvas at its natural height -- a stretched
    flex item is squashed to the wrap, which renders the page shorter than it is. */
 /* Said above the PDF when it is not this compile's: the last good one stays
@@ -634,6 +637,9 @@ pre.term .cur { background: var(--accent); color: var(--bg); }
       <button id="tryWasm" class="hint" hidden title="Compile this document with BusyTeX: TeX Live 2026's own pdfTeX and XeTeX as WebAssembly, in this tab, many times faster than the machine's emulated processor on a heavy document. Its first use downloads about 340 MB, which the browser keeps. It has no shell escape and no cross-document references; the engine menu goes back to the machine.">Compile in the tab</button>
       <label for="autoCompile" style="color:var(--ink-3);font-size:11px;display:flex;align-items:center;gap:3px" title="Compile by itself after each pause in typing, once the edit is saved. Off by default: a compile here takes tens of seconds and holds the machine while it runs.">
         <input type="checkbox" id="autoCompile" disabled style="margin:0">auto
+      </label>
+      <label for="haltOnError" style="color:var(--ink-3);font-size:11px;display:flex;align-items:center;gap:3px" title="Stop the compile at the first error: the error shows sooner, and there is no PDF until it is fixed. Off by default: TeX goes on past errors and writes what it can.">
+        <input type="checkbox" id="haltOnError" style="margin:0">stop on error
       </label>
       <span id="compilestate" style="color:var(--ink-3)" title="Click for the last compile's full log"></span>
       <span class="spacer"></span>

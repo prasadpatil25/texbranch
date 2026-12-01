@@ -1292,5 +1292,48 @@ console.log("\na job's next compile starts where its last good one ended");
   FakeWorker.respond = null;
 }
 
+console.log("\nstop on first error in the tab");
+{
+  // The pipeline runs pdfTeX with --halt-on-error and XeTeX without; with
+  // `halt` on the runs' handle (set by the worker per compile), XeTeX's runs
+  // get it too, and nothing else changes.
+  const fs = {
+    readdir: () => [".", ".."], stat: () => { throw new Error("none"); },
+    isDir: () => false, isFile: () => false, readFile: () => { throw new Error("none"); }
+  };
+  const seen = [];
+  const pipeline = {
+    project_dir: "/p",
+    _run_cmd(Module, FS, cmd) { seen.push(cmd.join(" ")); return { exit_code: 0, log: "" }; }
+  };
+  const runs = shapeRuns(pipeline);
+  const run = (cmd) => pipeline._run_cmd(null, fs, cmd, [], "silent", "/p/main.log", "", "/p/main.aux", "", null, []);
+  run(["xelatex", "-synctex=1", "--interaction=batchmode", "--no-pdf", "main.tex"]);
+  runs.halt = true;
+  run(["xelatex", "-synctex=1", "--interaction=batchmode", "--no-pdf", "main.tex"]);
+  run(["pdflatex", "-synctex=1", "--interaction=batchmode", "--halt-on-error", "main.tex"]);
+  run(["bibtex8", "--8bit", "main.aux"]);
+  run(["xdvipdfmx", "-o", "main.pdf", "main.xdv"]);
+  eq("off, XeTeX runs as the pipeline asks; on, it halts; pdfTeX is not given it twice; the tools are left alone", seen, [
+    "xelatex -synctex=1 --interaction=batchmode --no-pdf main.tex",
+    "xelatex --halt-on-error -synctex=1 --interaction=batchmode --no-pdf main.tex",
+    "pdflatex -synctex=1 --interaction=batchmode --halt-on-error main.tex",
+    "bibtex8 --8bit main.aux",
+    "xdvipdfmx -o main.pdf main.xdv"
+  ]);
+  runs.reset();
+  check("a compile's reset leaves the setting to the worker", runs.halt === true);
+}
+
+{
+  // The page's request carries it to the worker, and a nested compile asks the same.
+  const source = readFileSync(new URL("./tex/busytex.js", import.meta.url), "utf8");
+  check("the request names halt_on_error from the compile's option", /halt_on_error: !!haltOnError/.test(source));
+  check("and the other document of a cross-reference pair is compiled the same way",
+        /this\.compile\(run, emulator, \{ job: dep, compiler, tree, biber, source, haltOnError \}\)/.test(source));
+  const worker = readFileSync(new URL("./tex/busytex-worker.js", import.meta.url), "utf8");
+  check("the worker sets it on the runs per compile", /runs\.halt = !!data\.halt_on_error/.test(worker));
+}
+
 console.log(`\n${passed} passed, ${failed} failed`);
 if (failed) { console.log("failures: " + failures.join(", ")); process.exit(1); }

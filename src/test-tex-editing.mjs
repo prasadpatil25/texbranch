@@ -259,6 +259,9 @@ console.log("\nwhich gutter a compile message belongs in");
 
   eq("a file with no messages shows none", placeDiagnostics(items, { open: "refs.bib", main: "main.tex", files }), []);
   eq("no open file, no gutter", placeDiagnostics(items, { open: null, main: "main.tex", files }), []);
+  eq("a hint rides along to the gutter, on the file the error is placed in",
+     placeDiagnostics([{ ...items[1], hint: "A math-only symbol is outside math mode." }], { open: "main.tex", main: "main.tex", files }),
+     [{ severity: "error", message: "Missing $ inserted", line: 12, hint: "A math-only symbol is outside math mode." }]);
 }
 
 // --------------------------------------------------------------- main document

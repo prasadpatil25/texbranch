@@ -119,6 +119,12 @@ import { decodeCaretEscapes } from "./bibtex8.js";
  * @param {number|null} [options.digestAfterMs] a compile whose passes took
  *   at least this long, and that ended with nothing owed, digests what it
  *   left for the next one to compare (upToDate()); null (the default) never
+ * @param {boolean} [options.haltOnError] stop each pass at its first error
+ *   (`-halt-on-error`), as Overleaf's "Stop on first error": the error sooner,
+ *   no PDF. Off (the default), a pass runs to the end of the document past
+ *   its errors in nonstop mode -- on the emulated machine, minutes for a
+ *   thesis whose first error is on page one. The chain stops going round
+ *   once a pass has errors either way.
  * @param {(event: Object) => void} [options.onStep]
  * @returns {Promise<{
  *   job: string,
@@ -146,7 +152,7 @@ import { decodeCaretEscapes } from "./bibtex8.js";
 export async function compile(run, emulator, {
   job = "main", compiler = DEFAULT_COMPILER, maxPasses = 4, wantBibtex = true,
   onStep = () => {}, timeoutMs = 900000, autoInstall = null, buildDependencies = true,
-  format = null, baseFormat = null, biber = null, digestAfterMs = null
+  format = null, baseFormat = null, biber = null, digestAfterMs = null, haltOnError = false
 } = {}) {
   // The name is the user's; the command it selects is looked up, not built
   // from the name, so an unknown one is refused before the shell sees it.
@@ -168,6 +174,7 @@ export async function compile(run, emulator, {
   const runPass = () => inside(
     run,
     `cd ${PROJECT_IN_CHROOT} && ${spec.command}` +
+    (haltOnError ? " -halt-on-error" : "") +
     ((preamble || baseFormat) ? ` -fmt=${quote(preamble || baseFormat)}` : "") +
     ` ${quote(`${job}.tex`)} > /dev/null`,
     { timeoutMs }
@@ -293,7 +300,7 @@ export async function compile(run, emulator, {
         // document's, so the other document's passes load it too.
         await compile(run, emulator, {
           job: dep.job, compiler, maxPasses, wantBibtex, timeoutMs, autoInstall, baseFormat, biber,
-          buildDependencies: false,
+          haltOnError, buildDependencies: false,
           onStep: (event) => onStep({ ...event, dependency: dep.job })
         });
       } catch (err) {

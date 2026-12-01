@@ -171,7 +171,7 @@ console.log("the workflow file and what the page sends");
 {
   const declared = [...WORKFLOW.matchAll(/^ {6}([a-z]+):\n {8}description:/gm)].map((m) => m[1]);
   eq("the workflow declares the inputs the dispatch sends",
-     declared.filter((n) => n !== "debug"), ["branch", "main", "compiler", "image", "build", "source", "clean", "xref"]);
+     declared.filter((n) => n !== "debug"), ["branch", "main", "compiler", "image", "build", "source", "clean", "xref", "halt"]);
   check("its run name carries the build id, which findRun() matches", /run-name: rrd compile \$\{\{ inputs\.build \}\}/.test(WORKFLOW));
   check("its commit message is the one projects.js hides -pdf refs by", /commit -q -m "build: /.test(WORKFLOW));
   check("it pushes to <branch>-pdf and nowhere else",
@@ -433,6 +433,22 @@ console.log("a build that failed on what the last build left");
     eq("and still does beside a font missing", both.runs, ["run 1", "run 2 again"]);
     const ok = attempt(0, [broken]);
     eq("a compile that worked is not run again", ok.runs, ["run 1"]);
+
+    // run_latexmk, with tex printing what it was handed.
+    const latexmk = WORKFLOW.match(/\n( {10}run_latexmk\(\) \{\n[\s\S]*?\n {10}\}\n)/)[1]
+      .split("\n").map((line) => line.replace(/^ {10}/, "")).join("\n");
+    const argsWith = (halt, trace = "") => spawnSync(shell, [], { encoding: "utf8", input: [
+      `HALT='${halt}'`, `LATEXMK_ENGINE=-pdf`,
+      `tex() { printf '%s\\n' "$@"; }`, latexmk, `run_latexmk thesis "" '${trace}'`
+    ].join("\n") + "\n" }).stdout.trim().split("\n").map((l) => l.trim());
+    const plain = argsWith("");
+    check("latexmk goes on past errors by default (-f)", plain.includes("-f") && !plain.includes("-halt-on-error"), plain.join(" "));
+    const halted = argsWith("1");
+    check("with halt it stops at the first error, and without -f", halted.includes("-halt-on-error") && !halted.includes("-f"), halted.join(" "));
+    const traced = argsWith("1", "/tmp/trace.txt");
+    check("a traced run keeps strace's own -f (follow forks) and halts latexmk",
+          traced.slice(0, 2).join(" ") === "strace -f" && traced.includes("-halt-on-error") &&
+          traced.filter((a) => a === "-f").length === 1, traced.join(" "));
   }
 }
 
@@ -533,6 +549,16 @@ console.log("a build");
   const cleaning = fakeGitHub({ workflow: WORKFLOW });
   await quick(cleaning).build({ branch: "paper", main: "main.tex", compiler: "pdflatex", clean: true });
   eq("Clean asks for a clean build", cleaning.dispatched.inputs.clean, "1");
+  const halting = fakeGitHub({ workflow: WORKFLOW });
+  await quick(halting).build({ branch: "paper", main: "main.tex", compiler: "pdflatex", halt: true });
+  eq("stop on first error asks the runner to halt", halting.dispatched.inputs.halt, "1");
+  check("and a build that does not ask sends no halt, which an older workflow refuses", !("halt" in host.dispatched.inputs));
+  const beforeHalt = WORKFLOW.replace(/\n {6}halt:\n {8}description:[^\n]*\n {8}default: ""/, "");
+  check("(the workflow before halt declares none)", !/^ {6}halt:/m.test(beforeHalt));
+  await rejects("a workflow older than halt says so, and why the build needs it",
+    () => quick(fakeGitHub({ workflow: beforeHalt })).build({ branch: "paper", main: "main.tex", compiler: "pdflatex", halt: true }),
+    (err) => err.kind === "setup" && err.outdated === true &&
+      /does not take the halt input this build needs \(stop on first error\)/.test(err.message));
   eq("the outputs are the build's", [new TextDecoder().decode(out.pdf), out.synctex.length, /Output written/.test(out.log),
      out.record.build === host.dispatched.inputs.build], ["%PDF-1.5 fake", 2, true, true]);
   check("latexmk's own output comes along", /up-to-date/.test(out.latexmk));

@@ -678,9 +678,12 @@ async function run() {
   record("the first ask says what will be sent, and to whom",
     await waitFor("consent", `/This sends to Chrome's built-in model.*lines 1-\\d+ of main\\.tex.*nothing leaves it/.test(document.querySelector("#logsList .log-card.error .fix-box")?.textContent || "")`, 8000));
   record("nothing was sent before the answer", await page(`window.__fixAsked.length === 0`));
+  record("and that it includes the project's file names, not their contents",
+    /the names of the project's \d+ files \(not their contents\)/.test(await page(`document.querySelector("#logsList .log-card.error .fix-box").textContent`)));
   await page(`[...document.querySelectorAll("#logsList .log-card.error .fix-box button")].find(b => b.textContent === "Send").click(); true`);
   record("the model is sent the error and the numbered lines around it",
     await waitFor("asked", `window.__fixAsked.length === 1 && /Error at line 3: Undefined control sequence\\./.test(window.__fixAsked[0].user) && /\\n   3\\| /.test(window.__fixAsked[0].user)`, 8000));
+  record("and the project's file names", await page(`/The project's files:\\n[\\s\\S]*main\\.tex/.test(window.__fixAsked[0].user)`));
   record("its answer shows as an explanation and a diff of line 3",
     await waitFor("answer", `(() => { const b = document.querySelector("#logsList .log-card.error .fix-box"); return !!b && /needs a package/.test(b.textContent) && /main\\.tex, line 3/.test(b.querySelector(".fix-diff")?.textContent || ""); })()`, 8000));
   const lineBefore = await page(`window.__smoke.view.state.doc.line(3).text`);
@@ -690,6 +693,16 @@ async function run() {
   record("and says Ctrl+Z takes it back", /Ctrl\+Z takes it back/.test(await page(`document.querySelector("#logsList .log-card.error .fix-note").textContent`)));
   await click('#edtools [data-cmd="undo"]');
   record("which it does", (await page(`window.__smoke.view.state.doc.line(3).text`)) === lineBefore);
+  // Another try, told what was already suggested.
+  await page(`[...document.querySelectorAll("#logsList .log-card.error .fix-box button")].find(b => b.textContent === "Suggest a different fix").click(); true`);
+  await waitFor("consent again", `[...document.querySelectorAll("#logsList .log-card.error .fix-box button")].some(b => b.textContent === "Send")`, 8000);
+  record("a different fix says the earlier suggestion goes with it",
+    /with the suggestion already shown/.test(await page(`document.querySelector("#logsList .log-card.error .fix-box").textContent`)));
+  await page(`[...document.querySelectorAll("#logsList .log-card.error .fix-box button")].find(b => b.textContent === "Send").click(); true`);
+  record("and the model is told it, and asked for another",
+    await waitFor("asked again", `window.__fixAsked.length === 2 && /Already suggested, and the user asks for a different fix:\\nSuggestion 1: The command needs a package\\./.test(window.__fixAsked[1].user) && /Propose another fix/.test(window.__fixAsked[1].user)`, 8000));
+  record("its answer shows in the card again",
+    await waitFor("second answer", `/needs a package/.test(document.querySelector("#logsList .log-card.error .fix-box")?.textContent || "") && !!document.querySelector("#logsList .log-card.error .fix-diff")`, 8000));
   await page(`localStorage.removeItem("rrd.fix"); localStorage.removeItem("rrd.fix.consent"); delete window.LanguageModel; document.querySelector('#logsView [data-level="all"]').click(); true`);
 
   await page(`document.dispatchEvent(new CustomEvent("rrd-diagnostics", { detail: { fresh: true, pdf: true, job: "main", items: [] } })); true`);

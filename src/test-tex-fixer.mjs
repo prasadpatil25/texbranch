@@ -13,7 +13,7 @@
 
 import {
   PROVIDERS, providerById, buildPrompt, askModel, parseFix, planEdits, FixError,
-  readFixSettings, writeFixSettings, forgetFixKey, consented, consent, AROUND
+  readFixSettings, writeFixSettings, forgetFixKey, consented, consent, AROUND, FILE_NAMES
 } from "./tex/fixer.js";
 
 let passed = 0, failed = 0;
@@ -59,6 +59,29 @@ console.log("what is sent");
   eq("a chapter with no preamble sends its window alone", [chapter.preamble, chapter.window], [null, { from: 1, to: 3 }]);
   const top = buildPrompt({ error: { ...error, line: 2 }, file: "main.tex", lines: doc });
   eq("a window that holds the preamble does not send it twice", top.preamble, null);
+
+  // The project's file names, as Overleaf's Error Assist sends them: a path
+  // in the document can be matched to one the project has.
+  const named = buildPrompt({ error, file: "main.tex", lines: doc, files: ["main.tex", "figures/Plot.png", "refs.bib", "main.tex"] });
+  check("the project's file names, sorted, once each",
+        named.user.includes("The project's files:\nfigures/Plot.png\nmain.tex\nrefs.bib") && named.files === 3, named.user.slice(-80));
+  check("and the instructions say why", /names of the project's files/.test(named.system));
+  const many = buildPrompt({ error, file: "main.tex", lines: doc, files: Array.from({ length: 250 }, (_, i) => `f${String(i).padStart(3, "0")}.tex`) });
+  check("at most FILE_NAMES of them, saying how many there are",
+        many.files === FILE_NAMES && many.user.includes(`(the first ${FILE_NAMES} of 250)`) && !many.user.includes("f249.tex"));
+  eq("none, and nothing is said about files", [p.files, p.user.includes("The project's files")], [0, false]);
+
+  // A different fix: what was already suggested, and a request for another.
+  const again = buildPrompt({ error, file: "main.tex", lines: doc, previous: [
+    { explanation: "Load booktabs.", edits: [{ line: 2, old: "\\usepackage{graphicx}", new: "\\usepackage{graphicx}\n\\usepackage{booktabs}" }] },
+    { explanation: "Use \\hline.", edits: [] }
+  ] });
+  check("the suggestions already shown are sent, each edit as it was proposed",
+        again.user.includes("Already suggested, and the user asks for a different fix:") &&
+        again.user.includes("Suggestion 1: Load booktabs.") && again.user.includes('line 2: "\\\\usepackage{graphicx}" -> ') &&
+        again.user.includes("Suggestion 2: Use \\hline.\n  (no edit)"), again.user.slice(again.user.indexOf("Already")));
+  check("and another is asked for", /Propose another fix, not one of these/.test(again.user));
+  check("a first ask says nothing of earlier ones", !p.user.includes("Already suggested"));
 }
 
 console.log("how each provider is called");

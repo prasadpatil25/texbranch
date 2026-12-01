@@ -638,6 +638,9 @@ pre.term .cur { background: var(--accent); color: var(--bg); }
       <label for="autoCompile" style="color:var(--ink-3);font-size:11px;display:flex;align-items:center;gap:3px" title="Compile by itself after each pause in typing, once the edit is saved. Off by default: a compile here takes tens of seconds and holds the machine while it runs.">
         <input type="checkbox" id="autoCompile" disabled style="margin:0">auto
       </label>
+      <label for="haltOnError" style="color:var(--ink-3);font-size:11px;display:flex;align-items:center;gap:3px" title="Stop the compile at the first error: the error shows sooner, and there is no PDF until it is fixed. Off by default: TeX goes on past errors and writes what it can.">
+        <input type="checkbox" id="haltOnError" style="margin:0">stop on error
+      </label>
       <span id="compilestate" style="color:var(--ink-3)" title="Click for the last compile's full log"></span>
       <span class="spacer"></span>
       <button id="showInPdf" disabled title="Jump to this line's place in the PDF">In PDF</button>

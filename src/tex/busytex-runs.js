@@ -124,12 +124,17 @@ export function shapeRuns(pipeline, { decodeCaretEscapes = null } = {}) {
   if (pipeline.__rrdRuns) return pipeline.__rrdRuns;
   const runCmd = pipeline._run_cmd;
   const handle = {
-    runs: 0, skipped: 0, last: null, inputs: null,
+    runs: 0, skipped: 0, last: null, inputs: null, halt: false,
     reset() { this.runs = 0; this.skipped = 0; this.last = null; this.inputs = null; }
   };
 
   pipeline._run_cmd = function (Module, FS, cmd, errorMessages, verbose, logPath, blgPath, auxPath, ...rest) {
     const program = cmd[0];
+    // Stop on first error (`halt`, set by the worker per compile): the
+    // pipeline runs pdfTeX with --halt-on-error already, XeTeX without.
+    if (handle.halt && TEX_PROGRAMS.has(program) && !cmd.some((arg) => /^--?halt-on-error$/.test(arg))) {
+      cmd = [program, "--halt-on-error", ...cmd.slice(1)];
+    }
     if (program === "bibtex8" && decodeCaretEscapes) decodeAux(FS, auxPath, decodeCaretEscapes);
     if (!TEX_PROGRAMS.has(program)) return runCmd.call(this, Module, FS, cmd, errorMessages, verbose, logPath, blgPath, auxPath, ...rest);
 

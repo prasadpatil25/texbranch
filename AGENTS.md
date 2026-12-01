@@ -169,7 +169,7 @@ Get-ChildItem src/test*.mjs | ForEach-Object { node $_.FullName }   # all of the
 Each prints `N passed, 0 failed` and exits non-zero on failure. There is no
 shared test library: each file defines its own `check(name, ok, detail)` /
 `eq` / `same` helpers and a header comment saying why the suite exists. Follow
-that shape when adding one. Current state: 53 suites, 4012 assertions, no
+that shape when adding one. Current state: 53 suites, 4027 assertions, no
 network, no tokens (`test-fake-github.mjs` self-skips with a reason when there
 is no POSIX shell; `test-tex-xz.mjs` compares with the system's `xz` -- Git
 Bash has one, PowerShell's PATH usually not -- and without it runs 5 of its
@@ -956,7 +956,18 @@ font TeX Live does not carry and the family that takes its place,
 metric-compatible where one exists (Georgia is Gelasio; `font` on the
 parsed error, joined across the wrap); and TeX's common messages in plain
 words. The idea is Overleaf's; its rules are AGPL-3.0 and this app MIT, so
-none of them were copied.
+none of them were copied. **Stop on first error** (`#haltOnError`, in both
+pages; this browser's `tex.haltOnError`, off by default) stops every engine
+at the first error, with no PDF: the machine's passes run with
+`-halt-on-error` (`haltOnError` in `compile()`, the nested compile too),
+GitHub's latexmk with `-halt-on-error` and without `-f` (the workflow's
+`halt` input, sent only when on: an older workflow refuses it, and the
+error says so), and BusyTeX's XeTeX runs get the flag from the run hook
+(`halt` on `shapeRuns()`'s handle, set by the worker from the request's
+`halt_on_error`) -- its pdfTeX runs always halt already. Off, TeX goes on
+past errors. Measured on GitHub, a copy of the uis thesis template with its
+missing fonts: the compile 16 s off, 3 s on (35 s and 22 s from the
+dispatch).
 
 BusyTeX's pdfLaTeX is pdfTeX, as the machine's is (Tectonic's XeTeX-core
 microtype broke a rare line differently and shifted fqdoa's last pages): on fqdoa it

@@ -749,6 +749,7 @@ dialog form { text-align: right; margin-top: 8px; }
                 <button class="menu-btn" id="compileMenuBtn" type="button" title="Compile options" aria-label="Compile options"><svg class="i" viewBox="0 0 24 24" style="width:12px;height:12px"><path d="M6 9l6 6 6-6"/></svg></button>
                 <div class="menu-pop compile-pop" role="menu">
                   <label for="autoCompile" title="Compile by itself after each pause in typing, once the edit is saved. Off by default: a compile on the machine takes tens of seconds and holds it while it runs."><input type="checkbox" id="autoCompile" disabled> Auto compile</label>
+                  <label for="haltOnError" title="Stop the compile at the first error: the error shows sooner, and there is no PDF until it is fixed. Off by default: TeX goes on past errors and writes what it can."><input type="checkbox" id="haltOnError"> Stop on first error</label>
                   <button id="cleanCompile" disabled title="Delete the main document's auxiliary files (.aux, .toc, .bbl and the rest), then compile it from scratch.">Recompile from scratch</button>
                   <hr>
                   <div class="row"><label for="mainDoc">Main document</label>

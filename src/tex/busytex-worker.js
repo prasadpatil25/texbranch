@@ -100,7 +100,11 @@ self.onmessage = (event) => {
     if (!data || !Object.prototype.hasOwnProperty.call(data, "read_project_file")) {
       // A compile: the pipeline exists once the page's first message has
       // been handled, and is shaped once (shapeRuns() keeps to itself after).
-      if (data && data.files && self.pipeline) shapeRuns(self.pipeline, { decodeCaretEscapes });
+      if (data && data.files && self.pipeline) {
+        const runs = shapeRuns(self.pipeline, { decodeCaretEscapes });
+        // Stop on first error, for this compile's engine runs.
+        if (runs) runs.halt = !!data.halt_on_error;
+      }
       return inner(event);
     }
     readProjectFile(data);

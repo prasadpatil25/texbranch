@@ -4817,6 +4817,20 @@ $("autoCompile").addEventListener("change", () => {
   log(`auto-compile ${$("autoCompile").checked ? "on: each saved edit compiles" : "off"}`);
 });
 
+/**
+ * Stop on first error, as Overleaf offers it: every engine stops at the
+ * first error (the machine's passes and GitHub's latexmk with
+ * -halt-on-error, latexmk without -f; BusyTeX's XeTeX runs, its pdfTeX
+ * runs always halting already), so the error shows sooner, with no PDF.
+ * Off by default, kept in this browser like auto-compile.
+ */
+try { $("haltOnError").checked = localStorage.getItem("tex.haltOnError") === "1"; } catch { /* ignore */ }
+$("haltOnError").addEventListener("change", () => {
+  try { localStorage.setItem("tex.haltOnError", $("haltOnError").checked ? "1" : ""); } catch { /* ignore */ }
+  log(`stop on first error ${$("haltOnError").checked ? "on: a compile stops at its first error, with no PDF" : "off: TeX goes on past errors"}`);
+});
+const haltOnError = () => $("haltOnError").checked;
+
 function autoCompileAfterSave() {
   if (!$("autoCompile").checked || !(state.booted || state.branchSession) || !state.mainDoc) return;
   if (state.compiling) { state.compileAgain = true; return; }
@@ -4952,6 +4966,7 @@ async function runCompile({ onlyIfCurrent = false } = {}) {
           // Without the machine, the page's copy of the branch's files (a branch session).
           source: state.booted ? null : sessionSource(),
           xref,
+          haltOnError: haltOnError(),
           // A .bcf makes BusyTeX's compile hand the job to the page's biber;
           // the engine's own biber flattens nested .bib paths.
           biber: { run: (request) => biberRunner().run(request) },
@@ -5038,7 +5053,7 @@ async function runCompile({ onlyIfCurrent = false } = {}) {
       const clean = !!state.githubClean;
       state.githubClean = false;
       const out = await builder.build({
-        branch: currentBranch(), main: `${job}.tex`, compiler, fresh, clean, xref,
+        branch: currentBranch(), main: `${job}.tex`, compiler, fresh, clean, xref, halt: haltOnError(),
         cancelled: () => token.requested,
         onStep: (e) => {
           if (!token.requested) $("compilestate").textContent = words[e.type] || "GitHub…";
@@ -5140,6 +5155,7 @@ async function runCompile({ onlyIfCurrent = false } = {}) {
         biber: { run: (request) => biberRunner().run(request) },
         format,
         baseFormat,
+        haltOnError: haltOnError(),
         // A compile this long that ends with nothing owed is digested for
         // the next one (above); the smoke test lowers it for the starter.
         digestAfterMs: state.digestAfterMs ?? DIGEST_AFTER_MS,

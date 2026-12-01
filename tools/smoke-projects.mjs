@@ -736,6 +736,16 @@ async function run() {
   await click('[data-rail="term"]');
   await sleep(400);
   record("the rail's Terminal shows the terminal", await page(`!document.getElementById("panel").classList.contains("collapsed") && document.querySelector("#panel .tab.active").dataset.pane === "term"`));
+  // A collapsed file tree takes no room: the rail's button is its toggle here.
+  await click('[data-rail="files"]');
+  await sleep(300);
+  record("the rail's File tree button collapses the tree to nothing, the editor at the rail",
+    await page(`(() => { const s = document.getElementById("sidebar"), e = document.getElementById("editorpane"), r = document.querySelector(".rail");
+      return s.classList.contains("collapsed") && s.getBoundingClientRect().width < 1 && Math.abs(e.getBoundingClientRect().left - r.getBoundingClientRect().right) < 2; })()`),
+    await page(`JSON.stringify({ sidebar: document.getElementById("sidebar").getBoundingClientRect().width, editor: document.getElementById("editorpane").getBoundingClientRect().left, rail: document.querySelector(".rail").getBoundingClientRect().right })`));
+  await click('[data-rail="files"]');
+  await sleep(300);
+  record("and brings it back", await page(`!document.getElementById("sidebar").classList.contains("collapsed") && document.getElementById("sidebar").getBoundingClientRect().width > 100`));
   await page(`document.getElementById("termInput").value = "ls"; document.getElementById("termInput").dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true })); true`);
   record("the terminal runs a command", await waitFor("ls", `document.getElementById("term").textContent.includes("references.bib")`, 15000));
   const visibleRows = () => page(`[...document.querySelectorAll("#filetree .tree-row")].filter(r => r.offsetParent).map(r => r.querySelector(".tree-file, .tree-head").textContent).join("|")`);

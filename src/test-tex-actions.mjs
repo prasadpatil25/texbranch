@@ -53,8 +53,11 @@ function httpError(status, message = "") {
  * workflow file or none, runs that move through queued, in_progress and
  * completed one poll at a time, and refs read through the adapter's calls.
  */
+// `publishedFirst`: the job reports its Publish step done one poll before
+// the job itself completes, as GitHub does (the steps after it, then the
+// job's own close, took 1-2 s on github.com).
 function fakeGitHub({ workflow = null, writable = true, runDetails = true, conclusion = "success",
-                      staleReads = 0, polls = 2, wrongBuild = false, jobs404 = 0 } = {}) {
+                      staleReads = 0, polls = 2, wrongBuild = false, jobs404 = 0, publishedFirst = false } = {}) {
   const calls = [];
   const files = new Map();
   if (workflow !== null) files.set(WORKFLOW_PATH, { text: workflow, sha: "wf1" });
@@ -132,13 +135,30 @@ function fakeGitHub({ workflow = null, writable = true, runDetails = true, concl
         // and a second job after it -- the repository's own TeX Live --
         // stays in progress, which the page must not wait for.
         if (run.polls++ === 0) return { jobs: [] };
+        let steps = [{ name: "Compile", status: "completed", conclusion: "success" },
+                     { name: `Publish to ${run.inputs.branch}-pdf`, status: "queued", conclusion: null }];
         if (run.status !== "completed") {
-          if (run.polls > polls) { run.status = "completed"; run.conclusion = conclusion; if (conclusion === "success") land(run); }
-          else run.status = "in_progress";
+          if (publishedFirst && run.polls === polls + 1 && conclusion === "success") {
+            land(run);
+            run.status = "in_progress";
+            steps = [steps[0], { ...steps[1], status: "completed", conclusion: "success" }];
+          } else if (run.polls > polls + (publishedFirst ? 1 : 0)) {
+            run.status = "completed"; run.conclusion = conclusion;
+            if (conclusion === "success" && !publishedFirst) land(run);
+          } else run.status = "in_progress";
         }
-        const jobs = [{ name: "compile", status: run.status, conclusion: run.conclusion || null, html_url: `${run.html_url}/job/1` }];
+        const jobs = [{ name: "compile", status: run.status, conclusion: run.conclusion || null, html_url: `${run.html_url}/job/1`, steps }];
         if (run.status === "completed" && run.conclusion === "success") jobs.push({ name: "the repository's TeX Live", status: "in_progress", conclusion: null });
         return { jobs };
+      }
+      // A branch's top folder (the contents API), lagging as ref reads do.
+      const listing = /^\/repos\/me\/papers\/contents\?ref=([^&]+)$/.exec(path);
+      if (method === "GET" && listing) {
+        let ref = refs.get(decodeURIComponent(listing[1]));
+        if (ref && ref.stale > 0) { ref.stale--; ref = ref.previous; }
+        if (!ref) throw httpError(404, "No commit found for the ref");
+        return ref.tree.map((e) => ({ type: "file", name: e.path, path: e.path, sha: e.id }))
+          .concat([{ type: "dir", name: "state", path: "state", sha: "d1" }]);
       }
       throw httpError(500, `fake has no ${method} ${path}`);
     },
@@ -564,7 +584,39 @@ console.log("a build");
   check("latexmk's own output comes along", /up-to-date/.test(out.latexmk));
   check("and the compile job's page", /actions\/runs\/100\/job\/1$/.test(out.url));
   const polls = host.calls.filter((c) => /actions\/runs\/\d+\/jobs$/.test(c)).length;
-  eq("one request a poll while the compile job goes, none for the job after it (no ref reads)", [polls, host.calls.filter((c) => c.startsWith("ref ")).length], [4, 1]);
+  eq("one request a poll while the compile job goes, none for the job after it, one listing for the outputs and no ref reads",
+     [polls, host.calls.filter((c) => c.endsWith("/contents")).length, host.calls.filter((c) => c.startsWith("ref ")).length], [4, 1, 0]);
+
+  // The outputs as the page reads them: the listing, the record, then the
+  // four files at once (8 requests in a row before: 4.2 s of a 25 s build).
+  const timed = fakeGitHub({ workflow: WORKFLOW });
+  const read = timed.readObject;
+  let inFlight = 0, most = 0;
+  timed.readObject = async (id) => {
+    inFlight++; most = Math.max(most, inFlight);
+    await new Promise((resolve) => setTimeout(resolve, 5));
+    inFlight--;
+    return read(id);
+  };
+  await quick(timed).build({ branch: "paper", main: "main.tex", compiler: "pdflatex" });
+  eq("the record first, then the PDF, synctex, log and latexmk's output together", most, 4);
+
+  const early = fakeGitHub({ workflow: WORKFLOW, publishedFirst: true });
+  const earlySteps = [];
+  const fetched = await quick(early).build({ branch: "paper", main: "main.tex", compiler: "pdflatex",
+    onStep: (e) => earlySteps.push(e.type) });
+  const earlyRun = early.runs[0];
+  check("the outputs are read once the Publish step has succeeded, before the job closes",
+        earlyRun.status === "in_progress" && fetched.record.build === early.dispatched.inputs.build &&
+        earlySteps.at(-1) === "fetching", JSON.stringify({ status: earlyRun.status, steps: earlySteps }));
+  const late = fakeGitHub({ workflow: WORKFLOW, publishedFirst: true, conclusion: "failure" });
+  await rejects("a job whose Publish never succeeded is still followed to its end",
+    () => quick(late).build({ branch: "paper", main: "main.tex", compiler: "pdflatex" }),
+    (err) => err.kind === "failed");
+  const listingBranch = fakeGitHub({ workflow: WORKFLOW });
+  await quick(listingBranch).build({ branch: "chapters/one", main: "main.tex", compiler: "pdflatex" });
+  check("a branch name with a slash goes in the listing's query, encoded",
+        listingBranch.calls.includes("GET /repos/me/papers/contents"));
 
   const lagging = fakeGitHub({ workflow: WORKFLOW, staleReads: 2 });
   await quick(lagging).build({ branch: "paper", main: "main.tex", compiler: "pdflatex" });

@@ -464,6 +464,35 @@ main.only-editor #editorGrip, main.only-pdf #editorGrip { display: none; }
 .log-card .hint code { font-family: "IBM Plex Mono", ui-monospace, Consolas, monospace; background: var(--surface); padding: 0 3px; border-radius: 3px; }
 .log-card .hint button { margin-left: 4px; padding: 0 7px; font-size: 11px; border: 1px solid var(--rule); border-radius: 4px; background: var(--surface); color: var(--ink); cursor: pointer; }
 .logs-empty { margin: 24px auto; color: var(--ink-3); font-size: 13px; text-align: center; }
+/* Suggest fix, in an error's card (editor-shell.js, src/tex/fixer.js). */
+.log-card .fix { grid-column: 2 / -1; margin-top: 6px; font-size: 12.5px; }
+.log-card .fix-btn { padding: 2px 10px; border: 1px solid var(--accent); border-radius: 999px; background: var(--surface); color: var(--accent); font-size: 12px; cursor: pointer; }
+.log-card .fix-btn:hover:not(:disabled) { background: var(--accent-soft); }
+.log-card .fix-btn:disabled { opacity: .6; cursor: default; }
+.log-card .fix-box { margin-top: 6px; padding: 8px 10px; border: 1px solid var(--rule); border-radius: 6px; background: var(--surface-2); color: var(--ink); line-height: 1.45; }
+.log-card .fix-box ul { margin: 4px 0 6px 18px; padding: 0; }
+.log-card .fix-box .acts { display: flex; gap: 6px; align-items: center; flex-wrap: wrap; margin-top: 6px; }
+.log-card .fix-box .acts button { padding: 2px 10px; border: 1px solid var(--rule); border-radius: 4px; background: var(--surface); color: var(--ink); font-size: 12px; cursor: pointer; }
+.log-card .fix-box .acts button.primary { border-color: var(--accent); background: var(--accent); color: var(--accent-ink); }
+.log-card .fix-box .acts label { display: inline-flex; gap: 4px; align-items: center; color: var(--ink-2); font-size: 12px; }
+.log-card .fix-box.failed { border-color: var(--crit); color: var(--crit); }
+.log-card .fix-diff { margin: 6px 0 0; padding: 6px 8px; border-radius: 4px; background: var(--code-bg); font-family: "IBM Plex Mono", ui-monospace, Consolas, monospace; font-size: 11.5px; white-space: pre-wrap; overflow-wrap: anywhere; }
+.log-card .fix-diff .del { color: var(--crit); }
+.log-card .fix-diff .ins { color: var(--accent); }
+.log-card .fix-diff .ln { color: var(--ink-3); }
+.log-card .fix-note { color: var(--ink-2); font-size: 12px; margin-top: 4px; }
+#aiDialog { width: min(520px, calc(100vw - 32px)); }
+#aiDialog form { text-align: left; }
+.ai-row { display: grid; grid-template-columns: 90px 1fr; gap: 8px; align-items: center; margin: 6px 0; }
+.ai-row label { color: var(--ink-2); font-size: 12.5px; }
+.ai-row input, .ai-row select { width: 100%; padding: 4px 6px; }
+.ai-row[hidden], .ai-check[hidden] { display: none; }
+.ai-check { display: flex; gap: 6px; align-items: center; font-size: 12.5px; color: var(--ink-2); margin: 6px 0; }
+.ai-note { font-size: 12.5px; color: var(--ink-2); line-height: 1.45; margin: 6px 0; }
+.ai-note.warn { color: var(--warn); }
+.ai-note:empty, .ai-note[hidden] { display: none; }
+.ai-acts { display: flex; gap: 6px; align-items: center; margin-top: 10px; }
+.ai-acts .spacer { flex: 1; }
 .logs-foot { flex: none; padding: 6px 10px; border-top: 1px solid var(--rule-soft); }
 button.link { border: 0; background: none; padding: 0; color: var(--accent); font-size: 12.5px; text-decoration: underline; cursor: pointer; }
 #pdfwrap { flex: 1; min-height: 0; overflow: auto; scrollbar-gutter: stable; background: var(--pdf-bg); outline: none; }
@@ -738,6 +767,10 @@ dialog form { text-align: right; margin-top: 8px; }
         <button id="busytexKeep" type="button" title="Ask the browser not to clear this site's storage when the disk runs low. Chrome decides by itself; Firefox asks you.">Keep it in this browser</button>
         <button id="busytexClear" type="button" title="Forget BusyTeX's copy (about 400 MB). The next compile in the tab downloads it again.">Clear BusyTeX's copy</button>
         <hr>
+        <div class="group">Suggest fix</div>
+        <div class="storeline" id="aiLine">Off: choose a model to ask about errors.</div>
+        <button id="aiSettingsBtn" type="button" title="Choose the model that &quot;Suggest fix&quot; asks: Chrome's built-in one, or a provider with your own key.">Choose a model…</button>
+        <hr>
         <button data-proxy="keysHelp">Keyboard shortcuts</button>
       </div>
     </div>
@@ -974,6 +1007,25 @@ dialog form { text-align: right; margin-top: 8px; }
   </table>
   <p style="color:var(--ink-3);font-size:12px;margin:0">On a Mac, <kbd>Cmd</kbd> for <kbd>Ctrl</kbd>, except <kbd>Ctrl</kbd>+<kbd>Space</kbd>.</p>
   <form method="dialog"><button>Close</button></form>
+</dialog>
+<dialog id="aiDialog">
+  <h3>Suggest fix: the model it asks</h3>
+  <p class="ai-note">Texbranch runs no model of its own. "Suggest fix" on an error sends the error, the lines TeX wrote for it, the lines around it and the file's preamble to the model you choose here, from this page, and shows you first what will be sent. Chrome's built-in model keeps all of it on this computer.</p>
+  <form id="aiForm" method="dialog">
+    <div class="ai-row"><label for="aiProvider">Model</label><select id="aiProvider"></select></div>
+    <div class="ai-row" id="aiBaseRow"><label for="aiBaseUrl">Address</label><input id="aiBaseUrl" type="text" spellcheck="false" placeholder="http://localhost:11434/v1"></div>
+    <div class="ai-row" id="aiModelRow"><label for="aiModel">Model id</label><input id="aiModel" type="text" spellcheck="false" autocomplete="off"></div>
+    <div class="ai-row" id="aiKeyRow"><label for="aiKey">API key</label><input id="aiKey" type="password" autocomplete="off" spellcheck="false"></div>
+    <label class="ai-check" id="aiRememberRow"><input type="checkbox" id="aiRemember"> Remember the key in this browser (otherwise only in this tab)</label>
+    <p class="ai-note" id="aiProviderNote"></p>
+    <p class="ai-note warn" id="aiKeyNote">The key stays in this browser and goes only to the provider. Any script on this site can read what the browser keeps for it, so use a key with a spending limit, and forget it here when you are done.</p>
+    <div class="ai-acts">
+      <button type="button" id="aiForget">Forget the key</button>
+      <span class="spacer"></span>
+      <button value="cancel" formnovalidate>Cancel</button>
+      <button value="save" id="aiSave">Save</button>
+    </div>
+  </form>
 </dialog>
 <dialog id="wordDialog">
   <h3>Word count</h3>

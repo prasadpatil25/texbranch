@@ -24,6 +24,10 @@ import { titleOf, readAuth } from "../src/tex/projects.js";
 import { isBuildOutput } from "../src/tex/project.js";
 import { isDocument } from "../src/tex/maindoc.js";
 import { diagnosticCounts } from "../src/tex/editing.js";
+import {
+  PROVIDERS, providerById, buildPrompt, askModel, parseFix, planEdits, FixError,
+  readFixSettings, writeFixSettings, forgetFixKey, consented, consent
+} from "../src/tex/fixer.js";
 import { storageReport, keepStorage, clearBusytexCopy } from "../src/tex/busytex-cache.js";
 
 const $ = (id) => document.getElementById(id);
@@ -436,7 +440,7 @@ new MutationObserver(() => {
 // the source line, the hint under an error -- and back. tex.js publishes the
 // list ("rrd-diagnostics", listDiagnostics() in src/tex/editing.js) and
 // answers the jump ("rrd-goto"); the classic page keeps its strip instead.
-const logs = { items: [], level: "all", auto: false };
+const logs = { items: [], level: "all", auto: false, main: null };
 const logsOpen = () => !$("logsView").hidden;
 function setLogs(open, { auto = false } = {}) {
   $("logsView").hidden = !open;
@@ -537,6 +541,7 @@ function logCard(item) {
     }
     card.append(hint);
   }
+  if (item.severity === "error" && fixTarget(item) && readFixSettings().provider !== "off") card.append(fixArea(item));
   return card;
 }
 
@@ -574,8 +579,9 @@ function renderLogs() {
 }
 
 document.addEventListener("rrd-diagnostics", (event) => {
-  const { items = [], pdf = true, fresh = false } = event.detail || {};
+  const { items = [], pdf = true, fresh = false, job = null } = event.detail || {};
   logs.items = items;
+  logs.main = job ? `${job}.tex` : logs.main;
   renderLogs();
   if (!fresh) return;
   // A compile that failed and left no PDF has nothing else to show; one that
@@ -584,6 +590,232 @@ document.addEventListener("rrd-diagnostics", (event) => {
   else if (pdf && logs.auto) setLogs(false);
 });
 renderLogs();
+
+// ------------------------------------------------------------------ suggest fix
+// An error's card asks the model chosen in the settings (src/tex/fixer.js):
+// the file opens at the error, what will be sent is shown and asked about
+// once per provider, and the answer is an explanation and a diff of lines
+// that were sent, applied only on a click and only to lines that still read
+// as the model says (one transaction: Ctrl+Z takes it back).
+
+/** The project file an error's fix would edit: its own, or the main document when the log named none. */
+function fixTarget(item) {
+  const name = item.file ? String(item.file).replace(/\\/g, "/").replace(/^(\.\/)+/, "") : logs.main;
+  return name && files && files.has(name) ? name : null;
+}
+
+const waitOpen = async (path, ms = 6000) => {
+  for (const until = Date.now() + ms; Date.now() < until; await new Promise((r) => setTimeout(r, 100))) {
+    if (openPath === path && editorView()) return true;
+  }
+  return false;
+};
+
+/** The file at the error's line in the editor, and its lines. */
+async function openForFix(item, target) {
+  document.dispatchEvent(new CustomEvent("rrd-goto", { detail: { file: target, line: item.line } }));
+  if (!await waitOpen(target)) throw new FixError(`${target} did not open in the editor`, { kind: "setup" });
+  return editorView().state.doc.toString().split("\n");
+}
+
+function fixArea(item) {
+  const area = document.createElement("div");
+  area.className = "fix";
+  const button = document.createElement("button");
+  button.type = "button";
+  button.className = "fix-btn";
+  button.textContent = "Suggest fix";
+  const settings = readFixSettings();
+  const provider = providerById(settings.provider);
+  button.title = `Ask ${provider ? provider.name : "the chosen model"} how to fix this error`;
+  const box = document.createElement("div");
+  box.className = "fix-box";
+  box.hidden = true;
+  button.addEventListener("click", () => { suggestFix(item, button, box).catch((err) => showFixFailure(box, err)); });
+  area.append(button, box);
+  return area;
+}
+
+function showFixFailure(box, err) {
+  box.hidden = false;
+  box.className = "fix-box failed";
+  box.replaceChildren();
+  const said = document.createElement("div");
+  said.textContent = err && err.name === "AbortError" ? "Stopped." : `Could not suggest a fix: ${err && err.message ? err.message : err}`;
+  box.append(said);
+  if (err && (err.kind === "setup" || err.kind === "key" || err.kind === "model")) {
+    const open = document.createElement("button");
+    open.type = "button";
+    open.className = "link";
+    open.textContent = "Change the model or the key";
+    open.addEventListener("click", openAiDialog);
+    box.append(open);
+  }
+}
+
+async function suggestFix(item, button, box) {
+  const settings = readFixSettings();
+  const provider = providerById(settings.provider);
+  if (!provider) throw new FixError("no model is chosen in the settings", { kind: "setup" });
+  const target = fixTarget(item);
+  const lines = await openForFix(item, target);
+  const prompt = buildPrompt({ error: item, file: target, lines, compiler: $("compiler").value });
+  const shown = [prompt.window, prompt.preamble].filter(Boolean);
+  box.hidden = false;
+  box.className = "fix-box";
+  // What leaves the page, said before it does, once per provider.
+  if (!consented(provider.id)) {
+    const sent = await new Promise((resolve) => {
+      box.replaceChildren();
+      const what = document.createElement("div");
+      what.textContent = `This sends to ${provider.name}: the error and the lines TeX wrote for it, ` +
+        `lines ${prompt.window.from}-${prompt.window.to} of ${target}` +
+        (prompt.preamble ? ` and its preamble (lines ${prompt.preamble.from}-${prompt.preamble.to})` : "") +
+        (provider.kind === "chrome" ? ". Chrome's model runs on this computer; nothing leaves it." : ", with your key.");
+      const acts = document.createElement("div");
+      acts.className = "acts";
+      const send = Object.assign(document.createElement("button"), { type: "button", className: "primary", textContent: "Send" });
+      const cancel = Object.assign(document.createElement("button"), { type: "button", textContent: "Cancel" });
+      const always = document.createElement("label");
+      const tick = Object.assign(document.createElement("input"), { type: "checkbox" });
+      always.append(tick, ` Don't ask again for ${provider.name}`);
+      send.addEventListener("click", () => { if (tick.checked) consent(provider.id); resolve(true); });
+      cancel.addEventListener("click", () => resolve(false));
+      acts.append(send, cancel, always);
+      box.append(what, acts);
+    });
+    if (!sent) { box.hidden = true; box.replaceChildren(); return; }
+  }
+
+  const controller = new AbortController();
+  box.replaceChildren();
+  const status = document.createElement("div");
+  status.textContent = `Asking ${provider.name}…`;
+  const stop = Object.assign(document.createElement("button"), { type: "button", textContent: "Stop" });
+  stop.addEventListener("click", () => controller.abort());
+  const acts = document.createElement("div");
+  acts.className = "acts";
+  acts.append(stop);
+  box.append(status, acts);
+  button.disabled = true;
+  let text;
+  try {
+    text = await askModel(settings, prompt, {
+      signal: controller.signal,
+      onProgress: (e) => {
+        if (e.type === "download") status.textContent = `Chrome is downloading its model, once: ${Math.round((e.loaded || 0) * 100)}%`;
+      }
+    });
+  } finally {
+    button.disabled = false;
+  }
+  const answer = parseFix(text);
+  showFix(item, target, answer, shown, box, provider);
+}
+
+function showFix(item, target, answer, shown, box, provider) {
+  box.replaceChildren();
+  box.className = "fix-box";
+  const said = document.createElement("div");
+  said.textContent = answer.explanation || "The model gave no explanation.";
+  box.append(said);
+  if (!answer.edits.length) {
+    const none = document.createElement("div");
+    none.className = "fix-note";
+    none.textContent = `${provider.name} proposes no edit to these lines.`;
+    box.append(none);
+    return;
+  }
+  const diff = document.createElement("div");
+  diff.className = "fix-diff";
+  for (const edit of answer.edits) {
+    const ln = Object.assign(document.createElement("div"), { className: "ln", textContent: `${target}, line ${edit.line}` });
+    const del = Object.assign(document.createElement("div"), { className: "del", textContent: `- ${edit.old}` });
+    const ins = Object.assign(document.createElement("div"), { className: "ins", textContent: edit.new.split("\n").map((l) => `+ ${l}`).join("\n") });
+    diff.append(ln, del, ins);
+  }
+  const acts = document.createElement("div");
+  acts.className = "acts";
+  const apply = Object.assign(document.createElement("button"), { type: "button", className: "primary", textContent: "Apply" });
+  const note = Object.assign(document.createElement("div"), { className: "fix-note" });
+  apply.addEventListener("click", async () => {
+    apply.disabled = true;
+    try {
+      const lines = await openForFix(item, target);
+      const { ok, refused } = planEdits(lines, answer.edits, shown);
+      if (ok.length) {
+        const view = editorView();
+        const doc = view.state.doc;
+        view.dispatch({ changes: ok.map((e) => ({ from: doc.line(e.line).from, to: doc.line(e.line).to, insert: e.new })), userEvent: "input.fix" });
+        view.focus();
+      }
+      note.textContent = (ok.length ? `Applied ${ok.length === 1 ? "the edit" : `${ok.length} edits`}; Ctrl+Z takes ${ok.length === 1 ? "it" : "them"} back. Compile to check.` : "Nothing applied.") +
+        refused.map((r) => ` Line ${r.line} was left: ${r.reason}.`).join("");
+    } catch (err) {
+      note.textContent = `Not applied: ${err && err.message ? err.message : err}`;
+      apply.disabled = false;
+    }
+  });
+  acts.append(apply);
+  box.append(diff, acts, note);
+}
+
+// The settings' dialog: which model, its key, and whether to remember it.
+const aiProviderSelect = $("aiProvider");
+aiProviderSelect.replaceChildren(
+  Object.assign(document.createElement("option"), { value: "off", textContent: "Off" }),
+  ...PROVIDERS.map((p) => Object.assign(document.createElement("option"), { value: p.id, textContent: p.name }))
+);
+const AI_NOTES = {
+  chrome: "Free and private: Chrome downloads its model (Gemini Nano) the first time, which needs Chrome 148 or later on a desktop, a capable computer and about 22 GB free on disk. Nothing you send leaves this computer.",
+  openrouter: "A free OpenRouter account's key reaches the models whose id ends in :free (about 50 requests a day).",
+  gemini: "A key from Google AI Studio has a free tier; its limits show there.",
+  custom: "An endpoint that speaks OpenAI's chat format. A local Ollama needs OLLAMA_ORIGINS to include this site's address; LM Studio has a setting to allow other origins."
+};
+function showAiFields() {
+  const p = providerById(aiProviderSelect.value);
+  $("aiBaseRow").hidden = !p || p.id !== "custom";
+  $("aiModelRow").hidden = !p || p.kind === "chrome";
+  $("aiKeyRow").hidden = !p || !p.key;
+  $("aiRememberRow").hidden = !p || !p.key;
+  $("aiKeyNote").hidden = !p || !p.key;
+  $("aiForget").hidden = !p || !p.key;
+  $("aiModel").placeholder = !p ? "" : p.id === "openrouter" ? "an id ending in :free, or any other"
+    : p.id === "custom" ? "the model's name there, e.g. llama3.1" : `the model's id, as ${p.name} lists it`;
+  $("aiProviderNote").textContent = p ? (AI_NOTES[p.id] || `Your key from ${p.name}: you pay ${p.name} for what it answers.`) : "";
+}
+aiProviderSelect.addEventListener("change", showAiFields);
+function describeAi() {
+  const s = readFixSettings();
+  const p = providerById(s.provider);
+  $("aiLine").textContent = !p ? "Off: choose a model to ask about errors."
+    : p.kind === "chrome" ? "Asks Chrome's built-in model, on this computer."
+    : `Asks ${p.name}${s.model ? ` (${s.model})` : ""}${p.key === true && !s.key ? ", once it has a key" : ""}.`;
+}
+function openAiDialog() {
+  const s = readFixSettings();
+  aiProviderSelect.value = s.provider;
+  $("aiModel").value = s.model;
+  $("aiBaseUrl").value = s.baseUrl;
+  $("aiKey").value = s.key;
+  $("aiRemember").checked = s.remember;
+  showAiFields();
+  // A dialog keeps its last answer: Esc after an earlier Save would save again.
+  $("aiDialog").returnValue = "";
+  $("aiDialog").showModal();
+}
+$("aiSettingsBtn").addEventListener("click", openAiDialog);
+$("aiForget").addEventListener("click", () => { forgetFixKey(); $("aiKey").value = ""; describeAi(); });
+$("aiDialog").addEventListener("close", () => {
+  if ($("aiDialog").returnValue !== "save") return;
+  try {
+    writeFixSettings({ provider: aiProviderSelect.value, model: $("aiModel").value.trim(), baseUrl: $("aiBaseUrl").value.trim(),
+                       key: $("aiKey").value.trim(), remember: $("aiRemember").checked });
+  } catch { /* storage refused: the choice lasts this page */ }
+  describeAi();
+  renderLogs();
+});
+describeAi();
 
 // "Compile to see the PDF" until there is one to see.
 const showPdfHint = () => { $("pdfEmpty").hidden = !booted() || $("pdfpages").childElementCount > 0; };

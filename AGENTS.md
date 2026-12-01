@@ -29,7 +29,9 @@ src/guest/        driving a guest shell: runner, control (client), fs, alpine, n
 src/net/          the tab's TCP/IP stack and the allowlisted outbound gateway
 src/tex/           project.js (the project lane), files.js (workspace), compile,
                   log, hints (what an error means, and the line that fixes
-                  it), packages, profile (image geometry), synctex, editing
+                  it), fixer ("Suggest fix": an error sent to the model the
+                  user chose, its edit applied on a click), packages,
+                  profile (image geometry), synctex, editing
                   (editor bookkeeping, scan diffs), maindoc (main document),
                   viewer (PDF viewer layout, zoom, search), assist (completion,
                   outline, folding, word count, spellcheck exclusions), history (versions,
@@ -169,7 +171,7 @@ Get-ChildItem src/test*.mjs | ForEach-Object { node $_.FullName }   # all of the
 Each prints `N passed, 0 failed` and exits non-zero on failure. There is no
 shared test library: each file defines its own `check(name, ok, detail)` /
 `eq` / `same` helpers and a header comment saying why the suite exists. Follow
-that shape when adding one. Current state: 53 suites, 4057 assertions, no
+that shape when adding one. Current state: 54 suites, 4102 assertions, no
 network, no tokens (`test-fake-github.mjs` self-skips with a reason when there
 is no POSIX shell; `test-tex-xz.mjs` compares with the system's `xz` -- Git
 Bash has one, PowerShell's PATH usually not -- and without it runs 5 of its
@@ -986,7 +988,33 @@ whether the compile left a PDF and whether it is a compile's own answer
 strip's own click); the view opens by itself for a compile that failed with
 no PDF and closes when a later one writes one. The strip is hidden in
 editor.html, not removed: tex.js fills it on both pages, and the rail's
-error badge counts it. **Stop on first error** (`#haltOnError`, in both
+error badge counts it. **Suggest fix** (`src/tex/fixer.js`, editor.html
+only): an error's card asks a language model the user chose in the
+settings (`#aiDialog`), from the page, with the user's own key -- this app
+runs no model and no server for it, and nothing passes through us. Three
+ways to call one: Chrome's built-in model (the Prompt API, Gemini Nano: no
+key, nothing leaves the computer), Anthropic (with its
+`anthropic-dangerous-direct-browser-access` header), and OpenAI's chat
+format, which every other provider offered speaks (OpenAI, Gemini's
+OpenAI-compatible endpoint, OpenRouter, Groq, Mistral, DeepSeek, Together,
+or the user's own address: Ollama, LM Studio). Measured with CORS
+preflights (2026-12-01): all of those answer a browser's call; OpenCode Zen
+answers no preflight, so it is not offered; GitHub Models, which our
+GitHub sign-in would have reached for free, was retired 2026-07-30. What is
+sent: the error, its log excerpt, the page's hint, the file's lines within
+20 of the error (numbered) and its preamble when it has one
+(`buildPrompt()`); the first ask for a provider says so and waits. The
+answer is an explanation and edits naming each line's current text, shown
+as a diff; Apply opens the file and applies, in one undoable transaction,
+only the edits whose line was sent and still reads as the model says
+(`planEdits()`). The provider and model are kept in this browser
+(`rrd.fix`), the key in this tab (`rrd.fix.key` in sessionStorage) unless
+the user asks to remember it -- never in a URL, a branch or a commit, and
+sent only to the chosen provider. Any script on the site can read the
+browser's storage (the asset host's scripts run there), which the dialog
+says. `src/test-tex-fixer.mjs` checks the requests with a fake fetch and a
+fake Chrome model; smoke-projects drives the card with a stand-in Chrome
+model. **Stop on first error** (`#haltOnError`, in both
 pages; this browser's `tex.haltOnError`, off by default) stops every engine
 at the first error, with no PDF: the machine's passes run with
 `-halt-on-error` (`haltOnError` in `compile()`, the nested compile too),

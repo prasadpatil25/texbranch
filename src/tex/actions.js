@@ -104,7 +104,11 @@ export class ActionsBuilder {
    * @param {string} options.workflow the workflow file's text, as the app carries it
    * @param {string} [options.workflowUrl] where a user can get it, for the setup message
    */
-  constructor(host, { workflow, workflowUrl = null, pollMs = 4000, timeoutMs = 25 * 60_000,
+  // pollMs: measured on github.com, a build of a CV (25 s from the dispatch
+  // to the outputs read) spent 4-6 s between its job ending and the page
+  // noticing at 4 s a poll. 2 s is 30 requests a minute while a build runs,
+  // a fifth of the page's governor (150).
+  constructor(host, { workflow, workflowUrl = null, pollMs = 2000, timeoutMs = 25 * 60_000,
                       sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms)), now = Date.now } = {}) {
     this.host = host;
     this.workflow = workflow;
@@ -280,6 +284,14 @@ export class ActionsBuilder {
         const job = (answer.jobs || []).find((j) => j.name === "compile");
         if (job) {
           url = job.html_url || url;
+          // The outputs are on <branch>-pdf once the job's Publish step has
+          // succeeded: the steps after it (the trace's upload, the checkout's
+          // clean-up) and GitHub closing the job took 1-2 s more, measured.
+          const publish = (job.steps || []).find((s) => /^Publish to /.test(s.name || ""));
+          if (job.status !== "completed" && publish && publish.status === "completed" && publish.conclusion === "success") {
+            step("fetching");
+            return await this.outputs(branch, build, url);
+          }
           if (job.status === "completed") {
             if (job.conclusion === "cancelled") {
               throw new BuildError("a newer build of this project cancelled this one on GitHub", { kind: "superseded", url });
@@ -302,29 +314,27 @@ export class ActionsBuilder {
    * can still answer the previous build (GitHub's reads lag its writes,
    * AGENTS.md), so a build.json naming another build is read again, a few
    * times, before it counts as missing.
+   *
+   * Three round trips: the branch's top folder in one listing (the contents
+   * API, the ref in the query, so a branch name's slashes need nothing), the
+   * build record, then the four files together. It was eight in a row -- the
+   * ref, its commit, the tree, the record and each file -- 4.2 s of a 25 s
+   * build, measured on github.com.
    */
   async outputs(branch, build, url = null) {
     for (let attempt = 1; ; attempt++) {
-      const head = await this.host.resolveRef(pdfRef(branch));
-      if (head) {
-        const entries = new Map((await this.host.readTree(head.tree)).map((e) => [e.path, e.id]));
-        const recordId = entries.get("build.json");
-        if (recordId) {
-          const record = JSON.parse(new TextDecoder().decode(await this.host.readObject(recordId)));
-          if (record.build === build) {
-            const job = String(record.main || "").split("/").pop().replace(/\.tex$/, "");
-            const read = async (name) => entries.has(name) ? this.host.readObject(entries.get(name)) : null;
-            const text = async (name) => { const b = await read(name); return b ? new TextDecoder().decode(b) : ""; };
-            return {
-              record,
-              commit: head.commit,
-              url,
-              pdf: await read(`${job}.pdf`),
-              synctex: await read(`${job}.synctex.gz`),
-              log: await text(`${job}.log`),
-              latexmk: await text("latexmk.txt")
-            };
-          }
+      const entries = await this._topFolder(pdfRef(branch));
+      const recordId = entries && entries.get("build.json");
+      if (recordId) {
+        const record = JSON.parse(new TextDecoder().decode(await this.host.readObject(recordId)));
+        if (record.build === build) {
+          const job = String(record.main || "").split("/").pop().replace(/\.tex$/, "");
+          const read = (name) => entries.has(name) ? this.host.readObject(entries.get(name)) : Promise.resolve(null);
+          const [pdf, synctex, log, latexmk] = await Promise.all([
+            read(`${job}.pdf`), read(`${job}.synctex.gz`), read(`${job}.log`), read("latexmk.txt")
+          ]);
+          const text = (bytes) => (bytes ? new TextDecoder().decode(bytes) : "");
+          return { record, url, pdf, synctex, log: text(log), latexmk: text(latexmk) };
         }
       }
       if (attempt >= 5) {
@@ -332,6 +342,18 @@ export class ActionsBuilder {
       }
       await this.sleep(this.pollMs);
     }
+  }
+
+  /** A branch's top-level files, name to blob id, or null when there is no such branch. */
+  async _topFolder(ref) {
+    let listing;
+    try {
+      listing = await this.host.request("GET", this.path(`/contents?ref=${encodeURIComponent(ref)}`));
+    } catch (err) {
+      if (err.status === 404) return null;
+      throw err;
+    }
+    return new Map((Array.isArray(listing) ? listing : []).filter((e) => e.type === "file").map((e) => [e.name, e.sha]));
   }
 
   /**

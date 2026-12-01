@@ -169,7 +169,7 @@ Get-ChildItem src/test*.mjs | ForEach-Object { node $_.FullName }   # all of the
 Each prints `N passed, 0 failed` and exits non-zero on failure. There is no
 shared test library: each file defines its own `check(name, ok, detail)` /
 `eq` / `same` helpers and a header comment saying why the suite exists. Follow
-that shape when adding one. Current state: 53 suites, 4027 assertions, no
+that shape when adding one. Current state: 53 suites, 4031 assertions, no
 network, no tokens (`test-fake-github.mjs` self-skips with a reason when there
 is no POSIX shell; `test-tex-xz.mjs` compares with the system's `xz` -- Git
 Bash has one, PowerShell's PATH usually not -- and without it runs 5 of its
@@ -687,7 +687,16 @@ default branch; the first GitHub compile asks before writing it there
 is told what it needs. A job that fails, or no PDF in 25 minutes, falls
 back to the machine, as a BusyTeX crash does. The page follows the run's
 `compile` job, not the run: a second job may still be rebuilding the
-repository's TeX Live (below) when the PDF is out.
+repository's TeX Live (below) when the PDF is out. **It reads the outputs
+as soon as that job's Publish step has succeeded**, polling every 2 s
+(`pollMs`), and reads them in three round trips (`outputs()`: the
+`-pdf` branch's top folder in one contents-API listing, the build record,
+then the four files together). Measured on github.com, a CV whose compile
+takes 1-2 s: the page noticed a finished job 4-6 s late at 4 s a poll,
+and read its outputs in eight requests in a row, 4.2 s; now 0-2 s and
+1.9 s, and the build 24.6-26.0 s → 19.0-22.3 s from the dispatch. The
+rest is GitHub's: the dispatch (1.6 s), a runner (3.5-4 s) and the job
+(11-16 s).
 
 Two things make a build fast, both the workflow's. **The repository's own
 TeX Live**: a build on the whole tree (4.9 GB, 2.2 GB in the cache, 35-80 s

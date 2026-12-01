@@ -251,6 +251,22 @@ export function createFakeGitHost({ owner = "smoke", repo = "rrd", login = "smok
     }
 
     // --- Actions ---------------------------------------------------------
+    // A branch's top folder, as the contents API lists it with ?ref=: how
+    // the page reads a GitHub build's outputs from <branch>-pdf.
+    if (method === "GET" && (rest === "/contents" || rest === "/contents/") && url.searchParams.has("ref")) {
+      const head = refs.get(`heads/${url.searchParams.get("ref")}`);
+      if (!head) return fail(res, 404, "No commit found for the ref");
+      const listing = new Map();
+      for (const e of trees.get(commits.get(head).tree)) {
+        const [first, ...more] = e.path.split("/");
+        if (!listing.has(first)) {
+          listing.set(first, more.length
+            ? { type: "dir", name: first, path: first, sha: "", size: 0 }
+            : { type: "file", name: first, path: first, sha: e.sha, size: e.size ?? 0 });
+        }
+      }
+      return json(res, 200, [...listing.values()]);
+    }
     if ((m = rest.match(/^\/contents\/(.+)$/))) {
       const file = decodeURIComponent(m[1]);
       if (method === "GET") {

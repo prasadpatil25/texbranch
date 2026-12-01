@@ -20,7 +20,9 @@
 //
 // What is sent is kept small and shown first: the error, the lines TeX
 // wrote for it, the hint the page already has, the lines of the file around
-// it (numbered) and the file's preamble when it has one. The answer is a
+// it (numbered), the file's preamble when it has one, and the project's file
+// names (as Overleaf's Error Assist sends them; no contents). "Suggest a
+// different fix" asks again with the fixes already proposed. The answer is a
 // proposed edit of lines that were sent, each naming the line's current
 // text; one whose line no longer reads that way is not applied
 // (planEdits()). Nothing is applied or compiled without a click.
@@ -45,11 +47,19 @@ export const providerById = (id) => PROVIDERS.find((p) => p.id === id) || null;
 export const AROUND = 20;
 /** The most lines of a preamble that are sent. */
 export const PREAMBLE_LINES = 80;
+/**
+ * The most file names sent. Overleaf's Error Assist sends the project's file
+ * names with the error and the lines around it (its documentation says so;
+ * its prompt is not public): a `File 'figs/plot.png' not found` is answered
+ * by the name the project has, `figures/Plot.png`. Names only, no contents.
+ */
+export const FILE_NAMES = 200;
 
 const SYSTEM = [
   "You fix LaTeX compile errors.",
   "You get one error from a compile log, the lines TeX wrote for it, what is already known about it,",
-  "numbered lines of the file around the error, and the file's preamble when it has one.",
+  "numbered lines of the file around the error, the file's preamble when it has one,",
+  "and the names of the project's files (a path in the document may need to be one of them).",
   "Answer with one JSON object and nothing else:",
   '{"explanation": "one to three plain sentences: what is wrong and what the edit does",',
   ' "edits": [{"line": <number>, "old": "<the exact current text of that line>", "new": "<its replacement>"}]}',
@@ -67,9 +77,12 @@ const SYSTEM = [
  * @param {string} c.file the file the lines are from
  * @param {string[]} c.lines the file's whole text, as lines
  * @param {string} [c.compiler] pdflatex, xelatex, lualatex, latex
- * @returns {{system: string, user: string, window: {from: number, to: number}, preamble: {from: number, to: number}|null}}
+ * @param {string[]} [c.files] the project's file names (no contents), at most FILE_NAMES of them sent
+ * @param {Array<{explanation: string, edits: Array<{line: number, old: string, new: string}>}>} [c.previous]
+ *   fixes already proposed for this error, for "Suggest a different fix": the model is told what it said and asked for another
+ * @returns {{system: string, user: string, window: {from: number, to: number}, preamble: {from: number, to: number}|null, files: number}}
  */
-export function buildPrompt({ error, file, lines, compiler = "pdflatex" }) {
+export function buildPrompt({ error, file, lines, compiler = "pdflatex", files = [], previous = [] }) {
   const at = Math.min(Math.max(error.line || 1, 1), Math.max(lines.length, 1));
   const from = Math.max(1, at - AROUND);
   const to = Math.min(lines.length, at + AROUND);
@@ -92,7 +105,19 @@ export function buildPrompt({ error, file, lines, compiler = "pdflatex" }) {
   if (error.hint) parts.push(`Already known: ${error.hint}`);
   if (preamble) parts.push(`Preamble of ${file} (lines ${preamble.from}-${preamble.to}):\n${numbered(preamble.from, preamble.to)}`);
   parts.push(`Lines ${from}-${to} of ${file}:\n${numbered(from, to)}`);
-  return { system: SYSTEM, user: parts.join("\n\n"), window: { from, to }, preamble };
+  const fileNames = [...new Set(files.map(String))].sort();
+  const sent = fileNames.slice(0, FILE_NAMES);
+  if (sent.length) {
+    parts.push(`The project's files${fileNames.length > sent.length ? ` (the first ${sent.length} of ${fileNames.length})` : ""}:\n${sent.join("\n")}`);
+  }
+  // A different fix: the ones already proposed, which the user did not take.
+  if (previous.length) {
+    const said = previous.map((p, i) => `Suggestion ${i + 1}: ${p.explanation || "(no explanation)"}` +
+      (p.edits.length ? `\n${p.edits.map((e) => `  line ${e.line}: ${JSON.stringify(e.old)} -> ${JSON.stringify(e.new)}`).join("\n")}` : "\n  (no edit)"));
+    parts.push(`Already suggested, and the user asks for a different fix:\n${said.join("\n")}\n` +
+      "Propose another fix, not one of these. If none of them was wrong, say why in the explanation and propose the next most likely fix.");
+  }
+  return { system: SYSTEM, user: parts.join("\n\n"), window: { from, to }, preamble, files: sent.length };
 }
 
 /** A failure the page can say in a sentence. */

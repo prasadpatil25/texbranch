@@ -171,7 +171,7 @@ Get-ChildItem src/test*.mjs | ForEach-Object { node $_.FullName }   # all of the
 Each prints `N passed, 0 failed` and exits non-zero on failure. There is no
 shared test library: each file defines its own `check(name, ok, detail)` /
 `eq` / `same` helpers and a header comment saying why the suite exists. Follow
-that shape when adding one. Current state: 54 suites, 4102 assertions, no
+that shape when adding one. Current state: 54 suites, 4109 assertions, no
 network, no tokens (`test-fake-github.mjs` self-skips with a reason when there
 is no POSIX shell; `test-tex-xz.mjs` compares with the system's `xz` -- Git
 Bash has one, PowerShell's PATH usually not -- and without it runs 5 of its
@@ -1002,12 +1002,16 @@ preflights (2026-12-01): all of those answer a browser's call; OpenCode Zen
 answers no preflight, so it is not offered; GitHub Models, which our
 GitHub sign-in would have reached for free, was retired 2026-07-30. What is
 sent: the error, its log excerpt, the page's hint, the file's lines within
-20 of the error (numbered) and its preamble when it has one
-(`buildPrompt()`); the first ask for a provider says so and waits. The
-answer is an explanation and edits naming each line's current text, shown
-as a diff; Apply opens the file and applies, in one undoable transaction,
-only the edits whose line was sent and still reads as the model says
-(`planEdits()`). The provider and model are kept in this browser
+20 of the error (numbered), its preamble when it has one, and the
+project's file names, at most 200, no contents (`buildPrompt()`) --
+Overleaf's Error Assist sends the error, the relevant lines and the file
+names, by its documentation; its prompt is not public. The first ask for
+a provider says so and waits. The answer is an explanation and edits
+naming each line's current text, shown as a diff; Apply opens the file and
+applies, in one undoable transaction, only the edits whose line was sent
+and still reads as the model says (`planEdits()`). **Suggest a different
+fix** asks again with the suggestions already shown (`previous`), and the
+model is asked for another. The provider and model are kept in this browser
 (`rrd.fix`), the key in this tab (`rrd.fix.key` in sessionStorage) unless
 the user asks to remember it -- never in a URL, a branch or a commit, and
 sent only to the chosen provider. Any script on the site can read the

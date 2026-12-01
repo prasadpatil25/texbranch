@@ -653,13 +653,16 @@ function showFixFailure(box, err) {
   }
 }
 
-async function suggestFix(item, button, box) {
+// `previous`: the suggestions already shown for this error, for "Suggest a
+// different fix" (the model is told them and asked for another).
+async function suggestFix(item, button, box, previous = []) {
   const settings = readFixSettings();
   const provider = providerById(settings.provider);
   if (!provider) throw new FixError("no model is chosen in the settings", { kind: "setup" });
   const target = fixTarget(item);
   const lines = await openForFix(item, target);
-  const prompt = buildPrompt({ error: item, file: target, lines, compiler: $("compiler").value });
+  const prompt = buildPrompt({ error: item, file: target, lines, compiler: $("compiler").value,
+                               files: files ? [...files] : [], previous });
   const shown = [prompt.window, prompt.preamble].filter(Boolean);
   box.hidden = false;
   box.className = "fix-box";
@@ -670,7 +673,9 @@ async function suggestFix(item, button, box) {
       const what = document.createElement("div");
       what.textContent = `This sends to ${provider.name}: the error and the lines TeX wrote for it, ` +
         `lines ${prompt.window.from}-${prompt.window.to} of ${target}` +
-        (prompt.preamble ? ` and its preamble (lines ${prompt.preamble.from}-${prompt.preamble.to})` : "") +
+        (prompt.preamble ? `, its preamble (lines ${prompt.preamble.from}-${prompt.preamble.to})` : "") +
+        (prompt.files ? `, and the names of the project's ${prompt.files === 1 ? "file" : `${prompt.files} files`} (not their contents)` : "") +
+        (previous.length ? `, with the ${previous.length === 1 ? "suggestion" : `${previous.length} suggestions`} already shown` : "") +
         (provider.kind === "chrome" ? ". Chrome's model runs on this computer; nothing leaves it." : ", with your key.");
       const acts = document.createElement("div");
       acts.className = "acts";
@@ -710,20 +715,31 @@ async function suggestFix(item, button, box) {
     button.disabled = false;
   }
   const answer = parseFix(text);
-  showFix(item, target, answer, shown, box, provider);
+  showFix(item, target, answer, shown, box, provider, { button, previous });
 }
 
-function showFix(item, target, answer, shown, box, provider) {
+function showFix(item, target, answer, shown, box, provider, { button, previous = [] } = {}) {
   box.replaceChildren();
   box.className = "fix-box";
   const said = document.createElement("div");
   said.textContent = answer.explanation || "The model gave no explanation.";
   box.append(said);
+  // Another try, told what was already suggested (Overleaf has the same).
+  const different = Object.assign(document.createElement("button"), {
+    type: "button", className: "different", textContent: "Suggest a different fix",
+    title: `Ask ${provider.name} again, telling it what it already suggested`
+  });
+  different.addEventListener("click", () => {
+    suggestFix(item, button, box, [...previous, answer]).catch((err) => showFixFailure(box, err));
+  });
   if (!answer.edits.length) {
     const none = document.createElement("div");
     none.className = "fix-note";
     none.textContent = `${provider.name} proposes no edit to these lines.`;
-    box.append(none);
+    const acts = document.createElement("div");
+    acts.className = "acts";
+    acts.append(different);
+    box.append(none, acts);
     return;
   }
   const diff = document.createElement("div");
@@ -756,7 +772,7 @@ function showFix(item, target, answer, shown, box, provider) {
       apply.disabled = false;
     }
   });
-  acts.append(apply);
+  acts.append(apply, different);
   box.append(diff, acts, note);
 }
 

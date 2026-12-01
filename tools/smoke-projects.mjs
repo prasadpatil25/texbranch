@@ -656,6 +656,42 @@ async function run() {
   await page(`document.querySelector("#logsList .log-card.error .go").click(); true`);
   record("its jump puts the editor on that line",
     await waitFor("goto", `(() => { const v = window.__smoke.view; return v.state.doc.lineAt(v.state.selection.main.head).number === 3; })()`, 5000));
+  // Suggest fix, with Chrome's built-in model stood in for: what it is sent,
+  // its answer as a diff, Apply through the editor, and Ctrl+Z.
+  record("no Suggest fix before a model is chosen", await page(`!document.querySelector("#logsList .log-card.error .fix-btn")`));
+  await page(`(() => {
+    const line3 = window.__smoke.view.state.doc.line(3).text;
+    window.__fixAsked = [];
+    Object.defineProperty(window, "LanguageModel", { configurable: true, value: {
+      async availability() { return "available"; },
+      async create(o) { return { async prompt(user) { window.__fixAsked.push({ system: o.initialPrompts[0].content, user });
+        return JSON.stringify({ explanation: "The command needs a package.", edits: [{ line: 3, old: line3, new: line3 + " % fixed" }] }); }, destroy() {} }; }
+    } });
+    localStorage.setItem("rrd.fix", JSON.stringify({ provider: "chrome" }));
+    localStorage.removeItem("rrd.fix.consent");
+    document.getElementById("logsList").replaceChildren();
+    document.querySelector('#logsView [data-level="error"]').click();
+    return true;
+  })()`);
+  record("choosing a model offers Suggest fix on an error", await page(`!!document.querySelector("#logsList .log-card.error .fix-btn")`));
+  await page(`document.querySelector("#logsList .log-card.error .fix-btn").click(); true`);
+  record("the first ask says what will be sent, and to whom",
+    await waitFor("consent", `/This sends to Chrome's built-in model.*lines 1-\\d+ of main\\.tex.*nothing leaves it/.test(document.querySelector("#logsList .log-card.error .fix-box")?.textContent || "")`, 8000));
+  record("nothing was sent before the answer", await page(`window.__fixAsked.length === 0`));
+  await page(`[...document.querySelectorAll("#logsList .log-card.error .fix-box button")].find(b => b.textContent === "Send").click(); true`);
+  record("the model is sent the error and the numbered lines around it",
+    await waitFor("asked", `window.__fixAsked.length === 1 && /Error at line 3: Undefined control sequence\\./.test(window.__fixAsked[0].user) && /\\n   3\\| /.test(window.__fixAsked[0].user)`, 8000));
+  record("its answer shows as an explanation and a diff of line 3",
+    await waitFor("answer", `(() => { const b = document.querySelector("#logsList .log-card.error .fix-box"); return !!b && /needs a package/.test(b.textContent) && /main\\.tex, line 3/.test(b.querySelector(".fix-diff")?.textContent || ""); })()`, 8000));
+  const lineBefore = await page(`window.__smoke.view.state.doc.line(3).text`);
+  await page(`[...document.querySelectorAll("#logsList .log-card.error .fix-box button")].find(b => b.textContent === "Apply").click(); true`);
+  record("Apply edits the line in the editor",
+    await waitFor("applied", `window.__smoke.view.state.doc.line(3).text.endsWith(" % fixed")`, 8000));
+  record("and says Ctrl+Z takes it back", /Ctrl\+Z takes it back/.test(await page(`document.querySelector("#logsList .log-card.error .fix-note").textContent`)));
+  await click('#edtools [data-cmd="undo"]');
+  record("which it does", (await page(`window.__smoke.view.state.doc.line(3).text`)) === lineBefore);
+  await page(`localStorage.removeItem("rrd.fix"); localStorage.removeItem("rrd.fix.consent"); delete window.LanguageModel; document.querySelector('#logsView [data-level="all"]').click(); true`);
+
   await page(`document.dispatchEvent(new CustomEvent("rrd-diagnostics", { detail: { fresh: true, pdf: true, job: "main", items: [] } })); true`);
   record("the next compile that writes a PDF shows it again, the badge gone",
     await page(`document.getElementById("logsView").hidden && document.getElementById("logsBadge").hidden`));

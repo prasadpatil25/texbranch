@@ -5342,7 +5342,7 @@ async function runCompile({ onlyIfCurrent = false } = {}) {
     }
     state.shownJob = result.job;
 
-    const pages = result.log.pages === null ? "no pages" : `${result.log.pages} pages`;
+    const pages = result.log.pages === null ? "no pages" : `${result.log.pages} ${result.log.pages === 1 ? "page" : "pages"}`;
     const errors = result.log.errors.length;
     const cites = result.log.citations.length;
     $("compilestate").textContent = errors

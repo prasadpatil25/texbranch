@@ -72,6 +72,7 @@
   --accent: #14685A; --accent-ink: #FFFFFF; --accent-soft: #DBEAE5;
   --warn: #8A6318; --warn-soft: #F0E6CE;
   --crit: #8E4230; --crit-soft: #F2DDD7;
+  --info: #2F5F8A; --info-soft: #DCE6F0;
   --code-bg: #E8EDEB;
   --chrome: #E3E9E7; --chrome-ink: #24302D; --chrome-hover: #D3DCD9;
   --pdf-bg: #D9E0DD;
@@ -86,6 +87,7 @@
     --accent: #55C4A6; --accent-ink: #08130F; --accent-soft: #16322B;
     --warn: #D6A751; --warn-soft: #2C2617;
     --crit: #DD8A72; --crit-soft: #32201B;
+    --info: #84B3DE; --info-soft: #172534;
     --code-bg: #18231F;
     --chrome: #0A100E; --chrome-ink: #D3DDD9; --chrome-hover: #1A2521;
     --pdf-bg: #26302D;
@@ -100,6 +102,7 @@
   --accent: #55C4A6; --accent-ink: #08130F; --accent-soft: #16322B;
   --warn: #D6A751; --warn-soft: #2C2617;
   --crit: #DD8A72; --crit-soft: #32201B;
+  --info: #84B3DE; --info-soft: #172534;
   --code-bg: #18231F;
   --chrome: #0A100E; --chrome-ink: #D3DDD9; --chrome-hover: #1A2521;
   --pdf-bg: #26302D;
@@ -401,6 +404,58 @@ main.only-editor #editorGrip, main.only-pdf #editorGrip { display: none; }
 #searchCount { min-width: 40px; color: var(--ink-3); white-space: nowrap; }
 #pdfnotice { padding: 5px 10px; font-size: 12.5px; background: var(--warn-soft); color: var(--warn); border-bottom: 1px solid var(--rule-soft); }
 #pdfnotice[hidden] { display: none; }
+
+/* --- the log view, in place of the PDF (editor-shell.js) ------------------------ */
+/* The strip under the editor is the classic page's; here the log view
+   replaces it. tex.js still fills it: the rail's error badge counts it. */
+#diagnostics { display: none !important; }
+#logsBtn { position: relative; }
+#logsBtn[aria-pressed="true"] { background: var(--accent-soft) !important; color: var(--accent) !important; }
+.logs-badge {
+  position: absolute; top: -3px; right: -5px; min-width: 16px; height: 16px; padding: 0 4px;
+  border-radius: 999px; font-size: 10.5px; font-weight: 700; line-height: 16px; text-align: center;
+  background: var(--crit); color: var(--surface); pointer-events: none;
+}
+.logs-badge.warning { background: var(--warn); }
+.logs-badge[hidden] { display: none; }
+#pdfpane.logs-open > .pdftools, #pdfpane.logs-open > #pdfwrap,
+#pdfpane.logs-open > .pdf-empty, #pdfpane.logs-open > #pdfnotice { display: none !important; }
+#logsView { flex: 1; min-height: 0; display: flex; flex-direction: column; background: var(--surface); }
+#logsView[hidden] { display: none; }
+.logs-head { flex: none; display: flex; align-items: center; gap: 12px; flex-wrap: wrap; padding: 6px 10px; border-bottom: 1px solid var(--rule); }
+#logsBack { padding: 3px 10px; border: 1px solid var(--rule); border-radius: 999px; background: var(--surface); color: var(--ink); font-size: 12.5px; cursor: pointer; }
+#logsBack:hover { border-color: var(--ink-3); }
+.logs-tabs { display: flex; gap: 2px; flex-wrap: wrap; }
+.logs-tabs button { padding: 3px 8px; border: 0; background: none; color: var(--ink-2); border-radius: 6px; font-size: 12.5px; cursor: pointer; }
+.logs-tabs button:hover { background: var(--surface-2); }
+.logs-tabs button[aria-selected="true"] { background: var(--surface-2); color: var(--ink); font-weight: 600; }
+.logs-tabs button span { display: inline-block; min-width: 18px; margin-left: 2px; padding: 0 5px; border-radius: 999px; background: var(--surface-2); color: var(--ink-2); font-size: 11px; font-weight: 600; text-align: center; }
+.logs-tabs button[aria-selected="true"] span { background: var(--surface); }
+.logs-tabs button[data-level="error"] span.some { background: var(--crit-soft); color: var(--crit); }
+.logs-tabs button[data-level="warning"] span.some { background: var(--warn-soft); color: var(--warn); }
+.logs-tabs button[data-level="info"] span.some { background: var(--info-soft); color: var(--info); }
+#logsList { flex: 1; min-height: 0; overflow: auto; padding: 8px 10px; display: flex; flex-direction: column; gap: 6px; }
+.log-card {
+  display: grid; grid-template-columns: minmax(0, 1fr) auto; column-gap: 8px; row-gap: 2px;
+  padding: 7px 8px 7px 10px; border: 1px solid var(--rule-soft); border-left: 4px solid var(--rule);
+  border-radius: 6px; background: var(--surface);
+}
+.log-card.error { border-left-color: var(--crit); }
+.log-card.warning { border-left-color: var(--warn); }
+.log-card.info { border-left-color: var(--info); }
+.log-card .msg { grid-column: 1; font-size: 13px; line-height: 1.4; overflow-wrap: anywhere; }
+.log-card.error .msg { color: var(--crit); }
+.log-card.warning .msg { color: var(--warn); }
+.log-card.info .msg { color: var(--info); }
+.log-card .count { margin-left: 6px; padding: 0 6px; border-radius: 999px; background: var(--surface-2); color: var(--ink-2); font-size: 11px; font-weight: 600; }
+.log-card .where { grid-column: 1; font-size: 11.5px; color: var(--ink-3); font-family: "IBM Plex Mono", ui-monospace, Consolas, monospace; overflow-wrap: anywhere; }
+.log-card .go { grid-column: 2; grid-row: 1 / span 2; align-self: center; }
+.log-card .hint { grid-column: 1 / -1; margin-top: 5px; padding: 6px 8px; border-radius: 4px; background: var(--surface-2); color: var(--ink-2); font-size: 12.5px; line-height: 1.45; }
+.log-card .hint code { font-family: "IBM Plex Mono", ui-monospace, Consolas, monospace; background: var(--surface); padding: 0 3px; border-radius: 3px; }
+.log-card .hint button { margin-left: 4px; padding: 0 7px; font-size: 11px; border: 1px solid var(--rule); border-radius: 4px; background: var(--surface); color: var(--ink); cursor: pointer; }
+.logs-empty { margin: 24px auto; color: var(--ink-3); font-size: 13px; text-align: center; }
+.logs-foot { flex: none; padding: 6px 10px; border-top: 1px solid var(--rule-soft); }
+button.link { border: 0; background: none; padding: 0; color: var(--accent); font-size: 12.5px; text-decoration: underline; cursor: pointer; }
 #pdfwrap { flex: 1; min-height: 0; overflow: auto; scrollbar-gutter: stable; background: var(--pdf-bg); outline: none; }
 #pdfpages { position: relative; margin: 0 auto; }
 .pdfpage { position: absolute; background: #fff; box-shadow: 0 1px 8px rgba(0,0,0,.28); cursor: pointer; overflow: hidden; }
@@ -771,6 +826,7 @@ dialog form { text-align: right; margin-top: 8px; }
                 </div>
               </span>
             </span>
+            <button id="logsBtn" class="icon logs-btn" type="button" aria-pressed="false" title="Logs and problems: the last compile's errors, warnings and notes. Click again for the PDF."><svg class="i" viewBox="0 0 24 24"><path d="M7 4h7l4 4v12H7z"/><path d="M14 4v4h4M10 12h5M10 16h5"/></svg><span class="logs-badge" id="logsBadge" hidden></span></button>
             <button id="tryWasm" class="hint" hidden title="Compile this document with BusyTeX in this tab: TeX Live 2026's own pdfTeX and XeTeX as WebAssembly, many times faster than the machine on a heavy document. Its first use downloads about 340 MB, which the browser keeps.">Compile in the tab</button>
             <span id="compilestate" title="Click for the last compile's full log"></span>
             <span class="spacer"></span>
@@ -795,6 +851,21 @@ dialog form { text-align: right; margin-top: 8px; }
             </span>
           </div>
           <div id="pdfnotice" hidden></div>
+          <!-- The last compile's messages, in place of the PDF while open
+               (editor-shell.js, from tex.js's "rrd-diagnostics"). -->
+          <div id="logsView" hidden>
+            <div class="logs-head">
+              <button id="logsBack" type="button" title="Back to the PDF (Esc)">Back to PDF</button>
+              <div class="logs-tabs" role="tablist">
+                <button role="tab" data-level="all" aria-selected="true">All logs <span></span></button>
+                <button role="tab" data-level="error" aria-selected="false">Errors <span></span></button>
+                <button role="tab" data-level="warning" aria-selected="false">Warnings <span></span></button>
+                <button role="tab" data-level="info" aria-selected="false" title="Overfull and underfull boxes: lines TeX could not set within the margins, or set loosely. Layout to look at, not faults.">Info <span></span></button>
+              </div>
+            </div>
+            <div id="logsList"></div>
+            <div class="logs-foot"><button id="logsRaw" type="button" class="link" title="The whole log, as the engine wrote it, in the panel below">Raw log</button></div>
+          </div>
           <div id="pdfwrap" tabindex="-1"><div id="pdfpages"></div></div>
           <div class="pdf-empty" id="pdfEmpty">Compile to see the PDF here.<br>Ctrl+Enter in the editor does the same.</div>
           <div id="passes"></div>

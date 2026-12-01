@@ -12,8 +12,9 @@
 
 import {
   SaveGate, DirtyPaths, Buffers, FileCopies, PendingSaves, isBinary, projectFile, placeDiagnostics,
-  previewKind, guestChanges, renames, filesUnder, checkNewPath, isCompiledPdf
+  listDiagnostics, diagnosticCounts, previewKind, guestChanges, renames, filesUnder, checkNewPath, isCompiledPdf
 } from "./tex/editing.js";
+import { parse as parseLog } from "./tex/log.js";
 import { candidates as mainCandidates, chooseMain, needsSources, isDocument, jobOf } from "./tex/maindoc.js";
 
 let passed = 0, failed = 0;
@@ -262,6 +263,55 @@ console.log("\nwhich gutter a compile message belongs in");
   eq("a hint rides along to the gutter, on the file the error is placed in",
      placeDiagnostics([{ ...items[1], hint: "A math-only symbol is outside math mode." }], { open: "main.tex", main: "main.tex", files }),
      [{ severity: "error", message: "Missing $ inserted", line: 12, hint: "A math-only symbol is outside math mode." }]);
+}
+
+// --------------------------------------------------------------- the log view's list
+
+console.log("\nwhat a compile reported, as the panel and the log view list it");
+{
+  // A log in GitHub's file:line form: an undefined command, a fontspec miss
+  // whose message is in its (fontspec) lines, a warning, boxes, a rerun
+  // request and the undefined-references summary.
+  const log = parseLog([
+    "This is XeTeX, Version 3.141592653-2.6-0.999998 (TeX Live 2026) (preloaded format=xelatex)",
+    "(./main.tex",
+    "./main.tex:9: Undefined control sequence.",
+    "l.9 \\toprule",
+    "",
+    "./main.tex:12: Package fontspec Error: ",
+    "(fontspec)                The font \"Georgia\" cannot be found; this may be but",
+    "(fontspec)                usually is not a fontspec bug.",
+    "",
+    "l.12 \\setmainfont{Georgia}",
+    "",
+    "LaTeX Font Warning: Font shape `TU/ptm/m/n' undefined",
+    "(Font)              using `TU/lmr/m/n' instead on input line 14.",
+    "",
+    "Overfull \\hbox (1.98949pt too wide) in paragraph at lines 87--87",
+    "[]\\TU/lmr/m/n/10 x",
+    "",
+    "Underfull \\hbox (badness 10000) in paragraph at lines 90--91",
+    "",
+    "Underfull \\hbox (badness 10000) in paragraph at lines 90--91",
+    "",
+    "LaTeX Warning: Label(s) may have changed. Rerun to get cross-references right.",
+    "",
+    "LaTeX Warning: There were undefined references.",
+    ")"
+  ].join("\n"));
+  const items = listDiagnostics(log);
+  eq("errors, warnings and info, in the log's order, rerun requests and the summary left out",
+     items.map((i) => i.severity), ["error", "error", "warning", "info", "info"]);
+  eq("an undefined command carries its package hint and the line to add",
+     [items[0].message, items[0].line, items[0].add], ["Undefined control sequence.", 9, "\\usepackage{booktabs}"]);
+  check("a package error that ends at its colon reads its first sentence",
+        items[1].message === "Package fontspec Error: The font \"Georgia\" cannot be found." && /Gelasio/.test(items[1].hint), JSON.stringify(items[1]));
+  check("a warning has no hint", items[2].hint === undefined && items[2].add === undefined);
+  eq("overfull and underfull boxes are info, a repeat counted once",
+     items.slice(3).map((i) => [i.message.split(" ")[0], i.count]), [["Overfull", 1], ["Underfull", 2]]);
+  eq("the tabs' counts", diagnosticCounts(items), { all: 5, error: 2, warning: 1, info: 2 });
+  eq("a clean compile lists nothing", [listDiagnostics(parseLog("This is pdfTeX\nOutput written on main.pdf (1 page, 9 bytes).\n")),
+     diagnosticCounts([])], [[], { all: 0, error: 0, warning: 0, info: 0 }]);
 }
 
 // --------------------------------------------------------------- main document

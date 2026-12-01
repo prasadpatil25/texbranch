@@ -169,7 +169,7 @@ Get-ChildItem src/test*.mjs | ForEach-Object { node $_.FullName }   # all of the
 Each prints `N passed, 0 failed` and exits non-zero on failure. There is no
 shared test library: each file defines its own `check(name, ok, detail)` /
 `eq` / `same` helpers and a header comment saying why the suite exists. Follow
-that shape when adding one. Current state: 53 suites, 4031 assertions, no
+that shape when adding one. Current state: 53 suites, 4046 assertions, no
 network, no tokens (`test-fake-github.mjs` self-skips with a reason when there
 is no POSIX shell; `test-tex-xz.mjs` compares with the system's `xz` -- Git
 Bash has one, PowerShell's PATH usually not -- and without it runs 5 of its
@@ -965,7 +965,22 @@ font TeX Live does not carry and the family that takes its place,
 metric-compatible where one exists (Georgia is Gelasio; `font` on the
 parsed error, joined across the wrap); and TeX's common messages in plain
 words. The idea is Overleaf's; its rules are AGPL-3.0 and this app MIT, so
-none of them were copied. **Stop on first error** (`#haltOnError`, in both
+none of them were copied. **The list is one function** (`listDiagnostics()`
+in `src/tex/editing.js`): errors with their hints, warnings, and **info**
+-- overfull and underfull boxes, apart as Overleaf has them, so a thesis's
+dozens of boxes do not bury the one undefined reference -- repeats
+collapsed. tex.html shows it as the strip under the editor; **editor.html
+shows it as a log view in the PDF pane** (editor-shell.js): a button beside
+Compile whose badge is the error count (the warning count when there are
+none) swaps the PDF for All / Errors / Warnings / Info tabs and one card an
+entry (the message, its file and line, a jump to it, the hint with Copy),
+and back. tex.js publishes the list as an `rrd-diagnostics` event, with
+whether the compile left a PDF and whether it is a compile's own answer
+(`fresh`), and answers the jump's `rrd-goto` (`gotoDiagnostic()`, the
+strip's own click); the view opens by itself for a compile that failed with
+no PDF and closes when a later one writes one. The strip is hidden in
+editor.html, not removed: tex.js fills it on both pages, and the rail's
+error badge counts it. **Stop on first error** (`#haltOnError`, in both
 pages; this browser's `tex.haltOnError`, off by default) stops every engine
 at the first error, with no PDF: the machine's passes run with
 `-halt-on-error` (`haltOnError` in `compile()`, the nested compile too),

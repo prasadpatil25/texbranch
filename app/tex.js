@@ -50,8 +50,7 @@ import { idbSeedStore, takeSeed, dropSeed } from "../src/tex/seed.js";
 import { labelsFromAux, plan as xrefPlan } from "../src/tex/xref.js";
 import { ContainerCache, idbContainerStore, indexDigest } from "../src/tex/container-cache.js";
 import { ENGINES, COMPILERS as PROJECT_COMPILERS, mainName, updateMeta, setSettings } from "../src/tex/meta.js";
-import { shellEscapeNotes, machineReason, engineMismatch, collapseRepeats, parse as parseTexLog } from "../src/tex/log.js";
-import { hintFor } from "../src/tex/hints.js";
+import { shellEscapeNotes, machineReason, engineMismatch, parse as parseTexLog } from "../src/tex/log.js";
 import { ActionsBuilder, BuildError, supportsActions, WORKFLOW_PATH } from "../src/tex/actions.js";
 import { chktexCommand, parseChktex, REPORT_ON_DISK } from "../src/tex/lint.js";
 import { SyncPlanner } from "../src/tex/syncplan.js";
@@ -64,7 +63,7 @@ import {
 } from "../src/tex/viewer.js";
 import {
   SaveGate, DirtyPaths, Buffers, FileCopies, PendingSaves, isBinary, projectFile, placeDiagnostics,
-  previewKind, guestChanges, renames, filesUnder, checkNewPath, isCompiledPdf
+  listDiagnostics, previewKind, guestChanges, renames, filesUnder, checkNewPath, isCompiledPdf
 } from "../src/tex/editing.js";
 import { candidates as mainCandidates, chooseMain, needsSources, isDocument, jobOf } from "../src/tex/maindoc.js";
 import { glance } from "../src/tex/glance.js";
@@ -3188,7 +3187,7 @@ async function showMainPdf() {
     state.synctexDoc = kept.result.synctex;
     pdfNotice(`The last compile of ${job}.tex, from ${kept.at.toLocaleTimeString()}; edits since then show once you compile.`);
     await showPdf(kept.result.pdf);
-    showDiagnostics(kept.result.log, job);
+    showDiagnostics(kept.result.log, job, { pdf: !!kept.result.pdf });
     enable(["downloadPdf"], true);
     enable(["showInPdf"], !!state.synctexDoc);
     return;
@@ -5278,7 +5277,7 @@ async function runCompile({ onlyIfCurrent = false } = {}) {
                preambleModule.formatEligible({ job, compiler })) {
       dumpAfter = { job, compiler };
     }
-    showDiagnostics(result.log, result.job);
+    showDiagnostics(result.log, result.job, { pdf: !!result.pdf, fresh: true });
     showPasses(result);
     // The panel leaves rerun requests out -- the chain acts on them -- but one
     // the last pass still made means the pass ceiling came first, and the
@@ -6130,29 +6129,40 @@ function applyDiagnostics() {
   ]));
 }
 
-function showDiagnostics(logResult, job) {
-  const items = [];
-  for (const error of logResult.errors) {
-    // A package error whose first line ends at its colon (fontspec's) says
-    // what went wrong in its `(name)` lines: the first sentence of them.
-    const message = /:\s*$/.test(error.message) && error.more
-      ? `${error.message.trim()} ${error.more.split(/(?<=[.;])\s/)[0].replace(/;$/, ".")}`
-      : error.message;
-    const hint = hintFor(error, logResult);
-    items.push({ severity: "error", line: error.line, file: error.file, message,
-                 ...(hint ? { hint: hint.text, add: hint.add } : {}) });
+/**
+ * Go to where a diagnostic points: a project file opens at its line, a
+ * message without a file belongs to the compiled document, and one about a
+ * package lands on the compiled document without its line, which counts
+ * lines of the package. The gutter places them the same way. The list here
+ * and editor.html's log view (its "rrd-goto" event) both come here.
+ */
+async function gotoDiagnostic(item) {
+  const own = projectFile(item.file, state.files);
+  const target = own ?? diagnosticsState.main;
+  if (target && target !== state.currentFile && state.files.includes(target)) {
+    if (!await openFile(target).catch((err) => { report(err); return false; })) return;
   }
-  for (const warning of logResult.warnings) {
-    // A rerun request is the chain's business, and the undefined summary
-    // repeats the warnings that name each reference.
-    if (warning.kind === "rerun" || warning.kind === "undefined") continue;
-    items.push({ severity: "warning", line: warning.line, file: warning.file, message: warning.message });
-  }
-  // A cascade -- an error a character at a time -- is one row with a count.
-  const shown = collapseRepeats(items);
+  if (own || !item.file) gotoLine(item.line);
+}
+document.addEventListener("rrd-goto", (event) => { gotoDiagnostic(event.detail || {}).catch(report); });
+
+/**
+ * The last compile's messages, in the list under the editor (the classic
+ * page shows it; editor.html hides it), in the gutter, and to editor.html's
+ * log view as an "rrd-diagnostics" event: the list (listDiagnostics() in
+ * src/tex/editing.js), the job, whether the compile left a PDF, and
+ * whether it is a compile's own answer (`fresh`) rather than a document's
+ * earlier result shown again, so the view opens by itself only for a
+ * compile that failed with no PDF.
+ */
+function showDiagnostics(logResult, job, { pdf = true, fresh = false } = {}) {
+  const shown = listDiagnostics(logResult);
   diagnosticsState.items = shown;
   diagnosticsState.main = `${job}.tex`;
   applyDiagnostics();
+  document.dispatchEvent(new CustomEvent("rrd-diagnostics", {
+    detail: { items: shown.map((item) => ({ ...item })), job, pdf: !!pdf, fresh: !!fresh }
+  }));
 
   const el = $("diagnostics");
   el.innerHTML = "";
@@ -6198,18 +6208,7 @@ function showDiagnostics(logResult, job) {
       message.append(hint);
     }
     row.append(where, message);
-    row.addEventListener("click", async () => {
-      // Same placement as the gutter: a project file opens at its line, a
-      // message without a file belongs to the compiled document, and one about
-      // a package lands on the compiled document without its line, which
-      // counts lines of the package.
-      const own = projectFile(item.file, state.files);
-      const target = own ?? diagnosticsState.main;
-      if (target && target !== state.currentFile && state.files.includes(target)) {
-        if (!await openFile(target).catch((err) => { report(err); return false; })) return;
-      }
-      if (own || !item.file) gotoLine(item.line);
-    });
+    row.addEventListener("click", () => { gotoDiagnostic(item).catch(report); });
     el.appendChild(row);
   }
 }

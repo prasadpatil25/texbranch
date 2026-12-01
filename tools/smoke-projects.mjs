@@ -616,6 +616,42 @@ async function run() {
   const state = await page(`document.getElementById("compilestate").textContent`);
   record("its citation and references resolve", !/undefined|\?\?|error/i.test(state), state);
 
+  section("the log view, in place of the PDF");
+  // The compile's own list, as tex.js published it: the view lists what the
+  // classic strip (hidden here, still filled) lists.
+  const stripRows = await page(`document.querySelectorAll("#diagnostics .d.error, #diagnostics .d.warning, #diagnostics .d.info").length`);
+  await click("#logsBtn");
+  record("the logs button turns the PDF pane into the log view",
+    await page(`!document.getElementById("logsView").hidden && document.getElementById("pdfpane").classList.contains("logs-open") && getComputedStyle(document.getElementById("pdfwrap")).display === "none"`));
+  const logsListed = await page(`Number(document.querySelector('#logsView [data-level="all"] span').textContent)`);
+  record("listing what the compile reported", logsListed === stripRows, `${logsListed} listed, ${stripRows} in the strip`);
+  record("the strip under the editor is not shown here", await page(`getComputedStyle(document.getElementById("diagnostics")).display === "none"`));
+  await click("#logsBack");
+  record("Back to PDF shows the PDF again", await page(`document.getElementById("logsView").hidden && getComputedStyle(document.getElementById("pdfwrap")).display !== "none"`));
+  // A failed compile, as tex.js announces one: errors and no PDF.
+  await page(`document.dispatchEvent(new CustomEvent("rrd-diagnostics", { detail: { fresh: true, pdf: false, job: "main", items: [
+    { severity: "error", message: "Undefined control sequence.", file: "main.tex", line: 3, count: 1,
+      hint: "\\\\toprule comes from the booktabs package, which is not loaded. Add it to the preamble.", add: "\\\\usepackage{booktabs}" },
+    { severity: "warning", message: "LaTeX Font Warning: Font shape undefined", file: "main.tex", line: null, count: 1 },
+    { severity: "info", message: "Overfull \\\\hbox (1.9pt too wide) in paragraph at lines 5--5", file: "main.tex", line: 5, count: 2 }
+  ] } })); true`);
+  record("a compile that failed with no PDF opens the log view by itself", await page(`!document.getElementById("logsView").hidden`));
+  record("the badge says one error, in the error colour",
+    await page(`(() => { const b = document.getElementById("logsBadge"); return !b.hidden && b.textContent === "1" && !b.classList.contains("warning"); })()`));
+  record("the tabs count each level", (await page(`[...document.querySelectorAll("#logsView .logs-tabs span")].map(s => s.textContent).join()`)) === "3,1,1,1");
+  record("the error's card carries its hint and the line to copy",
+    await page(`(() => { const c = document.querySelector("#logsList .log-card.error"); return !!c && /booktabs package/.test(c.querySelector(".hint").textContent) && c.querySelector(".hint code").textContent === "\\\\usepackage{booktabs}"; })()`));
+  record("a repeat shows its count", await page(`document.querySelector("#logsList .log-card.info .count")?.textContent === "×2"`));
+  await page(`document.querySelector('#logsView [data-level="info"]').click(); true`);
+  record("the Info tab lists the boxes alone", await page(`[...document.querySelectorAll("#logsList .log-card")].map(c => c.className).join() === "log-card info"`));
+  await page(`document.querySelector('#logsView [data-level="all"]').click(); true`);
+  await page(`document.querySelector("#logsList .log-card.error .go").click(); true`);
+  record("its jump puts the editor on that line",
+    await waitFor("goto", `(() => { const v = window.__smoke.view; return v.state.doc.lineAt(v.state.selection.main.head).number === 3; })()`, 5000));
+  await page(`document.dispatchEvent(new CustomEvent("rrd-diagnostics", { detail: { fresh: true, pdf: true, job: "main", items: [] } })); true`);
+  record("the next compile that writes a PDF shows it again, the badge gone",
+    await page(`document.getElementById("logsView").hidden && document.getElementById("logsBadge").hidden`));
+
   section("the editor's menus, toolbar, layout and panels");
   const doc = () => page(`window.__smoke.view.state.doc.toString()`);
   const before = await doc();

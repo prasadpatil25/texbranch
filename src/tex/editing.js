@@ -20,6 +20,8 @@
 
 import { safePath } from "./files.js";
 import { isBuildOutput, isTreePath } from "./project.js";
+import { collapseRepeats } from "./log.js";
+import { hintFor } from "./hints.js";
 
 /**
  * Whether a save left the buffer clean. Every edit bumps a revision; a save
@@ -242,6 +244,50 @@ export function projectFile(name, files) {
   if (!name) return null;
   const norm = name.replace(/\\/g, "/").replace(/^(\.\/)+/, "").replace(/^\/project\//, "");
   return files.includes(norm) ? norm : null;
+}
+
+/**
+ * What a compile reported, as the panel and the log view list it: errors
+ * (each with its hint, src/tex/hints.js), warnings, and info -- overfull and
+ * underfull boxes, which are layout to look at, not faults, and which
+ * Overleaf lists apart for the same reason: counted as warnings, a thesis's
+ * dozens of boxes buried the one undefined reference. A rerun request is the
+ * chain's business and the undefined summary repeats the warnings that name
+ * each reference, so neither is listed. A cascade -- an error a character at
+ * a time -- is one entry with a count (collapseRepeats()).
+ *
+ * @param {{errors: Array<Object>, warnings: Array<Object>}} log from log.js parse()
+ * @returns {Array<{severity: "error"|"warning"|"info", message: string, file: string|null,
+ *   line: number|null, count: number, hint?: string, add?: string}>}
+ */
+export function listDiagnostics(log) {
+  const items = [];
+  for (const error of log.errors || []) {
+    // A package error whose first line ends at its colon (fontspec's) says
+    // what went wrong in its `(name)` lines: the first sentence of them.
+    const message = /:\s*$/.test(error.message) && error.more
+      ? `${error.message.trim()} ${error.more.split(/(?<=[.;])\s/)[0].replace(/;$/, ".")}`
+      : error.message;
+    const hint = hintFor(error, log);
+    items.push({ severity: "error", line: error.line, file: error.file, message,
+                 ...(hint ? { hint: hint.text, ...(hint.add ? { add: hint.add } : {}) } : {}) });
+  }
+  for (const warning of log.warnings || []) {
+    if (warning.kind === "rerun" || warning.kind === "undefined") continue;
+    const severity = warning.kind === "overfull" || warning.kind === "underfull" ? "info" : "warning";
+    items.push({ severity, line: warning.line, file: warning.file, message: warning.message });
+  }
+  return collapseRepeats(items);
+}
+
+/**
+ * How many entries of each level a list holds, repeats counted once: what
+ * the log view's tabs say.
+ */
+export function diagnosticCounts(items) {
+  const counts = { all: items.length, error: 0, warning: 0, info: 0 };
+  for (const item of items) counts[item.severity] = (counts[item.severity] || 0) + 1;
+  return counts;
 }
 
 /**

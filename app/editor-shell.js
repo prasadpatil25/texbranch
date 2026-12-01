@@ -23,6 +23,7 @@ import { insertion, INSERTIONS, HEADINGS, STYLES } from "../src/tex/insert.js";
 import { titleOf, readAuth } from "../src/tex/projects.js";
 import { isBuildOutput } from "../src/tex/project.js";
 import { isDocument } from "../src/tex/maindoc.js";
+import { diagnosticCounts } from "../src/tex/editing.js";
 import { storageReport, keepStorage, clearBusytexCopy } from "../src/tex/busytex-cache.js";
 
 const $ = (id) => document.getElementById(id);
@@ -427,6 +428,134 @@ new MutationObserver(() => {
   $("errBadge").hidden = n === 0;
   $("errBadge").textContent = n > 99 ? "99+" : String(n);
 }).observe($("diagnostics"), { childList: true, subtree: true });
+
+// ------------------------------------------------------------------ the log view
+// Overleaf's shape: a button beside Compile, its badge the error count (the
+// warning count when there are none), turns the PDF pane into the last
+// compile's messages -- All, Errors, Warnings, Info, one card each, a jump to
+// the source line, the hint under an error -- and back. tex.js publishes the
+// list ("rrd-diagnostics", listDiagnostics() in src/tex/editing.js) and
+// answers the jump ("rrd-goto"); the classic page keeps its strip instead.
+const logs = { items: [], level: "all", auto: false };
+const logsOpen = () => !$("logsView").hidden;
+function setLogs(open, { auto = false } = {}) {
+  $("logsView").hidden = !open;
+  $("pdfpane").classList.toggle("logs-open", open);
+  $("logsBtn").setAttribute("aria-pressed", String(open));
+  // Opened by a failed compile rather than by a click: the next compile
+  // that writes a PDF shows it again.
+  logs.auto = open && auto;
+  if (open) $("logsList").focus({ preventScroll: true });
+}
+$("logsList").tabIndex = -1;
+$("logsBtn").addEventListener("click", () => setLogs(!logsOpen()));
+$("logsBack").addEventListener("click", () => setLogs(false));
+$("logsView").addEventListener("keydown", (event) => {
+  if (event.key === "Escape") { event.preventDefault(); setLogs(false); }
+});
+// The whole transcript: tex.js opens it from the status line.
+$("logsRaw").addEventListener("click", () => $("compilestate").click());
+for (const tab of $("logsView").querySelectorAll(".logs-tabs button")) {
+  tab.addEventListener("click", () => { logs.level = tab.dataset.level; renderLogs(); });
+}
+
+const GO_ICON = '<svg class="i" viewBox="0 0 24 24"><circle cx="12" cy="12" r="7"/><circle cx="12" cy="12" r="2"/><path d="M12 2v3M12 19v3M2 12h3M19 12h3"/></svg>';
+
+function logCard(item) {
+  const card = document.createElement("div");
+  card.className = `log-card ${item.severity}`;
+  const msg = document.createElement("div");
+  msg.className = "msg";
+  msg.textContent = item.message;
+  if (item.count > 1) {
+    const count = document.createElement("span");
+    count.className = "count";
+    count.textContent = `×${item.count}`;
+    count.title = `${item.count} in a row at this place`;
+    msg.append(count);
+  }
+  const where = document.createElement("div");
+  where.className = "where";
+  where.textContent = [item.file, item.line ? `line ${item.line}` : null].filter(Boolean).join(", ") || "the compile";
+  card.append(msg, where);
+  if (item.file || item.line) {
+    const go = document.createElement("button");
+    go.type = "button";
+    go.className = "icon go";
+    go.title = "Go to this place in the source";
+    go.setAttribute("aria-label", go.title);
+    go.innerHTML = GO_ICON;
+    go.addEventListener("click", () => {
+      document.dispatchEvent(new CustomEvent("rrd-goto", { detail: { file: item.file, line: item.line } }));
+    });
+    card.append(go);
+  }
+  if (item.hint) {
+    const hint = document.createElement("div");
+    hint.className = "hint";
+    hint.textContent = item.hint;
+    if (item.add) {
+      const code = document.createElement("code");
+      code.textContent = item.add;
+      const copy = document.createElement("button");
+      copy.type = "button";
+      copy.textContent = "Copy";
+      copy.title = "Copy this line, to paste into the preamble";
+      copy.addEventListener("click", () => {
+        navigator.clipboard?.writeText(item.add).then(() => { copy.textContent = "Copied"; },
+          () => { copy.textContent = "Select and copy"; });
+      });
+      hint.append(" ", code, " ", copy);
+    }
+    card.append(hint);
+  }
+  return card;
+}
+
+function renderLogs() {
+  const counts = diagnosticCounts(logs.items);
+  for (const tab of $("logsView").querySelectorAll(".logs-tabs button")) {
+    const n = counts[tab.dataset.level] || 0;
+    const span = tab.querySelector("span");
+    span.textContent = String(n);
+    span.classList.toggle("some", n > 0);
+    tab.setAttribute("aria-selected", String(tab.dataset.level === logs.level));
+  }
+  const badge = $("logsBadge");
+  const shown = counts.error || counts.warning;
+  badge.hidden = !shown;
+  badge.textContent = shown > 99 ? "99+" : String(shown);
+  badge.classList.toggle("warning", !counts.error && counts.warning > 0);
+  $("logsBtn").title = counts.error
+    ? `Logs and problems: ${counts.error} error${counts.error > 1 ? "s" : ""}. Click again for the PDF.`
+    : counts.warning
+      ? `Logs and problems: ${counts.warning} warning${counts.warning > 1 ? "s" : ""}. Click again for the PDF.`
+      : "Logs and problems: the last compile's errors, warnings and notes. Click again for the PDF.";
+  const list = $("logsList");
+  list.replaceChildren();
+  const items = logs.level === "all" ? logs.items : logs.items.filter((i) => i.severity === logs.level);
+  if (!items.length) {
+    const empty = document.createElement("div");
+    empty.className = "logs-empty";
+    empty.textContent = !logs.items.length ? "No problems reported."
+      : { error: "No errors.", warning: "No warnings.", info: "No overfull or underfull boxes." }[logs.level] || "Nothing here.";
+    list.append(empty);
+    return;
+  }
+  for (const item of items) list.append(logCard(item));
+}
+
+document.addEventListener("rrd-diagnostics", (event) => {
+  const { items = [], pdf = true, fresh = false } = event.detail || {};
+  logs.items = items;
+  renderLogs();
+  if (!fresh) return;
+  // A compile that failed and left no PDF has nothing else to show; one that
+  // wrote a PDF after such a failure shows it again, as Overleaf does.
+  if (!pdf && items.some((i) => i.severity === "error")) setLogs(true, { auto: true });
+  else if (pdf && logs.auto) setLogs(false);
+});
+renderLogs();
 
 // "Compile to see the PDF" until there is one to see.
 const showPdfHint = () => { $("pdfEmpty").hidden = !booted() || $("pdfpages").childElementCount > 0; };

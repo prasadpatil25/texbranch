@@ -174,6 +174,12 @@ svg.i { width: 16px; height: 16px; flex: none; fill: none; stroke: currentColor;
 .repo-create .hint { margin: 0 0 10px; }
 .repo-create .row { display: flex; align-items: center; gap: 10px; margin-bottom: 10px; }
 .repo-create .row .text { flex: 1; min-width: 0; }
+/* Invitations to the signed-in account (projects.js showInvitations()). */
+.invites { display: flex; flex-direction: column; gap: 6px; margin: 0 0 14px; }
+.invite { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; padding: 10px 12px; border: 1px solid var(--accent);
+  border-radius: 8px; background: var(--accent-soft); font-size: 13px; }
+.invite .what { flex: 1; min-width: 180px; }
+.invite .btn { padding: 4px 12px; }
 /* The repository step's ways in (projects.js repoMode()). */
 .repo-found { margin: 4px 0 14px; }
 .repo-new .linkish:first-child:last-child { margin: 0 0 12px; }
@@ -384,6 +390,7 @@ dialog p.body { margin: 0; color: var(--ink-2); }
       <h2 id="repoTitle">Choose a repository</h2>
       <p class="lead" id="repoLead">Your projects live here, one branch each. Use a repository you keep for papers; a private one is best.</p>
       <div id="repoMsg" class="msg" hidden></div>
+      <div class="invites" id="repoInvites" hidden></div>
       <div class="repo-found" id="repoFound" hidden>
         <button class="btn primary block" type="button" id="repoOpenFound"></button>
       </div>
@@ -466,6 +473,7 @@ dialog p.body { margin: 0; color: var(--ink-2); }
       <input type="search" id="search" placeholder="Search in all projects..." autocomplete="off" spellcheck="false">
     </label>
     <div id="banner" class="msg" hidden></div>
+    <div class="invites" id="appInvites" hidden></div>
     <div class="bulk" id="bulk" hidden>
       <span id="bulkCount"></span>
       <span class="spacer"></span>

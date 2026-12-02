@@ -66,7 +66,7 @@ console.log("the adapter renews a token that expires");
   const rejected = stubFetch((token) => token === "ghu_old" ? [401, { message: "Bad credentials" }] : [200, { login: "me" }]);
   const revoked = host({ expiresAt: clock + 3600e3 });
   eq("a 401 renews the token and asks again, once", [await revoked.account(), rejected, renewals.map((r) => r.force)],
-     [{ login: "me" }, ["ghu_old", "ghu_2"], [true]]);
+     [{ login: "me", name: "" }, ["ghu_old", "ghu_2"], [true]]);
 
   renewals.length = 0;
   stubFetch(() => [401, { message: "Bad credentials" }]);

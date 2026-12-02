@@ -241,6 +241,43 @@ export class Host {
    */
   async repositories() { throw new Error("not implemented"); }
 
+  // --- sharing ---------------------------------------------------------------
+  //
+  // A project is a branch, and a git host grants access to a repository, not
+  // to a branch: whoever is added can open every project in it. Each host
+  // says what it can do (`static sharingFeatures`): invite by email (GitLab),
+  // invitations the invited accept (GitHub; GitLab's and Forgejo's adds take
+  // effect at once). Every project needs write access to open, so people are
+  // added as writers ("Editor"); a reader role is a later step.
+
+  /** @returns {{email: boolean, invitations: boolean}} */
+  static get sharingFeatures() { return { email: false, invitations: false }; }
+
+  /**
+   * Who can reach the repository, and pending invitations.
+   * @returns {Promise<{people: Array<{id: string, login: string, name?: string, avatar?: string,
+   *   role: "owner"|"admin"|"write"|"read", pending: boolean}>, canManage: boolean, owner: string}>}
+   */
+  async sharing() { throw new Error("not implemented"); }
+
+  /** Add a person as a writer, by username (or email where the host invites by email). @returns {Promise<{login: string, pending: boolean}>} */
+  async invite() { throw new Error("not implemented"); }
+
+  /** Remove a person, or withdraw an invitation, as `sharing()` listed it. */
+  async removeAccess() { throw new Error("not implemented"); }
+
+  /** Invitations to repositories waiting for this account's answer. Works on an `account` host. */
+  async invitationsToMe() { return []; }
+
+  /** Accept or decline one. */
+  async answerInvitation() { throw new Error("not implemented"); }
+
+  /** The host's own page for the repository's access, for what the app cannot do. */
+  accessPage() { return null; }
+
+  /** The host's web address, from its API endpoint. */
+  webBase() { return this.endpoint.replace(/\/api\/v\d+\/?$/, ""); }
+
   // --- shared plumbing -------------------------------------------------------
 
   /**

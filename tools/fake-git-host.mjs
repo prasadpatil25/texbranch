@@ -19,6 +19,13 @@
 // - a tree path with an empty, ".", ".." or ".git" component is a 422
 //   "tree.path contains a malformed path component" for the whole tree.
 //
+// Sharing, as the projects page and the editor's Share dialog meet it: the
+// repository's collaborators and its pending invitations (PUT a username
+// invites, as GitHub does; "nobody-here" is no user), and invitations to
+// this account (`inviteMe()`), accepted or declined. Commits carry an author:
+// the signed-in login, or the name `actAs()` sets, so a driver can play a
+// second person editing the branch.
+//
 // Not modelled: eventual consistency (the suites' `staleReads` do that), rate
 // limits, the contents API's empty-repository seed. State lives for the life
 // of the process; `snapshot()` lets a driver look at it. Latency is modelled
@@ -60,6 +67,12 @@ export function createFakeGitHost({ owner = "smoke", repo = "rrd", login = "smok
   const runs = [];             // GitHub Actions runs
   const builds = [];           // what the fake runner compiled: inputs and the main document's text
   const created = [];          // what New repository asked for
+  const collaborators = new Map([[owner, "admin"]]);  // login -> role
+  const invitations = [];      // {id, login}: this repository's, pending
+  const toMe = [];             // {id, repo, from}: invitations to this account
+  let nextInvitation = 1;
+  let author = login;          // who the next commit is by (actAs())
+  const noContent = (res) => { res.writeHead(204); res.end(); };
 
   const prefix = `/repos/${owner}/${repo}`;
 
@@ -92,7 +105,8 @@ export function createFakeGitHost({ owner = "smoke", repo = "rrd", login = "smok
 
     if (method === "GET" && route === "/user") return json(res, 200, { login });
     if (method === "GET" && route === prefix) {
-      return json(res, 200, { full_name: `${owner}/${repo}`, private: true, permissions: { push: true }, default_branch: "main" });
+      return json(res, 200, { full_name: `${owner}/${repo}`, private: true, permissions: { push: true, admin: true },
+        owner: { login: owner, type: "User" }, default_branch: "main" });
     }
     // The projects page's New repository. This host holds one repository, so
     // making it under its own name answers as GitHub does for a new one
@@ -137,10 +151,45 @@ export function createFakeGitHost({ owner = "smoke", repo = "rrd", login = "smok
         refs: { pageInfo: { hasNextPage: false, endCursor: null }, nodes }
       } } });
     }
+    if (method === "GET" && route === "/user/repository_invitations") {
+      return json(res, 200, toMe.map((i) => ({ id: i.id, repository: { full_name: i.repo }, inviter: { login: i.from },
+        created_at: new Date(clock).toISOString() })));
+    }
+    let m0;
+    if ((m0 = route.match(/^\/user\/repository_invitations\/(\d+)$/)) && (method === "PATCH" || method === "DELETE")) {
+      const at = toMe.findIndex((i) => String(i.id) === m0[1]);
+      if (at < 0) return fail(res, 404, "Not Found");
+      toMe[at].answer = method === "PATCH" ? "accepted" : "declined";
+      toMe.splice(at, 1);
+      return noContent(res);
+    }
     if (!route.startsWith(`${prefix}/`)) return fail(res, 404, "Not Found");
     const rest = route.slice(prefix.length);
     let m;
 
+    if (method === "GET" && rest === "/collaborators") {
+      return json(res, 200, [...collaborators].map(([who, role]) => ({ login: who, avatar_url: "",
+        permissions: { admin: role === "admin", maintain: false, push: true, triage: true, pull: true } })));
+    }
+    if ((m = rest.match(/^\/collaborators\/([^/]+)$/))) {
+      const who = decodeURIComponent(m[1]);
+      if (method === "PUT") {
+        if (who === "nobody-here") return fail(res, 404, "Not Found");
+        if (collaborators.has(who) || invitations.some((i) => i.login === who)) return noContent(res);
+        const invitation = { id: nextInvitation++, login: who };
+        invitations.push(invitation);
+        return json(res, 201, { id: invitation.id, invitee: { login: who }, permissions: "write" });
+      }
+      if (method === "DELETE") { collaborators.delete(who); return noContent(res); }
+    }
+    if (method === "GET" && rest === "/invitations") {
+      return json(res, 200, invitations.map((i) => ({ id: i.id, invitee: { login: i.login, avatar_url: "" }, permissions: "write" })));
+    }
+    if (method === "DELETE" && (m = rest.match(/^\/invitations\/(\d+)$/))) {
+      const at = invitations.findIndex((i) => String(i.id) === m[1]);
+      if (at >= 0) invitations.splice(at, 1);
+      return noContent(res);
+    }
     if (method === "GET" && (m = rest.match(/^\/git\/ref\/(heads\/.+)$/))) {
       const name = decodeURIComponent(m[1]);
       if (!refs.has(name)) return fail(res, 404, "Not Found");
@@ -151,7 +200,8 @@ export function createFakeGitHost({ owner = "smoke", repo = "rrd", login = "smok
       if (!c) return fail(res, 404, "Not Found");
       return json(res, 200, {
         sha: m[1], message: c.message, tree: { sha: c.tree },
-        parents: c.parents.map((sha) => ({ sha })), committer: { date: c.date }
+        parents: c.parents.map((sha) => ({ sha })), committer: { date: c.date },
+        author: { name: c.author || login, date: c.date }
       });
     }
     if (method === "GET" && (m = rest.match(/^\/git\/trees\/([0-9a-f]{40})$/))) {
@@ -180,7 +230,8 @@ export function createFakeGitHost({ owner = "smoke", repo = "rrd", login = "smok
       const chain = [];
       for (let id = start; id && chain.length < perPage * page; id = commits.get(id).parents[0]) chain.push(id);
       return json(res, 200, chain.slice(perPage * (page - 1), perPage * page).map((id) => ({
-        sha: id, commit: { message: commits.get(id).message, committer: { date: commits.get(id).date } }
+        sha: id, commit: { message: commits.get(id).message, committer: { date: commits.get(id).date },
+          author: { name: commits.get(id).author || login } }
       })));
     }
 
@@ -220,7 +271,7 @@ export function createFakeGitHost({ owner = "smoke", repo = "rrd", login = "smok
       clock += 1000;
       const date = new Date(clock).toISOString();
       const id = sha1(JSON.stringify([message, tree, parents, date]));
-      commits.set(id, { tree, parents, message, date });
+      commits.set(id, { tree, parents, message, date, author });
       return json(res, 201, { sha: id, tree: { sha: tree } });
     }
     if (method === "POST" && rest === "/git/refs") {
@@ -398,7 +449,18 @@ export function createFakeGitHost({ owner = "smoke", repo = "rrd", login = "smok
     hold.ms = ms;
   }
 
-  return { handle, snapshot, log, owner, repo, holdRef, held: () => hold.open, contents, runs, builds, created };
+  /** An invitation to this account, as another user's repository sends one. */
+  function inviteMe({ repo: to, from }) {
+    const invitation = { id: nextInvitation++, repo: to, from };
+    toMe.push(invitation);
+    return invitation;
+  }
+
+  /** Commits from now on are by `name` (another person editing); null is the signed-in login again. */
+  function actAs(name) { author = name || login; }
+
+  return { handle, snapshot, log, owner, repo, holdRef, held: () => hold.open, contents, runs, builds, created,
+    collaborators, invitations, inviteMe, actAs };
 }
 
 /** A one-page PDF that says `text`, with a correct cross-reference table. */

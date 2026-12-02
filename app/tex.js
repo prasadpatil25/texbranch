@@ -43,6 +43,8 @@ import {
 } from "../src/tex/assist.js";
 import { zip, unzip, projectEntries } from "../src/tex/zip.js";
 import { readAuth, writeAuth } from "../src/tex/projects.js";
+import { openShare } from "./share.js";
+import { merge3, mergeableText, replacement } from "../src/tex/merge.js";
 import { githubAppRenewer } from "../src/host/session.js";
 import { loadSignin } from "../src/host/signin.js";
 import { asset, partsUrl } from "../src/tex/assets.js";
@@ -68,7 +70,7 @@ import {
 import { candidates as mainCandidates, chooseMain, needsSources, isDocument, jobOf } from "../src/tex/maindoc.js";
 import { glance } from "../src/tex/glance.js";
 
-import { Compartment, EditorState, EditorSelection, RangeSetBuilder } from "@codemirror/state";
+import { Compartment, EditorState, EditorSelection, RangeSetBuilder, Annotation, Transaction } from "@codemirror/state";
 import {
   EditorView, keymap, lineNumbers, highlightActiveLine, drawSelection, placeholder,
   ViewPlugin, Decoration
@@ -479,6 +481,8 @@ async function connectRepository() {
       throw new Error(`the token cannot write to ${owner}/${repo}` + (state.authRecord && state.authRecord.app
         ? " (TeXBranch reaches only the repositories it is installed on: add this one from the projects page)" : ""));
     }
+    state.login = info.login;
+    state.myName = info.name || "";
     status(`Connected as ${info.login}.`, "ok");
     try {
       localStorage.setItem("machine.repo", `${owner}/${repo}`);
@@ -2788,6 +2792,9 @@ const editorExtensions = [
   wrapCompartment.of(wrapExtension()),
   placeholder("Connect, boot, and the project appears here."),
   EditorView.updateListener.of((update) => {
+    // Another writer's version put into the open file (showIncoming()) is
+    // what the disk already holds, not an edit of the reader's.
+    if (update.docChanged && update.transactions.every((tr) => tr.annotation(remoteChange))) return;
     if (update.docChanged) {
       saveGate.edit();
       planner.activity();
@@ -3423,6 +3430,20 @@ function renderLevel(node, prefix, depth, box) {
 document.addEventListener("rrd-open", (event) => {
   const path = event.detail && event.detail.path;
   if (path && path !== state.currentFile && state.files.includes(path)) openFile(path).catch(report);
+});
+
+// The editor page's Share (app/share.js): the repository's people and the
+// project's link, through the host this page signed in with.
+document.addEventListener("rrd-share", (event) => {
+  if (!state.host || !currentBranch()) {
+    status("Open the project first: sharing reads who can reach its repository.", "warn");
+    return;
+  }
+  openShare({
+    host: state.host, kind: $("hostKind").value, repo: `${state.host.owner}/${state.host.repo}`,
+    branch: currentBranch(), title: (event.detail && event.detail.title) || currentBranch(),
+    me: state.login || "", app: !!(state.authRecord && state.authRecord.app)
+  });
 });
 
 /**
@@ -6808,7 +6829,10 @@ async function pushProject(prepared, { message, force = [] } = {}) {
     const result = await projectModule.commit(state.host, {
       branch: currentBranch(), writes, removes, index,
       message: message || (note ? `project: ${note}` : undefined),
-      check: true, force, requireBranch: branchMode()
+      check: true, force, requireBranch: branchMode(),
+      // A file another writer changed too is merged line by line when the
+      // two changed different lines (src/tex/merge.js); only the rest are asked about.
+      merge: projectModule.textMerger(state.host)
     });
     if (note === state.project.note) state.project.note = null;
     state.project.index = result.index;
@@ -6816,6 +6840,9 @@ async function pushProject(prepared, { message, force = [] } = {}) {
     const held = new Set((result.conflicts || []).map((conflict) => conflict.path));
     dirty.settle(new Map([...carried].filter(([path]) => !held.has(path))));
     noteConflicts(result.conflicts || [], [...carried.keys()]);
+    for (const merged of result.merged || []) {
+      await takeMerged(merged, writes.find((write) => write.path === merged.path), index.get(merged.path));
+    }
     // What the commit carried is on the branch; the browser's copy of it is
     // no longer the only one.
     if (journal && state.journalScope) journal.settle(state.journalScope, result.index).catch(() => {});
@@ -6868,6 +6895,133 @@ async function recordProjectBase() {
         "the next boot may name conflicts that are not", "warn");
   }
 }
+
+// --- working with others on one branch ---------------------------------------
+//
+// A save merges another writer's changes to the same file when the two
+// changed different lines (pushProject(), project.js commit()'s `merge`),
+// and the branch is read every WATCH_MS while the tab is shown, so others'
+// changes arrive without a reload: a file this tab has not touched since it
+// last matched the branch takes the branch's copy (the open one in place,
+// the reader's cursor kept), and one it has touched waits for its next save,
+// which merges. The head's author is published ("rrd-activity") for the
+// status bar's "who edited last".
+
+/** An editor change that is another writer's, not the reader's. */
+const remoteChange = Annotation.define();
+const WATCH_MS = 30000;
+
+/** Put a file's new text into the open editor, where the reader is looking. */
+function showIncoming(path, text) {
+  if (state.currentFile !== path || state.previewing) return;
+  const now = view.state.doc.toString();
+  if (now === text) return;
+  view.dispatch({ changes: replacement(now, text), annotations: [remoteChange.of(true), Transaction.addToHistory.of(false)] });
+}
+
+/**
+ * A save the commit merged with another writer's changes: this tab's copy
+ * takes the merge. If the reader typed since the save was read, their new
+ * text is merged with it too; failing that, the file stays as typed and
+ * owed, and its index goes back to the version before, so the next save
+ * meets the other writer's lines as a conflict rather than reverting them.
+ */
+async function takeMerged({ path, bytes }, sent, before) {
+  const decoder = new TextDecoder();
+  const mergedText = decoder.decode(bytes);
+  const typing = state.currentFile === path && !state.previewing;
+  const sentText = sent ? decoder.decode(sent.bytes) : null;
+  const nowText = typing ? view.state.doc.toString() : sentText;
+  let text = mergedText;
+  if (nowText !== null && sentText !== null && nowText !== sentText) {
+    const again = merge3(sentText, nowText, mergedText);
+    if (!again.clean) {
+      if (before !== undefined) state.project.index.set(path, before);
+      state.project.dirty.mark(path);
+      log(`project: ${path} changed here while it was being merged with another writer's edit; ` +
+          "it is checked again on the next save", "warn");
+      return;
+    }
+    text = again.text;
+  }
+  const out = text === mergedText ? bytes : new TextEncoder().encode(text);
+  await writeLocal(path, out);
+  if (typing) showIncoming(path, text);
+  if (text !== mergedText) state.project.dirty.mark(path);
+  journalDrop(path);
+  log(`project: merged ${path} with another writer's edit to other lines of it`, "ok");
+}
+
+/** Who moved the branch last, for the status bar: anyone but this account. */
+function noteActivity(ref) {
+  if (!ref || !ref.author) return;
+  const me = [state.login, state.myName].filter(Boolean).map((n) => n.toLowerCase());
+  const mine = me.includes(ref.author.toLowerCase());
+  document.dispatchEvent(new CustomEvent("rrd-activity", { detail: { author: ref.author, when: ref.when, mine } }));
+}
+
+/**
+ * Take the branch's changes to files this tab has not touched. Runs in the
+ * sync queue, so it never overlaps a save of the same files.
+ */
+async function takeIncoming() {
+  if (!state.host || !state.project || !state.project.known || !state.syncable) return;
+  if (!(branchMode() || state.booted) || state.machineStarting) return;
+  const branch = currentBranch();
+  if (!branch) return;
+  const ref = await state.host.resolveRef(branch);
+  if (!ref) return;
+  noteActivity(ref);
+  if (ref.commit === state.project.seenHead) return;
+  const theirs = await projectModule.projectIndexAt(state.host, ref);
+  const index = state.project.index;
+  const touched = (path) => owedPaths().includes(path) || pendingSaves.snapshot().has(path) ||
+    (state.currentFile === path && state.dirty) || !!(state.conflicts && state.conflicts.has(path));
+  const take = [];
+  let waiting = 0;
+  for (const path of new Set([...index.keys(), ...theirs.keys()])) {
+    if (index.get(path) === theirs.get(path) || !projectModule.isTreePath(path)) continue;
+    if (touched(path)) waiting++;
+    else take.push(path);
+  }
+  for (const path of take) {
+    const id = theirs.get(path);
+    const bytes = id ? await state.host.readObject(id) : null;
+    // The reader may have started on it while it was read.
+    if (touched(path)) { waiting++; continue; }
+    await writeLocal(path, bytes);
+    if (id) state.project.index.set(path, id); else state.project.index.delete(path);
+    settleOne(path);
+    if (state.currentFile === path) {
+      if (!bytes) await closeEditor();
+      else {
+        const text = mergeableText(bytes);
+        if (text !== null) showIncoming(path, text); else await openFile(path);
+      }
+    }
+  }
+  state.project.seenHead = ref.commit;
+  if (take.length) {
+    await refreshFiles();
+    const who = ref.author ? ` from ${ref.author}` : "";
+    log(`project: took ${take.length} file${take.length === 1 ? "" : "s"} changed on the branch${who}: ${take.slice(0, 5).join(", ")}` +
+        `${take.length > 5 ? ", ..." : ""}`, "ok");
+  }
+  // This tab's edits to files the branch changed too merge on the next save.
+  if (waiting) scheduleSync();
+}
+
+/** takeIncoming() in the sync queue; quiet on failure, tried again next round. */
+function checkBranch() {
+  const run = state.syncQueue.then(takeIncoming, takeIncoming);
+  state.syncQueue = run.catch(() => {});
+  return run.catch((err) => log(`project: the branch could not be checked for others' changes (${err.message})`, "warn"));
+}
+
+setInterval(() => { if (document.visibilityState === "visible") checkBranch(); }, WATCH_MS);
+document.addEventListener("visibilitychange", () => { if (document.visibilityState === "visible") checkBranch(); });
+// Asked for at once (the smoke test; a Sync answers too).
+document.addEventListener("rrd-check-branch", () => { checkBranch(); });
 
 $("sync").addEventListener("click", () => {
   // A sync from a tab that does not hold the lease is refused by the lease

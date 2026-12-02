@@ -168,6 +168,22 @@ function splitLines(text) {
   return lines;
 }
 
+/**
+ * Myers' shortest edit script between two arrays of lines, as "same" |
+ * "del" | "add" steps, or null past `maxEdits` (the three-way merge in
+ * src/tex/merge.js diffs lines that keep their endings, which lineDiff()
+ * drops).
+ */
+export function editScript(a, b, maxEdits = MAX_DIFF_EDITS) {
+  let head = 0;
+  while (head < a.length && head < b.length && a[head] === b[head]) head++;
+  let tail = 0;
+  while (tail < a.length - head && tail < b.length - head && a[a.length - 1 - tail] === b[b.length - 1 - tail]) tail++;
+  const middle = myers(a.slice(head, a.length - tail), b.slice(head, b.length - tail), maxEdits);
+  if (!middle) return null;
+  return [...Array(head).fill("same"), ...middle, ...Array(tail).fill("same")];
+}
+
 /** Myers' shortest edit script, as "same" | "del" | "add" steps. */
 function myers(a, b, maxEdits) {
   const n = a.length;

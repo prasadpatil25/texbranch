@@ -82,6 +82,7 @@ export class GitLabHost extends Host {
       (project.permissions.project_access || project.permissions.group_access)) || null;
     return {
       login: user.username,
+      name: user.name || "",
       private: project.visibility !== "public",
       // 30 is Developer, the lowest level that may push to an ordinary branch
       canWrite: !!access && access.access_level >= 30
@@ -93,7 +94,8 @@ export class GitLabHost extends Host {
       const info = await this.request(
         "GET", this.base(`/repository/branches/${encodeURIComponent(branch)}`)
       );
-      return { commit: info.commit.id, tree: info.commit.id, message: info.commit.message };
+      return { commit: info.commit.id, tree: info.commit.id, message: info.commit.message,
+        author: info.commit.author_name || "", when: info.commit.committed_date || null };
     } catch (err) {
       if (err.status === 404) return null;
       throw err;
@@ -127,7 +129,8 @@ export class GitLabHost extends Host {
         out.push({
           commit: entry.id,
           message: entry.message || entry.title || "",
-          when: entry.committed_date
+          when: entry.committed_date,
+          author: entry.author_name || ""
         });
       }
       if (!list || list.length < perPage) break;
@@ -184,7 +187,7 @@ export class GitLabHost extends Host {
 
   async account() {
     const user = await this.request("GET", "/user");
-    return { login: user.username };
+    return { login: user.username, name: user.name || "" };
   }
 
   /**
@@ -226,6 +229,68 @@ export class GitLabHost extends Host {
     }
     return out.slice(0, limit);
   }
+
+  // --- sharing (see src/host/adapter.js) -------------------------------------
+  //
+  // GitLab adds a member at once (no acceptance), by user id, and invites an
+  // email address that has no account yet. Developer (30) is the writer:
+  // the lowest level that pushes to an ordinary branch. Maintainer (40)
+  // manages members.
+
+  static get sharingFeatures() { return { email: true, invitations: false }; }
+
+  async sharing() {
+    const project = await this.request("GET", this.base());
+    const access = project.permissions &&
+      Math.max((project.permissions.project_access || {}).access_level || 0, (project.permissions.group_access || {}).access_level || 0);
+    const canManage = access >= 40;
+    const owner = (project.namespace && project.namespace.full_path) || this.owner;
+    const members = await this.request("GET", this.base("/members/all?per_page=100"));
+    const people = (members || []).filter((m) => m.state !== "blocked").map((m) => ({
+      id: String(m.id), login: m.username, name: m.name || "", avatar: m.avatar_url || "", pending: false,
+      role: m.access_level >= 50 ? "owner" : m.access_level >= 40 ? "admin" : m.access_level >= 30 ? "write" : "read"
+    }));
+    if (canManage) {
+      try {
+        const invites = await this.request("GET", this.base("/invitations?per_page=100"));
+        for (const i of invites || []) {
+          people.push({ id: i.invite_email, login: i.invite_email, role: i.access_level >= 30 ? "write" : "read", pending: true, email: true });
+        }
+      } catch (err) {
+        if (err.status !== 403 && err.status !== 404) throw err;
+      }
+    }
+    return { people, canManage, owner };
+  }
+
+  async invite(who) {
+    const name = String(who || "").trim().replace(/^@/, "");
+    if (name.includes("@")) {
+      // 201 either way: the body says whether it worked.
+      const answer = await this.request("POST", this.base("/invitations"), { body: { email: name, access_level: 30 } });
+      if (answer && answer.status === "error") {
+        const detail = typeof answer.message === "string" ? answer.message : Object.values(answer.message || {}).join("; ");
+        throw Object.assign(new Error(`${name} could not be invited: ${detail}`), { status: 422 });
+      }
+      return { login: name, pending: true };
+    }
+    const users = await this.request("GET", `/users?username=${encodeURIComponent(name)}`);
+    if (!users || !users.length) throw Object.assign(new Error(`there is no GitLab user named ${name}`), { status: 404 });
+    try {
+      await this.request("POST", this.base("/members"), { body: { user_id: users[0].id, access_level: 30 } });
+    } catch (err) {
+      if (err.status === 409) return { login: users[0].username, pending: false };
+      throw err;
+    }
+    return { login: users[0].username, pending: false };
+  }
+
+  async removeAccess(person) {
+    if (person.pending) await this.request("DELETE", this.base(`/invitations/${encodeURIComponent(person.id)}`));
+    else await this.request("DELETE", this.base(`/members/${encodeURIComponent(person.id)}`));
+  }
+
+  accessPage() { return `${this.webBase()}/${this.owner}/${this.repo}/-/project_members`; }
 
   async readTree(ref) {
     // The tree comes 100 entries a page, and a machine of a few hundred live

@@ -767,6 +767,9 @@ dialog form { text-align: right; margin-top: 8px; }
   <div class="title"><span id="projTitle">Project</span><span class="branch mono" id="projBranch"></span></div>
   <span class="spacer"></span>
 
+  <button id="shareProject" class="topbtn" type="button" title="Who can open this project's repository, adding people, and the project's link">
+    <svg class="i" viewBox="0 0 24 24"><circle cx="9" cy="8" r="3.2"/><path d="M3.5 19c.6-3.2 2.8-5 5.5-5s4.9 1.8 5.5 5M17 8v6M14 11h6"/></svg><span class="label">Share</span>
+  </button>
   <button id="sync" class="topbtn" disabled title="Commit everything this tab has not put on the branch yet">
     <svg class="i" viewBox="0 0 24 24"><path d="M4 12a8 8 0 0 1 14-5.3M20 12a8 8 0 0 1-14 5.3M18 3v4h-4M6 21v-4h4"/></svg><span class="label">Sync</span>
   </button>
@@ -1020,6 +1023,7 @@ dialog form { text-align: right; margin-top: 8px; }
   <span class="sb-item sb-branch" id="sbBranch" title="The project's branch" hidden><svg class="i" viewBox="0 0 24 24"><circle cx="6" cy="5" r="2"/><circle cx="6" cy="19" r="2"/><circle cx="18" cy="8" r="2"/><path d="M6 7v10M18 10c0 4-6 3-12 7"/></svg><span></span></span>
   <button type="button" class="sb-item" id="sbSync" title="Sync: commit what this tab has not put on the branch yet"><svg class="i" viewBox="0 0 24 24"><path d="M4 12a8 8 0 0 1 14-5.3M20 12a8 8 0 0 1-14 5.3M18 3v4h-4M6 21v-4h4"/></svg><span id="syncstate" class="syncstate"></span></button>
   <button type="button" class="sb-item" id="sbMachine" hidden><span class="mdot"></span><span class="sb-text"></span></button>
+  <span class="sb-item" id="sbActivity" hidden><svg class="i" viewBox="0 0 24 24"><circle cx="12" cy="8" r="3.5"/><path d="M5 20c.8-3.8 3.6-6 7-6s6.2 2.2 7 6"/></svg><span></span></span>
   <button type="button" class="sb-item" id="sbProblems" title="The last compile's errors and warnings: open the logs"><span class="sb-err"><svg class="i" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M9 9l6 6M15 9l-6 6"/></svg><b>0</b></span><span class="sb-warn"><svg class="i" viewBox="0 0 24 24"><path d="M12 3l9 16H3z"/><path d="M12 10v4M12 17v.5"/></svg><b>0</b></span></button>
   <div id="status" class="status" title="">Opening the project.</div>
   <button type="button" class="sb-item" id="sbCursor" title="Go to a line (Ctrl+Alt+G)" hidden></button>

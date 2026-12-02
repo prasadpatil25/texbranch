@@ -30,6 +30,8 @@ src/guest/        driving a guest shell: runner, control (client), fs, alpine, n
 src/net/          the tab's TCP/IP stack and the allowlisted outbound gateway
 src/tex/           project.js (the project lane), merge.js (the three-way
                   line merge a save of a file both sides changed tries),
+                  review.js (comments and suggested changes: the record
+                  on `<branch>-review`, threads anchored to quoted text),
                   files.js (workspace), compile,
                   log, hints (what an error means, and the line that fixes
                   it), fixer ("Suggest fix": an error sent to the model the
@@ -98,6 +100,9 @@ app/editor.html+editor-shell.js  the Overleaf-shaped editor: the same tex.js
                   around it; the shell only reads the DOM, clicks tex.js's
                   buttons and edits through its CodeMirror view. A new id in
                   tex.js must be added to both pages
+app/review.js     editor.html's Review: threads in the PDF pane, highlights
+                  in the editor (tex.js takes its extension, "rrd-editor-
+                  extensions"), Comment and Suggest in the toolbar
 app/share.js      the Share dialog, both pages': who can reach the
                   repository, adding and removing them, the project's link
                   (its own markup and styles; tex.js opens it on "rrd-share")
@@ -186,7 +191,7 @@ Get-ChildItem src/test*.mjs | ForEach-Object { node $_.FullName }   # all of the
 Each prints `N passed, 0 failed` and exits non-zero on failure. There is no
 shared test library: each file defines its own `check(name, ok, detail)` /
 `eq` / `same` helpers and a header comment saying why the suite exists. Follow
-that shape when adding one. Current state: 56 suites, 4187 assertions, no
+that shape when adding one. Current state: 57 suites, 4214 assertions, no
 network, no tokens (`test-fake-github.mjs` self-skips with a reason when there
 is no POSIX shell; `test-tex-xz.mjs` compares with the system's `xz` -- Git
 Bash has one, PowerShell's PATH usually not -- and without it runs 5 of its
@@ -394,7 +399,18 @@ next save, which merges. The head's author goes to the status bar
 (`rrd-activity`: "Ana edited 3 min ago" when it was not this account).
 Sharing is the host's, per repository (`app/share.js`, the projects page's
 Share and the editor's): everyone added can open every project there, as a
-writer, since every page needs write access. On GitHub the check reads nothing more (the commit reads the
+writer, since every page needs write access. **Comments and suggested
+changes** (editor.html's Review, `app/review.js`) are a record of their
+own, `review.json` alone on `<branch>-review` (`src/tex/review.js`),
+written as the projects record is (read, change by thread id, a refused
+write replayed on the newer record), so none reaches `project/`, a .zip or
+a build; `projectsOf()` hides the ref (its commits say `review:`), a
+delete takes it. A thread is anchored to its quoted text and what surrounds
+it, found again by `locate()` as the file moves, and shown detached when
+the text is gone. A suggestion is one selection and its replacement,
+accepted as an ordinary edit in the open file (saved and synced as typing
+is), or rejected; Overleaf's keystroke-level tracked changes have no
+equivalent. On GitHub the check reads nothing more (the commit reads the
 branch's project files anyway); on a merging host it is one tree read. A
 session's lease cost eight requests at every open and a commit on
 `<branch>-lease` every four minutes, and allowed one editor at a time; and

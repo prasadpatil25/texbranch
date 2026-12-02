@@ -430,9 +430,60 @@ main.only-editor #editorGrip, main.only-pdf #editorGrip { display: none; }
 #pdfpane.logs-open > .pdf-empty, #pdfpane.logs-open > #pdfnotice { display: none !important; }
 #logsView { flex: 1; min-height: 0; display: flex; flex-direction: column; background: var(--surface); }
 #logsView[hidden] { display: none; }
+/* Review (app/review.js): comments and suggestions, in the PDF's place as the log view is. */
+#reviewBtn { position: relative; }
+#reviewBtn[aria-pressed="true"] { background: var(--accent-soft) !important; color: var(--accent) !important; }
+#reviewBadge { background: var(--accent); }
+#pdfpane.review-open > .pdftools, #pdfpane.review-open > #pdfwrap, #pdfpane.review-open > #logsView,
+#pdfpane.review-open > .pdf-empty, #pdfpane.review-open > #pdfnotice { display: none !important; }
+#reviewView { flex: 1; min-height: 0; display: flex; flex-direction: column; background: var(--surface); }
+#reviewView[hidden] { display: none; }
+.review-tabs { display: flex; gap: 2px; }
+.review-tabs button { padding: 3px 8px; border: 0; background: none; color: var(--ink-2); border-radius: 6px; font-size: 12.5px; cursor: pointer; }
+.review-tabs button:hover { background: var(--surface-2); }
+.review-tabs button[aria-selected="true"] { background: var(--surface-2); color: var(--ink); font-weight: 600; }
+.review-tabs button span { display: inline-block; min-width: 18px; margin-left: 2px; padding: 0 5px; border-radius: 999px; background: var(--surface-2); color: var(--ink-2); font-size: 11px; font-weight: 600; text-align: center; }
+.review-tabs button[aria-selected="true"] span { background: var(--surface); }
+#reviewList { flex: 1; min-height: 0; overflow: auto; padding: 8px 10px; display: flex; flex-direction: column; gap: 8px; }
+.review-msg { margin: 8px 10px 0; padding: 7px 10px; border-radius: 6px; font-size: 12.5px; background: var(--surface-2); }
+.review-msg.bad { background: var(--crit-soft); color: var(--crit); }
+.review-msg.ok { background: var(--accent-soft); color: var(--accent); }
+.review-msg[hidden], #reviewCompose[hidden] { display: none; }
+#reviewCompose { margin: 8px 10px 0; padding: 10px; border: 1px solid var(--accent); border-radius: 8px; display: flex; flex-direction: column; gap: 6px; }
+.rv-compose-title { font-weight: 600; font-size: 13px; }
+.rv-card { padding: 9px 10px; border: 1px solid var(--rule-soft); border-left: 4px solid #D69614; border-radius: 6px; display: flex; flex-direction: column; gap: 5px; font-size: 13px; }
+.rv-card.suggest { border-left-color: #346EB4; }
+.rv-card.on { box-shadow: 0 0 0 2px var(--accent-soft); border-color: var(--accent); }
+.rv-head { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.rv-kind { font-size: 11px; font-weight: 700; text-transform: uppercase; letter-spacing: .05em; color: var(--ink-3); }
+.rv-where { padding: 0; border: 0; background: none; color: var(--accent); cursor: pointer; font: 12px "IBM Plex Mono", ui-monospace, Consolas, monospace; }
+.rv-where:hover { text-decoration: underline; }
+.rv-detached { font-size: 11.5px; color: var(--warn); }
+.rv-quote-line, .rv-quote q { display: block; padding: 3px 8px; border-left: 2px solid var(--rule); color: var(--ink-2); font-style: italic; overflow-wrap: anywhere; quotes: none; }
+.rv-quote { display: flex; flex-direction: column; gap: 3px; }
+.rv-diff { display: flex; flex-direction: column; gap: 2px; font-size: 12px; }
+.rv-diff del, .rv-diff ins { padding: 2px 6px; border-radius: 4px; white-space: pre-wrap; overflow-wrap: anywhere; text-decoration: none; }
+.rv-diff del { background: var(--crit-soft); color: var(--crit); text-decoration: line-through; }
+.rv-diff ins { background: var(--accent-soft); color: var(--accent); }
+.rv-by, .rv-meta, .rv-resolved { font-size: 12px; color: var(--ink-3); }
+.rv-by b, .rv-meta b { color: var(--ink-2); }
+.rv-msg { display: flex; flex-direction: column; gap: 1px; }
+.rv-body { white-space: pre-wrap; overflow-wrap: anywhere; line-height: 1.45; }
+.rv-text { width: 100%; box-sizing: border-box; padding: 6px 8px; border: 1px solid var(--rule); border-radius: 6px; background: var(--bg); color: var(--ink); font: inherit; font-size: 13px; resize: vertical; }
+.rv-text.mono { font-family: "IBM Plex Mono", ui-monospace, Consolas, monospace; font-size: 12px; }
+.rv-text:focus { outline: none; border-color: var(--accent); }
+.rv-label { font-size: 12px; color: var(--ink-3); }
+.rv-reply { display: flex; gap: 6px; align-items: flex-start; }
+.rv-actions { display: flex; gap: 6px; justify-content: flex-end; flex-wrap: wrap; }
+.rv-actions button, .rv-reply button { padding: 4px 10px; border: 1px solid var(--rule); border-radius: 6px; background: var(--surface); color: var(--ink); font-size: 12.5px; cursor: pointer; }
+.rv-actions button:hover, .rv-reply button:hover { background: var(--surface-2); }
+.rv-actions button.primary { background: var(--accent); border-color: var(--accent); color: var(--accent-ink); font-weight: 600; }
+.rv-actions button.quiet { border-color: transparent; color: var(--ink-3); margin-right: auto; order: -1; }
+.rv-actions button:disabled, .rv-reply button:disabled { opacity: .55; cursor: default; }
+.rv-empty { margin: 16px 6px; color: var(--ink-3); font-size: 13px; line-height: 1.5; }
 .logs-head { flex: none; display: flex; align-items: center; gap: 12px; flex-wrap: wrap; padding: 6px 10px; border-bottom: 1px solid var(--rule); }
-#logsBack { padding: 3px 10px; border: 1px solid var(--rule); border-radius: 999px; background: var(--surface); color: var(--ink); font-size: 12.5px; cursor: pointer; }
-#logsBack:hover { border-color: var(--ink-3); }
+#logsBack, #reviewBack { padding: 3px 10px; border: 1px solid var(--rule); border-radius: 999px; background: var(--surface); color: var(--ink); font-size: 12.5px; cursor: pointer; }
+#logsBack:hover, #reviewBack:hover { border-color: var(--ink-3); }
 .logs-tabs { display: flex; gap: 2px; flex-wrap: wrap; }
 .logs-tabs button { padding: 3px 8px; border: 0; background: none; color: var(--ink-2); border-radius: 6px; font-size: 12.5px; cursor: pointer; }
 .logs-tabs button:hover { background: var(--surface-2); }
@@ -875,6 +926,9 @@ dialog form { text-align: right; margin-top: 8px; }
             <button data-insert="enumerate" title="Numbered list"><svg class="i" viewBox="0 0 24 24"><path d="M10 6h11M10 12h11M10 18h11M4 4v4M3 18h3l-3 3h3" /></svg></button>
             <span class="sep"></span>
             <button data-cmd="find" title="Find and replace (Ctrl+F)"><svg class="i" viewBox="0 0 24 24"><circle cx="11" cy="11" r="6"/><path d="M20 20l-4.5-4.5"/></svg></button>
+            <span class="sep"></span>
+            <button id="addComment" disabled title="Comment on the selected text (or the cursor's line): for everyone who can open the project"><svg class="i" viewBox="0 0 24 24"><path d="M4 5h16v11H9l-5 4z"/><path d="M8 9h8M8 12h5"/></svg></button>
+            <button id="addSuggestion" disabled title="Suggest a change to the selected text (or an insertion at the cursor), for the project's people to accept or reject"><svg class="i" viewBox="0 0 24 24"><path d="M4 20h4L19 9l-4-4L4 16z"/><path d="M14 20h6"/></svg></button>
           </div>
           <div id="recoverbar" hidden>
             <span id="recoverText"></span>
@@ -918,6 +972,7 @@ dialog form { text-align: right; margin-top: 8px; }
               </span>
             </span>
             <button id="logsBtn" class="icon logs-btn" type="button" aria-pressed="false" title="Logs and problems: the last compile's errors, warnings and notes. Click again for the PDF."><svg class="i" viewBox="0 0 24 24"><path d="M7 4h7l4 4v12H7z"/><path d="M14 4v4h4M10 12h5M10 16h5"/></svg><span class="logs-badge" id="logsBadge" hidden></span></button>
+            <button id="reviewBtn" class="icon" type="button" aria-pressed="false" title="Review: comments and suggested changes on this project. Click again for the PDF."><svg class="i" viewBox="0 0 24 24"><path d="M4 5h16v11H9l-5 4z"/><path d="M8 9h8M8 12h5"/></svg><span class="logs-badge" id="reviewBadge" hidden></span></button>
             <button id="tryWasm" class="hint" hidden title="Compile this document with BusyTeX in this tab: TeX Live 2026's own pdfTeX and XeTeX as WebAssembly, many times faster than the machine on a heavy document. Its first use downloads about 340 MB, which the browser keeps.">Compile in the tab</button>
             <span class="spacer"></span>
             <button id="showInPdf" class="icon" disabled title="Show this line's place in the PDF"><svg class="i" viewBox="0 0 24 24"><path d="M5 12h14M13 6l6 6-6 6"/></svg></button>
@@ -955,6 +1010,20 @@ dialog form { text-align: right; margin-top: 8px; }
             </div>
             <div id="logsList"></div>
             <div class="logs-foot"><button id="logsRaw" type="button" class="link" title="The whole log, as the engine wrote it, in the panel below">Raw log</button></div>
+          </div>
+          <!-- Comments and suggested changes, in place of the PDF while open
+               (app/review.js; the record is the project's -review ref). -->
+          <div id="reviewView" hidden>
+            <div class="logs-head">
+              <button id="reviewBack" type="button" title="Back to the PDF (Esc)">Back to PDF</button>
+              <div class="review-tabs" role="tablist">
+                <button role="tab" data-show="open" aria-selected="true">Open <span></span></button>
+                <button role="tab" data-show="resolved" aria-selected="false">Resolved <span></span></button>
+              </div>
+            </div>
+            <p class="review-msg" id="reviewMsg" hidden></p>
+            <div id="reviewCompose" hidden></div>
+            <div id="reviewList"></div>
           </div>
           <div id="pdfwrap" tabindex="-1"><div id="pdfpages"></div></div>
           <div class="pdf-empty" id="pdfEmpty">Compile to see the PDF here.<br>Ctrl+Enter in the editor does the same.</div>

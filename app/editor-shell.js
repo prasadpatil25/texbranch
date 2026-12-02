@@ -24,6 +24,7 @@ import { titleOf, readAuth, relativeTime } from "../src/tex/projects.js";
 import { isBuildOutput } from "../src/tex/project.js";
 import { isDocument } from "../src/tex/maindoc.js";
 import { diagnosticCounts } from "../src/tex/editing.js";
+import { initReview } from "./review.js";
 import {
   PROVIDERS, providerById, buildPrompt, askModel, parseFix, planEdits, FixError,
   readFixSettings, writeFixSettings, forgetFixKey, consented, consent
@@ -304,8 +305,12 @@ function renderTabs() {
   $("savestate").style.visibility = $("savestate").textContent === openPath ? "hidden" : "";
 }
 
+/** Review (app/review.js), made below once the log view it shares the pane with is. */
+let review = null;
+
 /** The open file changed: its tab, after the one it was opened from. */
 function fileOpened(path) {
+  review?.fileOpened();
   if (!path || path === openPath) { renderTabs(); return; }
   const from = tabs.indexOf(openPath);
   openPath = path;
@@ -449,6 +454,7 @@ new MutationObserver(() => {
 const logs = { items: [], level: "all", auto: false, main: null };
 const logsOpen = () => !$("logsView").hidden;
 function setLogs(open, { auto = false } = {}) {
+  if (open) review?.close();
   $("logsView").hidden = !open;
   $("pdfpane").classList.toggle("logs-open", open);
   $("logsBtn").setAttribute("aria-pressed", String(open));
@@ -616,6 +622,9 @@ const waitOpen = async (path, ms = 6000) => {
   }
   return false;
 };
+
+// Review: comments and suggested changes, in the PDF pane as the log view is.
+review = initReview({ editorView, openPath: () => openPath, waitOpen, onOpen: () => setLogs(false) });
 
 /** The file at the error's line in the editor, and its lines. */
 async function openForFix(item, target) {

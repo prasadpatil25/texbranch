@@ -53,6 +53,7 @@ console.log("projectsOf");
       { name: "Inria-Poster-lease", commit: "al", when: ago(2 * MIN), message: "held by tab-1", author: "me" },
       { name: "Inria-Poster-site", commit: "as", when: ago(30 * MIN), message: "publish 3 files", author: "me" },
       { name: "Inria-Poster-pdf", commit: "ap", when: ago(10 * MIN), message: "build: inria-poster.tex (xelatex) from a", author: "rrd-build" },
+      { name: "Inria-Poster-review", commit: "ar", when: ago(4 * MIN), message: "review: comment on main.tex", author: "me" },
       { name: "18", commit: "b", when: ago(3 * 24 * 60 * MIN), message: "autosave", author: "other" },
       { name: "18-lease", commit: "bl", when: ago(20 * MIN), message: "held by tab-2", author: "me" },
       { name: "thesis", commit: "c", when: ago(5 * MIN), message: "sync 3: x", author: "me" },
@@ -61,6 +62,7 @@ console.log("projectsOf");
       { name: "gone-lease", commit: "gl", when: ago(MIN), message: "held by tab-4", author: "me" },
       { name: "gone-site", commit: "gs", when: ago(MIN), message: "publish 12 files", author: "me" },
       { name: "gone-pdf", commit: "gp", when: ago(MIN), message: "build: main.tex (pdflatex) from 1234", author: "rrd-build" },
+      { name: "gone-review", commit: "gr", when: ago(MIN), message: "review: resolve a thread", author: "me" },
       // A user's own branch whose name happens to end like a helper.
       { name: "conference-site", commit: "d", when: null, message: "create machine on abc", author: "me" }
     ]
@@ -70,13 +72,15 @@ console.log("projectsOf");
      rows.map((r) => r.branch), ["thesis", "Inria-Poster", "18", "conference-site"]);
   eq("newest first, an unknown time last", rows.map((r) => r.when === null), [false, false, false, true]);
   const poster = rows.find((r) => r.branch === "Inria-Poster");
-  eq("a project knows its helpers", [poster.lease, poster.site, poster.pdf], ["Inria-Poster-lease", "Inria-Poster-site", "Inria-Poster-pdf"]);
+  eq("a project knows its helpers", [poster.lease, poster.site, poster.pdf, poster.review],
+     ["Inria-Poster-lease", "Inria-Poster-site", "Inria-Poster-pdf", "Inria-Poster-review"]);
   check("a lease renewed two minutes ago is open", poster.open);
   check("a lease held but not renewed for 20 minutes has lapsed", !rows.find((r) => r.branch === "18").open);
   check("a released lease is not open", !rows.find((r) => r.branch === "thesis").open);
   eq("titles read dashes as spaces", poster.title, "Inria Poster");
   eq("a project without helpers has none", [rows[3].lease, rows[3].site, rows[3].pdf], [null, null, null]);
-  eq("refsOf: branch first, then helpers", refsOf(poster), ["Inria-Poster", "Inria-Poster-lease", "Inria-Poster-site", "Inria-Poster-pdf"]);
+  eq("refsOf: branch first, then helpers, its review record included", refsOf(poster),
+     ["Inria-Poster", "Inria-Poster-lease", "Inria-Poster-site", "Inria-Poster-pdf", "Inria-Poster-review"]);
   eq("no default branch named: every branch but helpers lists",
      projectsOf({ defaultBranch: null, branches: [{ name: "main", when: null }] }).map((r) => r.branch), ["main"]);
 }
@@ -101,7 +105,8 @@ console.log("names");
   const taken = new Set(["paper", "paper-lease", "drafts/one"]);
   check("a free name is fine", branchProblem("new", taken) === null);
   check("a taken name is refused", /already/.test(branchProblem("paper", taken)));
-  check("a helper's suffix is refused", /-lease, -site or -pdf/.test(branchProblem("x-site", taken)));
+  check("a helper's suffix is refused", /-lease, -site, -pdf or -review/.test(branchProblem("x-site", taken)));
+  check("the review record's suffix too", /-review/.test(branchProblem("x-review", taken)));
   check("the build's suffix is refused", /-pdf/.test(branchProblem("x-pdf", taken)));
   check("a folder of branches is refused", /folder/.test(branchProblem("drafts", taken)));
   check("an empty name is refused", /letter or digit/.test(branchProblem("", taken)));

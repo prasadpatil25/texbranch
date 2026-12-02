@@ -302,7 +302,9 @@ function renderTabs() {
   }));
   strip.querySelector(".filetab.on")?.scrollIntoView({ block: "nearest", inline: "nearest" });
   // The save line repeating the tab says nothing; its other words stay.
-  $("savestate").style.visibility = $("savestate").textContent === openPath ? "hidden" : "";
+  // Gone, not invisible: hidden by visibility it kept its width, a gap as
+  // wide as the file's name between the cursor and the compile setup.
+  $("savestate").style.display = $("savestate").textContent === openPath ? "none" : "";
 }
 
 /** Review (app/review.js), made below once the log view it shares the pane with is. */
@@ -954,6 +956,8 @@ const showBranch = () => {
   const branch = $("projBranch").textContent.trim();
   $("sbBranch").hidden = !branch;
   $("sbBranch").querySelector("span").textContent = branch;
+  // The top bar may cut either line: the whole of both on hover.
+  $("projTitle").parentElement.title = [$("projTitle").textContent, branch && `Branch: ${branch}`].filter(Boolean).join("\n");
 };
 new MutationObserver(showBranch).observe($("projBranch"), { childList: true, characterData: true, subtree: true });
 showBranch();

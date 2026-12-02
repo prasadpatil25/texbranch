@@ -21,7 +21,7 @@
 //
 // Run with: node src/test-tex-project.mjs
 
-import { commit, pull, isBuildOutput, isTreePath, recordBase, baseText, newOnDisk, diskIndex, cleanable, BASE_PATH } from "./tex/project.js";
+import { commit, pull, isBuildOutput, isTreePath, recordBase, baseText, newOnDisk, diskIndex, cleanable, BASE_PATH, textMerger } from "./tex/project.js";
 import { guestChanges } from "./tex/editing.js";
 import { Machine } from "./core/machine.js";
 import { MemoryDevice } from "./device/memory.js";
@@ -1329,6 +1329,65 @@ console.log("\na save that loses the race is checked again against the winner");
   const result = await commit(host, { branch: "p", index: first.index, check: true, writes: [{ path: "main.tex", bytes: enc.encode("ours\n") }] });
   eq("the replay finds their edit and holds ours back", result.conflicts.map((c) => c.path), ["main.tex"]);
   same("theirs stands", host.bytesAt("p", "project/main.tex"), theirs);
+}
+
+console.log("\ntwo people editing different lines of one file: merged in the save, not asked about");
+{
+  // With `merge` (textMerger(), src/tex/merge.js), a file both sides
+  // changed is merged line by line before it is held back: two people on
+  // different paragraphs of one chapter were asked which whole copy to
+  // keep on every save.
+  const host = new ReplacingHost();
+  await seedMachine(host, "p");
+  const lines = (...l) => enc.encode(l.map((x) => `${x}\n`).join(""));
+  const first = await commit(host, { branch: "p", index: new Map(), writes: [
+    { path: "main.tex", bytes: lines("intro", "middle", "end") }, { path: "fig.pdf", bytes: new Uint8Array([37, 80, 68, 70, 0, 1]) }] });
+  const head = host.branches.get("p");
+  const theirMain = lines("intro", "middle", "end, edited there");
+  const theirPdf = new Uint8Array([37, 80, 68, 70, 0, 2]);
+  const files = host.trees.get(host.commits.get(head).tree).map((e) => ({ path: e.path, bytes: new Uint8Array(0), id: e.id, skipUpload: true }));
+  for (const [path, bytes] of [["project/main.tex", theirMain], ["project/fig.pdf", theirPdf]]) {
+    files[files.findIndex((f) => f.path === path)] = { path, bytes, id: await blobId(bytes) };
+  }
+  await host.commit({ branch: "p", message: "elsewhere", parent: head, branchExists: true, files });
+
+  const before = host.requestCount;
+  const result = await commit(host, {
+    branch: "p", index: first.index, check: true, merge: textMerger(host),
+    writes: [{ path: "main.tex", bytes: lines("intro, edited here", "middle", "end") }, { path: "fig.pdf", bytes: new Uint8Array([37, 80, 68, 70, 0, 3]) }]
+  });
+  const mergedMain = lines("intro, edited here", "middle", "end, edited there");
+  same("both edits are on the branch", host.bytesAt("p", "project/main.tex"), mergedMain);
+  eq("the merged file is named with its bytes for the caller's copy", result.merged.map((m) => m.path), ["main.tex"]);
+  same("which are the merge", result.merged[0].bytes, mergedMain);
+  eq("and the index names the merge", result.index.get("main.tex"), await blobId(mergedMain));
+  eq("a binary file both changed is still asked about", result.conflicts.map((c) => c.path), ["fig.pdf"]);
+  eq("the merge cost two reads (base and theirs) over a save's seven", host.requestCount - before, 9);
+
+  const clash = await commit(host, {
+    branch: "p", index: result.index, check: true, merge: textMerger(host),
+    writes: [{ path: "main.tex", bytes: lines("intro, edited here", "middle, mine", "end, edited there") }]
+  });
+  const head2 = host.branches.get("p");
+  const files2 = host.trees.get(host.commits.get(head2).tree).map((e) => ({ path: e.path, bytes: new Uint8Array(0), id: e.id, skipUpload: true }));
+  const theirs2 = lines("intro, edited here", "middle, theirs", "end, edited there");
+  files2[files2.findIndex((f) => f.path === "project/main.tex")] = { path: "project/main.tex", bytes: theirs2, id: await blobId(theirs2) };
+  check("set up: the line was committed", !!clash.commit);
+  await host.commit({ branch: "p", message: "elsewhere again", parent: head2, branchExists: true, files: files2 });
+  const conflict = await commit(host, {
+    branch: "p", index: clash.index, check: true, merge: textMerger(host),
+    writes: [{ path: "main.tex", bytes: lines("intro, edited here", "middle, mine again", "end, edited there") }]
+  });
+  eq("the same line changed on both sides is still asked about", conflict.conflicts.map((c) => c.path), ["main.tex"]);
+  same("and theirs stands", host.bytesAt("p", "project/main.tex"), theirs2);
+
+  const mHost = new MergingHost();
+  const m1 = await commit(mHost, { branch: "m", index: new Map(), writes: [{ path: "a.tex", bytes: lines("one", "two", "three") }] });
+  await commit(mHost, { branch: "m", index: m1.index, writes: [{ path: "a.tex", bytes: lines("one", "two", "three, theirs") }] });
+  const m2 = await commit(mHost, { branch: "m", index: m1.index, check: true, merge: textMerger(mHost),
+    writes: [{ path: "a.tex", bytes: lines("one, ours", "two", "three") }] });
+  eq("on a merging host too", [m2.conflicts.length, m2.merged.length], [0, 1]);
+  same("both edits on the branch", mHost.objects.get(mHost.trees.get(mHost.branches.get("m")).get("project/a.tex")), lines("one, ours", "two", "three, theirs"));
 }
 
 console.log("\na merging host checks with one read of the tree");

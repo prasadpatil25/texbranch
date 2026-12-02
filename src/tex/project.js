@@ -54,6 +54,7 @@
 // and burning its one retry on the same lag.
 
 import { blobId } from "../core/objectid.js";
+import { merge3, mergeableText } from "./merge.js";
 import { isLostRace } from "../core/machine.js";
 import * as files from "./files.js";
 
@@ -190,6 +191,11 @@ function indexFromEntries(entries, prefix) {
 async function treeIndex(host, ref, prefix) {
   if (!ref) return new Map();
   return indexFromEntries(await host.readTree(ref.tree), prefix);
+}
+
+/** The branch's project files at `ref` (a resolveRef result), one tree read: what others' saves changed. */
+export function projectIndexAt(host, ref, prefix = PROJECT_PREFIX) {
+  return treeIndex(host, ref, prefix);
 }
 
 /**
@@ -592,10 +598,18 @@ async function settledRef(host, branch, used, attempts = 10, waitMs = 300) {
  * request, and only when asked. `requireBranch`: refuse rather than create a
  * branch that is not there (a session's, deleted under it, would otherwise
  * come back as project files without a machine).
+ *
+ * `merge` (with `check`): a file both sides changed is offered to it before
+ * it is held back -- `merge({ path, base, theirs, bytes })`, the blob ids
+ * and this save's bytes -- and bytes it answers are sent in its place, in
+ * the same commit (textMerger() merges text line by line). The answer's
+ * `merged` lists those ({ path, bytes, id }): the caller's copy must take
+ * them, and the returned index already names them. A merge that answers
+ * null leaves the file a conflict, as without one.
  */
 export async function commit(host, {
   branch, prefix = PROJECT_PREFIX, writes = [], removes = [], index,
-  message, retryOnConflict = true, check = false, force = [], requireBranch = false
+  message, retryOnConflict = true, check = false, force = [], requireBranch = false, merge = null
 } = {}) {
   // The caller leaves these out (isTreePath()); one that slips through is
   // named here rather than sent, which the host answers with a 422 that
@@ -619,7 +633,7 @@ export async function commit(host, {
     if (index.has(path)) removed.set(path, index.get(path));
     entries.delete(path);
   }
-  if (!(upload.length + removed.size)) return { commit: null, index, files: 0, requests: 0, conflicts: [] };
+  if (!(upload.length + removed.size)) return { commit: null, index, files: 0, requests: 0, conflicts: [], merged: [] };
   // What the disk matches once this lands; `entries` may become the
   // winner's tree on a merging host's replay below, this does not.
   const session = new Map(entries);
@@ -639,6 +653,7 @@ export async function commit(host, {
     let send = upload;
     let drop = removed;
     const conflicts = [];
+    const merged = [];
     if (check) {
       const current = carried ? carried.project : ref ? await treeIndex(host, ref, prefix) : new Map();
       send = [];
@@ -648,7 +663,19 @@ export async function commit(host, {
         if (theirs === write.id) continue;
         const base = index.get(write.path);
         if (theirs !== base && !forced.has(write.path)) {
-          conflicts.push({ path: write.path, base: base ?? null, theirs: theirs ?? null, ours: write.id });
+          // Both sides changed a file both have: merged when the lines allow.
+          const bytes = merge && base !== undefined && theirs !== undefined
+            ? await merge({ path: write.path, base, theirs, bytes: write.bytes }) : null;
+          if (!bytes) {
+            conflicts.push({ path: write.path, base: base ?? null, theirs: theirs ?? null, ours: write.id });
+            continue;
+          }
+          const id = await blobId(bytes);
+          merged.push({ path: write.path, bytes, id });
+          // A merge that comes out as their copy needs no commit for it.
+          if (id === theirs) continue;
+          // A copy, not the write: a replay merges the save's own bytes again.
+          send.push({ path: write.path, bytes, id, replaces: theirs });
           continue;
         }
         // A merging host replaces the blob the branch has now.
@@ -665,14 +692,16 @@ export async function commit(host, {
         drop.set(path, theirs);
       }
     }
-    // A file held back stays at what this session started from.
+    // A file held back stays at what this session started from; a merged
+    // one is what the caller's copy takes.
     const kept = new Map(session);
+    for (const { path, id } of merged) kept.set(path, id);
     for (const conflict of conflicts) {
       if (conflict.base === null) kept.delete(conflict.path);
       else kept.set(conflict.path, conflict.base);
     }
     const changed = send.length + drop.size;
-    if (!changed) return { commit: null, index: kept, files: 0, requests: 0, conflicts };
+    if (!changed) return { commit: null, index: kept, files: 0, requests: 0, conflicts, merged };
 
     const base = carried ? carried.project : new Map(entries);
     for (const write of send) base.set(write.path, write.id);
@@ -686,7 +715,7 @@ export async function commit(host, {
       });
       return {
         commit: committed.commit, index: kept, files: changed,
-        requests: committed.requests || 0, conflicts
+        requests: committed.requests || 0, conflicts, merged
       };
     } catch (err) {
       const lost = isLostRace(err);
@@ -725,4 +754,23 @@ export async function commit(host, {
       }
     }
   }
+}
+
+/**
+ * The `merge` commit() takes: the base and the branch's copy read from the
+ * host (two requests, only for a file both sides changed), and the three
+ * merged line by line (src/tex/merge.js). Only UTF-8 text with no NUL is
+ * merged; null for anything else and for lines both sides changed.
+ */
+export function textMerger(host) {
+  return async ({ base, theirs, bytes }) => {
+    const ours = mergeableText(bytes);
+    if (ours === null) return null;
+    const [baseBytes, theirBytes] = await Promise.all([host.readObject(base), host.readObject(theirs)]);
+    const was = mergeableText(baseBytes);
+    const now = mergeableText(theirBytes);
+    if (was === null || now === null) return null;
+    const result = merge3(was, ours, now);
+    return result.clean ? new TextEncoder().encode(result.text) : null;
+  };
 }

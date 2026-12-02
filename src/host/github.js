@@ -72,6 +72,7 @@ export class GitHubHost extends Host {
     const repo = await this.request("GET", this.base());
     return {
       login: user.login,
+      name: user.name || "",
       private: !!repo.private,
       canWrite: !!(repo.permissions && repo.permissions.push)
     };
@@ -81,7 +82,8 @@ export class GitHubHost extends Host {
     try {
       const ref = await this.request("GET", this.base(`/git/ref/heads/${GitHubHost.refPath(branch)}`));
       const commit = await this.request("GET", this.base(`/git/commits/${ref.object.sha}`));
-      return { commit: ref.object.sha, tree: commit.tree.sha, message: commit.message };
+      return { commit: ref.object.sha, tree: commit.tree.sha, message: commit.message,
+        author: (commit.author && commit.author.name) || "", when: (commit.committer && commit.committer.date) || null };
     } catch (err) {
       // A branch that is not there is a 404. A repository with nothing in it at
       // all is a 409, "Git Repository is empty" -- which is the state every
@@ -121,7 +123,8 @@ export class GitHubHost extends Host {
         out.push({
           commit: entry.sha,
           message: (entry.commit && entry.commit.message) || "",
-          when: entry.commit && entry.commit.committer && entry.commit.committer.date
+          when: entry.commit && entry.commit.committer && entry.commit.committer.date,
+          author: (entry.commit && entry.commit.author && entry.commit.author.name) || (entry.author && entry.author.login) || ""
         });
       }
       if (list.length < perPage) break;
@@ -221,7 +224,7 @@ export class GitHubHost extends Host {
 
   async account() {
     const user = await this.request("GET", "/user");
-    return { login: user.login };
+    return { login: user.login, name: user.name || "" };
   }
 
   /**
@@ -267,6 +270,85 @@ export class GitHubHost extends Host {
       }
       throw err;
     }
+  }
+
+  // --- sharing (see src/host/adapter.js) -------------------------------------
+  //
+  // GitHub adds a collaborator by invitation, which they accept; the
+  // permission choice exists only on an organization's repositories (a
+  // personal repository's collaborators can always write), so none is sent.
+  // Inviting needs admin rights on the repository, and a GitHub App's token
+  // the Administration permission, which TeXBranch's app does not ask for:
+  // it answers 403, and the page sends the user to accessPage().
+
+  static get sharingFeatures() { return { email: false, invitations: true }; }
+
+  async sharing() {
+    const repo = await this.request("GET", this.base());
+    const canManage = !!(repo.permissions && repo.permissions.admin);
+    const owner = (repo.owner && repo.owner.login) || this.owner;
+    let people = [];
+    try {
+      const list = await this.request("GET", this.base("/collaborators?affiliation=all&per_page=100"));
+      people = (list || []).map((u) => ({
+        id: u.login, login: u.login, avatar: u.avatar_url || "", pending: false,
+        role: u.login === owner ? "owner" : roleOf(u.permissions)
+      }));
+    } catch (err) {
+      // A token that may not list them (a GitHub App without the permission).
+      if (err.status !== 403 && err.status !== 404) throw err;
+    }
+    if (!people.some((p) => p.login === owner)) people.unshift({ id: owner, login: owner, role: "owner", pending: false });
+    if (canManage) {
+      try {
+        const invites = await this.request("GET", this.base("/invitations?per_page=100"));
+        for (const i of invites || []) {
+          const login = (i.invitee && i.invitee.login) || i.email || "someone";
+          people.push({ id: String(i.id), login, avatar: (i.invitee && i.invitee.avatar_url) || "", role: "write", pending: true });
+        }
+      } catch (err) {
+        if (err.status !== 403 && err.status !== 404) throw err;
+      }
+    }
+    return { people, canManage, owner };
+  }
+
+  async invite(who) {
+    const login = String(who || "").trim().replace(/^@/, "");
+    if (!/^[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})$/.test(login)) {
+      throw Object.assign(new Error(`${who} is not a GitHub username`), { status: 422 });
+    }
+    try {
+      // 201 with the invitation; 204 when they already have access.
+      const answer = await this.request("PUT", this.base(`/collaborators/${encodeURIComponent(login)}`), { body: {} });
+      return { login, pending: !!answer };
+    } catch (err) {
+      if (err.status === 404) err.message = `there is no GitHub user named ${login}, or you cannot add people to ${this.owner}/${this.repo}`;
+      throw err;
+    }
+  }
+
+  async removeAccess(person) {
+    if (person.pending) await this.request("DELETE", this.base(`/invitations/${encodeURIComponent(person.id)}`));
+    else await this.request("DELETE", this.base(`/collaborators/${encodeURIComponent(person.login)}`));
+  }
+
+  async invitationsToMe() {
+    const list = await this.request("GET", "/user/repository_invitations?per_page=100");
+    return (list || []).map((i) => ({
+      id: String(i.id), repo: i.repository && i.repository.full_name,
+      from: (i.inviter && i.inviter.login) || "", when: i.created_at || null
+    }));
+  }
+
+  async answerInvitation(id, accept) {
+    await this.request(accept ? "PATCH" : "DELETE", `/user/repository_invitations/${encodeURIComponent(id)}`);
+  }
+
+  accessPage() { return `${this.webBase()}/${this.owner}/${this.repo}/settings/access`; }
+
+  webBase() {
+    return this.endpoint === GitHubHost.defaultEndpoint ? "https://github.com" : this.endpoint.replace(/\/api\/v3\/?$/, "");
   }
 
   /** The repositories a GitHub App's installations reach, with the user's access, newest first. */
@@ -491,4 +573,11 @@ export class GitHubHost extends Host {
     return { commit: commit.sha, requests: this.requestCount - before };
   }
 
+}
+
+/** A collaborator's role, from GitHub's permissions on them. */
+function roleOf(permissions = {}) {
+  if (permissions.admin) return "admin";
+  if (permissions.maintain || permissions.push) return "write";
+  return "read";
 }

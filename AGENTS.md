@@ -22,12 +22,15 @@ src/host/         adapter.js (the Host contract + capabilities), github.js,
                   gitlab.js, forgejo.js, device-flow.js (GitHub's device
                   sign-in, for the bridge and the page alike), signin.js
                   (the relay signin.json names for the page's hostname),
-                  index.js (createHost)
+                  index.js (createHost); each host also shares: sharing(),
+                  invite(), removeAccess(), invitationsToMe() (GitHub's)
 src/device/       the five-operation device contract + memory.js and nbd.js;
                   prefetch.js (fetching the image's first reads ahead)
 src/guest/        driving a guest shell: runner, control (client), fs, alpine, net
 src/net/          the tab's TCP/IP stack and the allowlisted outbound gateway
-src/tex/           project.js (the project lane), files.js (workspace), compile,
+src/tex/           project.js (the project lane), merge.js (the three-way
+                  line merge a save of a file both sides changed tries),
+                  files.js (workspace), compile,
                   log, hints (what an error means, and the line that fixes
                   it), fixer ("Suggest fix": an error sent to the model the
                   user chose, its edit applied on a click), packages,
@@ -95,6 +98,9 @@ app/editor.html+editor-shell.js  the Overleaf-shaped editor: the same tex.js
                   around it; the shell only reads the DOM, clicks tex.js's
                   buttons and edits through its CodeMirror view. A new id in
                   tex.js must be added to both pages
+app/share.js      the Share dialog, both pages': who can reach the
+                  repository, adding and removing them, the project's link
+                  (its own markup and styles; tex.js opens it on "rrd-share")
 app/tex.html+tex.js    the LaTeX app (the main thing being built); tex.html is
                   the classic page and stays as it is
 app/index.html+app.js  the older general app (blank Alpine machine, Serve/Repo panels)
@@ -180,7 +186,7 @@ Get-ChildItem src/test*.mjs | ForEach-Object { node $_.FullName }   # all of the
 Each prints `N passed, 0 failed` and exits non-zero on failure. There is no
 shared test library: each file defines its own `check(name, ok, detail)` /
 `eq` / `same` helpers and a header comment saying why the suite exists. Follow
-that shape when adding one. Current state: 54 suites, 4116 assertions, no
+that shape when adding one. Current state: 56 suites, 4187 assertions, no
 network, no tokens (`test-fake-github.mjs` self-skips with a reason when there
 is no POSIX shell; `test-tex-xz.mjs` compares with the system's `xz` -- Git
 Bash has one, PowerShell's PATH usually not -- and without it runs 5 of its
@@ -374,7 +380,21 @@ session's or a machine's, is checked (`commit()`'s `check` in
 tab started from -- another tab, another device, a web edit -- is held
 back, named in `conflicts`, and asked about above the editor (keep mine,
 `force`; take theirs; keep both, mine as `<name>-mine`), while the other
-files commit. On GitHub the check reads nothing more (the commit reads the
+files commit -- **unless the two changed different lines**: the page's
+saves pass `merge` (`textMerger()`), which reads the base and the branch's
+copy (two requests, only for such a file) and merges the three line by line
+(`src/tex/merge.js`); the merge is sent in the same commit and the page's
+copy takes it (`takeMerged()`, the open editor in place). Only lines both
+changed, an insertion at the same place, or a file that is not UTF-8 text
+is asked about. **Others' changes arrive by themselves**: every 30 s while
+the tab is shown (and when it is shown again), `takeIncoming()` reads the
+head (and the tree when it moved) and takes the branch's copy of each file
+this tab has not touched since it last matched; a touched one waits for the
+next save, which merges. The head's author goes to the status bar
+(`rrd-activity`: "Ana edited 3 min ago" when it was not this account).
+Sharing is the host's, per repository (`app/share.js`, the projects page's
+Share and the editor's): everyone added can open every project there, as a
+writer, since every page needs write access. On GitHub the check reads nothing more (the commit reads the
 branch's project files anyway); on a merging host it is one tree read. A
 session's lease cost eight requests at every open and a commit on
 `<branch>-lease` every four minutes, and allowed one editor at a time; and

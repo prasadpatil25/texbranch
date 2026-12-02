@@ -20,7 +20,7 @@ import { undo, redo, toggleComment, selectAll } from "@codemirror/commands";
 import { openSearchPanel, gotoLine } from "@codemirror/search";
 import { toggleWrap } from "../src/tex/assist.js";
 import { insertion, INSERTIONS, HEADINGS, STYLES } from "../src/tex/insert.js";
-import { titleOf, readAuth } from "../src/tex/projects.js";
+import { titleOf, readAuth, relativeTime } from "../src/tex/projects.js";
 import { isBuildOutput } from "../src/tex/project.js";
 import { isDocument } from "../src/tex/maindoc.js";
 import { diagnosticCounts } from "../src/tex/editing.js";
@@ -41,6 +41,12 @@ if (!branch) location.replace("./projects.html");
 // branch name read as words otherwise.
 const title = params.get("title") || titleOf(branch || "");
 $("projTitle").textContent = title;
+
+// Share: tex.js holds the host this page signed in with, so it opens the
+// dialog (app/share.js) when asked; the classic page has no button for it.
+$("shareProject").addEventListener("click", () => {
+  document.dispatchEvent(new CustomEvent("rrd-share", { detail: { title: $("projTitle").textContent || title } }));
+});
 $("projBranch").textContent = branch && branch !== title ? branch : "";
 $("openingTitle").textContent = `Opening ${title}`;
 document.title = `${title} - TeXBranch`;
@@ -917,6 +923,23 @@ new MutationObserver(showStatusMachine).observe(document.documentElement, { attr
 showStatusMachine();
 $("sbMachine").addEventListener("click", () => $("machineDot").click());
 $("sbSync").addEventListener("click", () => { if (!$("sync").disabled) $("sync").click(); });
+
+// Who moved the branch last, when it was someone else (tex.js "rrd-activity",
+// read from the branch's head every half minute): working together without
+// a server, this is how one learns the other is there.
+let activity = null;
+function showActivity() {
+  const item = $("sbActivity");
+  item.hidden = !activity || activity.mine;
+  if (item.hidden) return;
+  const when = activity.when ? Date.parse(activity.when) : null;
+  item.querySelector("span").textContent = `${activity.author} edited ${relativeTime(when)}`;
+  item.title = `The last change on this branch was ${activity.author}'s` +
+    `${when ? `, at ${new Date(when).toLocaleTimeString()}` : ""}. Their changes reach this tab by themselves; ` +
+    "edits to the same file are merged line by line, and only lines you both changed are asked about.";
+}
+document.addEventListener("rrd-activity", (event) => { activity = event.detail; showActivity(); });
+setInterval(showActivity, 30000);
 
 const showBranch = () => {
   const branch = $("projBranch").textContent.trim();

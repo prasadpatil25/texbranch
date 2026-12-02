@@ -30,6 +30,7 @@ import {
   findProjectRepositories, suggestRepoName, DEFAULT_REPO_NAME
 } from "../src/tex/projects.js";
 import { META_REF } from "../src/tex/meta.js";
+import { openShare } from "./share.js";
 import {
   emptyMeta, normalizeMeta, readMeta, updateMeta, withMeta, tagCounts, tagName, TAG_COLORS,
   setTitle, setArchived, setTrashed, setTagged, addTag, renameTag, deleteTag, setTagColor, forget, copySettings
@@ -174,7 +175,8 @@ const ICON = {
   restore: svg('<path d="M3 12a9 9 0 1 0 3-6.7M3 4v5h5"/>'),
   more: svg('<circle cx="5" cy="12" r="1.2"/><circle cx="12" cy="12" r="1.2"/><circle cx="19" cy="12" r="1.2"/>'),
   tag: svg('<path d="M3 12V4h8l10 10-8 8z"/><circle cx="7.5" cy="8.5" r="1.2"/>'),
-  pencil: svg('<path d="M4 20h4L19 9l-4-4L4 16z"/>')
+  pencil: svg('<path d="M4 20h4L19 9l-4-4L4 16z"/>'),
+  share: svg('<circle cx="9" cy="8" r="3.2"/><path d="M3.5 19c.6-3.2 2.8-5 5.5-5s4.9 1.8 5.5 5M17 8v6M14 11h6"/>')
 };
 
 // Pop-up menus: one open at a time, closed by a click elsewhere or Escape.
@@ -500,6 +502,7 @@ async function loadRepositories(host = hostFor(state.auth, { account: true })) {
   $("repoList").innerHTML = `<div class="empty">${first ? "Looking for your projects..." : "Loading your repositories..."}</div>`;
   closeCreate();
   repoMode("loading");
+  showInvitations($("repoInvites"));
   // A GitHub App sees only the repositories it is installed on: where to add more.
   const signin = await signinReady;
   const install = state.auth.app && signin && signin.app ? signin.app.install : null;
@@ -724,6 +727,51 @@ function openProjects() {
   writes.confirmed = emptyMeta();
   state.meta = shownMeta();
   refresh();
+  showInvitations($("appInvites"));
+}
+
+/**
+ * Invitations to the signed-in account (GitHub's: the other hosts add people
+ * at once), with Accept and Decline, so an invited person need not find the
+ * host's email. Accepted, the repository can be opened from here. Quiet when
+ * there are none or they cannot be read.
+ */
+async function showInvitations(box) {
+  box.hidden = true;
+  box.replaceChildren();
+  let list = [];
+  try { list = await hostFor(state.auth, { account: true }).invitationsToMe(); } catch { return; }
+  for (const invitation of list) {
+    const row = document.createElement("div");
+    row.className = "invite";
+    const what = document.createElement("span");
+    what.className = "what";
+    what.textContent = `${invitation.from || "Someone"} invited you to ${invitation.repo}: its projects open here once you accept.`;
+    const yes = Object.assign(document.createElement("button"), { type: "button", className: "btn primary", textContent: "Accept" });
+    const no = Object.assign(document.createElement("button"), { type: "button", className: "btn", textContent: "Decline" });
+    const answer = async (accept) => {
+      yes.disabled = no.disabled = true;
+      try {
+        await hostFor(state.auth, { account: true }).answerInvitation(invitation.id, accept);
+      } catch (err) {
+        what.textContent = `The invitation to ${invitation.repo} could not be answered: ${err.message}`;
+        yes.disabled = no.disabled = false;
+        return;
+      }
+      if (!accept) { row.remove(); box.hidden = !box.children.length; return; }
+      what.textContent = `You can now open the projects in ${invitation.repo}.`;
+      yes.remove();
+      no.remove();
+      const open = Object.assign(document.createElement("button"), { type: "button", className: "btn primary", textContent: `Open ${invitation.repo}` });
+      open.addEventListener("click", () => chooseRepository(invitation.repo));
+      row.append(open);
+    };
+    yes.addEventListener("click", () => answer(true));
+    no.addEventListener("click", () => answer(false));
+    row.append(what, yes, no);
+    box.append(row);
+  }
+  box.hidden = !list.length;
 }
 
 function rebuildRows() {
@@ -1006,6 +1054,7 @@ function row(p, now) {
   const items = trash
     ? [["Restore", () => setBin([p], false)], ["Delete forever", () => deleteForever([p]), "danger"]]
     : [
+        ["Share", () => share(p)],
         ["Rename", () => rename(p)],
         ["Tags", () => editTags([p])],
         ["Make a copy", () => copy(p)],
@@ -1018,6 +1067,7 @@ function row(p, now) {
     icon("Restore", ICON.restore, () => setBin([p], false));
     icon("Delete forever", ICON.trash, () => deleteForever([p]), "danger");
   } else {
+    icon("Share", ICON.share, () => share(p));
     icon("Make a copy", ICON.copy, () => copy(p));
     icon("Download .zip", ICON.zip, () => downloadProjects([p]));
     icon(p.archived ? "Unarchive" : "Archive", p.archived ? ICON.unarchive : ICON.archive, () => setArchive([p], !p.archived));
@@ -1146,6 +1196,13 @@ async function rename(p) {
   });
   if (!answer || answer.text === p.title) return;
   await changeMeta((m) => setTitle(m, p.branch, answer.text, titleOf(p.branch)), `projects: rename ${p.branch}`);
+}
+
+/** Who can reach the repository this project lives in, and its link (app/share.js). */
+function share(p) {
+  closePops();
+  openShare({ host: state.host, kind: state.auth.kind, repo: state.auth.repo, branch: p.branch, title: p.title,
+    me: state.auth.login || "", app: !!state.auth.app });
 }
 
 async function copy(p) {

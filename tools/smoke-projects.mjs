@@ -612,6 +612,45 @@ async function run() {
   const original = await host.resolveRef(THESIS), copy = await host.resolveRef(copyBranch);
   record("at the original's commit", !!copy && copy.commit === original.commit);
 
+  section("sharing");
+  await rowMenu(renamed, "Share");
+  record("a project's Share lists who can reach its repository", await waitFor("the people",
+    `!!document.getElementById("shareDialog")?.open && [...document.querySelectorAll("#shareDialog .share-people li")].some((li) => li.textContent.includes(${JSON.stringify(owner)}) && /Owner/.test(li.textContent))`, 20000),
+    await page(`document.getElementById("shareDialog")?.textContent.slice(0, 300) || "no dialog"`));
+  record("says the whole repository is shared, not one project",
+    /every project in/.test(await page(`document.querySelector("#shareDialog .share-lead").textContent`)));
+  const shareLink = await page(`document.querySelector('#shareDialog input[aria-label="Link to this project"]').value`);
+  record("and gives the project's link, with no token in it", shareLink.includes("/app/editor.html?host=github&") &&
+    shareLink.includes(`branch=${encodeURIComponent(THESIS)}`) && !shareLink.includes(token), shareLink);
+  if (!REAL) {
+    // Inviting writes to the repository's access: only on the in-memory host.
+    const invite = async (who) => { await typeInto('#shareDialog input[aria-label="Who to add"]', who); await click("#shareDialog button.primary"); };
+    await invite("ben");
+    record("inviting a username: GitHub's invitation, shown as waiting", await waitFor("the invitation",
+      `/Invited ben/.test(document.querySelector("#shareDialog .share-msg").textContent) && [...document.querySelectorAll("#shareDialog .share-people li")].some((li) => /ben/.test(li.textContent) && /not accepted yet/.test(li.textContent))`, 15000) &&
+      fake.invitations.some((i) => i.login === "ben"), await page(`document.querySelector("#shareDialog .share-msg").textContent`));
+    await page(`[...document.querySelectorAll("#shareDialog .share-people li")].find((li) => /ben/.test(li.textContent)).querySelector("button").click(); true`);
+    record("and withdrawing it", await until(async () => !fake.invitations.length) &&
+      /Withdrew the invitation to ben/.test(await page(`document.querySelector("#shareDialog .share-msg").textContent`)));
+    await invite("nobody-here");
+    record("no such user is said, and nothing changes", await waitFor("the refusal",
+      `/nobody-here could not be added/.test(document.querySelector("#shareDialog .share-msg").textContent)`, 15000) && !fake.invitations.length,
+      await page(`document.querySelector("#shareDialog .share-msg").textContent`));
+  }
+  await page(`[...document.querySelectorAll("#shareDialog button")].find((b) => b.textContent === "Done").click(); true`);
+  record("Done closes it", !(await page(`document.getElementById("shareDialog").open`)));
+  if (!REAL) {
+    const invitation = fake.inviteMe({ repo: "dan/thesis", from: "dan" });
+    await go(projectsUrl);
+    record("an invitation to this account shows on the project list, with Accept and Decline", await waitFor("the invitation",
+      `!document.getElementById("appInvites").hidden && /dan invited you to dan.thesis/.test(document.getElementById("appInvites").textContent)`, 20000),
+      await page(`document.getElementById("appInvites").textContent`));
+    await page(`[...document.querySelectorAll("#appInvites button")].find((b) => b.textContent === "Decline").click(); true`);
+    record("and Decline answers it on GitHub", await until(async () => invitation.answer === "declined") &&
+      await waitFor("gone", `document.getElementById("appInvites").hidden`, 10000));
+    await waitFor("the list", `document.querySelectorAll("#rows a.title").length > 0`, 30000);
+  }
+
   section("a new project from a template, in editor.html");
   // The machine's engine for the sections that follow it (editor.html starts
   // a browser that has not chosen on the tab's, which boots nothing).
@@ -1194,6 +1233,43 @@ async function branchSessionSection(branch) {
   record("and the editor shows theirs, the bar gone", await waitFor("theirs in the editor",
     `window.__smoke.view.state.doc.toString() === ${JSON.stringify(deviceMain)} && !document.querySelector("#conflictbar .conflict")`, 15000));
   record("the session made no lease commit", ((await host.resolveRef(`${branch}-lease`))?.commit ?? null) === leaseBefore);
+
+  // Working together: another person's saves arrive by themselves -- a file
+  // this tab has not touched, and the open one in place -- and a save of a
+  // file they changed too merges when the two changed different lines.
+  const enc = (t) => new TextEncoder().encode(t);
+  if (fake) fake.actAs("Ana Other");
+  const anaBib = `% Ana's references ${RUN}\n`;
+  await projectCommit(host, { branch, index: await projectIndex(), message: "project: Ana's references", writes: [{ path: "references.bib", bytes: enc(anaBib) }] });
+  await page(`document.dispatchEvent(new CustomEvent("rrd-check-branch")); true`);
+  record("another person's save to a file this tab has not touched arrives by itself", await waitFor("their file",
+    `(() => { const s = window.__smoke.state.branchSession; const b = s && s.edits.get("references.bib"); return !!b && new TextDecoder().decode(b) === ${JSON.stringify(anaBib)}; })()`, REAL ? 60000 : 15000),
+    (await consoleText()).slice(-300));
+  if (fake) {
+    record("and the status bar says who edited", await waitFor("activity",
+      `!document.getElementById("sbActivity").hidden && /Ana Other edited/.test(document.getElementById("sbActivity").textContent)`, 10000),
+      await page(`document.getElementById("sbActivity").textContent`));
+  }
+  const anaLine = `% Ana's line ${RUN}\n`;
+  await projectCommit(host, { branch, index: await projectIndex(), message: "project: Ana's line", writes: [{ path: "main.tex", bytes: enc(deviceMain + anaLine) }] });
+  await page(`document.dispatchEvent(new CustomEvent("rrd-check-branch")); true`);
+  record("to the open file, into the editor in place, owing nothing", await waitFor("their line",
+    `window.__smoke.view.state.doc.toString() === ${JSON.stringify(deviceMain + anaLine)}`, REAL ? 60000 : 15000) &&
+    await page(`window.__smoke.state.dirty === false && ![...window.__smoke.state.project.dirty].includes("main.tex")`),
+    await page(`window.__smoke.view.state.doc.toString()`));
+  const anaLine2 = `% Ana's line, rewritten ${RUN}\n`;
+  await projectCommit(host, { branch, index: await projectIndex(), message: "project: Ana again", writes: [{ path: "main.tex", bytes: enc(deviceMain + anaLine2) }] });
+  if (fake) fake.actAs(null);
+  const tabLine = `% this tab's line ${RUN}\n`;
+  await page(`(() => { const v = window.__smoke.view; v.dispatch({ changes: { from: v.state.doc.length, insert: ${JSON.stringify(tabLine)} } }); return true; })()`);
+  await sleep(2500);
+  await click("#sync");
+  const mergedText = deviceMain + anaLine2 + tabLine;
+  record("a save of a file they changed too, on other lines, merges both: no question", await until(async () =>
+    (await branchText("main.tex")) === mergedText, REAL ? 60000 : 15000) && !(await page(`!!document.querySelector("#conflictbar .conflict")`)),
+    JSON.stringify(await branchText("main.tex")));
+  record("and the editor shows the merge", await waitFor("the merge", `window.__smoke.view.state.doc.toString() === ${JSON.stringify(mergedText)}`, 15000),
+    await page(`window.__smoke.view.state.doc.toString()`));
 
   // Theirs is one comment line: a document again, for the build and for the
   // tabs below, where only a document of its own takes the main document.

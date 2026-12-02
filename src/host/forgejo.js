@@ -76,6 +76,7 @@ export class ForgejoHost extends Host {
     };
     return {
       login: user.login,
+      name: user.full_name || "",
       private: !!repo.private,
       canWrite: !!(repo.permissions && repo.permissions.push)
     };
@@ -84,7 +85,9 @@ export class ForgejoHost extends Host {
   async resolveRef(branch) {
     try {
       const info = await this.request("GET", this.base(`/branches/${branch}`));
-      return { commit: info.commit.id, tree: info.commit.id, message: info.commit.message };
+      return { commit: info.commit.id, tree: info.commit.id, message: info.commit.message,
+        author: (info.commit.author && (info.commit.author.name || info.commit.author.username)) || "",
+        when: info.commit.timestamp || null };
     } catch (err) {
       if (err.status === 404) return null;
       throw err;
@@ -118,7 +121,8 @@ export class ForgejoHost extends Host {
         out.push({
           commit: entry.sha,
           message: (entry.commit && entry.commit.message) || "",
-          when: entry.commit && entry.commit.committer && entry.commit.committer.date
+          when: entry.commit && entry.commit.committer && entry.commit.committer.date,
+          author: (entry.commit && entry.commit.author && entry.commit.author.name) || ""
         });
       }
     }
@@ -172,7 +176,7 @@ export class ForgejoHost extends Host {
 
   async account() {
     const user = await this.request("GET", "/user");
-    return { login: user.login };
+    return { login: user.login, name: user.full_name || "" };
   }
 
   /**
@@ -212,6 +216,49 @@ export class ForgejoHost extends Host {
     }
     return out.slice(0, limit);
   }
+
+  // --- sharing (see src/host/adapter.js) -------------------------------------
+  //
+  // Forgejo (Codeberg) adds a collaborator at once, by username, with a
+  // permission (write here). Its listing leaves out the owner and carries no
+  // permission, which is one more request each; a repository is shared with
+  // a handful of people.
+
+  static get sharingFeatures() { return { email: false, invitations: false }; }
+
+  async sharing() {
+    const repo = await this.request("GET", this.base());
+    const canManage = !!(repo.permissions && repo.permissions.admin);
+    const owner = (repo.owner && repo.owner.login) || this.owner;
+    const list = await this.request("GET", this.base("/collaborators?limit=50"));
+    const people = await Promise.all((list || []).map(async (u) => {
+      let role = "write";
+      try {
+        const p = await this.request("GET", this.base(`/collaborators/${encodeURIComponent(u.login)}/permission`));
+        role = p.permission === "admin" || p.permission === "owner" ? "admin" : p.permission === "read" ? "read" : "write";
+      } catch { /* the listing's default */ }
+      return { id: u.login, login: u.login, name: u.full_name || "", avatar: u.avatar_url || "", role, pending: false };
+    }));
+    people.unshift({ id: owner, login: owner, avatar: (repo.owner && repo.owner.avatar_url) || "", role: "owner", pending: false });
+    return { people, canManage, owner };
+  }
+
+  async invite(who) {
+    const login = String(who || "").trim().replace(/^@/, "");
+    try {
+      await this.request("PUT", this.base(`/collaborators/${encodeURIComponent(login)}`), { body: { permission: "write" } });
+    } catch (err) {
+      if (err.status === 404 || err.status === 422) err.message = `there is no user named ${login}, or you cannot add people to ${this.owner}/${this.repo}`;
+      throw err;
+    }
+    return { login, pending: false };
+  }
+
+  async removeAccess(person) {
+    await this.request("DELETE", this.base(`/collaborators/${encodeURIComponent(person.login)}`));
+  }
+
+  accessPage() { return `${this.webBase()}/${this.owner}/${this.repo}/settings/collaboration`; }
 
   async readTree(treeIsh) {
     // The recursive listing comes in pages, a server setting deep (1,000

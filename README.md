@@ -1,6 +1,6 @@
-<img src="app/favicon.svg" width="72" height="72" alt="Texbranch logo: a backslash with a git branch growing from it">
+<img src="app/favicon.svg" width="72" height="72" alt="TeXBranch logo: a backslash with a git branch growing from it">
 
-# Texbranch
+# TeXBranch
 
 Write LaTeX in the browser, keep every project in your own git repository,
 and compile it where it suits you: on GitHub's runners, in the browser tab,
@@ -8,7 +8,7 @@ or on a Linux machine that runs inside the tab.
 
 **Open it: <https://prasadpatil25.github.io/texbranch/>**
 
-There is no Texbranch server and no Texbranch account. The site is static;
+There is no TeXBranch server and no TeXBranch account. The site is static;
 your projects are branches of a repository you own on GitHub, GitLab or
 Forgejo; and your sign-in stays in your browser.
 
@@ -20,7 +20,7 @@ plan stops a compile after 10 seconds and keeps git sync for paid plans).
 Desktop editors keep your files, but need a TeX installation on every
 computer you use.
 
-Texbranch keeps the convenience of the browser and puts the project where a
+TeXBranch keeps the convenience of the browser and puts the project where a
 developer would want it anyway: in git. Every save is a commit you can
 `git clone`, diff, branch, review in a pull request, or take elsewhere.
 
@@ -87,11 +87,11 @@ Everything is ordinary git in your repository:
 
 So `git clone` your repository and `git checkout <project>` gives you the
 project's files, ready for any LaTeX installation. Nothing about a project
-is lost if Texbranch goes away.
+is lost if TeXBranch goes away.
 
 ## Compared with other LaTeX tools
 
-| | **Texbranch** | **Overleaf** | **Desktop editors** (TeXstudio, VS Code + LaTeX Workshop) | **Browser-only editors** (SwiftLaTeX-style) |
+| | **TeXBranch** | **Overleaf** | **Desktop editors** (TeXstudio, VS Code + LaTeX Workshop) | **Browser-only editors** (SwiftLaTeX-style) |
 |---|---|---|---|---|
 | Where projects live | Your git repository | Overleaf's servers | Your computer | Your browser or a local folder |
 | History | Git: every save a commit | Overleaf's history; git sync on paid plans | Whatever you set up | Varies |
@@ -104,7 +104,7 @@ is lost if Texbranch goes away.
 | Account | Your GitHub, GitLab or Forgejo | An Overleaf account | None | None |
 | Cost | Free; GitHub Actions minutes for private repositories | Free with limits; paid plans | Free | Free |
 
-**Choose Texbranch** when you want your LaTeX in git without leaving the
+**Choose TeXBranch** when you want your LaTeX in git without leaving the
 browser, need TeX Live without installing it, or want compiles that are not
 cut off after 10 seconds. **Choose Overleaf** when several people edit the same document at
 once, or reviewers need comments and track changes. **Choose a desktop
@@ -129,7 +129,7 @@ with GitHub* passes once through a small relay (a Cloudflare Worker), because
 GitHub's sign-in endpoints cannot be called from a page directly: the token
 comes back to your page through it, and it keeps nothing. It also holds the
 app's client secret, so the page never does. *Sign in with GitHub* reaches all
-your repositories. For less, the link under it signs in with the Texbranch
+your repositories. For less, the link under it signs in with the TeXBranch
 GitHub App instead: it reaches only the repositories you install it on,
 with permission to read and write their contents, run their builds and
 write the one build file, and its token renews itself every 8 hours. `SECURITY.md` has the threat model and what
@@ -161,7 +161,7 @@ and how each change is verified.
 
 ## The research behind it
 
-Texbranch is built on **Repo as Root Disk**, a Linux VM in the browser whose
+TeXBranch is built on **Repo as Root Disk**, a Linux VM in the browser whose
 disk is committed to a git repository, so a machine's state has a version
 history and can be rebuilt on any device. It is the artifact of a paper under
 review. Its documentation, including how to reproduce every number in the

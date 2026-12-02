@@ -477,7 +477,7 @@ async function connectRepository() {
     const info = await state.host.validate();
     if (!info.canWrite) {
       throw new Error(`the token cannot write to ${owner}/${repo}` + (state.authRecord && state.authRecord.app
-        ? " (Texbranch reaches only the repositories it is installed on: add this one from the projects page)" : ""));
+        ? " (TeXBranch reaches only the repositories it is installed on: add this one from the projects page)" : ""));
     }
     status(`Connected as ${info.login}.`, "ok");
     try {

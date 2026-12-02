@@ -234,7 +234,7 @@ export async function projectFiles(host, branch, { concurrency = 8 } = {}) {
 export const DEFAULT_REPO_NAME = "latex-projects";
 
 /**
- * Which of the user's repositories already hold Texbranch projects: those with
+ * Which of the user's repositories already hold TeXBranch projects: those with
  * the projects record's branch (META_REF), written by the projects page the
  * first time a project is made there. A first sign-in on a new browser is
  * offered to open such a one, not to make a second.

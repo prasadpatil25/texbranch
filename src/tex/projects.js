@@ -225,6 +225,52 @@ export async function projectFiles(host, branch, { concurrency = 8 } = {}) {
   return out;
 }
 
+// --- the first repository ------------------------------------------------------
+
+/**
+ * The repository a first sign-in is offered to make: one holds every project,
+ * one branch each, and its name says what is in it.
+ */
+export const DEFAULT_REPO_NAME = "latex-projects";
+
+/**
+ * Which of the user's repositories already hold Texbranch projects: those with
+ * the projects record's branch (META_REF), written by the projects page the
+ * first time a project is made there. A first sign-in on a new browser is
+ * offered to open such a one, not to make a second.
+ *
+ * A listing does not show branches, so the most recently updated `limit`
+ * repositories are asked about, and any the user owns under the default name;
+ * one lookup each (`has`), in parallel. A lookup that fails counts as no.
+ *
+ * @param {Array<{fullName: string, when?: string|null}>} repos the listing, newest first
+ * @param {Object} o
+ * @param {(fullName: string) => Promise<boolean>} o.has whether that repository has META_REF
+ * @param {string} [o.login] the signed-in account, whose own default-named repository is asked about first
+ * @param {number} [o.limit]
+ * @returns {Promise<string[]>} full names, newest first
+ */
+export async function findProjectRepositories(repos, { has, login = "", limit = 10, name = DEFAULT_REPO_NAME } = {}) {
+  const own = `${login}/${name}`.toLowerCase();
+  const named = repos.filter((r) => r.fullName.toLowerCase() === own);
+  const asked = [...named, ...repos.slice(0, limit)].filter((r, i, all) => all.findIndex((x) => x.fullName === r.fullName) === i);
+  const answers = await Promise.allSettled(asked.map((r) => has(r.fullName)));
+  const found = new Set(asked.filter((_, i) => answers[i].status === "fulfilled" && answers[i].value === true).map((r) => r.fullName));
+  return repos.filter((r) => found.has(r.fullName)).map((r) => r.fullName);
+}
+
+/**
+ * A name for a first repository that the user does not have yet: the default,
+ * else the default with -2, -3, ... (GitHub would refuse a name the account
+ * already uses).
+ */
+export function suggestRepoName(repos, login, name = DEFAULT_REPO_NAME) {
+  const taken = new Set(repos.filter((r) => r.fullName.toLowerCase().startsWith(`${String(login).toLowerCase()}/`))
+    .map((r) => r.fullName.slice(r.fullName.indexOf("/") + 1).toLowerCase()));
+  if (!taken.has(name.toLowerCase())) return name;
+  for (let n = 2; ; n++) if (!taken.has(`${name}-${n}`.toLowerCase())) return `${name}-${n}`;
+}
+
 // --- the token, between the projects page and the editor ---------------------
 
 /** Where the sign-in lives. The token never travels in a URL. */

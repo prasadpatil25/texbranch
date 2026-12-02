@@ -390,6 +390,8 @@ async function run() {
       await waitFor("relay sign-in", `!document.getElementById("oauthBox").hidden`, 6000));
     record("with the GitHub App offered as a link below it",
       await page(`!document.getElementById("githubAppSignIn").hidden`));
+    record("and the access token's way in folded beside them, Keep me signed in outside the fold",
+      await page(`!document.getElementById("tokenFold").open && !document.getElementById("remember").closest("#tokenFold")`));
     // The web flow through the GitHub App's link: to GitHub's sign-in page (the
     // fake approves at once) and back with a code, which the relay exchanges.
     await page(`(() => { const r = document.getElementById("remember"); r.checked = true; document.getElementById("githubAppSignIn").click(); return true; })()`);
@@ -430,10 +432,17 @@ async function run() {
       await page(`document.getElementById("signinMsg").textContent`));
   }
   await go(projectsUrl);
+  await page(`localStorage.clear(); sessionStorage.clear(); localStorage.setItem("rrd.signinWith", "token"); true`);
+  await go(projectsUrl);
+  record("a browser whose last sign-in was a token's finds the token's way in open", await waitFor("fold open", `document.getElementById("tokenFold").open`, 6000));
   await page(`localStorage.clear(); sessionStorage.clear(); true`);
   await go(projectsUrl);
   record("Keep me signed in starts unticked", (await page(`document.getElementById("remember").checked`)) === false);
   const offered = bridge && await waitFor("GitHub sign-in", `!document.getElementById("oauthBox").hidden`, 6000);
+  await sleep(300);
+  record(offered ? "with GitHub's sign-in offered, the access token's way in starts folded"
+                 : "with no GitHub sign-in offered, the access token's way in is open",
+    (await page(`document.getElementById("tokenFold").open`)) === !offered);
   if (bridge && offered) {
     record("Sign in with GitHub is offered when the bridge can do it", true);
     await page(`window.open = () => null; document.getElementById("githubSignIn").click(); true`);
@@ -453,8 +462,19 @@ async function run() {
       await page(`document.getElementById("signinMsg").textContent`));
   }
   record("the token stays in this tab, not the browser's storage", await page(`!localStorage.getItem("rrd.auth") && !!sessionStorage.getItem("rrd.auth")`));
+  record("the way in is remembered for the fold next time",
+    (await page(`localStorage.getItem("rrd.signinWith")`)) === (offered ? "github" : "token"),
+    await page(`localStorage.getItem("rrd.signinWith")`));
   await waitFor("repositories", `document.querySelectorAll("#repoList button").length > 0`, 30000);
   record("the repositories are listed in groups", (await page(`document.querySelectorAll("#repoList .grp").length`)) >= 1);
+  if (!REAL) {
+    // A first sign-in, no repository holding projects yet: make one.
+    record("a first sign-in is offered to make the repository: the form open, named latex-projects, the list folded",
+      await waitFor("start", `document.getElementById("repoTitle").textContent === "Where your projects will live" &&
+        !document.getElementById("repoCreate").hidden && document.getElementById("repoNewName").value === "latex-projects" &&
+        !document.getElementById("repoBrowse").open`, 15000),
+      await page(`document.getElementById("repoTitle").textContent + " | " + document.getElementById("repoBrowseSummary").textContent`));
+  }
   record("a new GitHub user is shown where to make an account", await page(`(() => {
     const a = document.querySelector("#oauthBox .signup a"); return !!a && a.href === "https://github.com/signup"; })()`));
   if (REAL) {
@@ -559,6 +579,20 @@ async function run() {
   record("delete forever removes the branch", await until(async () => !(await host.resolveRef(NOTES))));
   record("and its record", await until(async () => !(await meta()).projects[NOTES]));
   made.delete(NOTES);
+
+  // Another browser's first sign-in, no repository remembered: the one that
+  // holds the projects (it has rrd-projects now) is offered, not a new one.
+  await page(`(() => { for (const s of [sessionStorage, localStorage]) { const a = JSON.parse(s.getItem("rrd.auth") || "null");
+    if (a) { a.repo = ""; s.setItem("rrd.auth", JSON.stringify(a)); } } return true; })()`);
+  await go(projectsUrl);
+  record("a first sign-in in a browser is offered the repository that holds the projects",
+    await waitFor("welcome", `document.getElementById("repoTitle").textContent === "Welcome back" &&
+      document.getElementById("repoOpenFound").textContent.endsWith(${JSON.stringify(`/${repo}`)}) && !document.getElementById("repoOpenFound").closest("[hidden]")`, 30000),
+    await page(`document.getElementById("repoTitle").textContent + " | " + document.getElementById("repoOpenFound").textContent`));
+  record("with every other repository folded behind it", await page(`!document.getElementById("repoBrowse").open && /^Or choose another repository/.test(document.getElementById("repoBrowseSummary").textContent)`));
+  await click("#repoOpenFound");
+  record("and Open goes to its projects", await waitFor("projects", `!document.getElementById("app").hidden`, 30000));
+  await waitFor("the list", `document.querySelectorAll("#rows a.title").length > 0`, 30000);
 
   section("copy");
   await click('.nav [data-view="all"]');

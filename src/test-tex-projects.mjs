@@ -15,7 +15,8 @@
 import http from "node:http";
 import {
   projectsOf, leaseOpen, titleOf, slugify, branchProblem, copyName, relativeTime,
-  refsOf, copyProject, deleteProject, projectFiles, readAuth, writeAuth, clearAuth, AUTH_KEY
+  refsOf, copyProject, deleteProject, projectFiles, readAuth, writeAuth, clearAuth, AUTH_KEY,
+  findProjectRepositories, suggestRepoName, DEFAULT_REPO_NAME
 } from "./tex/projects.js";
 import { createHost } from "./host/index.js";
 import { TTL_MS } from "./core/lease.js";
@@ -361,6 +362,29 @@ console.log("GitHubHost against tools/fake-git-host.mjs");
   } finally {
     server.close();
   }
+}
+
+console.log("\nthe first repository");
+{
+  // A listing, newest first: the user's own repositories and one shared.
+  const repos = [
+    { fullName: "ana/thesis", when: "2026-11-30" }, { fullName: "ana/website", when: "2026-11-29" },
+    { fullName: "lab/papers", when: "2026-11-28" },
+    ...Array.from({ length: 12 }, (_, i) => ({ fullName: `ana/old-${i}`, when: `2026-10-${String(20 - i).padStart(2, "0")}` })),
+    { fullName: "ana/Latex-Projects", when: "2025-01-01" }
+  ];
+  const asked = [];
+  const holding = new Set(["lab/papers", "ana/Latex-Projects", "ana/old-11"]);
+  const has = async (fullName) => { asked.push(fullName); if (fullName === "ana/website") throw new Error("500"); return holding.has(fullName); };
+  const found = await findProjectRepositories(repos, { has, login: "ana", limit: 10 });
+  eq("the repositories already holding projects are found, newest first", found, ["lab/papers", "ana/Latex-Projects"]);
+  check("asking the user's own default-named one, however old, and the ten newest, once each",
+        asked.length === 11 && asked[0] === "ana/Latex-Projects" && new Set(asked).size === 11 && !asked.includes("ana/old-11"), asked.join(","));
+  check("a lookup that fails counts as no", !found.includes("ana/website"));
+  eq("none found, none offered", await findProjectRepositories([{ fullName: "ana/x" }], { has: async () => false, login: "ana" }), []);
+  eq("the default name", DEFAULT_REPO_NAME, "latex-projects");
+  eq("suggested when the account has no repository of that name", suggestRepoName([{ fullName: "lab/latex-projects" }], "ana"), "latex-projects");
+  eq("numbered when it has, in any case", suggestRepoName([{ fullName: "ana/Latex-Projects" }, { fullName: "ana/latex-projects-2" }], "ana"), "latex-projects-3");
 }
 
 console.log(`\n${passed} passed, ${failed} failed`);

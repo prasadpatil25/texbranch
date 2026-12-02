@@ -131,6 +131,25 @@ svg.i { width: 16px; height: 16px; flex: none; fill: none; stroke: currentColor;
 .msg.idle { background: var(--surface-2); color: var(--ink-2); }
 .or { display: flex; align-items: center; gap: 10px; color: var(--ink-3); font-size: 12px; margin: 16px 0; }
 .or::before, .or::after { content: ""; flex: 1; border-top: 1px solid var(--rule); }
+/* Keep me signed in, under GitHub's sign-in when it is offered. */
+#oauthBox:not([hidden]) + .check { margin-top: 16px; }
+/* The access token's way in, folded (projects.js decides when it opens). */
+.fold { border-top: 1px solid var(--rule); padding-top: 12px; }
+.fold > summary {
+  display: flex; align-items: center; gap: 8px; cursor: pointer; list-style: none;
+  color: var(--ink-2); font-size: 13px; padding: 2px 0; border-radius: 4px;
+}
+.fold > summary::-webkit-details-marker { display: none; }
+.fold > summary::before {
+  content: ""; width: 7px; height: 7px; flex: none; margin: 0 2px 0 3px;
+  border-right: 1.5px solid currentColor; border-bottom: 1.5px solid currentColor;
+  transform: rotate(-45deg); transition: transform .12s;
+}
+.fold[open] > summary::before { transform: rotate(45deg); }
+.fold > summary:hover { color: var(--ink); }
+.fold > summary:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+.fold[open] > summary { margin-bottom: 12px; }
+@media (prefers-reduced-motion: reduce) { .fold > summary::before { transition: none; } }
 .devicecode { text-align: center; padding: 12px; border: 1px dashed var(--rule); border-radius: 8px; margin-bottom: 14px; }
 .devicecode .code { font: 600 24px "IBM Plex Mono", monospace; letter-spacing: .18em; margin: 6px 0; user-select: all; }
 
@@ -153,6 +172,12 @@ svg.i { width: 16px; height: 16px; flex: none; fill: none; stroke: currentColor;
 .repo-create .hint { margin: 0 0 10px; }
 .repo-create .row { display: flex; align-items: center; gap: 10px; margin-bottom: 10px; }
 .repo-create .row .text { flex: 1; min-width: 0; }
+/* The repository step's ways in (projects.js repoMode()). */
+.repo-found { margin: 4px 0 14px; }
+.repo-new .linkish:first-child:last-child { margin: 0 0 12px; }
+#repoBrowse { margin-top: 4px; }
+#repoBrowse .text { width: 100%; box-sizing: border-box; }
+.repo-back { margin-top: 14px; }
 .repo-create .row .check { margin: 0; white-space: nowrap; }
 #repoInstall .linkish { display: inline; margin: 0; }
 /* Where a project compiles: GitHub, this tab or this machine. */
@@ -320,35 +345,46 @@ dialog p.body { margin: 0; color: var(--ink-2); }
         </div>
         <button class="linkish" type="button" id="githubAppSignIn" hidden title="The Texbranch GitHub App: it reaches only the repositories you install it on, and its sign-in renews itself every 8 hours.">Sign in with the Texbranch GitHub App instead (only the repositories you choose)</button>
         <p class="hint signup">New to GitHub? <a href="https://github.com/signup" target="_blank" rel="noopener">Create a free account</a>, then come back and sign in.</p>
-        <div class="or">or use an access token</div>
       </div>
-      <div class="field">
-        <label for="hostKind">Host</label>
-        <select id="hostKind">
-          <option value="github">GitHub</option>
-          <option value="forgejo">Forgejo / Codeberg</option>
-          <option value="gitlab">GitLab</option>
-        </select>
-      </div>
-      <div class="field">
-        <label for="token">Access token</label>
-        <input type="password" id="token" autocomplete="off" spellcheck="false" placeholder="github_pat_...">
-        <span class="hint" id="tokenHint"></span>
-      </div>
+      <!-- Both ways in keep the sign-in as this says, so it stays outside the fold. -->
       <label class="check"><input type="checkbox" id="remember">
-        <span>Keep me signed in on this browser. <span class="hint">This saves the token in the browser's storage, on this computer's disk. Left off, it is forgotten when the tab closes.</span></span></label>
-      <div class="actions">
-        <span></span>
-        <button class="btn primary" id="signinGo" type="submit">Continue</button>
-      </div>
+        <span>Keep me signed in on this browser. <span class="hint">This saves the sign-in in the browser's storage, on this computer's disk. Left off, it is forgotten when the tab closes.</span></span></label>
+      <!-- The token's way in, folded while Sign in with GitHub is offered
+           (projects.js opens it when it is the way in). GitLab and Codeberg
+           have only this way, so the summary names them. -->
+      <details id="tokenFold" class="fold">
+        <summary>Use an access token (GitLab, Codeberg, or GitHub)</summary>
+        <div class="field">
+          <label for="hostKind">Host</label>
+          <select id="hostKind">
+            <option value="github">GitHub</option>
+            <option value="forgejo">Forgejo / Codeberg</option>
+            <option value="gitlab">GitLab</option>
+          </select>
+        </div>
+        <div class="field">
+          <label for="token">Access token</label>
+          <input type="password" id="token" autocomplete="off" spellcheck="false" placeholder="github_pat_...">
+          <span class="hint" id="tokenHint"></span>
+        </div>
+        <div class="actions">
+          <span></span>
+          <button class="btn primary" id="signinGo" type="submit">Continue</button>
+        </div>
+      </details>
     </form>
 
+    <!-- A first sign-in in this browser is offered to make the repository, or
+         to open one that already holds projects (projects.js repoMode()); the
+         list of every repository is one fold away. Chosen again later (the
+         project list's repository menu), the list is open. -->
     <form id="repoStep" hidden>
-      <h2>Choose a repository</h2>
-      <p class="lead">Your projects live here, one branch each. Use a repository you keep for papers; a private one is best.</p>
+      <h2 id="repoTitle">Choose a repository</h2>
+      <p class="lead" id="repoLead">Your projects live here, one branch each. Use a repository you keep for papers; a private one is best.</p>
       <div id="repoMsg" class="msg" hidden></div>
-      <input type="text" class="text" id="repoFilter" placeholder="Filter, or type owner/repo" spellcheck="false" autocomplete="off">
-      <div class="repo-list" id="repoList"><div class="empty">Loading your repositories...</div></div>
+      <div class="repo-found" id="repoFound" hidden>
+        <button class="btn primary block" type="button" id="repoOpenFound"></button>
+      </div>
       <div class="repo-new">
         <button class="linkish" type="button" id="repoNew">+ New repository</button>
         <div class="repo-create" id="repoCreate" hidden>
@@ -363,10 +399,18 @@ dialog p.body { margin: 0; color: var(--ink-2); }
           </div>
         </div>
       </div>
-      <p class="hint" id="repoInstall" hidden>Texbranch reaches only the repositories you install it on. <a id="repoInstallLink" target="_blank" rel="noopener">Add or remove repositories</a>, then come back and <button class="linkish" type="button" id="repoRefresh">refresh this list</button>.</p>
-      <div class="actions">
+      <details class="fold" id="repoBrowse" open>
+        <summary id="repoBrowseSummary">Or use one of your repositories</summary>
+        <input type="text" class="text" id="repoFilter" placeholder="Filter, or type owner/repo" spellcheck="false" autocomplete="off">
+        <div class="repo-list" id="repoList"><div class="empty">Loading your repositories...</div></div>
+        <p class="hint" id="repoInstall" hidden>Texbranch reaches only the repositories you install it on. <a id="repoInstallLink" target="_blank" rel="noopener">Add or remove repositories</a>, then come back and <button class="linkish" type="button" id="repoRefresh">refresh this list</button>.</p>
+        <div class="actions">
+          <span></span>
+          <button class="btn primary" type="submit" id="repoGo">Open repository</button>
+        </div>
+      </details>
+      <div class="actions repo-back">
         <button class="btn" type="button" id="repoBack">Back</button>
-        <button class="btn primary" type="submit" id="repoGo">Open repository</button>
       </div>
     </form>
   </div>

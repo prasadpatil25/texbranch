@@ -1,7 +1,7 @@
 # AGENTS.md
 
 Instructions for working in this repository. Read this before touching code.
-`README.md` explains the app (Texbranch) to its users, and `docs/repo-as-root-disk.md` the
+`README.md` explains the app (TeXBranch) to its users, and `docs/repo-as-root-disk.md` the
 engine and the paper's artifact and how to run them by hand; this file is
 the operating manual: what the invariants are, how to verify a change, and the
 things that have already gone wrong once.

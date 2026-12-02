@@ -555,7 +555,7 @@ function repoMode(mode, { found = "" } = {}) {
   $("repoTitle").textContent = titles[mode] || "Choose a repository";
   $("repoLead").textContent = mode === "start"
     ? "One repository holds all your projects, one branch each. Most people need only one; private is best for papers and CVs."
-    : mode === "start-app" ? "Make it on GitHub, then install Texbranch on it and refresh the list below."
+    : mode === "start-app" ? "Make it on GitHub, then install TeXBranch on it and refresh the list below."
     : mode === "welcome" ? `${found} already holds your projects.`
     : "Your projects live here, one branch each. Use a repository you keep for papers; a private one is best.";
   const name = suggestRepoName(repositories, state.auth.login || "", DEFAULT_REPO_NAME);
@@ -578,9 +578,9 @@ $("repoOpenFound").addEventListener("click", () => {
   if (repo) { chooseRepository(repo); return; }
   // Through the GitHub App: GitHub's page, filled in (name, visibility).
   const url = `${NEW_REPO_PAGE}?${new URLSearchParams({ name: $("repoOpenFound").dataset.name, visibility: "private",
-    description: "LaTeX projects, one branch each (Texbranch)" })}`;
+    description: "LaTeX projects, one branch each (TeXBranch)" })}`;
   window.open(url, "_blank", "noopener");
-  show($("repoMsg"), "Make it on GitHub, then add Texbranch to it with “Add or remove repositories” below and refresh this list.");
+  show($("repoMsg"), "Make it on GitHub, then add TeXBranch to it with “Add or remove repositories” below and refresh this list.");
 });
 
 // ------------------------------------------------------------------ a new repository
@@ -608,7 +608,7 @@ function closeCreate() {
 $("repoNew").addEventListener("click", () => {
   if (state.auth.app) {
     window.open(NEW_REPO_PAGE, "_blank", "noopener");
-    show($("repoMsg"), "Make it on GitHub, then add Texbranch to it with \u201cAdd or remove repositories\u201d below and refresh this list.");
+    show($("repoMsg"), "Make it on GitHub, then add TeXBranch to it with \u201cAdd or remove repositories\u201d below and refresh this list.");
     return;
   }
   openCreate();
@@ -653,7 +653,7 @@ function renderRepositories() {
     empty.textContent = q.includes("/")
       ? `Press Open to use ${$("repoFilter").value.trim()}.`
       : repositories.length ? "No repository matches."
-        : state.auth.app ? "Texbranch is not installed on a repository you can write to yet: add one with the link below."
+        : state.auth.app ? "TeXBranch is not installed on a repository you can write to yet: add one with the link below."
           : "No repository you can write to yet: make one below.";
     box.append(empty);
     return;

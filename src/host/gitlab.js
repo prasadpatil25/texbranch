@@ -198,7 +198,7 @@ export class GitLabHost extends Host {
     try {
       const p = await this.request("POST", "/projects", { body: {
         name, path: name, visibility: isPrivate ? "private" : "public", initialize_with_readme: true,
-        description: "LaTeX projects, one branch each (Texbranch)" } });
+        description: "LaTeX projects, one branch each (TeXBranch)" } });
       return { fullName: p.path_with_namespace, private: p.visibility !== "public" };
     } catch (err) {
       if (err.status === 422 || err.status === 409 || err.status === 400) {

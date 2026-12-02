@@ -259,7 +259,7 @@ export class GitHubHost extends Host {
   async createRepository({ name, private: isPrivate = true } = {}) {
     try {
       const r = await this.request("POST", "/user/repos", { body: {
-        name, private: isPrivate, auto_init: true, description: "LaTeX projects, one branch each (Texbranch)" } });
+        name, private: isPrivate, auto_init: true, description: "LaTeX projects, one branch each (TeXBranch)" } });
       return { fullName: r.full_name, private: !!r.private };
     } catch (err) {
       if (err.status === 422 || err.status === 409 || err.status === 400) {

@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Projects - Texbranch</title>
+<title>Projects - TeXBranch</title>
 <link rel="icon" href="./favicon.svg" type="image/svg+xml">
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
@@ -113,6 +113,8 @@ svg.i { width: 16px; height: 16px; flex: none; fill: none; stroke: currentColor;
 }
 .brand .name { font: 700 18px "Archivo", sans-serif; }
 .brand .sub { color: var(--ink-3); font-size: 12px; }
+/* The wordmark: TeX in the mark's green, Branch in the text's colour, one word. */
+.brand .name .tex { color: var(--accent); }
 .card h2 { font: 600 20px "Archivo", sans-serif; margin: 0 0 4px; }
 .card p.lead { color: var(--ink-2); margin: 0 0 18px; }
 .field { display: grid; gap: 5px; margin-bottom: 14px; }
@@ -326,7 +328,7 @@ dialog p.body { margin: 0; color: var(--ink-2); }
   <div class="card">
     <div class="brand">
       <div class="mark"><svg viewBox="3 0 64 64" width="24" height="24" fill="none" stroke="currentColor" stroke-width="7.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M17 8L43 56"/><path d="M30 32C35 24 41 20 49 18" stroke-width="6.5"/><circle cx="50" cy="18" r="6.5" fill="currentColor" stroke="none"/></svg></div>
-      <div><div class="name">Texbranch</div><div class="sub">every project is a branch of your repository</div></div>
+      <div><div class="name"><span class="tex">TeX</span>Branch</div><div class="sub">Write. Collaborate. Compile.</div></div>
     </div>
 
     <form id="tokenStep">
@@ -343,7 +345,7 @@ dialog p.body { margin: 0; color: var(--ink-2); }
           <div class="code" id="deviceUserCode"></div>
           <a id="deviceLink" target="_blank" rel="noopener"></a>
         </div>
-        <button class="linkish" type="button" id="githubAppSignIn" hidden title="The Texbranch GitHub App: it reaches only the repositories you install it on, and its sign-in renews itself every 8 hours.">Sign in with the Texbranch GitHub App instead (only the repositories you choose)</button>
+        <button class="linkish" type="button" id="githubAppSignIn" hidden title="The TeXBranch GitHub App: it reaches only the repositories you install it on, and its sign-in renews itself every 8 hours.">Sign in with the TeXBranch GitHub App instead (only the repositories you choose)</button>
         <p class="hint signup">New to GitHub? <a href="https://github.com/signup" target="_blank" rel="noopener">Create a free account</a>, then come back and sign in.</p>
       </div>
       <!-- Both ways in keep the sign-in as this says, so it stays outside the fold. -->
@@ -403,7 +405,7 @@ dialog p.body { margin: 0; color: var(--ink-2); }
         <summary id="repoBrowseSummary">Or use one of your repositories</summary>
         <input type="text" class="text" id="repoFilter" placeholder="Filter, or type owner/repo" spellcheck="false" autocomplete="off">
         <div class="repo-list" id="repoList"><div class="empty">Loading your repositories...</div></div>
-        <p class="hint" id="repoInstall" hidden>Texbranch reaches only the repositories you install it on. <a id="repoInstallLink" target="_blank" rel="noopener">Add or remove repositories</a>, then come back and <button class="linkish" type="button" id="repoRefresh">refresh this list</button>.</p>
+        <p class="hint" id="repoInstall" hidden>TeXBranch reaches only the repositories you install it on. <a id="repoInstallLink" target="_blank" rel="noopener">Add or remove repositories</a>, then come back and <button class="linkish" type="button" id="repoRefresh">refresh this list</button>.</p>
         <div class="actions">
           <span></span>
           <button class="btn primary" type="submit" id="repoGo">Open repository</button>
@@ -421,7 +423,7 @@ dialog p.body { margin: 0; color: var(--ink-2); }
   <aside class="side">
     <div class="brand">
       <div class="mark"><svg viewBox="3 0 64 64" width="24" height="24" fill="none" stroke="currentColor" stroke-width="7.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M17 8L43 56"/><path d="M30 32C35 24 41 20 49 18" stroke-width="6.5"/><circle cx="50" cy="18" r="6.5" fill="currentColor" stroke="none"/></svg></div>
-      <div class="name">Texbranch</div>
+      <div class="name"><span class="tex">TeX</span>Branch</div>
     </div>
     <div class="pop newwrap" id="newWrap">
       <button class="btn primary" id="newProject" type="button"><svg class="i" viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></svg>New project</button>

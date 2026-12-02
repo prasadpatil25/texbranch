@@ -1,6 +1,6 @@
 # Repo as Root Disk
 
-The engine under [Texbranch](../README.md), and the artifact for its paper.
+The engine under [TeXBranch](../README.md), and the artifact for its paper.
 This was the repository's README until the app took that place; every
 command below still runs from the repository's root. The engine's own
 names keep `rrd` (the `rrd-*` branches, the `rrd.*` storage keys, the guest's

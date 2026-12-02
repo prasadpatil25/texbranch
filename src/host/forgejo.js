@@ -186,7 +186,7 @@ export class ForgejoHost extends Host {
     try {
       const r = await this.request("POST", "/user/repos", { body: {
         name, private: isPrivate, auto_init: true, default_branch: "main", readme: "Default",
-        description: "LaTeX projects, one branch each (Texbranch)" } });
+        description: "LaTeX projects, one branch each (TeXBranch)" } });
       return { fullName: r.full_name, private: !!r.private };
     } catch (err) {
       if (err.status === 422 || err.status === 409 || err.status === 400) {

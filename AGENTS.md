@@ -71,7 +71,10 @@ src/tex/           project.js (the project lane), files.js (workspace), compile,
 src/ui/           terminal renderer and keyboard mapping
 src/analysis/     measurement harnesses behind the paper's tables (some need tokens)
 app/projects.html+projects.js  the starting page: GitHub sign-in through the
-                  bridge or a token (each host's sign-up linked), repository
+                  bridge or a token (each host's sign-up linked; the
+                  token's way folded while GitHub's sign-in is offered,
+                  open when it is not or when this browser last came in
+                  with a token, `rrd.signinWith`), repository
                   (yours / shared with you, or a new private one made there:
                   `createRepository()` on each host, with a first commit),
                   the project list (one project = one branch) with rename,

@@ -265,10 +265,30 @@ function showSignin(step) {
       $("remember").checked = state.auth.remember;
     }
     $("tokenHint").innerHTML = TOKEN_HINTS[$("hostKind").value] || "";
-    $("token").focus();
+    // Before checkBridge() knows whether GitHub's sign-in is offered (the box
+    // starts hidden), only this browser's last way in may open the fold.
+    openTokenFold({ offerKnown: false });
     checkBridge();
   }
 }
+
+/**
+ * The access token's way in is folded while Sign in with GitHub is offered:
+ * most people never use it, and it took half the card. It opens by itself
+ * when it is the way in -- GitHub's sign-in not offered here (a local run
+ * without the bridge), or this browser's last sign-in was a token's
+ * (`rrd.signinWith`) -- and never closes on its own once opened.
+ */
+const SIGNIN_WITH = "rrd.signinWith";
+function openTokenFold({ offerKnown = true } = {}) {
+  let last = null;
+  try { last = localStorage.getItem(SIGNIN_WITH); } catch { /* storage refused */ }
+  if ((offerKnown && $("oauthBox").hidden) || last === "token") $("tokenFold").open = true;
+}
+function rememberSigninWith(way) {
+  try { localStorage.setItem(SIGNIN_WITH, way); } catch { /* storage refused: the fold starts as for anyone */ }
+}
+$("tokenFold").addEventListener("toggle", () => { if ($("tokenFold").open) $("token").focus(); });
 
 $("hostKind").addEventListener("change", () => {
   $("tokenHint").innerHTML = TOKEN_HINTS[$("hostKind").value] || "";
@@ -283,13 +303,14 @@ async function checkBridge() {
   state.signin = await signinReady;
   // Sign in with GitHub is the OAuth App; the GitHub App, where the site names one, is a link below it.
   $("githubAppSignIn").hidden = !(state.signin && state.signin.app && state.signin.web);
-  if (state.signin) { $("oauthBox").hidden = false; return; }
+  if (state.signin) { $("oauthBox").hidden = false; openTokenFold(); return; }
   try {
     const status = await (await fetch(`${BRIDGE}/_bridge/status`, { signal: AbortSignal.timeout(1500) })).json();
     $("oauthBox").hidden = !status.github;
   } catch {
     $("oauthBox").hidden = true;
   }
+  openTokenFold();
 }
 
 /** A token in hand, from either way in: who it is, then which repository. */
@@ -298,6 +319,8 @@ async function signedIn(kind, token, extra = {}) {
   const { login } = await host.account();
   state.auth = { kind, token: host.token, login, repo: "", remember: $("remember").checked, ...extra };
   writeAuth(stores(), state.auth);
+  // Which way this browser came in, for the token fold next time.
+  rememberSigninWith(state.signingWithToken ? "token" : "github");
   $("token").value = "";
   show($("signinMsg"), "");
   showSignin("repo");
@@ -311,6 +334,7 @@ $("tokenStep").addEventListener("submit", async (event) => {
   if (!$("token").value.trim()) { show($("signinMsg"), "Paste an access token, or sign in with GitHub.", "bad"); return; }
   $("signinGo").disabled = true;
   show($("signinMsg"), "Checking the token...");
+  state.signingWithToken = true;
   try {
     await signedIn($("hostKind").value, $("token").value);
   } catch (err) {
@@ -318,6 +342,7 @@ $("tokenStep").addEventListener("submit", async (event) => {
       ? "The host did not accept that token. Check it was copied whole and has not expired."
       : err.message, "bad");
   } finally {
+    state.signingWithToken = false;
     $("signinGo").disabled = false;
   }
 });

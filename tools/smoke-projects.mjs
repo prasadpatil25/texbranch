@@ -390,6 +390,8 @@ async function run() {
       await waitFor("relay sign-in", `!document.getElementById("oauthBox").hidden`, 6000));
     record("with the GitHub App offered as a link below it",
       await page(`!document.getElementById("githubAppSignIn").hidden`));
+    record("and the access token's way in folded beside them, Keep me signed in outside the fold",
+      await page(`!document.getElementById("tokenFold").open && !document.getElementById("remember").closest("#tokenFold")`));
     // The web flow through the GitHub App's link: to GitHub's sign-in page (the
     // fake approves at once) and back with a code, which the relay exchanges.
     await page(`(() => { const r = document.getElementById("remember"); r.checked = true; document.getElementById("githubAppSignIn").click(); return true; })()`);
@@ -430,10 +432,17 @@ async function run() {
       await page(`document.getElementById("signinMsg").textContent`));
   }
   await go(projectsUrl);
+  await page(`localStorage.clear(); sessionStorage.clear(); localStorage.setItem("rrd.signinWith", "token"); true`);
+  await go(projectsUrl);
+  record("a browser whose last sign-in was a token's finds the token's way in open", await waitFor("fold open", `document.getElementById("tokenFold").open`, 6000));
   await page(`localStorage.clear(); sessionStorage.clear(); true`);
   await go(projectsUrl);
   record("Keep me signed in starts unticked", (await page(`document.getElementById("remember").checked`)) === false);
   const offered = bridge && await waitFor("GitHub sign-in", `!document.getElementById("oauthBox").hidden`, 6000);
+  await sleep(300);
+  record(offered ? "with GitHub's sign-in offered, the access token's way in starts folded"
+                 : "with no GitHub sign-in offered, the access token's way in is open",
+    (await page(`document.getElementById("tokenFold").open`)) === !offered);
   if (bridge && offered) {
     record("Sign in with GitHub is offered when the bridge can do it", true);
     await page(`window.open = () => null; document.getElementById("githubSignIn").click(); true`);
@@ -453,6 +462,9 @@ async function run() {
       await page(`document.getElementById("signinMsg").textContent`));
   }
   record("the token stays in this tab, not the browser's storage", await page(`!localStorage.getItem("rrd.auth") && !!sessionStorage.getItem("rrd.auth")`));
+  record("the way in is remembered for the fold next time",
+    (await page(`localStorage.getItem("rrd.signinWith")`)) === (offered ? "github" : "token"),
+    await page(`localStorage.getItem("rrd.signinWith")`));
   await waitFor("repositories", `document.querySelectorAll("#repoList button").length > 0`, 30000);
   record("the repositories are listed in groups", (await page(`document.querySelectorAll("#repoList .grp").length`)) >= 1);
   record("a new GitHub user is shown where to make an account", await page(`(() => {

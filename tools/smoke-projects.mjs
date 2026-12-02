@@ -30,7 +30,7 @@
 // the editor the driver reads through.
 
 import http from "node:http";
-import { createReadStream, existsSync, readFileSync, statSync, mkdtempSync, rmSync } from "node:fs";
+import { createReadStream, existsSync, readFileSync, statSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { join, extname, dirname, normalize } from "node:path";
 import { tmpdir } from "node:os";
 import { spawn } from "node:child_process";
@@ -39,6 +39,7 @@ import { createFakeGitHost } from "./fake-git-host.mjs";
 import { createHost } from "../src/host/index.js";
 import { blobId } from "../src/core/objectid.js";
 import { readMeta, forget, updateMeta, META_REF } from "../src/tex/meta.js";
+import { readReview, updateReview, addThread, anchorAt } from "../src/tex/review.js";
 import { stagedFiles } from "./stage-assets.mjs";
 import { Lease } from "../src/core/lease.js";
 import { relay } from "./signin-worker/relay.js";
@@ -298,6 +299,13 @@ const send = (method, params = {}) => new Promise((resolve) => {
   pending.set(id, resolve);
   ws.send(JSON.stringify({ id, method, params }));
 });
+/** With RRD_SHOTS=<folder>, a screenshot of the page there, to look at a view by eye; nothing otherwise. */
+async function shot(name) {
+  if (!process.env.RRD_SHOTS) return;
+  const r = await send("Page.captureScreenshot", { format: "png" });
+  writeFileSync(join(process.env.RRD_SHOTS, `${name}.png`), Buffer.from(r.result.data, "base64"));
+}
+
 /** Evaluate in the page. The expression is never printed: it may hold the token. */
 async function page(expression) {
   const r = await send("Runtime.evaluate", { expression, awaitPromise: true, returnByValue: true });
@@ -924,8 +932,11 @@ async function run() {
   await page(`setTimeout(() => document.getElementById("askGo").click(), 50); true`);
   made.add(zipBranch);
   await waitFor("editor", `location.pathname.endsWith("/editor.html")`, 30000);
-  await sleep(500);
-  record("the editor shows the title", (await page(`document.getElementById("projTitle").textContent`)) === zipTitle);
+  // Waited for: the shell sets it when its module runs, which a slow start
+  // (github.com, a busy machine) puts after any fixed pause.
+  record("the editor shows the title", await waitFor("the title",
+    `document.getElementById("projTitle").textContent === ${JSON.stringify(zipTitle)}`, 15000),
+    await page(`document.getElementById("projTitle").textContent`));
   await waitFor("boot", `!document.getElementById("switch").disabled`, 240000);
   await waitFor("tree", `document.querySelectorAll("#filetree .tree-file").length >= 2`, 15000);
   const ztree = await page(`[...document.querySelectorAll("#filetree .tree-file")].map(f => f.dataset.path).sort().join()`);
@@ -1271,6 +1282,48 @@ async function branchSessionSection(branch) {
   record("and the editor shows the merge", await waitFor("the merge", `window.__smoke.view.state.doc.toString() === ${JSON.stringify(mergedText)}`, 15000),
     await page(`window.__smoke.view.state.doc.toString()`));
 
+  // Review: a comment on selected text, and another person's suggestion
+  // accepted -- the record on the project's -review ref, never its branch.
+  const quote = "the other device's main.tex";
+  await page(`(() => { const v = window.__smoke.view; const at = v.state.doc.toString().indexOf(${JSON.stringify(quote)});
+    v.dispatch({ selection: { anchor: at, head: at + ${quote.length} } }); return true; })()`);
+  await click("#addComment");
+  record("Comment opens Review with the selection quoted", await waitFor("the composer",
+    `!document.getElementById("reviewView").hidden && document.getElementById("reviewCompose").textContent.includes(${JSON.stringify(quote)})`, 10000));
+  await page(`(() => { document.querySelector('#reviewCompose textarea[aria-label="Comment"]').value = "Is this line needed?"; return true; })()`);
+  await page(`[...document.querySelectorAll("#reviewCompose button")].find((b) => b.textContent === "Comment").click(); true`);
+  record("the comment is kept on the project's -review ref, not on its branch", await until(async () =>
+    (await readReview(host, branch)).review.threads.some((t) => t.messages[0] && t.messages[0].text === "Is this line needed?"), REAL ? 60000 : 15000) &&
+    !(await branchPaths(branch) || []).some((p) => /review/.test(p)));
+  record("its text is highlighted in the editor, and its card listed", await waitFor("the highlight",
+    `!!document.querySelector("#editor .review-mark") && document.querySelectorAll("#reviewList .rv-card").length === 1 && document.getElementById("reviewBadge").textContent === "1"`, 10000));
+  const reviewed = await branchText("main.tex");
+  const target = "Ana's line, rewritten";
+  const spot = reviewed.indexOf(target);
+  if (fake) fake.actAs("Ana Other");
+  await updateReview(host, branch, (r) => addThread(r, { id: `suggestion-${RUN}`, kind: "suggestion", file: "main.tex",
+    anchor: anchorAt(reviewed, spot, spot + target.length), replacement: "Ana's line, improved", text: "Clearer.", author: "ana-other",
+    when: new Date().toISOString() }), { message: "suggest a change in main.tex" });
+  if (fake) fake.actAs(null);
+  await page(`document.dispatchEvent(new CustomEvent("rrd-check-branch")); true`);
+  record("another person's suggestion arrives, its change shown", await waitFor("the suggestion",
+    `[...document.querySelectorAll("#reviewList .rv-card.suggest")].some((c) => c.querySelector("del")?.textContent === ${JSON.stringify(target)} && c.querySelector("ins")?.textContent === "Ana's line, improved")`, REAL ? 60000 : 15000),
+    await page(`document.getElementById("reviewList").textContent.slice(0, 300)`));
+  await shot("review");
+  await page(`[...document.querySelector("#reviewList .rv-card.suggest").querySelectorAll("button")].find((b) => b.textContent === "Accept").click(); true`);
+  const accepted = mergedText.replace(target, "Ana's line, improved");
+  record("Accept makes the change in the editor", await waitFor("the change", `window.__smoke.view.state.doc.toString() === ${JSON.stringify(accepted)}`, 15000),
+    await page(`window.__smoke.view.state.doc.toString()`));
+  await sleep(2500);
+  await click("#sync");
+  record("as an ordinary edit, which reaches the branch", await until(async () => (await branchText("main.tex")) === accepted, REAL ? 60000 : 15000));
+  record("and the suggestion is resolved, accepted", await until(async () =>
+    ((await readReview(host, branch)).review.threads.find((t) => t.id === `suggestion-${RUN}`) || {}).resolved?.outcome === "accepted", REAL ? 60000 : 15000));
+  await page(`[...document.querySelector("#reviewList .rv-card").querySelectorAll("button")].find((b) => b.textContent === "Resolve").click(); true`);
+  record("Resolve moves the comment to Resolved", await waitFor("resolved",
+    `!document.querySelector("#reviewList .rv-card") && document.querySelector('.review-tabs [data-show="resolved"] span').textContent === "2" && document.getElementById("reviewBadge").hidden`, 15000));
+  await click("#reviewBack");
+
   // Theirs is one comment line: a document again, for the build and for the
   // tabs below, where only a document of its own takes the main document.
   await page(`(() => { const v = window.__smoke.view; v.dispatch({ changes: { from: v.state.doc.length,
@@ -1509,7 +1562,7 @@ async function cleanUp() {
   if (!REAL) return;
   if (KEEP) { console.log(`\n--keep: left ${[...made].join(", ")}`); return; }
   for (const branch of made) {
-    for (const ref of [branch, `${branch}-lease`, `${branch}-site`, `${branch}-pdf`]) {
+    for (const ref of [branch, `${branch}-lease`, `${branch}-site`, `${branch}-pdf`, `${branch}-review`]) {
       try { if (await host.resolveRef(ref)) await host.deleteBranch(ref); } catch (err) { console.log(`      | could not delete ${ref}: ${err.message}`); }
     }
   }

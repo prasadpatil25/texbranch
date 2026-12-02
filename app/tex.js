@@ -2736,6 +2736,15 @@ const spellExtension = () => spellOn
  * default and kept per browser, like spellcheck.
  */
 const wrapCompartment = new Compartment();
+// What the editor page adds to the editor (its review highlights,
+// app/review.js), handed over as "rrd-editor-extensions": every file's
+// state takes it, kept or fresh, through reconfigureEditor().
+const shellCompartment = new Compartment();
+let shellExtensions = [];
+document.addEventListener("rrd-editor-extensions", (event) => {
+  shellExtensions = (event.detail && event.detail.extensions) || [];
+  reconfigureEditor();
+});
 let wrapOn = true;
 try { wrapOn = localStorage.getItem("tex.wrap") !== "0"; } catch { /* ignore */ }
 const wrapExtension = () => (wrapOn ? EditorView.lineWrapping : []);
@@ -2790,6 +2799,7 @@ const editorExtensions = [
   themeCompartment.of(editorTheme()),
   spellCompartment.of(spellExtension()),
   wrapCompartment.of(wrapExtension()),
+  shellCompartment.of([]),
   placeholder("Connect, boot, and the project appears here."),
   EditorView.updateListener.of((update) => {
     // Another writer's version put into the open file (showIncoming()) is
@@ -2817,7 +2827,8 @@ function reconfigureEditor() {
   view.dispatch({ effects: [
     themeCompartment.reconfigure(editorTheme()),
     spellCompartment.reconfigure(spellExtension()),
-    wrapCompartment.reconfigure(wrapExtension())
+    wrapCompartment.reconfigure(wrapExtension()),
+    shellCompartment.reconfigure(shellExtensions)
   ] });
 }
 
@@ -3298,6 +3309,8 @@ async function renamePath(path, { folder = false } = {}) {
     await refreshFiles();
     scheduleSync();
     log(`renamed ${path}${folder ? "/" : ""} to ${to}${folder ? `/ (${moves.length} files)` : ""}`, "ok");
+    // The editor page's review threads follow the file (app/review.js).
+    document.dispatchEvent(new CustomEvent("rrd-renamed", { detail: { from: path, to } }));
   });
 }
 
@@ -3359,6 +3372,7 @@ function renderTree() {
   // that is gone; the tree alone cannot say, a collapsed folder's files
   // having no rows.
   document.dispatchEvent(new CustomEvent("rrd-files", { detail: { files: state.files.slice() } }));
+  announceSession();
   const box = $("filetree");
   box.innerHTML = "";
   if (!state.files.length) {
@@ -3431,6 +3445,21 @@ document.addEventListener("rrd-open", (event) => {
   const path = event.detail && event.detail.path;
   if (path && path !== state.currentFile && state.files.includes(path)) openFile(path).catch(report);
 });
+
+/**
+ * Which project this page has open, and through which host, for the editor
+ * page's review (app/review.js), whose record is on the project's own
+ * `-review` ref: "rrd-session", said when either changes.
+ */
+let announced = null;
+function announceSession() {
+  const branch = currentBranch();
+  if (!state.host || !branch || (announced && announced.host === state.host && announced.branch === branch)) return;
+  announced = { host: state.host, branch };
+  document.dispatchEvent(new CustomEvent("rrd-session", { detail: {
+    host: state.host, branch, login: state.login || "", kind: $("hostKind").value
+  } }));
+}
 
 // The editor page's Share (app/share.js): the repository's people and the
 // project's link, through the host this page signed in with.

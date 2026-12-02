@@ -27,13 +27,15 @@ import { TTL_MS } from "../core/lease.js";
 import { PROJECT_PREFIX, isBuildOutput, isTreePath } from "./project.js";
 import { META_REF } from "./meta.js";
 
-const HELPER = /^(.+)-(lease|site|pdf)$/;
+const HELPER = /^(.+)-(lease|site|pdf|review)$/;
 /** The lease's own commit messages (Lease._write). */
 const LEASE_MESSAGE = /^(held|released) by /;
 /** The publish lane's default message (src/core/publish.js). */
 const SITE_MESSAGE = /^publish \d+ files/;
 /** The build workflow's commit message (tools/actions/rrd-compile.yml). */
 const PDF_MESSAGE = /^build: /;
+// ...and of the review record's (src/tex/review.js): comments and suggestions.
+const REVIEW_MESSAGE = /^review: /;
 
 /**
  * The projects in a branch listing, most recently changed first.
@@ -54,6 +56,7 @@ export function projectsOf(listing, { now = Date.now(), ttlMs = TTL_MS } = {}) {
     const lease = byName.get(`${b.name}-lease`) || null;
     const site = byName.get(`${b.name}-site`) || null;
     const pdf = byName.get(`${b.name}-pdf`) || null;
+    const review = byName.get(`${b.name}-review`) || null;
     const when = b.when ? Date.parse(b.when) : NaN;
     rows.push({
       branch: b.name,
@@ -65,7 +68,8 @@ export function projectsOf(listing, { now = Date.now(), ttlMs = TTL_MS } = {}) {
       open: leaseOpen(lease, now, ttlMs),
       lease: lease ? lease.name : null,
       site: site ? site.name : null,
-      pdf: pdf ? pdf.name : null
+      pdf: pdf ? pdf.name : null,
+      review: review ? review.name : null
     });
   }
   rows.sort((a, b) => (b.when ?? -Infinity) - (a.when ?? -Infinity) || a.branch.localeCompare(b.branch));
@@ -83,7 +87,7 @@ function isHelper(b, byName) {
   if (!m) return false;
   if (byName.has(m[1])) return true;
   const message = b.message || "";
-  return { lease: LEASE_MESSAGE, site: SITE_MESSAGE, pdf: PDF_MESSAGE }[m[2]].test(message);
+  return { lease: LEASE_MESSAGE, site: SITE_MESSAGE, pdf: PDF_MESSAGE, review: REVIEW_MESSAGE }[m[2]].test(message);
 }
 
 /**
@@ -128,7 +132,7 @@ export function slugify(title) {
  */
 export function branchProblem(name, taken) {
   if (!name) return "Give the project a name with at least one letter or digit.";
-  if (HELPER.test(name)) return `A name ending in -lease, -site or -pdf is kept for a project's own helper branches.`;
+  if (HELPER.test(name)) return `A name ending in -lease, -site, -pdf or -review is kept for a project's own helper branches.`;
   if (name === META_REF) return `${META_REF} is where the projects page keeps titles and tags.`;
   const set = taken instanceof Set ? taken : new Set(taken);
   if (set.has(name)) return `There is already a branch named ${name}.`;
@@ -166,7 +170,7 @@ export function relativeTime(when, now = Date.now()) {
  * the list hides by their own messages, not a project with no lease.
  */
 export function refsOf(project) {
-  return [project.branch, project.lease, project.site, project.pdf].filter(Boolean);
+  return [project.branch, project.lease, project.site, project.pdf, project.review].filter(Boolean);
 }
 
 /**

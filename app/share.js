@@ -17,7 +17,8 @@
 const STYLE = `
 dialog.share { width: min(520px, calc(100vw - 32px)); padding: 0; border: 1px solid var(--rule); border-radius: 10px;
   background: var(--surface); color: var(--ink); box-shadow: var(--shadow, 0 10px 40px rgba(0,0,0,.25)); }
-dialog.share form { margin: 0; padding: 20px 22px 18px; display: flex; flex-direction: column; gap: 12px; }
+/* Left-aligned whatever the page does with its own dialogs' forms (editor.html right-aligns them, for their buttons). */
+dialog.share form { margin: 0; padding: 20px 22px 18px; display: flex; flex-direction: column; gap: 12px; text-align: left; }
 dialog.share h2 { margin: 0; font-size: 18px; }
 dialog.share .share-lead { margin: 0; color: var(--ink-2); font-size: 13px; line-height: 1.5; }
 dialog.share h3 { margin: 6px 0 0; font-size: 12px; text-transform: uppercase; letter-spacing: .06em; color: var(--ink-3); font-weight: 600; }

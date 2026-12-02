@@ -515,6 +515,8 @@ async function run() {
     return (await rowTitles()).length === 2;
   });
   record("the list shows this run's projects (one branch listing)", listed, (await rowTitles()).join(" | "));
+  await page(`document.querySelector("#rows tr")?.dispatchEvent(new MouseEvent("mouseover", { bubbles: true })); true`);
+  await shot("projects");
 
   section("rename, tags, archive, trash");
   const thesisTitle = (await rowTitles()).find((t) => /Thesis/.test(t));

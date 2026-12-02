@@ -924,8 +924,11 @@ async function run() {
   await page(`setTimeout(() => document.getElementById("askGo").click(), 50); true`);
   made.add(zipBranch);
   await waitFor("editor", `location.pathname.endsWith("/editor.html")`, 30000);
-  await sleep(500);
-  record("the editor shows the title", (await page(`document.getElementById("projTitle").textContent`)) === zipTitle);
+  // Waited for: the shell sets it when its module runs, which a slow start
+  // (github.com, a busy machine) puts after any fixed pause.
+  record("the editor shows the title", await waitFor("the title",
+    `document.getElementById("projTitle").textContent === ${JSON.stringify(zipTitle)}`, 15000),
+    await page(`document.getElementById("projTitle").textContent`));
   await waitFor("boot", `!document.getElementById("switch").disabled`, 240000);
   await waitFor("tree", `document.querySelectorAll("#filetree .tree-file").length >= 2`, 15000);
   const ztree = await page(`[...document.querySelectorAll("#filetree .tree-file")].map(f => f.dataset.path).sort().join()`);

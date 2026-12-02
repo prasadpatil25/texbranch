@@ -26,8 +26,10 @@ import { githubAppRenewer, appFields } from "../src/host/session.js";
 import { zip, unzip, projectEntries } from "../src/tex/zip.js";
 import {
   projectsOf, titleOf, slugify, branchProblem, relativeTime, refsOf,
-  copyProject, deleteProject, projectFiles, readAuth, writeAuth, clearAuth
+  copyProject, deleteProject, projectFiles, readAuth, writeAuth, clearAuth,
+  findProjectRepositories, suggestRepoName, DEFAULT_REPO_NAME
 } from "../src/tex/projects.js";
+import { META_REF } from "../src/tex/meta.js";
 import {
   emptyMeta, normalizeMeta, readMeta, updateMeta, withMeta, tagCounts, tagName, TAG_COLORS,
   setTitle, setArchived, setTrashed, setTagged, addTag, renameTag, deleteTag, setTagColor, forget, copySettings
@@ -492,8 +494,12 @@ $("githubSignIn").addEventListener("click", async () => {
 let repositories = [];
 
 async function loadRepositories(host = hostFor(state.auth, { account: true })) {
-  $("repoList").innerHTML = '<div class="empty">Loading your repositories...</div>';
+  // No repository remembered in this browser: a first sign-in here, offered
+  // to make one or to open one that already holds projects (repoMode()).
+  const first = !state.auth.repo;
+  $("repoList").innerHTML = `<div class="empty">${first ? "Looking for your projects..." : "Loading your repositories..."}</div>`;
   closeCreate();
+  repoMode("loading");
   // A GitHub App sees only the repositories it is installed on: where to add more.
   const signin = await signinReady;
   const install = state.auth.app && signin && signin.app ? signin.app.install : null;
@@ -510,14 +516,72 @@ async function loadRepositories(host = hostFor(state.auth, { account: true })) {
     repositories = [];
     show($("repoMsg"), `Could not list repositories (${err.message}). Type owner/repo instead.`, "idle");
     renderRepositories();
+    repoMode("list");
     return;
   }
   renderRepositories();
+  if (first) {
+    // One that already holds projects (another browser, another device): open
+    // it, rather than make a second. One lookup each, in parallel.
+    const found = await findProjectRepositories(repositories, {
+      login: state.auth.login,
+      has: async (fullName) => !!(await hostFor({ ...state.auth, repo: fullName }).resolveRef(META_REF))
+    });
+    if (found.length) repoMode("welcome", { found: found[0] });
+    else repoMode(state.auth.app ? "start-app" : "start");
+    return;
+  }
+  repoMode("list");
   // Nothing to choose from: the way to make one, open already.
   if (!repositories.length && !state.auth.app) {
     openCreate("You have no repository yet. Make one here: it holds all your projects, one branch each, and most people need only one.");
   }
 }
+
+/**
+ * The repository step's way in:
+ * - "start": a first sign-in with no repository holding projects -- the
+ *   form to make one (named DEFAULT_REPO_NAME, or numbered when the account
+ *   has that name already), the list one fold away;
+ * - "start-app": the same through the GitHub App, which cannot make a
+ *   repository it would then reach: GitHub's own page, the name and Private
+ *   filled in, then install the app on it and refresh the list;
+ * - "welcome": one already holds projects -- Open it, the rest one fold away;
+ * - "list": every repository, as when it is chosen again from the project list.
+ */
+function repoMode(mode, { found = "" } = {}) {
+  const count = repositories.length;
+  const titles = { start: "Where your projects will live", "start-app": "Where your projects will live", welcome: "Welcome back" };
+  $("repoTitle").textContent = titles[mode] || "Choose a repository";
+  $("repoLead").textContent = mode === "start"
+    ? "One repository holds all your projects, one branch each. Most people need only one; private is best for papers and CVs."
+    : mode === "start-app" ? "Make it on GitHub, then install Texbranch on it and refresh the list below."
+    : mode === "welcome" ? `${found} already holds your projects.`
+    : "Your projects live here, one branch each. Use a repository you keep for papers; a private one is best.";
+  const name = suggestRepoName(repositories, state.auth.login || "", DEFAULT_REPO_NAME);
+  $("repoFound").hidden = !(mode === "welcome" || mode === "start-app");
+  $("repoOpenFound").textContent = mode === "welcome" ? `Open ${found}` : `Create ${name} on GitHub`;
+  $("repoOpenFound").dataset.repo = mode === "welcome" ? found : "";
+  $("repoOpenFound").dataset.name = name;
+  $("repoBrowse").open = mode === "list" || mode === "loading" || mode === "start-app";
+  $("repoBrowseSummary").textContent = mode === "welcome" ? `Or choose another repository${count ? ` (${count})` : ""}`
+    : mode === "list" || mode === "loading" ? `Your repositories${count ? ` (${count})` : ""}`
+    : `Or use one of your repositories${count ? ` (${count})` : ""}`;
+  if (mode === "start") {
+    $("repoNewName").value = name;
+    openCreate("Its name is up to you.");
+  }
+}
+
+$("repoOpenFound").addEventListener("click", () => {
+  const repo = $("repoOpenFound").dataset.repo;
+  if (repo) { chooseRepository(repo); return; }
+  // Through the GitHub App: GitHub's page, filled in (name, visibility).
+  const url = `${NEW_REPO_PAGE}?${new URLSearchParams({ name: $("repoOpenFound").dataset.name, visibility: "private",
+    description: "LaTeX projects, one branch each (Texbranch)" })}`;
+  window.open(url, "_blank", "noopener");
+  show($("repoMsg"), "Make it on GitHub, then add Texbranch to it with “Add or remove repositories” below and refresh this list.");
+});
 
 // ------------------------------------------------------------------ a new repository
 

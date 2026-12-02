@@ -74,7 +74,13 @@ app/projects.html+projects.js  the starting page: GitHub sign-in through the
                   bridge or a token (each host's sign-up linked; the
                   token's way folded while GitHub's sign-in is offered,
                   open when it is not or when this browser last came in
-                  with a token, `rrd.signinWith`), repository
+                  with a token, `rrd.signinWith`), repository (a first
+                  sign-in in a browser is offered to make one, named
+                  `latex-projects`, or to open one that already holds
+                  projects: `findProjectRepositories()` asks the ten
+                  newest and the default-named one for `rrd-projects`;
+                  the list is a fold away, open when the repository is
+                  chosen again from the project list)
                   (yours / shared with you, or a new private one made there:
                   `createRepository()` on each host, with a first commit),
                   the project list (one project = one branch) with rename,
@@ -174,7 +180,7 @@ Get-ChildItem src/test*.mjs | ForEach-Object { node $_.FullName }   # all of the
 Each prints `N passed, 0 failed` and exits non-zero on failure. There is no
 shared test library: each file defines its own `check(name, ok, detail)` /
 `eq` / `same` helpers and a header comment saying why the suite exists. Follow
-that shape when adding one. Current state: 54 suites, 4109 assertions, no
+that shape when adding one. Current state: 54 suites, 4116 assertions, no
 network, no tokens (`test-fake-github.mjs` self-skips with a reason when there
 is no POSIX shell; `test-tex-xz.mjs` compares with the system's `xz` -- Git
 Bash has one, PowerShell's PATH usually not -- and without it runs 5 of its

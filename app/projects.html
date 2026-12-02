@@ -172,6 +172,12 @@ svg.i { width: 16px; height: 16px; flex: none; fill: none; stroke: currentColor;
 .repo-create .hint { margin: 0 0 10px; }
 .repo-create .row { display: flex; align-items: center; gap: 10px; margin-bottom: 10px; }
 .repo-create .row .text { flex: 1; min-width: 0; }
+/* The repository step's ways in (projects.js repoMode()). */
+.repo-found { margin: 4px 0 14px; }
+.repo-new .linkish:first-child:last-child { margin: 0 0 12px; }
+#repoBrowse { margin-top: 4px; }
+#repoBrowse .text { width: 100%; box-sizing: border-box; }
+.repo-back { margin-top: 14px; }
 .repo-create .row .check { margin: 0; white-space: nowrap; }
 #repoInstall .linkish { display: inline; margin: 0; }
 /* Where a project compiles: GitHub, this tab or this machine. */
@@ -368,12 +374,17 @@ dialog p.body { margin: 0; color: var(--ink-2); }
       </details>
     </form>
 
+    <!-- A first sign-in in this browser is offered to make the repository, or
+         to open one that already holds projects (projects.js repoMode()); the
+         list of every repository is one fold away. Chosen again later (the
+         project list's repository menu), the list is open. -->
     <form id="repoStep" hidden>
-      <h2>Choose a repository</h2>
-      <p class="lead">Your projects live here, one branch each. Use a repository you keep for papers; a private one is best.</p>
+      <h2 id="repoTitle">Choose a repository</h2>
+      <p class="lead" id="repoLead">Your projects live here, one branch each. Use a repository you keep for papers; a private one is best.</p>
       <div id="repoMsg" class="msg" hidden></div>
-      <input type="text" class="text" id="repoFilter" placeholder="Filter, or type owner/repo" spellcheck="false" autocomplete="off">
-      <div class="repo-list" id="repoList"><div class="empty">Loading your repositories...</div></div>
+      <div class="repo-found" id="repoFound" hidden>
+        <button class="btn primary block" type="button" id="repoOpenFound"></button>
+      </div>
       <div class="repo-new">
         <button class="linkish" type="button" id="repoNew">+ New repository</button>
         <div class="repo-create" id="repoCreate" hidden>
@@ -388,10 +399,18 @@ dialog p.body { margin: 0; color: var(--ink-2); }
           </div>
         </div>
       </div>
-      <p class="hint" id="repoInstall" hidden>Texbranch reaches only the repositories you install it on. <a id="repoInstallLink" target="_blank" rel="noopener">Add or remove repositories</a>, then come back and <button class="linkish" type="button" id="repoRefresh">refresh this list</button>.</p>
-      <div class="actions">
+      <details class="fold" id="repoBrowse" open>
+        <summary id="repoBrowseSummary">Or use one of your repositories</summary>
+        <input type="text" class="text" id="repoFilter" placeholder="Filter, or type owner/repo" spellcheck="false" autocomplete="off">
+        <div class="repo-list" id="repoList"><div class="empty">Loading your repositories...</div></div>
+        <p class="hint" id="repoInstall" hidden>Texbranch reaches only the repositories you install it on. <a id="repoInstallLink" target="_blank" rel="noopener">Add or remove repositories</a>, then come back and <button class="linkish" type="button" id="repoRefresh">refresh this list</button>.</p>
+        <div class="actions">
+          <span></span>
+          <button class="btn primary" type="submit" id="repoGo">Open repository</button>
+        </div>
+      </details>
+      <div class="actions repo-back">
         <button class="btn" type="button" id="repoBack">Back</button>
-        <button class="btn primary" type="submit" id="repoGo">Open repository</button>
       </div>
     </form>
   </div>

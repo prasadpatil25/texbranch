@@ -467,6 +467,14 @@ async function run() {
     await page(`localStorage.getItem("rrd.signinWith")`));
   await waitFor("repositories", `document.querySelectorAll("#repoList button").length > 0`, 30000);
   record("the repositories are listed in groups", (await page(`document.querySelectorAll("#repoList .grp").length`)) >= 1);
+  if (!REAL) {
+    // A first sign-in, no repository holding projects yet: make one.
+    record("a first sign-in is offered to make the repository: the form open, named latex-projects, the list folded",
+      await waitFor("start", `document.getElementById("repoTitle").textContent === "Where your projects will live" &&
+        !document.getElementById("repoCreate").hidden && document.getElementById("repoNewName").value === "latex-projects" &&
+        !document.getElementById("repoBrowse").open`, 15000),
+      await page(`document.getElementById("repoTitle").textContent + " | " + document.getElementById("repoBrowseSummary").textContent`));
+  }
   record("a new GitHub user is shown where to make an account", await page(`(() => {
     const a = document.querySelector("#oauthBox .signup a"); return !!a && a.href === "https://github.com/signup"; })()`));
   if (REAL) {
@@ -571,6 +579,20 @@ async function run() {
   record("delete forever removes the branch", await until(async () => !(await host.resolveRef(NOTES))));
   record("and its record", await until(async () => !(await meta()).projects[NOTES]));
   made.delete(NOTES);
+
+  // Another browser's first sign-in, no repository remembered: the one that
+  // holds the projects (it has rrd-projects now) is offered, not a new one.
+  await page(`(() => { for (const s of [sessionStorage, localStorage]) { const a = JSON.parse(s.getItem("rrd.auth") || "null");
+    if (a) { a.repo = ""; s.setItem("rrd.auth", JSON.stringify(a)); } } return true; })()`);
+  await go(projectsUrl);
+  record("a first sign-in in a browser is offered the repository that holds the projects",
+    await waitFor("welcome", `document.getElementById("repoTitle").textContent === "Welcome back" &&
+      document.getElementById("repoOpenFound").textContent.endsWith(${JSON.stringify(`/${repo}`)}) && !document.getElementById("repoOpenFound").closest("[hidden]")`, 30000),
+    await page(`document.getElementById("repoTitle").textContent + " | " + document.getElementById("repoOpenFound").textContent`));
+  record("with every other repository folded behind it", await page(`!document.getElementById("repoBrowse").open && /^Or choose another repository/.test(document.getElementById("repoBrowseSummary").textContent)`));
+  await click("#repoOpenFound");
+  record("and Open goes to its projects", await waitFor("projects", `!document.getElementById("app").hidden`, 30000));
+  await waitFor("the list", `document.querySelectorAll("#rows a.title").length > 0`, 30000);
 
   section("copy");
   await click('.nav [data-view="all"]');

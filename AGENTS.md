@@ -52,7 +52,10 @@ src/tex/           project.js (the project lane), merge.js (the three-way
                   zip (the project as a .zip, and a .zip into the project),
                   journal (this browser's copy of edits not yet on the branch),
                   projects (the projects page: a branch listing as projects,
-                  their helper refs, copy/delete/.zip, the stored sign-in),
+                  their helper refs, copy/delete/.zip, the stored sign-in,
+                  the `?api=` seam, taken only on this computer),
+                  signout (what signing out removes from this browser: the
+                  sign-in, the Suggest fix key, the private databases),
                   insert (the editor page's Insert menu: figure, table, lists,
                   math, references, each with what it leaves selected),
                   meta (titles, tags, archive and trash, engine and
@@ -191,7 +194,7 @@ Get-ChildItem src/test*.mjs | ForEach-Object { node $_.FullName }   # all of the
 Each prints `N passed, 0 failed` and exits non-zero on failure. There is no
 shared test library: each file defines its own `check(name, ok, detail)` /
 `eq` / `same` helpers and a header comment saying why the suite exists. Follow
-that shape when adding one. Current state: 57 suites, 4214 assertions, no
+that shape when adding one. Current state: 58 suites, 4263 assertions, no
 network, no tokens (`test-fake-github.mjs` self-skips with a reason when there
 is no POSIX shell; `test-tex-xz.mjs` compares with the system's `xz` -- Git
 Bash has one, PowerShell's PATH usually not -- and without it runs 5 of its
@@ -1074,7 +1077,7 @@ fix** asks again with the suggestions already shown (`previous`), and the
 model is asked for another. The provider and model are kept in this browser
 (`rrd.fix`), the key in this tab (`rrd.fix.key` in sessionStorage) unless
 the user asks to remember it -- never in a URL, a branch or a commit, and
-sent only to the chosen provider. Any script on the site can read the
+sent only to the chosen provider; signing out removes it from both. Any script on the site can read the
 browser's storage (the asset host's scripts run there), which the dialog
 says. `src/test-tex-fixer.mjs` checks the requests with a fake fetch and a
 fake Chrome model; smoke-projects drives the card with a stand-in Chrome
@@ -1176,6 +1179,21 @@ journal never stands for the branch's state and touches neither lane.
 Entries over 30 days old are dropped. The smoke test's fifth boot crashes a
 tab between a save and any sync and restores the edit.
 
+**Signing out removes this browser's copies of private projects**
+(`src/tex/signout.js`, the projects page's Sign out): the sign-in, the
+Suggest fix key, and the journal, the chunk copies (`rrd-objects`), the
+formats (`rrd-formats`) and the seeds (`rrd-seeds`), each database emptied
+store by store -- `deleteDatabase` would wait for an open editor's
+connections to close, and every open behind it with it -- and never made
+when absent (the open's upgrade is aborted, so its owner still makes it
+with its stores). It took the sign-in alone, and the next person at a
+shared computer could read the rest from the browser's storage. The
+journal is the one thing there that exists nowhere else, so its entries
+are named and asked about first (`pendingEdits()`); Cancel keeps it all.
+TeX Live's containers, BusyTeX's files and the pages' settings stay: public,
+or no one's, and slow to fetch again. An editor tab left open keeps its
+token in memory until it is closed.
+
 ## Booting the page in a browser
 
 The suites never boot a machine, and two bugs reached a real tab because of it
@@ -1245,7 +1263,11 @@ sign-in page with a random `state` and a PKCE challenge (S256), both kept in
 its sessionStorage with "Keep me signed in" as ticked; GitHub sends it back
 to the projects page with a code, which comes off the address before
 anything reads it (the page's own query goes back on, the `?api=` seam
-included); and the relay exchanges the code, adding the OAuth App's client
+included: the projects page's development hook for the in-memory host,
+taken only on a page served from this computer for an API on this
+computer, `devEndpoint()` in `src/tex/projects.js` -- the page sends its
+token wherever it points, so on the deployed site a crafted link handed a
+visitor's token to whoever ran the API it named); and the relay exchanges the code, adding the OAuth App's client
 secret, a Worker secret (`CLIENT_SECRET`, `wrangler secret put`), which
 GitHub requires even with PKCE. The relay exchanges only with a verifier
 and a `redirect_uri` on an allowed origin, and never carries one flow's

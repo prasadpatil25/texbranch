@@ -115,6 +115,19 @@ export class EditJournal {
   }
 }
 
+/**
+ * Every scope's entries still within their age, without their bytes, for
+ * the projects page's sign-out (src/tex/signout.js): it asks before
+ * removing edits that exist nowhere else. Reads only; drops nothing.
+ * @returns {Promise<{scope: string, path: string, at: number}[]>}
+ */
+export async function pendingEdits(store, { now = Date.now() } = {}) {
+  const all = await store.getAll();
+  return all.filter((entry) => now - (entry.at || 0) <= JOURNAL_MAX_AGE_MS)
+    .map(({ scope, path, at }) => ({ scope, path, at }))
+    .sort((a, b) => a.scope.localeCompare(b.scope) || a.path.localeCompare(b.path));
+}
+
 /** An in-memory store, for the suites and for a browser without IndexedDB. */
 export function memoryJournalStore() {
   const map = new Map();

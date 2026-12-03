@@ -954,6 +954,63 @@ async function run() {
   record("the list shows the zip project by its title", shown, (await rowTitles()).join(" | "));
 
   if (BUSYTEX) await busytexSection();
+
+  // Last: it signs this browser out.
+  section("signing out");
+  await signOutSection();
+}
+
+/**
+ * Signing out (src/tex/signout.js) took the sign-in alone; the Suggest fix
+ * key and this browser's copies of private projects stayed, readable by the
+ * next person at the computer. Now they go too, and an edit that never
+ * reached its branch is named and asked about first; Cancel keeps it all.
+ */
+async function signOutSection() {
+  await go(projectsUrl);
+  await waitFor("the list", `document.querySelectorAll("#rows a.title").length > 0`, 30000);
+  // A remembered key, and an unsent edit as a crashed editor leaves one.
+  await page(`(async () => {
+    localStorage.setItem("rrd.fix.key", "sk-smoke-not-a-key");
+    const db = await new Promise((resolve, reject) => { const r = indexedDB.open("rrd-journal", 1);
+      r.onupgradeneeded = () => r.result.createObjectStore("edits", { keyPath: "key" });
+      r.onsuccess = () => resolve(r.result); r.onerror = () => reject(r.error); });
+    await new Promise((resolve, reject) => { const tx = db.transaction("edits", "readwrite");
+      tx.objectStore("edits").put({ key: "smoke unsent.tex", scope: "http://x/me/papers#smoke-signout", path: "unsent.tex", id: "0", bytes: new Uint8Array([1]), at: Date.now() });
+      tx.oncomplete = resolve; tx.onerror = () => reject(tx.error); });
+    db.close();
+    return true;
+  })()`);
+  // Rows in a store, -1 when the database or the store is not there (never made by asking).
+  const rows = (name, store) => page(`new Promise((resolve) => { const r = indexedDB.open(${JSON.stringify(name)});
+    r.onupgradeneeded = () => r.transaction.abort();
+    r.onerror = () => resolve(-1);
+    r.onsuccess = () => { const db = r.result;
+      if (!db.objectStoreNames.contains(${JSON.stringify(store)})) { db.close(); resolve(-1); return; }
+      const q = db.transaction(${JSON.stringify(store)}).objectStore(${JSON.stringify(store)}).count();
+      q.onsuccess = () => { db.close(); resolve(q.result); }; q.onerror = () => { db.close(); resolve(-1); }; }; })`);
+  const chunksBefore = await rows("rrd-objects", "bytes");
+  const signedIn = `!!(localStorage.getItem("rrd.auth") || sessionStorage.getItem("rrd.auth"))`;
+
+  await click("#signOut");
+  const asked = await waitFor("the question", `document.getElementById("confirmDialog").open`, 10000);
+  const listed = await page(`document.getElementById("confirmList").textContent`);
+  record("an unsent edit is named before anything is removed", asked && /me\/papers smoke-signout: unsent\.tex/.test(listed), listed);
+  await page(`document.getElementById("confirmDialog").close("cancel"); true`);
+  await sleep(500);
+  record("Cancel keeps the sign-in, the edit and the key",
+    (await page(signedIn)) && (await rows("rrd-journal", "edits")) === 1 && (await page(`localStorage.getItem("rrd.fix.key")`)) === "sk-smoke-not-a-key");
+
+  await click("#signOut");
+  await waitFor("the question", `document.getElementById("confirmDialog").open`, 10000);
+  await click("#confirmGo");
+  const out = await waitFor("the sign-in card", `!document.getElementById("signin").hidden && /^Signed out/.test(document.getElementById("signinMsg").textContent)`, 15000);
+  record("signing out shows the sign-in card and says so", out, await page(`document.getElementById("signinMsg").textContent`));
+  record("the sign-in is gone from both stores", !(await page(signedIn)));
+  record("the Suggest fix key is gone", (await page(`localStorage.getItem("rrd.fix.key") === null && sessionStorage.getItem("rrd.fix.key") === null`)) === true);
+  record("the unsent edit is gone", (await rows("rrd-journal", "edits")) === 0);
+  const chunksAfter = await rows("rrd-objects", "bytes");
+  record("the machines' chunks kept in this browser are gone", chunksBefore > 0 && chunksAfter === 0, `before ${chunksBefore}, after ${chunksAfter}`);
 }
 
 /**

@@ -301,8 +301,8 @@ export function writeFixSettings({ provider, model = "", baseUrl = "", key = "",
 }
 
 export function forgetFixKey({ local = globalThis.localStorage, session = globalThis.sessionStorage } = {}) {
-  local.removeItem(KEY_KEY);
-  session.removeItem(KEY_KEY);
+  local?.removeItem(KEY_KEY);
+  session?.removeItem(KEY_KEY);
 }
 
 /** Whether the user has said, once, that this provider may be sent errors without asking. */

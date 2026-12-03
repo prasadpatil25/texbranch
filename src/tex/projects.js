@@ -277,6 +277,34 @@ export function suggestRepoName(repos, login, name = DEFAULT_REPO_NAME) {
 
 // --- the token, between the projects page and the editor ---------------------
 
+/** localhost, *.localhost, 127.0.0.0/8 and [::1]: this computer. */
+export function isLoopback(hostname) {
+  const name = String(hostname || "").toLowerCase();
+  return name === "localhost" || name.endsWith(".localhost") || name === "[::1]" || /^127(\.\d{1,3}){3}$/.test(name);
+}
+
+/**
+ * The projects page's development seam, `?api=<url>`: the API the page talks
+ * to in place of the host's own, such as the in-memory host
+ * tools/fake-git-host.mjs serves. The page sends the sign-in's token there,
+ * stored or just made, so a link to the deployed site naming any other API
+ * handed a visitor's token to whoever ran it. Taken only on a page served
+ * from this computer and for an API on this computer; anywhere else the page
+ * talks to the host's own API, as if the parameter were not there.
+ * @param {string} search the page's location.search
+ * @param {string} pageHostname the page's location.hostname
+ * @returns {string|undefined} the API's address, or undefined for the host's own
+ */
+export function devEndpoint(search, pageHostname) {
+  const asked = new URLSearchParams(search || "").get("api");
+  if (!asked || !isLoopback(pageHostname)) return undefined;
+  let url;
+  try { url = new URL(asked); } catch { return undefined; }
+  if (url.protocol !== "http:" && url.protocol !== "https:") return undefined;
+  if (url.username || url.password || !isLoopback(url.hostname)) return undefined;
+  return asked;
+}
+
 /** Where the sign-in lives. The token never travels in a URL. */
 export const AUTH_KEY = "rrd.auth";
 

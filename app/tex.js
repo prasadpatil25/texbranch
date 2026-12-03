@@ -3470,7 +3470,7 @@ function renderLevel(node, prefix, depth, box) {
     file.textContent = name;
     file.addEventListener("click", () => openFile(path).catch(report));
     box.appendChild(treeRow(file, [
-      ["⤓", `Download ${path}`, () => downloadFile(path)],
+      ["⤓", `Download ${path}`, () => downloadFile(path), "", true],
       ["✎", `Rename ${path}`, () => renamePath(path)],
       ["✕", `Delete ${path}`, () => deletePath(path), "del"]
     ]));
@@ -3523,13 +3523,17 @@ function treeRow(button, actions) {
   row.className = "tree-row";
   const acts = document.createElement("span");
   acts.className = "acts";
-  for (const [label, title, run, kind] of actions) {
+  for (const [label, title, run, kind, readOnly] of actions) {
     const act = document.createElement("button");
     act.textContent = label;
     act.title = title;
     act.setAttribute("aria-label", title);
     if (kind) act.className = kind;
-    act.disabled = !state.booted;
+    // A session without the machine writes as a machine does (diskApply()),
+    // and a download reads the branch's copy before either is open
+    // (downloadFile()). Offered only once the machine was up, every action
+    // was greyed out where editor.html opens most projects: without it.
+    act.disabled = !(state.booted || state.branchSession || (readOnly && state.glance));
     act.addEventListener("click", (event) => { event.stopPropagation(); run(); });
     acts.appendChild(act);
   }

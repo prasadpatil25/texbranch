@@ -128,6 +128,7 @@ texs/             sample documents baked into the TeX image's /project;
                   without them and the smoke tests' --resume, --rrd and the
                   like need them in place
 tools/            bridge.mjs (loopback reach into a machine), fake-github.mjs;
+                  contrast.mjs (the WCAG contrast audit the smoke tests run);
                   actions/rrd-compile.yml (the GitHub engine's workflow, the
                   copy the page installs; rrd-compile.previous.yml is the
                   version before the font-scan rule, byte for byte, to copy
@@ -1184,7 +1185,13 @@ offered unpacked where it lands (`unzip()` and `projectEntries()` in
 `src/tex/zip.js`: the central directory, stored and deflated entries,
 macOS's `__MACOSX/` and `._` files left out, one folder wrapping every
 entry taken off -- Overleaf's export has the files at the root, a GitHub or
-journal template one folder down); declined, it is uploaded as the file. The Log tab is the
+journal template one folder down); declined, it is uploaded as the file. The file
+tree's own actions (a row's Download, Rename, Delete, a folder's New file;
+`treeRow()`) work in a session without the machine as on it, through the
+same `disk*()` calls, and Download already while the preview shows; they
+were offered only once a machine was up, so every one was greyed out where
+editor.html opens most projects. smoke-projects uses each there, and a
+sync after them leaves the branch as the tree is. The Log tab is the
 last compile's transcript (`logText` from the machine chain, BusyTeX's
 whole record from the WASM lane). The sync indicator and the "Leave site?"
 guard count what a writer would lose: unsaved text, failed saves, and paths
@@ -1971,6 +1978,19 @@ how to shrink them. Use a repo you do not mind filling with junk.
 
 ## Style and conventions
 
+- **Colour contrast is WCAG AA in both themes, on every page.** Text 4.5:1
+  (3:1 at 24px, or 18.66px bold), icons 3:1, against what is behind them.
+  `tools/contrast.mjs` measures it in the page (`contrastAudit()`, and
+  `auditBothThemes()` switching the theme as the page does); smoke-projects
+  runs it on the sign-in card, the list, Share, the compiled editor, the log
+  view and Review, and smoke-tex on tex.html, each light and dark. The four
+  pages share one palette: muted ink is `#5F6B67` in light (it was
+  `#6E7C78`, 3.3-4.2:1), the warning `#876118`, placeholders the muted ink
+  (the browser's `#757575` failed both themes); on the accent's tint and the
+  PDF pane's grey, where the muted ink falls short, use the secondary ink. A
+  new colour, or a new surface under old text, must pass the audit in both
+  themes, and a theme chosen in the page must look exactly as the system's
+  same theme does.
 - Module headers are prose that explain why: what was measured, what was
   rejected, what it costs. Inline comments mark decisions, especially surprising
   ones, with the reason. Keep that style; do not add comments that restate code.

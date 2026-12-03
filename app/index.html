@@ -22,10 +22,10 @@
 <style>
 :root {
   --bg: #EFF2F1; --surface: #FBFCFC; --surface-2: #E6EBE9;
-  --ink: #131C1A; --ink-2: #4A5754; --ink-3: #6E7C78;
+  --ink: #131C1A; --ink-2: #4A5754; --ink-3: #5F6B67;
   --rule: #D1D9D6; --rule-soft: #E1E7E5;
   --accent: #14685A; --accent-soft: #DBEAE5;
-  --warn: #8A6318; --warn-soft: #F0E6CE;
+  --warn: #876118; --warn-soft: #F0E6CE;
   --crit: #8E4230; --crit-soft: #F2DDD7;
   --code-bg: #E8EDEB;
 }
@@ -50,12 +50,17 @@
   --code-bg: #18231F;
 }
 * { box-sizing: border-box; }
+/* Placeholders in the muted ink, which meets AA on every surface: the browser's
+   own grey (#757575) did not, on either theme's backgrounds. */
+::placeholder { color: var(--ink-3); opacity: 1; }
 body {
   margin: 0; padding: 0 22px 80px; background: var(--bg); color: var(--ink);
   font-family: "IBM Plex Mono", ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
   font-size: 13px; line-height: 1.55; -webkit-font-smoothing: antialiased;
 }
 .wrap { max-width: 1160px; margin: 0 auto; }
+/* The theme's accent: the browser's own link blue (#0000EE) was 1.98:1 on the dark background. */
+a { color: var(--accent); }
 h1 {
   font-family: Archivo, "Helvetica Neue", Arial, sans-serif; font-weight: 700;
   font-size: clamp(28px, 4vw, 40px); letter-spacing: -.026em; margin: 0 0 10px; line-height: 1.04;

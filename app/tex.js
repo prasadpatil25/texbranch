@@ -53,7 +53,7 @@ import { labelsFromAux, plan as xrefPlan } from "../src/tex/xref.js";
 import { ContainerCache, idbContainerStore, indexDigest } from "../src/tex/container-cache.js";
 import { ENGINES, COMPILERS as PROJECT_COMPILERS, mainName, updateMeta, setSettings } from "../src/tex/meta.js";
 import { shellEscapeNotes, machineReason, engineMismatch, parse as parseTexLog } from "../src/tex/log.js";
-import { ActionsBuilder, BuildError, supportsActions, WORKFLOW_PATH } from "../src/tex/actions.js";
+import { ActionsBuilder, BuildError, supportsActions, WORKFLOW_PATH, pdfRefProblem } from "../src/tex/actions.js";
 import { chktexCommand, parseChktex, REPORT_ON_DISK } from "../src/tex/lint.js";
 import { SyncPlanner } from "../src/tex/syncplan.js";
 import {
@@ -184,6 +184,9 @@ function biberRunner() {
 // a link to anywhere would be a way to mislead.
 const GITHUB_ADDRESS = /https:\/\/github\.com\/[^\s)"'<>]+/g;
 
+/** The console keeps this many lines, the newest. */
+const LOG_LINES = 5000;
+
 function log(message, kind = "") {
   const el = $("log");
   const line = document.createElement("div");
@@ -203,8 +206,13 @@ function log(message, kind = "") {
     at = match.index + href.length;
   }
   if (at < text.length) line.append(text.slice(at));
+  // Followed to the end only by a reader already there: one who scrolled
+  // up to read is left where they are.
+  const atEnd = el.scrollHeight - el.scrollTop - el.clientHeight < 24;
   el.appendChild(line);
-  el.scrollTop = el.scrollHeight;
+  // A day's session wrote lines without end; the oldest go past LOG_LINES.
+  while (el.childElementCount > LOG_LINES) el.firstElementChild.remove();
+  if (atEnd) el.scrollTop = el.scrollHeight;
 }
 
 function status(text, kind = "idle") {
@@ -1840,9 +1848,13 @@ async function localBytes(path) {
 
 /** Put bytes (or nothing, a removal) at a path in this tab's copy. */
 async function writeLocal(path, bytes) {
-  const op = bytes ? { writes: [{ path, bytes }] } : { removes: [path] };
-  if (branchMode()) await diskApply(op);
-  else await guestLock.run(() => texFiles.apply(guestRun, state.emulator, op));
+  if (branchMode()) return writeLocalHeld(path, bytes);
+  return guestLock.run(() => writeLocalHeld(path, bytes));
+}
+
+/** writeLocal() for a caller that holds the guest (or has no machine). */
+async function writeLocalHeld(path, bytes) {
+  await diskApply(bytes ? { writes: [{ path, bytes }] } : { removes: [path] });
   if (bytes) copies.put(path, bytes); else copies.drop(path);
   buffers.drop(path);
   pendingSaves.drop(path);
@@ -3471,7 +3483,8 @@ document.addEventListener("rrd-share", (event) => {
   openShare({
     host: state.host, kind: $("hostKind").value, repo: `${state.host.owner}/${state.host.repo}`,
     branch: currentBranch(), title: (event.detail && event.detail.title) || currentBranch(),
-    me: state.login || "", app: !!(state.authRecord && state.authRecord.app)
+    me: state.login || "", app: !!(state.authRecord && state.authRecord.app),
+    settings: state.projectSettings && state.projectSettings.branch === currentBranch() ? state.projectSettings.saved : null
   });
 });
 
@@ -5095,6 +5108,14 @@ async function runCompile({ onlyIfCurrent = false } = {}) {
       release = null;
       await pushForBuild(token);
       const builder = await actionsBuilder();
+      // The build force-pushes <branch>-pdf: asked once a session that it is
+      // a build's and not a project of that name (pdfRefProblem()).
+      const pdfKey = `${state.host.owner}/${state.host.repo}#${currentBranch()}`;
+      if (state.pdfRefChecked !== pdfKey) {
+        const problem = await pdfRefProblem(state.host, currentBranch());
+        if (problem) throw new BuildError(problem, { kind: "setup" });
+        state.pdfRefChecked = pdfKey;
+      }
       const fresh = await ensureWorkflow(builder);
       if (token.requested) throw new CancelledError("compile");
       const started = Date.now();
@@ -6487,6 +6508,85 @@ async function drawPage(index) {
   p.task = null;
   p.el.replaceChild(canvas, p.canvas);
   p.canvas = canvas;
+  // A page without its links is still the page; said where a developer looks.
+  addLinks(index).catch((err) => console.warn(`the PDF's links on page ${index + 1} were not placed:`, err));
+}
+
+/** An address a link in the PDF may open: the web's and mail's, nothing a page could run. */
+function safeLink(url) {
+  try {
+    const parsed = new URL(url);
+    return ["http:", "https:", "mailto:"].includes(parsed.protocol) ? parsed.href : null;
+  } catch { return null; }
+}
+
+/**
+ * A page's links -- hyperref's \href, \ref and \cite, the table of
+ * contents -- over its drawing. pdf.js draws a page onto a canvas, which
+ * has none, so no link in a PDF could be followed. Each link annotation gets
+ * an anchor over its rectangle, placed in percentages of the page so a zoom
+ * carries it. One into the document scrolls there; one out of it opens in a
+ * new tab, the web's and mail's only, since the PDF is made from what anyone
+ * the repository is shared with wrote. A link's click is not the page's
+ * click into the source (pageClicked()).
+ */
+async function addLinks(index) {
+  const p = viewer.pages[index];
+  if (!p || p.links) return;
+  p.links = true;
+  const doc = viewer.doc;
+  const page = viewer.pdfPages[index];
+  const annotations = await page.getAnnotations({ intent: "display" });
+  if (doc !== viewer.doc || viewer.pages[index] !== p) return;
+  const vp = page.getViewport({ scale: 1 });
+  const pct = (n, of) => `${(n / of) * 100}%`;
+  for (const a of annotations) {
+    if (a.subtype !== "Link" || !Array.isArray(a.rect)) continue;
+    const external = a.url ? safeLink(a.url) : null;
+    if (!external && a.dest == null) continue;
+    // Corner by corner: pdf.js 6 has no convertToViewportRectangle.
+    const [x1, y1] = vp.convertToViewportPoint(a.rect[0], a.rect[1]);
+    const [x2, y2] = vp.convertToViewportPoint(a.rect[2], a.rect[3]);
+    const link = document.createElement("a");
+    link.className = "pdflink";
+    link.style.cssText = "position:absolute;z-index:2;display:block;" +
+      `left:${pct(Math.min(x1, x2), vp.width)};top:${pct(Math.min(y1, y2), vp.height)};` +
+      `width:${pct(Math.abs(x2 - x1), vp.width)};height:${pct(Math.abs(y2 - y1), vp.height)}`;
+    if (external) {
+      link.href = external;
+      link.target = "_blank";
+      link.rel = "noopener noreferrer";
+      link.title = external;
+    } else {
+      link.href = "#";
+      link.dataset.internal = "";
+      link.addEventListener("click", (event) => {
+        event.preventDefault();
+        goToDest(doc, a.dest).catch(report);
+      });
+    }
+    link.addEventListener("click", (event) => event.stopPropagation());
+    p.el.append(link);
+  }
+}
+
+/** Scroll to a destination in the document: a name or an explicit array. */
+async function goToDest(doc, dest) {
+  const explicit = typeof dest === "string" ? await doc.getDestination(dest) : dest;
+  if (doc !== viewer.doc || !Array.isArray(explicit) || !explicit.length || !viewer.geometry) return;
+  const target = explicit[0];
+  const index = target && typeof target === "object" ? await doc.getPageIndex(target) : Number(target);
+  if (doc !== viewer.doc || !Number.isInteger(index) || index < 0 || index >= viewer.pages.length) return;
+  // XYZ names a height on the page (left, top, zoom), FitH and FitBH a top;
+  // the other kinds show the page from its top.
+  const kind = explicit[1] && explicit[1].name;
+  const top = kind === "XYZ" ? explicit[3] : (kind === "FitH" || kind === "FitBH") ? explicit[2] : null;
+  let y = 0;
+  if (typeof top === "number") {
+    const vp = viewer.pdfPages[index].getViewport({ scale: viewer.scale });
+    y = Math.max(0, vp.convertToViewportPoint(0, top)[1]);
+  }
+  pdfWrap.scrollTop = viewer.geometry.tops[index] + y - COLUMN_PADDING;
 }
 
 pdfWrap.addEventListener("scroll", scheduleDraw, { passive: true });
@@ -6995,6 +7095,56 @@ function noteActivity(ref) {
 }
 
 /**
+ * One file the branch changed and this tab has not touched: the branch's
+ * copy into this tab's copy, and into the editor when it is the open file.
+ * Whether the reader is at it is asked in the same hold of the guest as the
+ * write. Asked before (as it was), a machine session's write then waited
+ * for the guest -- a compile pass holds it for seconds -- while typing does
+ * not wait, and the reader's keystrokes in the open file were replaced by
+ * the branch's text. Saves take the guest too, so none lands inside the
+ * hold; typing during the write itself is merged with the branch's text
+ * when the two changed different lines, and otherwise the disk is put back
+ * as it was and the file waits for its next save, which merges or asks
+ * (pushProject()). A branch session's write does not wait (diskApply()).
+ * @returns {Promise<"waiting"|"taken"|"close"|"reopen">} what the editor still owes
+ */
+async function takeIncomingFile(path, id, bytes, touched) {
+  const held = async () => {
+    if (touched(path)) return "waiting";
+    const open = () => state.currentFile === path && !state.previewing;
+    const seen = open() ? view.state.doc.toString() : null;
+    const before = state.project.index.get(path);
+    await writeLocalHeld(path, bytes);
+    const text = bytes ? mergeableText(bytes) : null;
+    const typed = open() && (seen === null ? state.dirty : view.state.doc.toString() !== seen);
+    if (typed) {
+      const now = view.state.doc.toString();
+      const merged = seen !== null && text !== null ? merge3(seen, now, text) : null;
+      if (merged && merged.clean) {
+        // The disk and the index are the branch's; the editor, the branch's
+        // and the reader's together, owed to the disk by the save typing set.
+        state.project.index.set(path, id);
+        view.dispatch({ changes: replacement(now, merged.text), annotations: [remoteChange.of(true), Transaction.addToHistory.of(false)] });
+        return "taken";
+      }
+      // Put back, the index untouched: the next save meets the branch's
+      // version as another writer's, and merges or asks.
+      await writeLocalHeld(path, before ? await state.host.readObject(before) : null);
+      return "waiting";
+    }
+    if (id) state.project.index.set(path, id); else state.project.index.delete(path);
+    settleOne(path);
+    if (state.currentFile !== path) return "taken";
+    if (!bytes) return "close";
+    if (text === null) return "reopen";
+    // Here, in the hold: a keystroke after it would be replaced.
+    showIncoming(path, text);
+    return "taken";
+  };
+  return branchMode() ? held() : guestLock.run(held);
+}
+
+/**
  * Take the branch's changes to files this tab has not touched. Runs in the
  * sync queue, so it never overlaps a save of the same files.
  */
@@ -7018,38 +7168,44 @@ async function takeIncoming() {
     if (touched(path)) waiting++;
     else take.push(path);
   }
+  const taken = [];
   for (const path of take) {
     const id = theirs.get(path);
     const bytes = id ? await state.host.readObject(id) : null;
-    // The reader may have started on it while it was read.
-    if (touched(path)) { waiting++; continue; }
-    await writeLocal(path, bytes);
-    if (id) state.project.index.set(path, id); else state.project.index.delete(path);
-    settleOne(path);
-    if (state.currentFile === path) {
-      if (!bytes) await closeEditor();
-      else {
-        const text = mergeableText(bytes);
-        if (text !== null) showIncoming(path, text); else await openFile(path);
-      }
-    }
+    const outcome = await takeIncomingFile(path, id, bytes, touched);
+    if (outcome === "waiting") { waiting++; continue; }
+    taken.push(path);
+    if (outcome === "close") await closeEditor();
+    else if (outcome === "reopen") await openFile(path);
   }
   state.project.seenHead = ref.commit;
-  if (take.length) {
+  if (taken.length) {
     await refreshFiles();
     const who = ref.author ? ` from ${ref.author}` : "";
-    log(`project: took ${take.length} file${take.length === 1 ? "" : "s"} changed on the branch${who}: ${take.slice(0, 5).join(", ")}` +
-        `${take.length > 5 ? ", ..." : ""}`, "ok");
+    log(`project: took ${taken.length} file${taken.length === 1 ? "" : "s"} changed on the branch${who}: ${taken.slice(0, 5).join(", ")}` +
+        `${taken.length > 5 ? ", ..." : ""}`, "ok");
   }
   // This tab's edits to files the branch changed too merge on the next save.
   if (waiting) scheduleSync();
 }
 
-/** takeIncoming() in the sync queue; quiet on failure, tried again next round. */
+/**
+ * takeIncoming() in the sync queue, tried again next round. A failure is
+ * said once until a round succeeds: offline, it was a warning every 30 s.
+ */
 function checkBranch() {
   const run = state.syncQueue.then(takeIncoming, takeIncoming);
   state.syncQueue = run.catch(() => {});
-  return run.catch((err) => log(`project: the branch could not be checked for others' changes (${err.message})`, "warn"));
+  return run.then(() => {
+    if (!state.watchFailing) return;
+    state.watchFailing = false;
+    log("project: the branch can be read again; others' changes arrive as before", "ok");
+  }, (err) => {
+    if (state.watchFailing) return;
+    state.watchFailing = true;
+    log(`project: the branch could not be checked for others' changes (${err.message}); ` +
+        `tried again every ${WATCH_MS / 1000} s, said again when it works`, "warn");
+  });
 }
 
 setInterval(() => { if (document.visibilityState === "visible") checkBranch(); }, WATCH_MS);

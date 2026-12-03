@@ -62,6 +62,21 @@ export const SOURCE = "cache";
 /** The ref a branch's builds land on. */
 export function pdfRef(branch) { return `${branch}-pdf`; }
 
+/**
+ * Why a build of `branch` may not write `<branch>-pdf`, or null when it may:
+ * the workflow force-pushes it, so a ref of that name that is not a build's
+ * -- a project named "x-pdf" beside a project "x", made before the suffix
+ * was kept for builds -- would be replaced. A build's head always says
+ * "build: " (tools/actions/rrd-compile.yml); a head with no message to read
+ * is not refused.
+ */
+export async function pdfRefProblem(host, branch) {
+  const head = await host.resolveRef(pdfRef(branch));
+  if (!head || typeof head.message !== "string" || /^build: /.test(head.message)) return null;
+  return `${pdfRef(branch)} is a branch of its own, not ${branch}'s builds: a GitHub build would replace it. ` +
+    "Rename one of the two projects, or compile this one with another engine";
+}
+
 /** Whether the host runs workflows this way: GitHub, and GitHub Enterprise. */
 export function supportsActions(host) { return host instanceof GitHubHost; }
 

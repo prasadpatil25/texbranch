@@ -8,7 +8,7 @@
 //
 // Run with: node src/test-publish.mjs
 
-import { publish, prepare, missingIndex, escapeHtml } from "./core/publish.js";
+import { publish, prepare, missingIndex, escapeHtml, isProjectTree } from "./core/publish.js";
 import { blobId } from "./core/objectid.js";
 
 let passed = 0, failed = 0;
@@ -419,6 +419,26 @@ console.log("\nescaping what goes into a published page");
      "&lt;script&gt;alert(&quot;x&quot;)&lt;/script&gt; &amp; &#39;y&#39;");
   eq("an ordinary job name is unchanged", escapeHtml("Resume v0.2"), "Resume v0.2");
   eq("numbers become text", escapeHtml(42), "42");
+}
+
+// A project named like a site, beside the project its name points at:
+// publishing replaced its whole tree with the site.
+console.log("a project named like a site");
+{
+  eq("a machine is a project's branch", isProjectTree(["manifest.json", "objects/ab/cd", "project/main.tex"]), true);
+  eq("so is a machine that has written no chunk yet", isProjectTree(["manifest.json", "project/main.tex"]), true);
+  eq("and a project made without its machine", isProjectTree(["project/main.tex", "project/refs.bib"]), true);
+  eq("a site is not, even with a manifest.json of its own", isProjectTree(["index.html", "manifest.json", "app.js"]), false);
+  eq("nor is an empty tree", isProjectTree([]), false);
+  const host = new Host();
+  const page = enc.encode("a project's main.tex");
+  await host.commit({ branch: "notes-site", message: "project: a new project",
+    files: [{ path: "project/main.tex", bytes: page, id: await blobId(page) }] });
+  const head = host.branches.get("notes-site");
+  let refused = null;
+  try { await publish({ host, branch: "notes-site", files: [file("index.html", "<h1>notes</h1>")] }); } catch (err) { refused = err; }
+  check("publishing over a project is refused, by name", !!refused && /notes-site holds a project/.test(refused.message), refused && refused.message);
+  check("and writes nothing", host.branches.get("notes-site") === head && host.calls.length === 1);
 }
 
 console.log(`\n${passed} passed, ${failed} failed`);

@@ -71,13 +71,22 @@ export function hostName(kind, host) {
   return HOSTS[kind] || kind;
 }
 
-/** The project's link: the editor's URL, naming the project and nothing secret. */
-export function projectLink(base, { kind, repo, branch, title }) {
+/**
+ * The project's link: the editor's URL, naming the project and nothing
+ * secret. With where it compiles (`settings`: engine, compiler, main, from
+ * the projects record), as the projects page's own links have it: without
+ * them, a project compiled on GitHub opened from the link on the opener's
+ * own engine, and booted the machine where that was theirs.
+ */
+export function projectLink(base, { kind, repo, branch, title, settings = null }) {
   const url = new URL("editor.html", base);
   url.searchParams.set("host", kind);
   url.searchParams.set("repo", repo);
   url.searchParams.set("branch", branch);
   if (title && title !== branch) url.searchParams.set("title", title);
+  for (const key of ["engine", "compiler", "main"]) {
+    if (settings && settings[key]) url.searchParams.set(key, settings[key]);
+  }
   return url.href;
 }
 
@@ -87,7 +96,9 @@ export function describe(person, { features = {}, me = "" } = {}) {
     return person.email || /@/.test(person.login) ? "Invited by email" : "Invited, not accepted yet";
   }
   const role = ROLES[person.role] || person.role;
-  return person.login === me ? `${role} (you)` : role;
+  if (person.login === me) return `${role} (you)`;
+  // GitLab: through the project's group, changed there and not here.
+  return person.inherited ? `${role}, through the group` : role;
 }
 
 let dialog = null;
@@ -103,13 +114,14 @@ let dialog = null;
  * @param {string} [o.me] the signed-in login
  * @param {boolean} [o.app] signed in through the GitHub App, which may not add people
  * @param {string} [o.base] where editor.html is (this page's folder by default)
+ * @param {{engine?: string, compiler?: string, main?: string}} [o.settings] where the project compiles
  */
-export function openShare({ host, kind, repo, branch, title = branch, me = "", app = false, base = location.href }) {
+export function openShare({ host, kind, repo, branch, title = branch, me = "", app = false, base = location.href, settings = null }) {
   if (!document.getElementById("share-style")) document.head.append(el("style", { id: "share-style", textContent: STYLE }));
   dialog?.remove();
   const name = hostName(kind, host);
   const features = host.constructor.sharingFeatures || {};
-  const link = projectLink(base, { kind, repo, branch, title });
+  const link = projectLink(base, { kind, repo, branch, title, settings });
   const accessPage = host.accessPage();
 
   const msg = el("p", { class: "share-msg", hidden: true, role: "status" });
@@ -162,7 +174,7 @@ export function openShare({ host, kind, repo, branch, title = branch, me = "", a
       const label = el("span", { class: "share-who", title: person.login }, person.login,
         person.name && person.name !== person.login ? el("small", { textContent: person.name }) : null);
       const row = el("li", {}, face, label, el("span", { class: "share-role", textContent: describe(person, { features, me }) }));
-      if (state.canManage && person.role !== "owner" && person.login !== me) {
+      if (state.canManage && person.role !== "owner" && person.login !== me && !person.inherited) {
         const remove = el("button", { type: "button", class: "linkish",
           textContent: person.pending ? "Withdraw" : "Remove", title: person.pending ? `Withdraw the invitation to ${person.login}` : `Remove ${person.login}'s access to ${repo}` });
         remove.addEventListener("click", async () => {

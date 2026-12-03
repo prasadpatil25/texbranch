@@ -66,7 +66,12 @@ const marksTheme = EditorView.baseTheme({
  * @param {() => void} o.onOpen the view is opening: the log view closes
  */
 export function initReview({ editorView, openPath, waitOpen, onOpen }) {
-  const st = { host: null, branch: null, me: "", review: emptyReview(), show: "open", compose: null, focus: null, loaded: false };
+  // drafts: each thread's unsent reply, by id. The list is drawn again
+  // whenever the record changes (every 30 s when someone else wrote), and a
+  // reply being typed went with the card it was typed in.
+  // files: the project's paths as tex.js last listed them, null until then.
+  const st = { host: null, branch: null, me: "", review: emptyReview(), show: "open", compose: null, focus: null, loaded: false,
+               drafts: new Map(), files: null, scrolledTo: null, composeUnsent: null };
   const extensions = [marksField, marksTheme];
   const handOver = () => document.dispatchEvent(new CustomEvent("rrd-editor-extensions", { detail: { extensions } }));
   handOver();
@@ -107,6 +112,7 @@ export function initReview({ editorView, openPath, waitOpen, onOpen }) {
     st.host = host; st.branch = branch; st.me = login || "";
     st.review = emptyReview();
     st.loaded = false;
+    st.drafts.clear();
     handOver();
     for (const b of [$("addComment"), $("addSuggestion")]) b.disabled = false;
     load();
@@ -119,6 +125,24 @@ export function initReview({ editorView, openPath, waitOpen, onOpen }) {
     const { from, to } = event.detail || {};
     if (!st.host || !st.review.threads.some((t) => t.file === from || t.file.startsWith(`${from}/`))) return;
     change((r) => renameFile(r, from, to), `move threads from ${from} to ${to}`).catch((err) => say(err.message, "bad"));
+  });
+
+  // Which threads' files are gone (deleted, or renamed by someone else) is
+  // drawn on their cards; asked to show one, the list says so at once.
+  const gone = (thread) => !!st.files && !st.files.has(thread.file);
+  document.addEventListener("rrd-files", (event) => {
+    const before = st.review.threads.filter(gone).map((t) => t.id).join();
+    st.files = new Set((event.detail && event.detail.files) || []);
+    if (isOpen() && st.review.threads.filter(gone).map((t) => t.id).join() !== before) render();
+  });
+
+  // Text typed into Review and not sent is work "Leave site?" counts, as
+  // tex.js counts the editor's.
+  addEventListener("beforeunload", (event) => {
+    const unsent = [...st.drafts.values()].some((text) => text.trim()) || (st.composeUnsent && st.composeUnsent());
+    if (!unsent) return;
+    event.preventDefault();
+    event.returnValue = "";
   });
 
   // --- highlights in the open file ------------------------------------------------
@@ -178,6 +202,7 @@ export function initReview({ editorView, openPath, waitOpen, onOpen }) {
     const box = $("reviewCompose");
     box.replaceChildren();
     box.hidden = !st.compose;
+    st.composeUnsent = null;
     if (!st.compose) return;
     const { kind, file, anchor } = st.compose;
     const suggest = kind === "suggestion";
@@ -193,6 +218,7 @@ export function initReview({ editorView, openPath, waitOpen, onOpen }) {
       suggest ? el("label", { class: "rv-label", textContent: "Replace with" }) : null, replacement, note,
       el("div", { class: "rv-actions" }, cancel, save));
     (replacement || note).focus();
+    st.composeUnsent = () => !!note.value.trim() || (!!replacement && replacement.value !== anchor.quote);
     cancel.addEventListener("click", () => { st.compose = null; renderCompose(); });
     const submit = async () => {
       const text = note.value.trim();
@@ -225,6 +251,8 @@ export function initReview({ editorView, openPath, waitOpen, onOpen }) {
   const ago = (when) => relativeTime(when ? Date.parse(when) : null);
 
   async function jump(thread) {
+    // Asked of a file that is not there, the editor waited six seconds for it.
+    if (gone(thread)) { say(`${thread.file} is no longer in the project.`, "bad"); return null; }
     document.dispatchEvent(new CustomEvent("rrd-open", { detail: { path: thread.file } }));
     if (!await waitOpen(thread.file)) return null;
     const view = editorView();
@@ -241,6 +269,7 @@ export function initReview({ editorView, openPath, waitOpen, onOpen }) {
     try {
       const at = await jump(thread);
       if (!at) {
+        if (gone(thread)) return;
         say(`The text this suggestion changes is no longer in ${thread.file}: reject it, or make the change by hand.`, "bad");
         return;
       }
@@ -265,7 +294,8 @@ export function initReview({ editorView, openPath, waitOpen, onOpen }) {
     const where = el("button", { type: "button", class: "rv-where", textContent: `${thread.file}:${line}`, title: "Show it in the editor" });
     where.addEventListener("click", () => { st.focus = thread.id; jump(thread); render(); mark(); });
     node.append(el("div", { class: "rv-head" }, el("span", { class: "rv-kind", textContent: suggest ? "Suggestion" : "Comment" }), where,
-      here === null ? el("span", { class: "rv-detached", textContent: "its text has changed", title: "The quoted text is no longer in the file." }) : null));
+      gone(thread) ? el("span", { class: "rv-detached", textContent: "its file is gone", title: "The file is no longer in the project: deleted, or renamed elsewhere." })
+        : here === null ? el("span", { class: "rv-detached", textContent: "its text has changed", title: "The quoted text is no longer in the file." }) : null));
     if (suggest) {
       node.append(el("div", { class: "rv-diff mono" },
         thread.anchor.quote ? el("del", { textContent: clip(thread.anchor.quote, 400) }) : null,
@@ -309,15 +339,26 @@ export function initReview({ editorView, openPath, waitOpen, onOpen }) {
       act("Delete", () => change((r) => removeThread(r, thread.id), `delete a thread in ${thread.file}`), "quiet");
     }
     if (!thread.resolved) {
-      const answer = el("textarea", { class: "rv-text", rows: 1, placeholder: "Reply...", "aria-label": "Reply" });
+      const answer = el("textarea", { class: "rv-text", rows: 1, placeholder: "Reply...", "aria-label": "Reply",
+        value: st.drafts.get(thread.id) || "" });
+      answer.addEventListener("input", () => {
+        if (answer.value) st.drafts.set(thread.id, answer.value); else st.drafts.delete(thread.id);
+      });
       const send = el("button", { type: "button", textContent: "Reply" });
       const go = async () => {
-        const text = answer.value.trim();
+        const typed = answer.value;
+        const text = typed.trim();
         if (!text) return;
         send.disabled = true;
+        // Gone before the write, or the list it draws would show it again.
+        st.drafts.delete(thread.id);
         try {
           await change((r) => reply(r, thread.id, { id: newId(), author: st.me, when: now(), text }), `reply in ${thread.file}`);
-        } catch (err) { say(err.message, "bad"); send.disabled = false; }
+        } catch (err) {
+          say(err.message, "bad");
+          send.disabled = false;
+          if (!st.drafts.has(thread.id)) { st.drafts.set(thread.id, typed); render(); }
+        }
       };
       send.addEventListener("click", go);
       answer.addEventListener("keydown", (event) => { if (event.key === "Enter" && (event.ctrlKey || event.metaKey)) { event.preventDefault(); go(); } });
@@ -338,6 +379,12 @@ export function initReview({ editorView, openPath, waitOpen, onOpen }) {
       tab.querySelector("span").textContent = String(tab.dataset.show === "open" ? open.length : resolved.length);
     }
     const list = $("reviewList");
+    // Drawn again, the list keeps where the reader was: its scroll, and the
+    // reply being typed with its cursor (the text itself is st.drafts').
+    const scroll = list.scrollTop;
+    const active = document.activeElement;
+    const typing = active && list.contains(active) && active.matches("textarea") && active.closest(".rv-card")
+      ? { id: active.closest(".rv-card").dataset.thread, start: active.selectionStart, end: active.selectionEnd } : null;
     list.replaceChildren();
     const shown = st.show === "open" ? open : resolved;
     if (!st.host) list.append(el("p", { class: "rv-empty", textContent: "Review opens with the project." }));
@@ -354,8 +401,15 @@ export function initReview({ editorView, openPath, waitOpen, onOpen }) {
       return x[0] - y[0] || x[1].localeCompare(y[1]) || x[2] - y[2];
     });
     for (const t of sorted) list.append(card(t));
+    list.scrollTop = scroll;
+    if (typing) {
+      const area = [...list.querySelectorAll(".rv-card")].find((c) => c.dataset.thread === typing.id)?.querySelector("textarea");
+      if (area) { area.focus({ preventScroll: true }); area.setSelectionRange(typing.start, typing.end); }
+    }
+    // Brought into view when the focus moves to it, not on every redraw.
     const on = list.querySelector(".rv-card.on");
-    if (on) on.scrollIntoView({ block: "nearest" });
+    if (on && st.scrolledTo !== st.focus) on.scrollIntoView({ block: "nearest" });
+    st.scrolledTo = st.focus;
   }
 
   $("reviewBtn").addEventListener("click", () => setOpen(!isOpen()));

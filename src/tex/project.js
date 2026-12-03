@@ -81,7 +81,7 @@ export const BASE_PATH = "var/lib/rrd/project-base.json";
  * them: what a boot falls back on for a disk with no record (one captured
  * before records were kept).
  */
-const MACHINE_MESSAGE = /^(autosave$|sync \d+: |create machine on |compaction: )/;
+export const MACHINE_MESSAGE = /^(autosave$|sync \d+: |create machine on |compaction: )/;
 
 const EMPTY = new Uint8Array(0);
 

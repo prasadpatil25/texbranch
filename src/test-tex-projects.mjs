@@ -83,6 +83,22 @@ console.log("projectsOf");
      ["Inria-Poster", "Inria-Poster-lease", "Inria-Poster-site", "Inria-Poster-pdf", "Inria-Poster-review"]);
   eq("no default branch named: every branch but helpers lists",
      projectsOf({ defaultBranch: null, branches: [{ name: "main", when: null }] }).map((r) => r.branch), ["main"]);
+
+  // A project named like a helper beside the project its name points at --
+  // "notes-review" made before the suffix was kept for comments -- was
+  // hidden, taken as notes's comments, and deleted with notes.
+  const beside = projectsOf({ defaultBranch: "main", branches: [
+    { name: "notes", commit: "n", when: ago(MIN), message: "project: 2 files changed", author: "me" },
+    { name: "notes-review", commit: "nr", when: ago(2 * MIN), message: "sync 4: 3 chunks", author: "me" },
+    { name: "notes-pdf", commit: "np", when: ago(3 * MIN), message: "project: a new project", author: "me" },
+    { name: "notes-site", commit: "ns", when: ago(4 * MIN), message: "Update index.html", author: "me" },
+    { name: "notes-lease", commit: "nl", when: ago(MIN), message: "held by tab-9", author: "me" }
+  ] }, { now: NOW });
+  eq("a branch in a project's words lists, whatever its name ends in", beside.map((r) => r.branch), ["notes", "notes-review", "notes-pdf"]);
+  const notes = beside.find((r) => r.branch === "notes");
+  eq("and is not the other project's helper; a web edit beside its project still is",
+     [notes.review, notes.pdf, notes.site, notes.lease], [null, null, "notes-site", "notes-lease"]);
+  eq("so deleting the one leaves the others", refsOf(notes), ["notes", "notes-lease", "notes-site"]);
 }
 
 console.log("leaseOpen");

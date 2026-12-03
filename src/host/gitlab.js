@@ -246,9 +246,22 @@ export class GitLabHost extends Host {
     const canManage = access >= 40;
     const owner = (project.namespace && project.namespace.full_path) || this.owner;
     const members = await this.request("GET", this.base("/members/all?per_page=100"));
+    // /members/all lists those who reach the project through its group too,
+    // whom the project's own DELETE /members/:id cannot remove (GitLab
+    // answers 404). A manager is told which they are, from the project's
+    // direct members: one more request, only where Remove is offered.
+    let direct = null;
+    if (canManage) {
+      try {
+        direct = new Set((await this.request("GET", this.base("/members?per_page=100")) || []).map((m) => String(m.id)));
+      } catch (err) {
+        if (err.status !== 403 && err.status !== 404) throw err;
+      }
+    }
     const people = (members || []).filter((m) => m.state !== "blocked").map((m) => ({
       id: String(m.id), login: m.username, name: m.name || "", avatar: m.avatar_url || "", pending: false,
-      role: m.access_level >= 50 ? "owner" : m.access_level >= 40 ? "admin" : m.access_level >= 30 ? "write" : "read"
+      role: m.access_level >= 50 ? "owner" : m.access_level >= 40 ? "admin" : m.access_level >= 30 ? "write" : "read",
+      ...(direct && !direct.has(String(m.id)) ? { inherited: true } : {})
     }));
     if (canManage) {
       try {

@@ -113,6 +113,9 @@ console.log("\nGitLab: members at once, an email address invited");
       { id: 2, username: "ben", name: "Ben", access_level: 30, state: "active" },
       { id: 3, username: "old", name: "Old", access_level: 30, state: "blocked" },
       { id: 4, username: "rex", name: "Rex", access_level: 20, state: "active" }],
+    // Rex reaches the project through its group: not a member of its own.
+    "GET /api/v4/projects/ana%2Fpapers/members?per_page=100": [
+      { id: 1, username: "ana", access_level: 50 }, { id: 2, username: "ben", access_level: 30 }, { id: 3, username: "old", access_level: 30 }],
     "GET /api/v4/projects/ana%2Fpapers/invitations?per_page=100": [{ invite_email: "cara@example.org", access_level: 30 }],
     "GET /api/v4/users?username=dan": [{ id: 9, username: "dan" }],
     "GET /api/v4/users?username=ghost": [],
@@ -130,6 +133,8 @@ console.log("\nGitLab: members at once, an email address invited");
      shared.people.map((p) => [p.login, p.role, p.pending]),
      [["ana", "owner", false], ["ben", "write", false], ["rex", "read", false], ["cara@example.org", "write", true]]);
   check("an owner may manage", shared.canManage);
+  eq("one who reaches it through its group is marked: the project's DELETE cannot remove them",
+     shared.people.filter((p) => p.inherited).map((p) => p.login), ["rex"]);
   eq("a username is added as a Developer, at once", await host.invite("dan"), { login: "dan", pending: false });
   eq("by user id", calls.find((c) => c.key.endsWith("/members") && c.key.startsWith("POST")).body, { user_id: 9, access_level: 30 });
   eq("an email address is invited", await host.invite("new@example.org"), { login: "new@example.org", pending: true });

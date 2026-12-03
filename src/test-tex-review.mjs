@@ -13,6 +13,7 @@ import {
   emptyReview, normalizeReview, readReview, updateReview, reviewRef, REVIEW_FILE
 } from "./tex/review.js";
 import { createHost } from "./host/index.js";
+import { blobId } from "./core/objectid.js";
 import { createFakeGitHost } from "../tools/fake-git-host.mjs";
 
 let passed = 0;
@@ -113,6 +114,25 @@ console.log("\nthe record on <branch>-review");
     const before = fake.snapshot(reviewRef("thesis")).head;
     await updateReview(host, "thesis", (r) => r);
     eq("a change that changes nothing makes no commit", fake.snapshot(reviewRef("thesis")).head, before);
+
+    // A project named "notes-review" beside a project "notes": the review
+    // read it as a record with no comments yet, and the first comment on
+    // notes replaced its whole tree with review.json (GitHub's commit).
+    const page = new TextEncoder().encode("a project's main.tex");
+    await host.commit({ branch: "notes-review", message: "project: a new project",
+      files: [{ path: "project/main.tex", bytes: page, id: await blobId(page) }], parent: null, branchExists: false });
+    const project = fake.snapshot("notes-review");
+    let refused = null;
+    try { await readReview(host, "notes"); } catch (err) { refused = err; }
+    check("a branch of that name holding anything else is not read as the record",
+      refused && /notes-review is a branch of its own, not the comments of notes/.test(refused.message), refused && refused.message);
+    refused = null;
+    try {
+      await updateReview(host, "notes", (r) => addThread(r, { id: "n1", file: "main.tex", anchor: a, text: "Hi.", author: "ana", when: "w" }),
+        { retryDelayMs: 0 });
+    } catch (err) { refused = err; }
+    check("nor written over", !!refused);
+    eq("the project is as it was", [fake.snapshot("notes-review").head, fake.snapshot("notes-review").paths], [project.head, ["project/main.tex"]]);
   } finally {
     server.close();
   }

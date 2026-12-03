@@ -7,9 +7,13 @@
 // though: the repository's default branch is the repository's own, and each
 // project grows helper refs beside it, `<branch>-lease` (who holds the
 // machine, src/core/lease.js), `<branch>-site` (the publish lane,
-// src/core/publish.js) and `<branch>-pdf` (the last build GitHub's runner
-// made, src/tex/actions.js). Those are left out of the list, and a
-// project's delete takes them with it.
+// src/core/publish.js), `<branch>-pdf` (the last build GitHub's runner
+// made, src/tex/actions.js) and `<branch>-review` (comments and
+// suggestions, src/tex/review.js). Those are left out of the list, and a
+// project's delete takes them with it -- but a branch is a helper by what
+// its head says, not by its name alone: a project named "x-review", made
+// before that suffix was kept for helpers, beside a project "x", was hidden
+// from the list, taken as x's comments, and deleted with x.
 //
 // Nothing here writes a project lane or a machine lane. Copying a project
 // points a new branch at the same commit, which carries both lanes whole: the
@@ -24,7 +28,7 @@
 // laid over these rows by withMeta().
 
 import { TTL_MS } from "../core/lease.js";
-import { PROJECT_PREFIX, isBuildOutput, isTreePath } from "./project.js";
+import { PROJECT_PREFIX, isBuildOutput, isTreePath, MACHINE_MESSAGE } from "./project.js";
 import { META_REF } from "./meta.js";
 
 const HELPER = /^(.+)-(lease|site|pdf|review)$/;
@@ -36,6 +40,9 @@ const SITE_MESSAGE = /^publish \d+ files/;
 const PDF_MESSAGE = /^build: /;
 // ...and of the review record's (src/tex/review.js): comments and suggestions.
 const REVIEW_MESSAGE = /^review: /;
+const LANE_MESSAGE = { lease: LEASE_MESSAGE, site: SITE_MESSAGE, pdf: PDF_MESSAGE, review: REVIEW_MESSAGE };
+/** A project's own heads: its project lane's (src/tex/project.js) or its machine's. */
+const PROJECT_MESSAGE = /^project: /;
 
 /**
  * The projects in a branch listing, most recently changed first.
@@ -53,10 +60,15 @@ export function projectsOf(listing, { now = Date.now(), ttlMs = TTL_MS } = {}) {
   for (const b of branches) {
     if (b.name === listing.defaultBranch || b.name === META_REF) continue;
     if (isHelper(b, byName)) continue;
-    const lease = byName.get(`${b.name}-lease`) || null;
-    const site = byName.get(`${b.name}-site`) || null;
-    const pdf = byName.get(`${b.name}-pdf`) || null;
-    const review = byName.get(`${b.name}-review`) || null;
+    // Only a helper is this project's: a project of the longer name is its own.
+    const helper = (kind) => {
+      const h = byName.get(`${b.name}-${kind}`);
+      return h && isHelper(h, byName) ? h : null;
+    };
+    const lease = helper("lease");
+    const site = helper("site");
+    const pdf = helper("pdf");
+    const review = helper("review");
     const when = b.when ? Date.parse(b.when) : NaN;
     rows.push({
       branch: b.name,
@@ -77,17 +89,21 @@ export function projectsOf(listing, { now = Date.now(), ttlMs = TTL_MS } = {}) {
 }
 
 /**
- * A `-lease`, `-site` or `-pdf` ref is a helper when the branch it names exists, or
- * when its head is in its own lane's words (one whose project was deleted
- * some other way). A project of the user's that happens to end in "-site"
- * still lists, unless a branch of the shorter name exists too.
+ * A `-lease`, `-site`, `-pdf` or `-review` ref is a helper when its head is
+ * in its own lane's words, whether or not its project is still there (one
+ * deleted some other way). One whose head is in a project's words -- its
+ * project lane's or its machine's -- is a project, whatever its name ends
+ * in. Any other head (a web edit, a site published under a message of its
+ * own, a listing without messages) is a helper when the branch it names
+ * exists, as every such ref was before.
  */
 function isHelper(b, byName) {
   const m = HELPER.exec(b.name);
   if (!m) return false;
-  if (byName.has(m[1])) return true;
   const message = b.message || "";
-  return { lease: LEASE_MESSAGE, site: SITE_MESSAGE, pdf: PDF_MESSAGE, review: REVIEW_MESSAGE }[m[2]].test(message);
+  if (LANE_MESSAGE[m[2]].test(message)) return true;
+  if (PROJECT_MESSAGE.test(message) || MACHINE_MESSAGE.test(message)) return false;
+  return byName.has(m[1]);
 }
 
 /**

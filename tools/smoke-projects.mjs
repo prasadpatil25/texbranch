@@ -698,6 +698,11 @@ async function run() {
   await sleep(1000);
   const state = await page(`document.getElementById("compilestate").textContent`);
   record("its citation and references resolve", !/undefined|\?\?|error/i.test(state), state);
+  // hyperref's links: the pages are canvases, and had none to follow.
+  const linked = await waitFor("the PDF's links", `document.querySelectorAll("#pdfpages a.pdflink[data-internal]").length > 0`, 15000);
+  const hrefs = await page(`[...document.querySelectorAll("#pdfpages a.pdflink")].map((a) => a.getAttribute("href"))`);
+  record("the PDF's \\ref and \\cite are links into it, and no link goes anywhere but the web, mail or the document",
+    linked && hrefs.every((h) => h === "#" || /^(https?|mailto):/.test(h)), hrefs.join(" "));
 
   section("the log view, in place of the PDF");
   // The compile's own list, as tex.js published it: the view lists what the
@@ -1356,6 +1361,11 @@ async function branchSessionSection(branch) {
     !(await branchPaths(branch) || []).some((p) => /review/.test(p)));
   record("its text is highlighted in the editor, and its card listed", await waitFor("the highlight",
     `!!document.querySelector("#editor .review-mark") && document.querySelectorAll("#reviewList .rv-card").length === 1 && document.getElementById("reviewBadge").textContent === "1"`, 10000));
+  // Half a reply when the list is drawn again (someone else wrote, below):
+  // it went with the card it was typed in.
+  const draft = "Half a reply, still being typed";
+  const replyBox = `[...document.querySelectorAll("#reviewList .rv-card")].find((c) => !c.classList.contains("suggest"))?.querySelector('textarea[aria-label="Reply"]')`;
+  await page(`(() => { const a = ${replyBox}; a.focus(); a.value = ${JSON.stringify(draft)}; a.dispatchEvent(new Event("input")); a.setSelectionRange(4, 4); return true; })()`);
   const reviewed = await branchText("main.tex");
   const target = "Ana's line, rewritten";
   const spot = reviewed.indexOf(target);
@@ -1368,6 +1378,11 @@ async function branchSessionSection(branch) {
   record("another person's suggestion arrives, its change shown", await waitFor("the suggestion",
     `[...document.querySelectorAll("#reviewList .rv-card.suggest")].some((c) => c.querySelector("del")?.textContent === ${JSON.stringify(target)} && c.querySelector("ins")?.textContent === "Ana's line, improved")`, REAL ? 60000 : 15000),
     await page(`document.getElementById("reviewList").textContent.slice(0, 300)`));
+  record("a reply being typed survives the list drawn again, its cursor where it was",
+    await page(`(() => { const a = ${replyBox}; return !!a && a.value === ${JSON.stringify(draft)} && document.activeElement === a && a.selectionStart === 4; })()`),
+    await page(`(() => { const a = ${replyBox}; return a ? JSON.stringify({ value: a.value, focused: document.activeElement === a, at: a.selectionStart }) : "no reply box"; })()`));
+  // Unsent text is work "Leave site?" counts: cleared, so the steps after leave freely.
+  await page(`(() => { const a = ${replyBox}; a.value = ""; a.dispatchEvent(new Event("input")); a.blur(); return true; })()`);
   await shot("review");
   await page(`[...document.querySelector("#reviewList .rv-card.suggest").querySelectorAll("button")].find((b) => b.textContent === "Accept").click(); true`);
   const accepted = mergedText.replace(target, "Ana's line, improved");

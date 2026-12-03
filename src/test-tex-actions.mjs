@@ -18,7 +18,7 @@ import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import {
   ActionsBuilder, BuildError, pdfRef, supportsActions, buildId, WORKFLOW_PATH, WORKFLOW_FILE,
-  BUILD_COMPILERS, IMAGE, SOURCE
+  BUILD_COMPILERS, IMAGE, SOURCE, pdfRefProblem
 } from "./tex/actions.js";
 import { createHost } from "./host/index.js";
 import { toBase64 } from "./host/adapter.js";
@@ -690,6 +690,20 @@ console.log("builds that give no PDF");
     () => new ActionsBuilder(slow, { workflow: WORKFLOW, pollMs: 1000, timeoutMs: 5000, now: () => clock,
       sleep: async (ms) => { clock += ms; } }).build({ branch: "p", main: "main.tex", compiler: "pdflatex" }),
     (err) => err.kind === "timeout" && err.buildFailed && slow.cancelled === 100);
+}
+
+// The workflow force-pushes <branch>-pdf. A project named "notes-pdf"
+// beside a project "notes" would be replaced by notes's next build.
+console.log("a project named like a build");
+{
+  const heads = { "notes-pdf": { commit: "a", message: "project: a new project" },
+                  "paper-pdf": { commit: "b", message: "build: main.tex (pdflatex) from c1" },
+                  "old-pdf": { commit: "c" } };
+  const host = { resolveRef: async (name) => heads[name] || null };
+  check("a project of that name is refused, and says why",
+    /notes-pdf is a branch of its own, not notes's builds/.test(await pdfRefProblem(host, "notes") || ""));
+  eq("a build's ref, no ref, or a head with no message to read is not",
+    [await pdfRefProblem(host, "paper"), await pdfRefProblem(host, "fresh"), await pdfRefProblem(host, "old")], [null, null, null]);
 }
 
 console.log(`\n${passed} passed, ${failed} failed`);

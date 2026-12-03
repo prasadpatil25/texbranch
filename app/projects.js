@@ -1209,7 +1209,7 @@ async function rename(p) {
 function share(p) {
   closePops();
   openShare({ host: state.host, kind: state.auth.kind, repo: state.auth.repo, branch: p.branch, title: p.title,
-    me: state.auth.login || "", app: !!state.auth.app });
+    me: state.auth.login || "", app: !!state.auth.app, settings: state.meta.projects[p.branch] || null });
 }
 
 async function copy(p) {

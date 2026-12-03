@@ -194,7 +194,7 @@ Get-ChildItem src/test*.mjs | ForEach-Object { node $_.FullName }   # all of the
 Each prints `N passed, 0 failed` and exits non-zero on failure. There is no
 shared test library: each file defines its own `check(name, ok, detail)` /
 `eq` / `same` helpers and a header comment saying why the suite exists. Follow
-that shape when adding one. Current state: 58 suites, 4263 assertions, no
+that shape when adding one. Current state: 58 suites, 4283 assertions, no
 network, no tokens (`test-fake-github.mjs` self-skips with a reason when there
 is no POSIX shell; `test-tex-xz.mjs` compares with the system's `xz` -- Git
 Bash has one, PowerShell's PATH usually not -- and without it runs 5 of its
@@ -282,6 +282,20 @@ Mechanics (`src/host/adapter.js` capabilities, `src/host/github.js:20`):
   (`pushForBuild()` in `app/tex.js`); a tab without the lease builds only
   when it owes nothing. `projectsOf()` hides `-pdf` like `-lease` and
   `-site`, and a delete takes it.
+- **A helper is known by its head, not its name alone.** A project named
+  `x-review` (made before the suffix was kept for comments), beside a
+  project `x`, was hidden from the list, taken as x's comments -- whose
+  first write on GitHub replaced its whole tree with `review.json` -- and
+  deleted with x. `projectsOf()` now takes a `-lease`, `-site`, `-pdf` or
+  `-review` ref for a helper when its head is in that lane's words, for a
+  project when its head is in a project's (`project: `, or the machine
+  lane's `MACHINE_MESSAGE`), and otherwise by the old rule (its project
+  exists). And each writer checks the ref is its own before writing:
+  `readReview()` refuses a ref holding anything but `review.json`,
+  `Lease.read()` one holding other files (it read as a free lease),
+  `publish()` one holding a machine or a project's files alone
+  (`isProjectTree()`), and the page asks `pdfRefProblem()` once a session
+  before a GitHub build force-pushes `-pdf`.
 - Do not "fix" this by passing `base_tree` to the GitHub API: the machine lane
   deliberately deletes objects by omission (GC), and `base_tree` would undo it.
 
@@ -398,11 +412,21 @@ is asked about. **Others' changes arrive by themselves**: every 30 s while
 the tab is shown (and when it is shown again), `takeIncoming()` reads the
 head (and the tree when it moved) and takes the branch's copy of each file
 this tab has not touched since it last matched; a touched one waits for the
-next save, which merges. The head's author goes to the status bar
+next save, which merges. Whether it is touched is asked in the same hold
+of the guest as the write (`takeIncomingFile()`): asked before, a machine
+session's write then waited out a compile pass while the reader typed into
+the open file, and the branch's text replaced the keystrokes. Saves take the
+guest too, so none lands inside the hold; typing during the write itself is
+merged when it changed other lines, and otherwise the disk is put back and
+the next save merges or asks. A failed check is said once until one works
+(offline, it was a warning every 30 s). The head's author goes to the status bar
 (`rrd-activity`: "Ana edited 3 min ago" when it was not this account).
 Sharing is the host's, per repository (`app/share.js`, the projects page's
 Share and the editor's): everyone added can open every project there, as a
-writer, since every page needs write access. **Comments and suggested
+writer, since every page needs write access. The project's link carries
+where it compiles (engine, compiler, main), as the projects page's links
+do; on GitLab, someone who reaches the project through its group is listed
+as such and offered no Remove, which the project's own API cannot do. **Comments and suggested
 changes** (editor.html's Review, `app/review.js`) are a record of their
 own, `review.json` alone on `<branch>-review` (`src/tex/review.js`),
 written as the projects record is (read, change by thread id, a refused
@@ -410,7 +434,11 @@ write replayed on the newer record), so none reaches `project/`, a .zip or
 a build; `projectsOf()` hides the ref (its commits say `review:`), a
 delete takes it. A thread is anchored to its quoted text and what surrounds
 it, found again by `locate()` as the file moves, and shown detached when
-the text is gone. A suggestion is one selection and its replacement,
+the text is gone (or its file: asked to show it, the list says so at once,
+where it waited six seconds for the editor). The list is drawn again when
+the record changes, every 30 s while someone else writes; a reply being
+typed is kept by thread (`drafts`) with its cursor and the list's scroll,
+and unsent text counts for "Leave site?". A suggestion is one selection and its replacement,
 accepted as an ordinary edit in the open file (saved and synced as typing
 is), or rejected; Overleaf's keystroke-level tracked changes have no
 equivalent. On GitHub the check reads nothing more (the commit reads the
@@ -1145,7 +1173,10 @@ and folds environments and sections (`foldEnd()` in `src/tex/assist.js`);
 Ctrl+B and Ctrl+I wrap the selection in `\textbf`/`\textit` or take the
 wrapping off (`toggleWrap()`), bound ahead of the default keymap, whose
 Mod-i selects a syntax node the legacy stex mode does not have; the Keys
-button lists the editor's shortcuts. The PDF has a page box. A machine compile over a minute is offered the
+button lists the editor's shortcuts. The PDF has a page box, and its links
+work: pdf.js draws pages onto canvases, so each link annotation gets an
+anchor over it (`addLinks()`), into the document or out of it to the web
+or mail only. A machine compile over a minute is offered the
 tab's engine ("Compile in the tab", `offerTab()`), once a session, when
 nothing in it needs the machine -- an engine BusyTeX has, no program run
 through shell escape, BusyTeX's assets served: the

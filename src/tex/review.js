@@ -185,10 +185,22 @@ export const openThreads = (review) => review.threads.filter((t) => !t.resolved)
 
 // --- the record on its ref -------------------------------------------------------
 
+/**
+ * The record and the commit and blob it was read from. A ref of the name
+ * holding anything but the record is not one: a project named "x-review"
+ * from before the suffix was kept for helpers. Written on, GitHub would have
+ * replaced that project's whole tree with review.json (and a merging host
+ * added the file to it), so it is refused by name instead.
+ */
 export async function readReview(host, branch) {
-  const head = await host.resolveRef(reviewRef(branch));
+  const ref = reviewRef(branch);
+  const head = await host.resolveRef(ref);
   if (!head) return { review: emptyReview(), commit: null, blob: null };
   const entries = await host.readTree(head.tree);
+  if (entries.some((e) => e.path !== REVIEW_FILE)) {
+    throw new Error(`${ref} is a branch of its own, not the comments of ${branch}: Review cannot use it ` +
+      `without writing over it. Rename one of the two projects to use Review here.`);
+  }
   const entry = entries.find((e) => e.path === REVIEW_FILE);
   if (!entry) return { review: emptyReview(), commit: head.commit, blob: null };
   let parsed = null;

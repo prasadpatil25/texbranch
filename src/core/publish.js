@@ -75,6 +75,14 @@ export async function publish({
   const known = existing
     ? new Map((await host.readTree(existing.tree)).map((entry) => [entry.path, entry.id]))
     : null;
+  // A publish replaces what the ref holds. One that holds a machine
+  // (manifest.json and its objects/) or only a project's files is a
+  // project's branch -- a project named "x-site" beside a project "x" -- and
+  // publishing over it would delete that project.
+  if (known && isProjectTree([...known.keys()])) {
+    throw new Error(`${branch} holds a project (its machine or its project files), not a published site: ` +
+      "publishing would replace it. Rename one of the two projects to publish this one.");
+  }
   const named = new Set(prepared.map((file) => file.path));
   const removed = known
     ? [...known.keys()].filter((path) => !named.has(path)).map((path) => ({ path, id: known.get(path) }))
@@ -144,6 +152,18 @@ export async function publish({
  * is refused is what would silently publish the wrong thing: a path that climbs
  * out of the site, a duplicate, an empty name.
  */
+/**
+ * Whether a tree's paths are a project's branch: a machine (manifest.json
+ * beside its objects/, or beside project/ files when no chunk has been
+ * written yet), or the project lane's files alone. A site keeps its own
+ * files at its root, so it is neither, even with a manifest.json of its own.
+ */
+export function isProjectTree(paths) {
+  const machine = paths.includes("manifest.json") && paths.some((p) => p.startsWith("objects/") || p.startsWith("project/"));
+  const projectOnly = paths.length > 0 && paths.every((p) => p.startsWith("project/"));
+  return machine || projectOnly;
+}
+
 export function prepare(files) {
   if (!Array.isArray(files)) throw new Error("files must be an array");
   const seen = new Set();

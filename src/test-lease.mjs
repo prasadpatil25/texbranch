@@ -12,6 +12,7 @@
 // Run with: node src/test-lease.mjs
 
 import { Lease, LeaseError, LeaseKeeper, holderName, uniqueHolderName, TTL_MS, rememberHolder, isOwnHolder, holderAlive, claimLease } from "./core/lease.js";
+import { blobId } from "./core/objectid.js";
 
 let passed = 0, failed = 0;
 const failures = [];
@@ -609,6 +610,24 @@ console.log("\na lease left by a tab that has gone");
 
   const fresh = new Lease({ host, branch: "new-paper", holder: "tab-first", now });
   eq("a lease nobody holds is simply taken", await claimLease(fresh), { held: true });
+}
+
+// A project named like a lease, beside the project its name points at: it
+// read as a free lease, and the write that followed was refused as "taken
+// by somebody else" here and added lease.json to it on a merging host.
+console.log("a project named like a lease");
+{
+  const host = new Host();
+  const bytes = new TextEncoder().encode("a project's main.tex");
+  await host.commit({ branch: "notes-lease", message: "project: a new project",
+    files: [{ path: "project/main.tex", bytes, id: await blobId(bytes) }] });
+  const head = host.branches.get("notes-lease");
+  const lease = new Lease({ host, branch: "notes", holder: "tab-a" });
+  await throws("it is not read as a lease, and says why", () => lease.read(), /notes-lease is a branch of its own, not the lease of notes/);
+  await throws("taking it is refused the same way", () => lease.acquire(), /branch of its own/);
+  await throws("and claimLease() passes it on, naming no holder to wait for",
+    () => claimLease(lease, { isOwn: () => false, alive: async () => false }), /branch of its own/);
+  check("nothing was written to it", host.branches.get("notes-lease") === head && host.rejected === 0);
 }
 
 console.log(`\n${passed} passed, ${failed} failed`);

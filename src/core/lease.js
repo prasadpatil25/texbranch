@@ -79,6 +79,14 @@ export class Lease {
     if (!head) return null;
     const entries = await this.host.readTree(head.tree);
     const entry = entries.find((e) => e.path === FILE);
+    // A ref of the name holding other files is not a lease: a project named
+    // "x-lease" beside a project "x". Taken for a free lease, the write that
+    // followed was refused on GitHub as "taken by somebody else" and, on a
+    // host that merges trees, added lease.json to that project.
+    if (!entry && entries.length) {
+      throw new LeaseError(`${this.branch} is a branch of its own, not the lease of ${this.machineBranch}: ` +
+        "rename one of the two to open this one with its machine", { foreign: true });
+    }
     if (!entry) return null;
     const bytes = await this.host.readObject(entry.id);
     return { ...JSON.parse(decoder.decode(bytes)), commit: head.commit, blob: entry.id };

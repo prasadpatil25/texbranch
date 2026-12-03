@@ -5212,7 +5212,19 @@ async function runCompile({ onlyIfCurrent = false } = {}) {
       const copies = { proj: "this project's own copy of TeX Live", own: "the repository's own copy of TeX Live" };
       const tree = copies[record.tree] ? (record.whole ? `${copies[record.tree]}, which lacked something, then the whole of it` : copies[record.tree])
         : record.tree === "whole" ? "the whole of TeX Live" : "TeX Live's image";
+      // What a copy lacked, named, and its fallback's time apart: the whole of
+      // TeX Live's restore was reported as part of "the compile" (93.6 s,
+      // 80 s of it the restore, on a thesis that wanted appendix.sty).
+      // Each named once: TeX says it twice and latexmk once more ('x').
+      const lacked = [...new Set((record.lacked || []).map((line) => (line.match(/[`']([^'`]+)'|"([^"]+)"|file ([^\s)'"`]+)/) || [])
+        .slice(1).find(Boolean) || line.trim()))].slice(0, 3);
       if (out.reused) log(`GitHub build: the last build's PDF read back in ${s(ms)} s (latexmk exit ${exit} then)`, "ok");
+      else if (record.whole && runner.whole != null) log(`GitHub build: ${s(ms)} s from the dispatch to the PDF; on the runner, ` +
+          `${copies[record.tree] || "the copy of TeX Live"} in ${s(runner.pull)} s lacked ${lacked.join(", ") || "something"} ` +
+          `(found in ${s(runner.first)} s), the whole of TeX Live was made ready in ${s(runner.whole)} s, and the compile on it ` +
+          `took ${s(runner.compile)} s (latexmk exit ${exit}; ${record.texlive || "TeX Live"}` +
+          (record.carried ? `; ${record.carried} files carried from the last build` : "") + ")" +
+          (out.url ? `; ${out.url}` : ""), exit === 0 ? "ok" : "warn");
       else log(`GitHub build: ${s(ms)} s from the dispatch to the PDF; on the runner, ${tree} in ${s(runner.pull)} s ` +
           `and the compile ${s(runner.compile)} s (latexmk exit ${exit}; ${record.texlive || "TeX Live"}` +
           (record.carried ? `; ${record.carried} files carried from the last build` : "") +

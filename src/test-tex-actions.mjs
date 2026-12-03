@@ -214,7 +214,7 @@ console.log("the workflow file and what the page sends");
       else scripts.push({ lines: [run[2]] });
     }
   }
-  eq("the workflow's ten scripts were found", scripts.length, 10);
+  eq("the workflow's twelve scripts were found", scripts.length, 12);
   check("no script has an expression spliced into it", scripts.every((s) => !s.lines.join("\n").includes("${{")));
   for (const compiler of BUILD_COMPILERS) {
     check(`it knows ${compiler}`, new RegExp(`${compiler}\\)\\s+echo "LATEXMK_ENGINE=`).test(WORKFLOW));
@@ -548,6 +548,48 @@ console.log("a build that failed on what the last build left");
     } finally {
       try { rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }); } catch { /* left in tmp */ }
     }
+
+    // The workflow's whole_tree: the cache's image is mounted, and a tree
+    // that came any other way (an older workflow's archive of its files,
+    // or copied out of the Docker image) is made the image for the cache.
+    // Unpacked file by file, the whole tree took 26-61 s on the runners.
+    const wholeFn = WORKFLOW.match(/\n( {10}whole_tree\(\) \{\n[\s\S]*?\n {10}\}\n)/)[1]
+      .split("\n").map((line) => line.replace(/^ {10}/, "")).join("\n");
+    const whole = (setup) => {
+      const at = mkdtempSync(join(tmpdir(), "rrd-whole-"));
+      try {
+        const stubs = [
+          'HOME="$PWD/home"; mkdir -p "$HOME"',
+          `setenv() { echo "$1=$2" >> env.out; }`,
+          "image() { echo img; }",
+          `mount_tree() { echo "mount_tree $1" >> calls.out; }`,
+          `sudo() { echo "sudo $*" >> calls.out; if [ "$1" = mount ]; then mkdir -p "$HOME/texlive/rrd"; : > "$HOME/.mounted"; fi; }`,
+          `mountpoint() { [ -f "$HOME/.mounted" ]; }`,
+          `mksquashfs() { echo "mksquashfs $*" >> calls.out; }`,
+          `docker() { echo "docker $1" >> calls.out; case "$1" in run) echo /usr/local/texlive/2026 ;; create) echo cid ;; cp) mkdir -p "$3" ;; esac; }`,
+          "command() { return 0; }"
+        ];
+        const r = spawnSync(shell, [], { cwd: at, encoding: "utf8",
+          input: [...stubs, setup, wholeFn, "whole_tree"].join("\n") + "\n" });
+        const lines = (f) => (existsSync(join(at, f)) ? read(join(at, f), "utf8").split("\n").filter(Boolean) : []);
+        return { status: r.status, err: r.stderr, calls: lines("calls.out"), env: lines("env.out") };
+      } finally {
+        try { rmSync(at, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }); } catch { /* left in tmp */ }
+      }
+    };
+    const mounted = whole('mkdir -p "$HOME/texlive-image" && : > "$HOME/texlive-image/whole.sqfs"');
+    check("the cache's image is mounted read-only, nothing unpacked or remade",
+      mounted.status === 0 && mounted.calls.some((c) => /^sudo mount -t squashfs -o loop,ro .*texlive-image\/whole\.sqfs .*\/texlive$/.test(c)) &&
+      !mounted.calls.some((c) => /^(mksquashfs|docker)/.test(c)) && !mounted.env.includes("FULL_MISS=1") && mounted.env.includes("TREE=whole"),
+      JSON.stringify(mounted));
+    const archived = whole('mkdir -p "$HOME/texlive/rrd"');
+    check("an older workflow's archive, unpacked, is made the image once and kept (FULL_MISS)",
+      archived.calls.some((c) => /^mksquashfs .*\/texlive .*\/texlive-image\/whole\.sqfs -comp zstd -Xcompression-level 3 /.test(c)) &&
+      !archived.calls.some((c) => /^docker/.test(c)) && archived.env.includes("FULL_MISS=1"), JSON.stringify(archived));
+    const fresh = whole(":");
+    check("with neither, the tree comes out of the Docker image and is made the image",
+      fresh.calls.some((c) => c === "docker pull") && fresh.calls.some((c) => /^mksquashfs /.test(c)) && fresh.env.includes("FULL_MISS=1"),
+      JSON.stringify(fresh));
 
     // run_latexmk, with tex printing what it was handed.
     const latexmk = WORKFLOW.match(/\n( {10}run_latexmk\(\) \{\n[\s\S]*?\n {10}\}\n)/)[1]

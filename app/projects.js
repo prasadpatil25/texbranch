@@ -26,8 +26,8 @@ import { githubAppRenewer, appFields } from "../src/host/session.js";
 import { zip, unzip, projectEntries } from "../src/tex/zip.js";
 import {
   projectsOf, titleOf, slugify, branchProblem, relativeTime, refsOf,
-  copyProject, deleteProject, projectFiles, readAuth, writeAuth, clearAuth,
-  findProjectRepositories, suggestRepoName, DEFAULT_REPO_NAME
+  copyProject, deleteProject, projectFiles, readAuth, writeAuth,
+  findProjectRepositories, suggestRepoName, DEFAULT_REPO_NAME, devEndpoint
 } from "../src/tex/projects.js";
 import { META_REF } from "../src/tex/meta.js";
 import { openShare } from "./share.js";
@@ -37,6 +37,8 @@ import {
 } from "../src/tex/meta.js";
 import { TEMPLATES, templateFiles } from "../src/tex/templates.js";
 import { idbSeedStore, putSeed } from "../src/tex/seed.js";
+import { idbJournalStore, pendingEdits } from "../src/tex/journal.js";
+import { signOut, describeScope } from "../src/tex/signout.js";
 
 const $ = (id) => document.getElementById(id);
 
@@ -70,8 +72,13 @@ function takeWebReturn() {
 const webReturn = takeWebReturn();
 
 // A development seam: ?api=<url> points the page at another API, such as the
-// in-memory host tools/fake-git-host.mjs serves. The editor has no such seam.
-const API = new URLSearchParams(location.search).get("api") || undefined;
+// in-memory host tools/fake-git-host.mjs serves; only on a page served from
+// this computer, and only for an API there (devEndpoint()), since the token
+// goes wherever it points. The editor has no such seam.
+const API = devEndpoint(location.search, location.hostname);
+if (!API && new URLSearchParams(location.search).has("api")) {
+  console.warn("?api= is ignored: it is taken only on a page served from this computer, for an API on this computer");
+}
 /** signin.json's entry for this site, read once: the sign-in, and the renewal of a GitHub App's token. */
 const signinReady = loadSignin();
 /** tools/bridge.mjs, which runs GitHub's device flow for a page (app/app.js does the same). */
@@ -1406,14 +1413,35 @@ $("changeRepo").addEventListener("click", () => {
   loadRepositories();
 });
 
-$("signOut").addEventListener("click", () => {
-  clearAuth(stores());
+// Signing out takes the sign-in, the Suggest fix key and this browser's
+// copies of the projects (src/tex/signout.js). Edits a closed or crashed
+// editor left unsent exist nowhere else, so they are named and asked about.
+$("signOut").addEventListener("click", async () => {
+  const journalStore = idbJournalStore();
+  const owed = journalStore ? await pendingEdits(journalStore).catch(() => []) : [];
+  if (owed.length) {
+    const shown = owed.slice(0, 8).map((e) => { const { repo, branch } = describeScope(e.scope); return `${repo} ${branch}: ${e.path}`; });
+    if (owed.length > shown.length) shown.push(`and ${owed.length - shown.length} more`);
+    const yes = await confirmBox({
+      heading: "Remove edits that never reached their branch?",
+      body: `This browser keeps ${owed.length === 1 ? "an edit" : `${owed.length} edits`} from an editor closed or stopped before it synced. Signing out removes ${owed.length === 1 ? "it" : "them"} with the rest of this browser's copies of your projects.`,
+      list: shown,
+      note: "To keep one, cancel and open its project: the editor offers it back, and it then syncs.",
+      go: "Sign out and remove"
+    });
+    if (!yes) return;
+  }
+  const { failed } = await signOut({ ...stores(), idb: globalThis.indexedDB || null });
   state.auth = null;
   state.host = null;
   state.listing = null;
   state.rows = [];
   state.selected.clear();
   showSignin("token");
+  show($("signinMsg"), failed.length
+    ? `Signed out, but this browser's copies in ${failed.join(", ")} could not be removed. Clearing this site's data in the browser's settings removes them.`
+    : "Signed out, and this browser's copies of your projects are removed. An editor tab still open stays signed in until it is closed.",
+    failed.length ? "bad" : "idle");
 });
 
 // The editor's theme key and toggle: light or dark, following the system

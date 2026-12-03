@@ -4354,7 +4354,12 @@ async function blob(id) {
 async function showChange(change, button) {
   for (const el of $("histFiles").querySelectorAll(".hist-file")) el.classList.toggle("on", el === button);
   const box = $("histDiff");
-  box.innerHTML = `<div class="empty">reading ${change.path}…</div>`;
+  // The path is the branch's, written by anyone the repository is shared
+  // with: text, never markup.
+  const reading = document.createElement("div");
+  reading.className = "empty";
+  reading.textContent = `reading ${change.path}…`;
+  box.replaceChildren(reading);
   const before = change.before ? await blob(change.before) : new Uint8Array(0);
   const after = change.after ? await blob(change.after) : new Uint8Array(0);
   box.innerHTML = "";

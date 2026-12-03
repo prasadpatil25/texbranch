@@ -16,7 +16,7 @@ import http from "node:http";
 import {
   projectsOf, leaseOpen, titleOf, slugify, branchProblem, copyName, relativeTime,
   refsOf, copyProject, deleteProject, projectFiles, readAuth, writeAuth, clearAuth, AUTH_KEY,
-  findProjectRepositories, suggestRepoName, DEFAULT_REPO_NAME
+  findProjectRepositories, suggestRepoName, DEFAULT_REPO_NAME, devEndpoint, isLoopback
 } from "./tex/projects.js";
 import { createHost } from "./host/index.js";
 import { TTL_MS } from "./core/lease.js";
@@ -160,6 +160,29 @@ console.log("auth storage");
   writeAuth({ session, local }, { kind: "github", token: "gho_2", remember: true });
   eq("an OAuth App sign-in has none of them", Object.keys(readAuth({ session, local })).sort(), ["kind", "login", "remember", "repo", "token"]);
   clearAuth({ session, local });
+}
+
+// The projects page sends its token wherever ?api= points. A link to the
+// deployed site naming another API handed a visitor's token to whoever ran
+// it; only a page on this computer, pointed at an API on this computer, may
+// take it now.
+console.log("the ?api= seam");
+{
+  const fake = encodeURIComponent("http://localhost:8000/__github");
+  eq("a local page takes a local API (the smoke tests')", devEndpoint(`?api=${fake}`, "localhost"), "http://localhost:8000/__github");
+  eq("on 127.0.0.1 too, another port", devEndpoint("?api=http%3A%2F%2F127.0.0.1%3A9000%2F", "127.0.0.1"), "http://127.0.0.1:9000/");
+  eq("and IPv6's loopback", devEndpoint("?api=http%3A%2F%2F%5B%3A%3A1%5D%3A8000%2F", "[::1]"), "http://[::1]:8000/");
+  eq("the deployed site ignores it, even for a local API", devEndpoint(`?api=${fake}`, "prasadpatil25.github.io"), undefined);
+  eq("a local page ignores an API elsewhere", devEndpoint("?api=https%3A%2F%2Fevil.example%2Fapi", "localhost"), undefined);
+  eq("a name that only starts like localhost is elsewhere", devEndpoint("?api=http%3A%2F%2Flocalhost.evil.example%2F", "localhost"), undefined);
+  eq("so is one that only starts like 127.0.0.1", devEndpoint("?api=http%3A%2F%2F127.0.0.1.evil.example%2F", "localhost"), undefined);
+  eq("an address carrying a user and password is refused", devEndpoint("?api=http%3A%2F%2Fu%3Ap%40localhost%2F", "localhost"), undefined);
+  eq("anything but http(s) is refused", [devEndpoint("?api=javascript%3Aalert(1)", "localhost"), devEndpoint("?api=file%3A%2F%2F%2Fetc", "localhost")], [undefined, undefined]);
+  eq("an address that does not parse is ignored", devEndpoint("?api=not%20a%20url", "localhost"), undefined);
+  eq("no ?api= is the host's own API", devEndpoint("?host=github", "localhost"), undefined);
+  eq("loopback is 127.0.0.0/8, localhost and *.localhost, nothing near them",
+     ["127.1.2.3", "dev.localhost", "LOCALHOST", "128.0.0.1", "127.0.0", "localhost.", "0.0.0.0"].map(isLoopback),
+     [true, true, true, false, false, false, false]);
 }
 
 // ------------------------------------------------------------ actions on a host

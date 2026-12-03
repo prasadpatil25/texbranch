@@ -39,10 +39,10 @@
 :root {
   color-scheme: light;
   --bg: #EFF2F1; --surface: #FBFCFC; --surface-2: #E6EBE9;
-  --ink: #131C1A; --ink-2: #4A5754; --ink-3: #6E7C78;
+  --ink: #131C1A; --ink-2: #4A5754; --ink-3: #5F6B67;
   --rule: #D1D9D6; --rule-soft: #E1E7E5;
   --accent: #14685A; --accent-ink: #FFFFFF; --accent-soft: #DBEAE5;
-  --warn: #8A6318; --warn-soft: #F0E6CE;
+  --warn: #876118; --warn-soft: #F0E6CE;
   --crit: #8E4230; --crit-soft: #F2DDD7;
   --side: #E3E9E7;
   --shadow: 0 10px 30px rgba(10, 20, 18, .14);
@@ -76,6 +76,9 @@
 html, body { margin: 0; height: 100%; }
 body { background: var(--bg); color: var(--ink); font: 14px/1.45 "IBM Plex Sans", system-ui, sans-serif; }
 button, input, select { font: inherit; color: inherit; }
+/* Placeholders in the muted ink, which meets AA on every surface: the browser's
+   own grey (#757575) did not, on either theme's backgrounds. */
+::placeholder { color: var(--ink-3); opacity: 1; }
 a { color: var(--accent); }
 [hidden] { display: none !important; }
 .mono { font-family: "IBM Plex Mono", ui-monospace, monospace; }
@@ -227,6 +230,8 @@ aside .newwrap .pop-menu { width: 100%; }
 }
 .nav button:hover { background: var(--surface-2); color: var(--ink); }
 .nav button.active { background: var(--accent-soft); color: var(--accent); font-weight: 600; }
+/* The muted ink falls short on the accent's tint: the count there is the secondary ink. */
+.nav button.active .count { color: var(--ink-2); }
 .nav .count { margin-left: auto; font-size: 12px; color: var(--ink-3); }
 .side-label { display: flex; align-items: center; font-size: 11px; text-transform: uppercase; letter-spacing: .06em; color: var(--ink-3); padding: 12px 10px 4px; }
 .side-label button { margin-left: auto; border: 0; background: transparent; color: var(--ink-3); cursor: pointer; padding: 0 2px; font-size: 12px; text-transform: none; letter-spacing: 0; }
@@ -289,7 +294,8 @@ a.title:hover { color: var(--accent); text-decoration: underline; }
 .branch { color: var(--ink-3); font-size: 12px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 td.when { color: var(--ink-2); white-space: nowrap; }
 td.acts { text-align: right; white-space: nowrap; }
-td.acts .icon-btn { opacity: .55; }
+/* Dimmed until the row is hovered, no further than an icon's 3:1 (WCAG 1.4.11) allows. */
+td.acts .icon-btn { opacity: .7; }
 tbody tr:hover td.acts .icon-btn, td.acts .icon-btn:focus-visible, td.acts .pop.open .icon-btn { opacity: 1; }
 .empty-state { padding: 48px 16px; text-align: center; color: var(--ink-2); }
 .empty-state h3 { font: 600 17px "Archivo", sans-serif; margin: 0 0 6px; color: var(--ink); }

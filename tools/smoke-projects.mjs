@@ -44,6 +44,7 @@ import { stagedFiles } from "./stage-assets.mjs";
 import { Lease } from "../src/core/lease.js";
 import { relay } from "./signin-worker/relay.js";
 import { commit as projectCommit } from "../src/tex/project.js";
+import { auditBothThemes } from "./contrast.mjs";
 
 const ROOT = normalize(join(dirname(fileURLToPath(import.meta.url)), ".."));
 const REAL = process.argv.includes("--real");
@@ -89,7 +90,7 @@ function testScript() {
   const create = "state.host = createHost(kind, { token, owner, repo, governor: state.governor, ...tokenRenewal(token) });";
   if (!js.includes(create)) throw new Error("tex.js no longer creates its host where the smoke test expects");
   if (!REAL) js = js.replace(create, "state.host = createHost(kind, { token, owner, repo, governor: state.governor, ...tokenRenewal(token), endpoint: `${location.origin}/__github` });");
-  return js + "\nwindow.__smoke = { view, state };\n";
+  return js + "\nwindow.__smoke = { view, state, theme, applyTheme };\n";
 }
 
 // The BusyTeX probe page: load, compile one line, report; stale pack entries
@@ -290,9 +291,15 @@ function onMessage(event) {
   // A page left with unsynced work asks; Chrome asks only after a user
   // gesture, which this driver never makes, but one is answered if it comes.
   if (msg.method === "Page.javascriptDialogOpening") {
-    ws.send(JSON.stringify({ id: ++nextId, method: "Page.handleJavaScriptDialog", params: { accept: true } }));
+    // A step that expects a question sets the answer: text for a prompt
+    // (the file tree's Rename and New file), false for No.
+    const answer = dialogAnswer;
+    ws.send(JSON.stringify({ id: ++nextId, method: "Page.handleJavaScriptDialog",
+      params: answer === false ? { accept: false } : { accept: true, ...(typeof answer === "string" ? { promptText: answer } : {}) } }));
   }
 }
+/** What the next prompt or confirm is answered: null accepts as asked, a string types it, false says No. */
+let dialogAnswer = null;
 await attach(target.webSocketDebuggerUrl);
 const send = (method, params = {}) => new Promise((resolve) => {
   const id = ++nextId;
@@ -327,6 +334,13 @@ async function until(fn, ms = REAL ? 30000 : 5000) {
     if (Date.now() - t0 > ms) return false;
     await sleep(REAL ? 2000 : 300);
   }
+}
+
+/** WCAG AA contrast (tools/contrast.mjs) for every visible text and icon in `root`, light and dark. */
+async function contrastIn(label, { root = "body" } = {}) {
+  const { checked, found } = await auditBothThemes(page, { root });
+  record(`${label}: every text and icon meets WCAG AA contrast, light and dark (${checked} checked)`, checked > 0 && found.length === 0,
+    found.slice(0, 4).join(" | "));
 }
 
 let passed = 0, failed = 0;
@@ -400,6 +414,9 @@ async function run() {
       await page(`!document.getElementById("githubAppSignIn").hidden`));
     record("and the access token's way in folded beside them, Keep me signed in outside the fold",
       await page(`!document.getElementById("tokenFold").open && !document.getElementById("remember").closest("#tokenFold")`));
+    await page(`document.getElementById("tokenFold").open = true; true`);
+    await contrastIn("the sign-in card, its token fold open", { root: "#signin" });
+    await page(`document.getElementById("tokenFold").open = false; true`);
     // The web flow through the GitHub App's link: to GitHub's sign-in page (the
     // fake approves at once) and back with a code, which the relay exchanges.
     await page(`(() => { const r = document.getElementById("remember"); r.checked = true; document.getElementById("githubAppSignIn").click(); return true; })()`);
@@ -522,6 +539,7 @@ async function run() {
     loaded: [...new Set([...document.fonts].filter((f) => f.status === "loaded").map((f) => f.family.replace(/"/g, "")))].sort(),
     google: performance.getEntriesByType("resource").some((r) => /fonts\\.(googleapis|gstatic)\\.com/.test(r.name)),
     local: performance.getEntriesByType("resource").filter((r) => /\\/vendor\\/fonts\\/.+\\.woff2$/.test(r.name)).length }))`);
+  await contrastIn("the project list");
   record("the page's fonts load from the app, none from Google",
     faces.loaded.includes("IBM Plex Sans") && faces.loaded.includes("Archivo") && !faces.google && faces.local > 0, JSON.stringify(faces));
 
@@ -637,6 +655,7 @@ async function run() {
   record("says the whole repository is shared, not one project",
     /every project in/.test(await page(`document.querySelector("#shareDialog .share-lead").textContent`)));
   const shareLink = await page(`document.querySelector('#shareDialog input[aria-label="Link to this project"]').value`);
+  await contrastIn("the Share dialog", { root: "#shareDialog" });
   record("and gives the project's link, with no token in it", shareLink.includes("/app/editor.html?host=github&") &&
     shareLink.includes(`branch=${encodeURIComponent(THESIS)}`) && !shareLink.includes(token), shareLink);
   if (!REAL) {
@@ -648,7 +667,8 @@ async function run() {
       fake.invitations.some((i) => i.login === "ben"), await page(`document.querySelector("#shareDialog .share-msg").textContent`));
     await page(`[...document.querySelectorAll("#shareDialog .share-people li")].find((li) => /ben/.test(li.textContent)).querySelector("button").click(); true`);
     record("and withdrawing it", await until(async () => !fake.invitations.length) &&
-      /Withdrew the invitation to ben/.test(await page(`document.querySelector("#shareDialog .share-msg").textContent`)));
+      /Withdrew the invitation to ben/.test(await page(`document.querySelector("#shareDialog .share-msg").textContent`)),
+      `${fake.invitations.length} left; ${await page(`document.querySelector("#shareDialog .share-msg").textContent`)}`);
     await invite("nobody-here");
     record("no such user is said, and nothing changes", await waitFor("the refusal",
       `/nobody-here could not be added/.test(document.querySelector("#shareDialog .share-msg").textContent)`, 15000) && !fake.invitations.length,
@@ -710,6 +730,7 @@ async function run() {
   const hrefs = await page(`[...document.querySelectorAll("#pdfpages a.pdflink")].map((a) => a.getAttribute("href"))`);
   record("the PDF's \\ref and \\cite are links into it, and no link goes anywhere but the web, mail or the document",
     linked && hrefs.every((h) => h === "#" || /^(https?|mailto):/.test(h)), hrefs.join(" "));
+  await contrastIn("the editor, a project compiled");
 
   section("the log view, in place of the PDF");
   // The compile's own list, as tex.js published it: the view lists what the
@@ -748,6 +769,7 @@ async function run() {
   record("the error's card carries its hint and the line to copy",
     await page(`(() => { const c = document.querySelector("#logsList .log-card.error"); return !!c && /booktabs package/.test(c.querySelector(".hint").textContent) && c.querySelector(".hint code").textContent === "\\\\usepackage{booktabs}"; })()`));
   record("a repeat shows its count", await page(`document.querySelector("#logsList .log-card.info .count")?.textContent === "×2"`));
+  await contrastIn("the log view", { root: "#pdfpane" });
   record("a card with lines of the log starts closed, a card without has no chevron",
     await page(`(() => { const c = document.querySelector("#logsList .log-card.error"); return c.querySelector(".raw").hidden && c.querySelector(".chev").getAttribute("aria-expanded") === "false" && !document.querySelector("#logsList .log-card.warning .chev"); })()`));
   await page(`document.querySelector("#logsList .log-card.error .chev").click(); true`);
@@ -1266,6 +1288,51 @@ async function branchSessionSection(branch) {
   await click("#sync");
   record("and reaches the branch", await until(async () => (await branchPaths(branch) || []).includes(`project/${uploaded}`), REAL ? 60000 : 10000));
 
+  // The file tree's own actions, with the machine off: they were offered
+  // only once a machine was up, so where editor.html opens most projects,
+  // every one of them was greyed out.
+  const treePaths = () => page(`[...document.querySelectorAll("#filetree .tree-file")].map((f) => f.dataset.path)`);
+  const press = (title) => page(`(() => { const b = [...document.querySelectorAll("#filetree .tree-row .acts button")].find((x) => x.title === ${JSON.stringify(title)});
+    if (!b) return "no such button"; if (b.disabled) return "disabled"; b.click(); return "clicked"; })()`);
+  record("the file tree's actions are offered with the machine off",
+    await page(`(() => { const b = [...document.querySelectorAll("#filetree .acts button")]; return b.length > 0 && b.every((x) => !x.disabled); })()`));
+  await page(`(() => { window.__downloads = []; const click = HTMLAnchorElement.prototype.click;
+    HTMLAnchorElement.prototype.click = function () { if (this.download) { window.__downloads.push({ name: this.download, href: this.href }); return; } return click.call(this); }; return true; })()`);
+  record("Download hands over the file", await press(`Download ${uploaded}`) === "clicked" &&
+    await waitFor("the download", `window.__downloads.length === 1`, 10000) &&
+    await page(`fetch(window.__downloads[0].href).then((r) => r.text()).then((t) => window.__downloads[0].name === ${JSON.stringify(uploaded)} && t === "An appendix uploaded without the machine.")`));
+  await page(`delete HTMLAnchorElement.prototype.click; true`);
+  // The rest on a file of their own: the appendix is opened in a tab below.
+  const scratch = `scratch-${RUN}.tex`;
+  await page(`(() => { const dt = new DataTransfer(); dt.items.add(new File(["A scratch file."], ${JSON.stringify(scratch)}, { type: "text/plain" }));
+    const input = document.getElementById("uploadFilesInput"); input.files = dt.files; input.dispatchEvent(new Event("change")); return true; })()`);
+  await until(async () => (await treePaths()).includes(scratch), 15000);
+  const folder = `extra-${RUN}`, moved = `${folder}/${scratch}`, made = `${folder}/more-${RUN}.tex`, renamed = `kept-${RUN}`;
+  dialogAnswer = moved;
+  record("Rename moves a file, into a folder it makes", await press(`Rename ${scratch}`) === "clicked" &&
+    await until(async () => { const p = await treePaths(); return p.includes(moved) && !p.includes(scratch); }, 15000), (await treePaths()).join(","));
+  dialogAnswer = made;
+  record("New file makes one in that folder", await press(`New file in ${folder}/`) === "clicked" &&
+    await until(async () => (await treePaths()).includes(made), 15000), (await treePaths()).join(","));
+  dialogAnswer = renamed;
+  record("Rename moves a folder with its files", await press(`Rename ${folder}/`) === "clicked" &&
+    await until(async () => { const p = await treePaths(); return p.includes(`${renamed}/${scratch}`) && p.includes(`${renamed}/more-${RUN}.tex`) && !p.some((x) => x.startsWith(`${folder}/`)); }, 15000),
+    (await treePaths()).join(","));
+  dialogAnswer = false;
+  await press(`Delete ${renamed}/more-${RUN}.tex`);
+  await sleep(800);
+  record("Delete answered No deletes nothing", (await treePaths()).includes(`${renamed}/more-${RUN}.tex`));
+  dialogAnswer = null;
+  record("Delete removes a file", await press(`Delete ${renamed}/more-${RUN}.tex`) === "clicked" &&
+    await until(async () => !(await treePaths()).includes(`${renamed}/more-${RUN}.tex`), 15000));
+  record("and a folder with what is in it", await press(`Delete ${renamed}/ and everything in it`) === "clicked" &&
+    await until(async () => !(await treePaths()).some((x) => x.startsWith(`${renamed}/`)), 15000), (await treePaths()).join(","));
+  await click("#sync");
+  record("and a sync leaves the branch as the tree is", await until(async () => {
+    const paths = await branchPaths(branch) || [];
+    return paths.includes(`project/${uploaded}`) && !paths.some((p) => p.includes(scratch) || p.includes(`more-${RUN}`));
+  }, REAL ? 60000 : 15000), (await branchPaths(branch) || []).filter((p) => p.startsWith("project/")).join(","));
+
   const mark = `% edited without the machine ${RUN}`;
   await page(`(() => { const v = window.__smoke.view; v.dispatch({ changes: { from: v.state.doc.length, insert: ${JSON.stringify(`${mark}\n`)} } }); return true; })()`);
   await sleep(2500);
@@ -1401,6 +1468,7 @@ async function branchSessionSection(branch) {
   record("a reply being typed survives the list drawn again, its cursor where it was",
     await page(`(() => { const a = ${replyBox}; return !!a && a.value === ${JSON.stringify(draft)} && document.activeElement === a && a.selectionStart === 4; })()`),
     await page(`(() => { const a = ${replyBox}; return a ? JSON.stringify({ value: a.value, focused: document.activeElement === a, at: a.selectionStart }) : "no reply box"; })()`));
+  await contrastIn("Review, a comment and a suggestion listed", { root: "#reviewView" });
   // Unsent text is work "Leave site?" counts: cleared, so the steps after leave freely.
   await page(`(() => { const a = ${replyBox}; a.value = ""; a.dispatchEvent(new Event("input")); a.blur(); return true; })()`);
   await shot("review");

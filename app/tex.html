@@ -109,10 +109,10 @@
 :root {
   color-scheme: light;
   --bg: #EFF2F1; --surface: #FBFCFC; --surface-2: #E6EBE9;
-  --ink: #131C1A; --ink-2: #4A5754; --ink-3: #6E7C78;
+  --ink: #131C1A; --ink-2: #4A5754; --ink-3: #5F6B67;
   --rule: #D1D9D6; --rule-soft: #E1E7E5;
   --accent: #14685A; --accent-soft: #DBEAE5;
-  --warn: #8A6318; --warn-soft: #F0E6CE;
+  --warn: #876118; --warn-soft: #F0E6CE;
   --crit: #8E4230; --crit-soft: #F2DDD7;
   --code-bg: #E8EDEB;
 }
@@ -148,6 +148,9 @@
    non-auto scrollbar-color makes browsers ignore the pseudo-elements anyway,
    but a browser that does not know the property skips this whole block). */
 :root { scrollbar-color: var(--rule) transparent; }
+/* Placeholders in the muted ink, which meets AA on every surface: the browser's
+   own grey (#757575) did not, on either theme's backgrounds. */
+::placeholder { color: var(--ink-3); opacity: 1; }
 @supports not (scrollbar-color: auto) {
   ::-webkit-scrollbar { width: 10px; height: 10px; }
   ::-webkit-scrollbar-track { background: transparent; }

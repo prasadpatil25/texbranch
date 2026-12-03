@@ -71,6 +71,7 @@ import { tmpdir } from "node:os";
 import { spawn } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { createFakeGitHost } from "./fake-git-host.mjs";
+import { auditBothThemes } from "./contrast.mjs";
 
 const ROOT = normalize(join(dirname(fileURLToPath(import.meta.url)), ".."));
 const REAL = process.argv.includes("--real");
@@ -148,7 +149,7 @@ function smokeScript() {
   const keep = "const KEEP_FORMAT_MS = 8000;";
   if (!js.includes(keep)) throw new Error("tex.js no longer sets KEEP_FORMAT_MS where the smoke test expects");
   js = js.replace(keep, "const KEEP_FORMAT_MS = 0;");
-  return js + "\nwindow.__smoke = { view, state, viewer, historyView, planner, texFiles, guestRun, refreshFiles, setMain, busytexCompiler, objectCache, copies, guestLock, pendingSaves, ensureChroot, biberRunner };\n";
+  return js + "\nwindow.__smoke = { view, state, viewer, historyView, planner, texFiles, guestRun, refreshFiles, setMain, busytexCompiler, objectCache, copies, guestLock, pendingSaves, ensureChroot, biberRunner, theme, applyTheme };\n";
 }
 
 // Static files with Range and HEAD, the way serve.py serves them: v86 streams
@@ -429,6 +430,11 @@ async function run() {
   })()`);
   record("sweeping the split refits the PDF", resized.changed && resized.fit, JSON.stringify(resized));
   record("with no ResizeObserver loop", resized.seen === 0, JSON.stringify(resized));
+  // The classic page, its first compile on screen: WCAG AA contrast for every
+  // text and icon, light and dark (tools/contrast.mjs).
+  const contrast = await auditBothThemes(page);
+  record(`every text and icon meets WCAG AA contrast, light and dark (${contrast.checked} checked)`,
+    contrast.checked > 0 && contrast.found.length === 0, contrast.found.slice(0, 4).join(" | "));
   record("and no script error in the status bar", !/Script error/.test(resized.status), resized.status);
 
   // What the page offers around the editor (AGENTS.md), used the way a reader

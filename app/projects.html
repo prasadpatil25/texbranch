@@ -5,9 +5,28 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Projects - TeXBranch</title>
 <link rel="icon" href="./favicon.svg" type="image/svg+xml">
-<link rel="preconnect" href="https://fonts.googleapis.com">
-<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Archivo:wght@500;600;700&family=IBM+Plex+Mono:wght@400;500&family=IBM+Plex+Sans:wght@400;500;600&display=swap">
+<!-- Modules two or more imports below the page's own scripts, fetched with the page rather than a
+     round trip per level; src/test-app-preload.mjs fails when this list and the imports disagree. -->
+<link rel="modulepreload" href="../src/core/chunker.js">
+<link rel="modulepreload" href="../src/core/crypto.js">
+<link rel="modulepreload" href="../src/core/governor.js">
+<link rel="modulepreload" href="../src/core/lease.js">
+<link rel="modulepreload" href="../src/core/machine.js">
+<link rel="modulepreload" href="../src/core/manifest.js">
+<link rel="modulepreload" href="../src/core/objectid.js">
+<link rel="modulepreload" href="../src/guest/fs.js">
+<link rel="modulepreload" href="../src/host/adapter.js">
+<link rel="modulepreload" href="../src/host/forgejo.js">
+<link rel="modulepreload" href="../src/host/github.js">
+<link rel="modulepreload" href="../src/host/gitlab.js">
+<link rel="modulepreload" href="../src/tex/archive.js">
+<link rel="modulepreload" href="../src/tex/files.js">
+<link rel="modulepreload" href="../src/tex/fixer.js">
+<link rel="modulepreload" href="../src/tex/history.js">
+<link rel="modulepreload" href="../src/tex/merge.js">
+<link rel="modulepreload" href="../src/tex/project.js">
+<link rel="modulepreload" href="../src/tex/xz.js">
+<link rel="stylesheet" href="../vendor/fonts/fonts.css">
 <script>
   // The editor's theme key, applied before the first paint (tex.html does the same).
   try {

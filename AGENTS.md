@@ -136,7 +136,9 @@ tools/            bridge.mjs (loopback reach into a machine), fake-github.mjs;
                   signin-worker/ (the static site's GitHub sign-in relay, a
                   Cloudflare Worker: relay.js, deployed with wrangler)
 traces/, spikes/*.csv   captured measurements; do not regenerate casually
-vendor/           redistributed third-party material; see NOTICE, keep licenses
+vendor/           redistributed third-party material; see NOTICE, keep licenses;
+                  fonts/ the pages' fonts (Archivo, IBM Plex), served with the app
+                  rather than from Google Fonts, fonts.css their rules
 paper/            the manuscript, gitignored, under review -- never publish or move it
 ```
 
@@ -194,7 +196,7 @@ Get-ChildItem src/test*.mjs | ForEach-Object { node $_.FullName }   # all of the
 Each prints `N passed, 0 failed` and exits non-zero on failure. There is no
 shared test library: each file defines its own `check(name, ok, detail)` /
 `eq` / `same` helpers and a header comment saying why the suite exists. Follow
-that shape when adding one. Current state: 58 suites, 4283 assertions, no
+that shape when adding one. Current state: 60 suites, 4310 assertions, no
 network, no tokens (`test-fake-github.mjs` self-skips with a reason when there
 is no POSIX shell; `test-tex-xz.mjs` compares with the system's `xz` -- Git
 Bash has one, PowerShell's PATH usually not -- and without it runs 5 of its
@@ -411,7 +413,24 @@ changed, an insertion at the same place, or a file that is not UTF-8 text
 is asked about. **Others' changes arrive by themselves**: every 30 s while
 the tab is shown (and when it is shown again), `takeIncoming()` reads the
 head (and the tree when it moved) and takes the branch's copy of each file
-this tab has not touched since it last matched; a touched one waits for the
+this tab has not touched since it last matched. **The check costs nothing
+when nothing moved** (`watchBranch()`): on GitHub one listing names the
+branch and its helper refs (`headsWithPrefix()`, `matching-refs`), asked
+again with its ETag (`conditionalGet()` in `src/host/adapter.js`), and an
+authorized 304 is not counted against the rate limit (measured: three left
+`X-RateLimit-Used` where it was; an anonymous one counts). The listing goes
+to Review too (`rrd-heads`), which reads its record only when its ref moved,
+and then not the tree and file when the head is the one it read
+(`readReview()`'s `since`). The two checks were six requests every 30 s,
+about 720 an hour of 5,000 for a tab left open. A head that moved is
+resolved; the project folder's own tree id (`projectTreeId()`, one level of
+the root, `readTreeLevel()`) says whether the project moved -- the machine
+lane's syncs move the head without it -- and the folder is read alone
+(`projectIndexOfTree()`), where the whole tree lists every chunk object.
+The page's own commit made on the head it last took moves nothing to read
+(`seenAt()`, from `commit()`'s `parent`), and a head it has moved past is
+a lagging read, not news; neither shortcut applies while files the last
+check left waiting may differ. Taken files are read six at a time; a touched one waits for the
 next save, which merges. Whether it is touched is asked in the same hold
 of the guest as the write (`takeIncomingFile()`): asked before, a machine
 session's write then waited out a compile pass while the reader typed into
@@ -518,8 +537,10 @@ click opens the compile options), the last compile's state and its passes
 (each in the tooltip). The message, sync, save, compile states and the
 passes are tex.js's own elements (`#status`, `#syncstate`, `#savestate`,
 `#compilestate`, `#passes`, hidden and summed up), moved into the bar
-with their ids; the rest the shell draws, the compile setup read once a
-second because tex.js sets those menus without a change event. **The main document follows the open
+with their ids; the rest the shell draws, the compile setup told by its
+menus themselves (`watchMenu()`: each value setter wrapped, the options
+watched), since tex.js sets them without a change event; it was read once
+a second. **The main document follows the open
 tab** when that tab is a document of its own (a root `.tex` that
 `isDocument()`): a chapter, `.bib` or `.sty` keeps the last one, which
 is what a chapter compiles through; the Compile menu's "Main document
@@ -1435,6 +1456,15 @@ quiet machine, not one with an image build running.
 
 Measured, so do not undo these without measuring again:
 
+- **editor.html loads the emulator when a boot needs it** (`loadV86()`,
+  started beside the boot's first reads): libv86.js is 357 KB, and as a
+  classic script ahead of the modules it held back every open, though most
+  projects open without their machine. tex.html keeps its tag. The pages
+  preload every module two or more imports below their own scripts
+  (`<link rel="modulepreload">`), where each level was a round trip;
+  `src/test-app-preload.mjs` reads each page's import graph, its import map
+  included, and fails when the list and the graph disagree -- an import
+  added deep down needs its line there.
 - **The runner wakes on output.** `makeRunner({ onOutput })` is told when the
   console moves; polling is only the fallback. A guest round trip was 126 ms
   at the old 120 ms poll and is ~40 ms now, and boot and a compile each make

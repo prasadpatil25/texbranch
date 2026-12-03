@@ -26,6 +26,7 @@
 *.pdf      binary
 *.gz       binary
 *.wasm     binary
+*.woff2    binary
 
 # The WASM engine's map additions must keep LF: the TeX map parser reads them
 # byte for byte after the bundle's own map.

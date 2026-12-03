@@ -297,6 +297,27 @@ export class Host {
     return this._answer(response, method, path, { binary, raw });
   }
 
+  /**
+   * A GET asked again with the ETag its last answer carried. A host that
+   * has not moved what it lists answers 304 Not Modified, and GitHub does
+   * not count an authorized 304 against its rate limit (measured
+   * 2026-12-03: three in a row left X-RateLimit-Used where it was; an
+   * anonymous one counts). The browser leaves the header alone: a GET here
+   * is sent no-store (bypassCache), and fetch passes a 304 through.
+   * @returns {Promise<{notModified: boolean, json: any, etag: string|null}>} `json` is null when not modified
+   */
+  async conditionalGet(path, etag = null) {
+    await this.renewToken();
+    const headers = etag ? { "If-None-Match": etag } : {};
+    let response = await this._send("GET", path, { headers });
+    if (response.status === 401 && this.renew && await this.renewToken({ force: true })) {
+      response = await this._send("GET", path, { headers });
+    }
+    if (response.status === 304) return { notModified: true, json: null, etag };
+    const json = await this._answer(response, "GET", path);
+    return { notModified: false, json, etag: response.headers.get("etag") };
+  }
+
   async _send(method, path, { body, headers = {}, retryOn5xx = false } = {}) {
     const url = path.startsWith("http") ? path : this.endpoint + path;
     // A machine's state is a mutable reference read at one URL and written at

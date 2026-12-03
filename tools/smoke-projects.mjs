@@ -517,6 +517,13 @@ async function run() {
   record("the list shows this run's projects (one branch listing)", listed, (await rowTitles()).join(" | "));
   await page(`document.querySelector("#rows tr")?.dispatchEvent(new MouseEvent("mouseover", { bubbles: true })); true`);
   await shot("projects");
+  // The fonts come with the app (vendor/fonts/), not from Google Fonts.
+  const faces = await page(`document.fonts.ready.then(() => ({
+    loaded: [...new Set([...document.fonts].filter((f) => f.status === "loaded").map((f) => f.family.replace(/"/g, "")))].sort(),
+    google: performance.getEntriesByType("resource").some((r) => /fonts\\.(googleapis|gstatic)\\.com/.test(r.name)),
+    local: performance.getEntriesByType("resource").filter((r) => /\\/vendor\\/fonts\\/.+\\.woff2$/.test(r.name)).length }))`);
+  record("the page's fonts load from the app, none from Google",
+    faces.loaded.includes("IBM Plex Sans") && faces.loaded.includes("Archivo") && !faces.google && faces.local > 0, JSON.stringify(faces));
 
   section("rename, tags, archive, trash");
   const thesisTitle = (await rowTitles()).find((t) => /Thesis/.test(t));
@@ -1378,6 +1385,19 @@ async function branchSessionSection(branch) {
   record("another person's suggestion arrives, its change shown", await waitFor("the suggestion",
     `[...document.querySelectorAll("#reviewList .rv-card.suggest")].some((c) => c.querySelector("del")?.textContent === ${JSON.stringify(target)} && c.querySelector("ins")?.textContent === "Ana's line, improved")`, REAL ? 60000 : 15000),
     await page(`document.getElementById("reviewList").textContent.slice(0, 300)`));
+  if (fake) {
+    // A round where nothing moved: the listing asked with its ETag, a 304
+    // that GitHub's rate limit does not count, taken by Chrome's fetch as an
+    // answer (the request is no-store) and not as a failed check.
+    const before = fake.notModified();
+    const quiet = await until(async () => {
+      await page(`document.dispatchEvent(new CustomEvent("rrd-check-branch")); true`);
+      await sleep(400);
+      return fake.notModified() > before;
+    }, 10000);
+    record("a check with nothing moved is one 304, and no warning", quiet &&
+      !/could not be checked for others' changes/.test(await consoleText()), `${fake.notModified() - before} 304s`);
+  }
   record("a reply being typed survives the list drawn again, its cursor where it was",
     await page(`(() => { const a = ${replyBox}; return !!a && a.value === ${JSON.stringify(draft)} && document.activeElement === a && a.selectionStart === 4; })()`),
     await page(`(() => { const a = ${replyBox}; return a ? JSON.stringify({ value: a.value, focused: document.activeElement === a, at: a.selectionStart }) : "no reply box"; })()`));

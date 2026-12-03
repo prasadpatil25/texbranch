@@ -214,7 +214,7 @@ console.log("the workflow file and what the page sends");
       else scripts.push({ lines: [run[2]] });
     }
   }
-  eq("the workflow's nine scripts were found", scripts.length, 9);
+  eq("the workflow's eleven scripts were found", scripts.length, 11);
   check("no script has an expression spliced into it", scripts.every((s) => !s.lines.join("\n").includes("${{")));
   for (const compiler of BUILD_COMPILERS) {
     check(`it knows ${compiler}`, new RegExp(`${compiler}\\)\\s+echo "LATEXMK_ENGINE=`).test(WORKFLOW));
@@ -499,6 +499,56 @@ console.log("a build that failed on what the last build left");
     eq("and still does beside a font missing", both.runs, ["run 1", "run 2 again"]);
     const ok = attempt(0, [broken]);
     eq("a compile that worked is not run again", ok.runs, ["run 1"]);
+
+    // The workflow's whole_tree: the cache's image is mounted when there is
+    // one, and nothing on the way to a PDF ever makes one (the rebuild job
+    // does, after the PDF is out): an image packed inside a build added
+    // 63 s to it once.
+    const wholeFn = WORKFLOW.match(/\n( {10}whole_tree\(\) \{\n[\s\S]*?\n {10}\}\n)/)[1]
+      .split("\n").map((line) => line.replace(/^ {10}/, "")).join("\n");
+    const whole = (setup) => {
+      const at = mkdtempSync(join(tmpdir(), "rrd-whole-"));
+      try {
+        const stubs = [
+          'HOME="$PWD/home"; mkdir -p "$HOME"',
+          `setenv() { echo "$1=$2" >> env.out; }`,
+          "image() { echo img; }",
+          `mount_tree() { echo "mount_tree $1" >> calls.out; }`,
+          `sudo() { echo "sudo $*" >> calls.out; if [ "$1" = mount ]; then mkdir -p "$HOME/texlive/rrd"; : > "$HOME/.mounted"; fi; }`,
+          `mountpoint() { [ -f "$HOME/.mounted" ]; }`,
+          `mksquashfs() { echo "mksquashfs $*" >> calls.out; }`,
+          `docker() { echo "docker $1" >> calls.out; case "$1" in run) echo /usr/local/texlive/2026 ;; create) echo cid ;; cp) mkdir -p "$3" ;; esac; }`,
+          "command() { return 0; }"
+        ];
+        const r = spawnSync(shell, [], { cwd: at, encoding: "utf8", input: [...stubs, setup, wholeFn, "whole_tree"].join("\n") + "\n" });
+        const lines = (f) => (existsSync(join(at, f)) ? read(join(at, f), "utf8").split("\n").filter(Boolean) : []);
+        return { status: r.status, calls: lines("calls.out"), env: lines("env.out") };
+      } finally {
+        try { rmSync(at, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }); } catch { /* left in tmp */ }
+      }
+    };
+    const image = whole('mkdir -p "$HOME/texlive-image" && : > "$HOME/texlive-image/whole.sqfs"');
+    check("the cache's image is mounted read-only where the tree is read",
+      image.status === 0 && image.calls.some((c) => /^sudo mount -t squashfs -o loop,ro .*texlive-image\/whole\.sqfs .*\/texlive$/.test(c)) &&
+      image.calls.some((c) => /^mount_tree .*\/texlive$/.test(c)) &&
+      !image.calls.some((c) => /^(mksquashfs|docker)/.test(c)) && !image.env.includes("FULL_MISS=1"), JSON.stringify(image));
+    const archive = whole('mkdir -p "$HOME/texlive/rrd"');
+    check("the cache's archive, unpacked, is used as it was: no image made in the build",
+      archive.status === 0 && !archive.calls.some((c) => /^(mksquashfs|docker|sudo mount -t squashfs)/.test(c)) &&
+      !archive.env.includes("FULL_MISS=1"), JSON.stringify(archive));
+    const docker = whole(":");
+    check("with neither, the tree comes out of the Docker image and its archive is kept, as before",
+      docker.calls.includes("docker pull") && !docker.calls.some((c) => /^mksquashfs/.test(c)) && docker.env.includes("FULL_MISS=1"),
+      JSON.stringify(docker));
+    const steps = [...WORKFLOW.matchAll(/^ {6}- name: (.+)$/gm)].map((m) => m[1]);
+    const ownJob = WORKFLOW.indexOf("\n  own:\n");
+    check("the image is made only by the rebuild job, after the PDF, and kept under its own key",
+      (WORKFLOW.match(/mksquashfs /g) || []).length === 1 && WORKFLOW.indexOf("mksquashfs ") > ownJob &&
+      steps.indexOf("Make the whole of TeX Live an image") > steps.indexOf("Rebuild the repository's TeX Live") &&
+      /key: \$\{\{ env\.IMAGE_KEY \}\}\n*$/.test(WORKFLOW.trimEnd() + "\n"));
+    check("a build restores the image first, and the archive only without one",
+      WORKFLOW.includes("&& steps.tli.outputs.cache-hit != 'true'") && WORKFLOW.includes("if: env.NEED_WHOLE == '1' && steps.tli2.outputs.cache-hit != 'true'") &&
+      steps.indexOf("Restore the whole of TeX Live as an image") < steps.indexOf("Restore the whole of TeX Live"));
 
     // run_latexmk, with tex printing what it was handed.
     const latexmk = WORKFLOW.match(/\n( {10}run_latexmk\(\) \{\n[\s\S]*?\n {10}\}\n)/)[1]

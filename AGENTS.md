@@ -197,7 +197,7 @@ Get-ChildItem src/test*.mjs | ForEach-Object { node $_.FullName }   # all of the
 Each prints `N passed, 0 failed` and exits non-zero on failure. There is no
 shared test library: each file defines its own `check(name, ok, detail)` /
 `eq` / `same` helpers and a header comment saying why the suite exists. Follow
-that shape when adding one. Current state: 60 suites, 4323 assertions, no
+that shape when adding one. Current state: 60 suites, 4328 assertions, no
 network, no tokens (`test-fake-github.mjs` self-skips with a reason when there
 is no POSIX shell; `test-tex-xz.mjs` compares with the system's `xz` -- Git
 Bash has one, PowerShell's PATH usually not -- and without it runs 5 of its
@@ -827,7 +827,19 @@ the fallback apart (`ms.first`, the compile on the copy; `ms.whole`, the
 whole tree's restore; `ms.compile`, the compile on it), and the page's log
 names each missing file once. It had counted the restore as the compile:
 "the compile 93.6 s" for a thesis that wanted `appendix.sty`, 80 s of it
-restoring the whole tree.
+restoring the whole tree. **The whole tree is also kept as one squashfs
+image** (`IMAGE_KEY`, `-sqfs-v5`), mounted read-only at `~/texlive`
+(`whole_tree()`), and a build that needs the whole tree restores it
+before the archive (`FULL_KEY`), which it falls back on, unpacked as ever.
+Only the rebuild job makes the image, from the archive, after the PDF is
+out (`Make the whole of TeX Live an image`): a build never packs one, so
+nothing on the way to a PDF waits for it (made inside a build, once, it
+had added 63 s to that build). Measured on four runners, each restoring
+both and compiling the same two documents, in both orders: the image's
+restore, mount and compiles took 29.6-51.2 s where the archive's took
+40.8-68.9 s, 11-18 s less on every runner (the restore 22-37 s against
+38-66 s; the mount and font cache 3-12 s against under 1 s; the compiles
+no slower). Builds on the repository's copy restore neither.
 
 Two things make a build fast, both the workflow's. **The repository's own
 TeX Live**: a build on the whole tree (4.9 GB, 2.2 GB in the cache, 35-80 s

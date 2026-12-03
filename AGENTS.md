@@ -197,7 +197,7 @@ Get-ChildItem src/test*.mjs | ForEach-Object { node $_.FullName }   # all of the
 Each prints `N passed, 0 failed` and exits non-zero on failure. There is no
 shared test library: each file defines its own `check(name, ok, detail)` /
 `eq` / `same` helpers and a header comment saying why the suite exists. Follow
-that shape when adding one. Current state: 60 suites, 4332 assertions, no
+that shape when adding one. Current state: 60 suites, 4329 assertions, no
 network, no tokens (`test-fake-github.mjs` self-skips with a reason when there
 is no POSIX shell; `test-tex-xz.mjs` compares with the system's `xz` -- Git
 Bash has one, PowerShell's PATH usually not -- and without it runs 5 of its
@@ -874,21 +874,7 @@ copies of 11.6, 47.2 and 67.4 MiB and the repository's of 109 MiB, where
 it was 508; TeX Live restored in 0.0-4.2 s where it took 11 s; from the
 dispatch to the PDF 15-22 s for the two articles and 22-35 s for the
 XeLaTeX poster after the first round, which built on the whole tree
-(65-105 s). **The whole tree is kept as one squashfs image**
-(`FULL_KEY`, `-sqfs-v5`), mounted read-only at `~/texlive` (`whole_tree()`,
-and the rebuild job's mount step), where the cache kept an archive of its
-193,509 files: unpacked file by file it took 26-61 s on the runners (80 s
-in all on a user's thesis that wanted `appendix.sty`). Measured on the
-sandbox: the image restored and mounted in about 30 s on a fast runner and
-48 s on a slow one (14 s download, 21.5 s writing the 2 GB file, 12 s the
-mount itself), against 55-80 s. A repository with the older archive
-(`FULL_KEY_V4`) makes the image from it once (63 s, then 14 s to keep it),
-rather than copy the tree out of the Docker image again; the image is
-made at zstd level 3 (4.5 s for a 1.2 GB copy where 15 took 39 s, 2.5%
-bigger). A build that falls back says what the copy lacked and how long
-each part took (`lacked`, `ms.first`, `ms.whole` in `build.json`): the
-page's log had counted the restore as the compile (93.6 s, 80 of it the
-restore). A dispatch the repository's workflow refuses
+(65-105 s). A dispatch the repository's workflow refuses
 for an input it does not declare (older than the page, the update
 declined) says so and makes the next compile ask again (`outdated` on
 `BuildError`). **What the last compile

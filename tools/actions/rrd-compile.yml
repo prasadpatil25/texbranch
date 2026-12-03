@@ -29,9 +29,7 @@
 #   copies are rebuilt from what their builds used, after the PDF is
 #   published, so nobody waits for it.
 # - The whole tree is copied out of the image the first time (about three
-#   minutes) and kept in the cache before anything compiles, as one
-#   squashfs image mounted read-only (FULL_KEY): an archive of its files
-#   took 26-61 s to unpack, the image 30-48 s to restore and mount.
+#   minutes) and kept in the cache before anything compiles.
 #
 # What a build carries to the next: everything the compile wrote beside the
 # sources (.aux, .bbl, .toc, latexmk's .fdb_latexmk...), kept under state/
@@ -108,13 +106,7 @@ env:
   DEBUG: ${{ inputs.debug }}
   XREF: ${{ inputs.xref }}
   HALT: ${{ inputs.halt }}
-  # The whole tree, kept as one squashfs image and mounted read-only: an
-  # archive of its 193,509 files took 26-61 s to unpack on GitHub's runners,
-  # the image (2.0 GB) 9 s to write out (measured on the sandbox).
-  FULL_KEY: rrd-texlive-${{ inputs.image }}-sqfs-v5
-  # The archive an older workflow kept: a repository that has one makes the
-  # image from it once, rather than copy the tree out of the Docker image.
-  FULL_KEY_V4: rrd-texlive-${{ inputs.image }}-v4
+  FULL_KEY: rrd-texlive-${{ inputs.image }}-v4
   # v2: units cut to what builds read (BIG_UNIT_MB, a family's forms); a v1
   # copy holds what those rules leave out, so every repository starts again.
   OWN_PREFIX: rrd-texlive-${{ inputs.image }}-own-v2-
@@ -288,14 +280,8 @@ jobs:
             setenv TL_ROOT "$root"
           }
 
-          # The whole tree: the cache's image, mounted; else an older
-          # workflow's archive of it, or the tree copied out of the Docker
-          # image, each made the image once for the cache (FULL_MISS).
+          # The whole tree: the cache's copy, or copied out of the image.
           whole_tree() {
-            if [ -f ~/texlive-image/whole.sqfs ] && ! mountpoint -q ~/texlive; then
-              mkdir -p ~/texlive
-              sudo mount -t squashfs -o loop,ro ~/texlive-image/whole.sqfs ~/texlive
-            fi
             if [ ! -d ~/texlive/rrd ]; then
               setenv FULL_MISS 1
               docker pull -q "$(image)"
@@ -312,15 +298,6 @@ jobs:
               docker rmi -f "$(image)" > /dev/null
             fi
             mount_tree ~/texlive
-            # A tree that is not the image's mount was copied or unpacked
-            # here: made the image, with the font cache mount_tree just
-            # built in it, for the cache's next step. zstd level 3: 4.5 s for
-            # a 1.2 GB copy where level 15 took 39 s, 2.5% bigger.
-            if ! mountpoint -q ~/texlive; then
-              setenv FULL_MISS 1
-              mkdir -p ~/texlive-image
-              mksquashfs ~/texlive ~/texlive-image/whole.sqfs -comp zstd -Xcompression-level 3 -b 1M -noappend -quiet
-            fi
             setenv TREE whole
             command -v strace > /dev/null || sudo apt-get install -y -qq strace > /dev/null 2>&1 ||
               { sudo apt-get update -qq > /dev/null 2>&1 && sudo apt-get install -y -qq strace > /dev/null 2>&1; } || true
@@ -491,17 +468,8 @@ jobs:
         id: tl
         uses: actions/cache/restore@v4
         with:
-          path: ~/texlive-image
-          key: ${{ env.FULL_KEY }}
-
-      # Once a repository: no image yet, the archive an older workflow kept,
-      # which whole_tree makes the image.
-      - name: Restore the whole of TeX Live as an older workflow kept it
-        if: steps.tl.outcome == 'success' && steps.tl.outputs.cache-hit != 'true'
-        uses: actions/cache/restore@v4
-        with:
           path: ~/texlive
-          key: ${{ env.FULL_KEY_V4 }}
+          key: ${{ env.FULL_KEY }}
 
       - name: Get TeX Live
         id: get
@@ -544,7 +512,7 @@ jobs:
         if: inputs.source == 'cache' && env.FULL_MISS == '1'
         uses: actions/cache/save@v4
         with:
-          path: ~/texlive-image
+          path: ~/texlive
           key: ${{ env.FULL_KEY }}
 
       - name: Compile
@@ -569,51 +537,25 @@ jobs:
             [ -f "$known" ] || known=/dev/null
             new=$(lacking | comm -23 - "$known")
             if [ -n "$new" ]; then
-              echo "the $([ "$TREE" = proj ] && echo "project's" || echo "repository's") copy of TeX Live lacks what this build needs:"
+              echo "the repository's TeX Live lacks what this build needs:"
               echo "$new" | head -n 5
-              # For build.json: the page names what was lacking.
-              echo "$new" > "$RUNNER_TEMP/lacked.txt"
               setenv NEED_WHOLE 1
             fi
           fi
           setenv T_COMPILE "$(now)"
 
-      - name: Restore the whole of TeX Live, for what the copy lacked
+      - name: Restore the whole of TeX Live, for what the repository's lacked
         if: env.NEED_WHOLE == '1'
-        id: tl2
-        uses: actions/cache/restore@v4
-        with:
-          path: ~/texlive-image
-          key: ${{ env.FULL_KEY }}
-
-      - name: Restore it as an older workflow kept it
-        if: env.NEED_WHOLE == '1' && steps.tl2.outputs.cache-hit != 'true'
         uses: actions/cache/restore@v4
         with:
           path: ~/texlive
-          key: ${{ env.FULL_KEY_V4 }}
-
-      - name: Get the whole of TeX Live
-        if: env.NEED_WHOLE == '1'
-        run: |
-          . "$RUNNER_TEMP/rrd.sh"
-          # The compile on the copy ended at T_COMPILE; the whole tree is ready at T_WHOLE.
-          setenv T_FIRST "$T_COMPILE"
-          whole_tree
-          setenv T_WHOLE "$(now)"
-
-      # An image whole_tree made here is kept before the compile on it, as above.
-      - name: Keep the whole of TeX Live in the cache, made for what the copy lacked
-        if: env.NEED_WHOLE == '1' && env.FULL_MISS == '1'
-        uses: actions/cache/save@v4
-        with:
-          path: ~/texlive-image
           key: ${{ env.FULL_KEY }}
 
       - name: Compile on the whole of TeX Live
         if: env.NEED_WHOLE == '1'
         run: |
           . "$RUNNER_TEMP/rrd.sh"
+          whole_tree
           # The carried files came from a build on the same sources; they stay.
           compile_once again
           tail -n 40 latexmk.out
@@ -658,15 +600,8 @@ jobs:
               xref: fs.readFileSync(e.RUNNER_TEMP + "/xref-out.jsonl", "utf8").split("\n").filter(Boolean).map(JSON.parse),
               texlive: tl, engine,
               latexmk: n("LATEXMK_CODE"), pdf: fs.existsSync("out/" + e.JOB + ".pdf"),
-              // What a copy lacked, and the fallback apart: the compile on the
-              // copy (first), the whole tree made ready (whole), and the
-              // compile on it. compile counted all three, a restore in it.
-              lacked: fs.existsSync(e.RUNNER_TEMP + "/lacked.txt")
-                ? fs.readFileSync(e.RUNNER_TEMP + "/lacked.txt", "utf8").split("\n").filter(Boolean).slice(0, 5) : [],
               ms: { checkout: n("T_CHECKOUT") - n("T_START"), pull: n("T_PULL") - n("T_CHECKOUT"),
-                    compile: n("T_COMPILE") - (e.T_WHOLE ? n("T_WHOLE") : n("T_PULL")),
-                    ...(e.T_WHOLE ? { first: n("T_FIRST") - n("T_PULL"), whole: n("T_WHOLE") - n("T_FIRST") } : {}),
-                    job: Number(process.argv[3]) - n("T_START") }
+                    compile: n("T_COMPILE") - n("T_PULL"), job: Number(process.argv[3]) - n("T_START") }
             }, null, 2));
           ' "$head" "$digest" "$T_PUBLISH" > out/build.json
           cat out/build.json
@@ -752,24 +687,11 @@ jobs:
         id: tl
         uses: actions/cache/restore@v4
         with:
-          path: ~/texlive-image
+          path: ~/texlive
           key: ${{ env.FULL_KEY }}
 
-      - name: Restore it as an older workflow kept it
-        if: steps.tl.outputs.cache-hit != 'true'
-        id: tl4
-        uses: actions/cache/restore@v4
-        with:
-          path: ~/texlive
-          key: ${{ env.FULL_KEY_V4 }}
-
-      # The rebuild reads the tree at ~/texlive, the image mounted there.
-      - name: Mount the whole of TeX Live
-        if: steps.tl.outputs.cache-hit == 'true'
-        run: mkdir -p ~/texlive && sudo mount -t squashfs -o loop,ro ~/texlive-image/whole.sqfs ~/texlive
-
       - name: Rebuild the repository's TeX Live and the project's
-        if: steps.tl.outputs.cache-hit == 'true' || steps.tl4.outputs.cache-hit == 'true'
+        if: steps.tl.outputs.cache-hit == 'true'
         env:
           OWN_KEY: ${{ steps.own.outputs.cache-matched-key }}
           PROJ_KEY: ${{ steps.proj.outputs.cache-matched-key }}

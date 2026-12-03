@@ -5,9 +5,7 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Editor - TeXBranch</title>
 <link rel="icon" href="./favicon.svg" type="image/svg+xml">
-<link rel="preconnect" href="https://fonts.googleapis.com">
-<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Archivo:wght@600;700&family=IBM+Plex+Mono:wght@400;500;600&family=IBM+Plex+Sans:wght@400;500;600&display=swap">
+<link rel="stylesheet" href="../vendor/fonts/fonts.css">
 <!--
   The Overleaf-shaped editor. It runs the same tex.js as tex.html: every
   element id tex.js looks up is here once, `main` is still the grid whose
@@ -39,6 +37,28 @@
   }
 }
 </script>
+<!-- Modules two or more imports below the page's own scripts, fetched with the page rather than a
+     round trip per level; src/test-app-preload.mjs fails when this list and the imports disagree. -->
+<link rel="modulepreload" href="../src/core/chunker.js">
+<link rel="modulepreload" href="../src/core/crypto.js">
+<link rel="modulepreload" href="../src/core/objectid.js">
+<link rel="modulepreload" href="../src/host/adapter.js">
+<link rel="modulepreload" href="../src/host/forgejo.js">
+<link rel="modulepreload" href="../src/host/github.js">
+<link rel="modulepreload" href="../src/host/gitlab.js">
+<link rel="modulepreload" href="../src/tex/archive.js">
+<link rel="modulepreload" href="../src/tex/bibtex8.js">
+<link rel="modulepreload" href="../src/tex/busytex-runs.js">
+<link rel="modulepreload" href="../src/tex/hints.js">
+<link rel="modulepreload" href="../src/tex/opentype.js">
+<link rel="modulepreload" href="../src/tex/review.js">
+<link rel="modulepreload" href="../src/tex/xz.js">
+<link rel="modulepreload" href="../vendor/codemirror/@codemirror/streamparser/dist/index.js">
+<link rel="modulepreload" href="../vendor/codemirror/@lezer/common/dist/index.js">
+<link rel="modulepreload" href="../vendor/codemirror/@marijn/find-cluster-break/src/index.js">
+<link rel="modulepreload" href="../vendor/codemirror/crelt/index.js">
+<link rel="modulepreload" href="../vendor/codemirror/style-mod/src/style-mod.js">
+<link rel="modulepreload" href="../vendor/codemirror/w3c-keyname/index.js">
 <script>
   // The theme before the first paint, as tex.html does; tex.js owns it after.
   try {
@@ -1170,7 +1190,6 @@ dialog form { text-align: right; margin-top: 8px; }
   <form method="dialog"><button>Close</button></form>
 </dialog>
 
-<script src="../vendor/v86/libv86.js"></script>
 <script type="module" src="./tex.js"></script>
 <script type="module" src="./editor-shell.js"></script>
 </body>

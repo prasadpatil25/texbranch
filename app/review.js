@@ -15,7 +15,7 @@ import { StateField, StateEffect } from "@codemirror/state";
 import { Decoration, EditorView, WidgetType } from "@codemirror/view";
 import {
   emptyReview, readReview, updateReview, addThread, reply, resolve, reopen, removeThread, renameFile,
-  openThreads, anchorAt, locate, newId
+  openThreads, anchorAt, locate, newId, reviewRef
 } from "../src/tex/review.js";
 import { relativeTime } from "../src/tex/projects.js";
 
@@ -70,8 +70,11 @@ export function initReview({ editorView, openPath, waitOpen, onOpen }) {
   // whenever the record changes (every 30 s when someone else wrote), and a
   // reply being typed went with the card it was typed in.
   // files: the project's paths as tex.js last listed them, null until then.
+  // read: the record as last read (readReview()'s answer), whose commit the
+  // shared listing is compared with; fed: tex.js's check lists the refs
+  // ("rrd-heads"), so this module asks for nothing until its ref moves.
   const st = { host: null, branch: null, me: "", review: emptyReview(), show: "open", compose: null, focus: null, loaded: false,
-               drafts: new Map(), files: null, scrolledTo: null, composeUnsent: null };
+               drafts: new Map(), files: null, scrolledTo: null, composeUnsent: null, read: null, fed: false };
   const extensions = [marksField, marksTheme];
   const handOver = () => document.dispatchEvent(new CustomEvent("rrd-editor-extensions", { detail: { extensions } }));
   handOver();
@@ -89,8 +92,14 @@ export function initReview({ editorView, openPath, waitOpen, onOpen }) {
   // --- the record -----------------------------------------------------------------
   async function load() {
     if (!st.host) return;
+    const { host, branch } = st;
     try {
-      const { review } = await readReview(st.host, st.branch);
+      // A head that has not moved returns the record read last time, its
+      // tree and file not read again.
+      const read = await readReview(host, branch, { since: st.read });
+      if (host !== st.host || branch !== st.branch) return;
+      st.read = read;
+      const { review } = read;
       const changed = JSON.stringify(review) !== JSON.stringify(st.review);
       st.review = review;
       st.loaded = true;
@@ -112,15 +121,30 @@ export function initReview({ editorView, openPath, waitOpen, onOpen }) {
     st.host = host; st.branch = branch; st.me = login || "";
     st.review = emptyReview();
     st.loaded = false;
+    st.read = null;
+    st.fed = false;
     st.drafts.clear();
     handOver();
     for (const b of [$("addComment"), $("addSuggestion")]) b.disabled = false;
     load();
   });
-  setInterval(() => { if (document.visibilityState === "visible") load(); }, POLL_MS);
-  document.addEventListener("visibilitychange", () => { if (document.visibilityState === "visible") load(); });
-  // Asked for at once, as tex.js's branch check is (the smoke test).
-  document.addEventListener("rrd-check-branch", () => load());
+  // tex.js's check lists the branch's refs in one read where the host has
+  // one (GitHub, conditionally: a 304 when nothing moved). The record is
+  // read when its ref's head is not the one read last; until a listing
+  // comes, and on a host without one, this module asks on its own, as it
+  // did every 30 s: four requests each time on GitHub.
+  document.addEventListener("rrd-heads", (event) => {
+    const { host, branch, heads } = event.detail || {};
+    if (!st.host || host !== st.host || branch !== st.branch || !heads) return;
+    st.fed = true;
+    const head = heads.get(reviewRef(branch)) ?? null;
+    if (!st.read || head !== st.read.commit) load();
+  });
+  setInterval(() => { if (document.visibilityState === "visible" && !st.fed) load(); }, POLL_MS);
+  document.addEventListener("visibilitychange", () => { if (document.visibilityState === "visible" && !st.fed) load(); });
+  // Asked for at once, as tex.js's branch check is (the smoke test): that
+  // check's listing answers for this record when it is fed one.
+  document.addEventListener("rrd-check-branch", () => { if (!st.fed) load(); });
   document.addEventListener("rrd-renamed", (event) => {
     const { from, to } = event.detail || {};
     if (!st.host || !st.review.threads.some((t) => t.file === from || t.file.startsWith(`${from}/`))) return;
@@ -285,9 +309,10 @@ export function initReview({ editorView, openPath, waitOpen, onOpen }) {
     }
   }
 
-  function card(thread) {
+  /** One thread's card; `text` is the open file's, read once for the whole list. */
+  function card(thread, text) {
     const view = editorView();
-    const here = view && openPath() === thread.file ? locate(view.state.doc.toString(), thread.anchor) : undefined;
+    const here = view && text !== null && openPath() === thread.file ? locate(text, thread.anchor) : undefined;
     const line = here ? view.state.doc.lineAt(here.from).number : thread.anchor.line;
     const suggest = thread.kind === "suggestion";
     const node = el("article", { class: `rv-card${suggest ? " suggest" : ""}${st.focus === thread.id ? " on" : ""}`, dataset: { thread: thread.id } });
@@ -400,7 +425,9 @@ export function initReview({ editorView, openPath, waitOpen, onOpen }) {
       const x = order(a), y = order(b);
       return x[0] - y[0] || x[1].localeCompare(y[1]) || x[2] - y[2];
     });
-    for (const t of sorted) list.append(card(t));
+    const view = editorView();
+    const text = view ? view.state.doc.toString() : null;
+    for (const t of sorted) list.append(card(t, text));
     list.scrollTop = scroll;
     if (typing) {
       const area = [...list.querySelectorAll(".rv-card")].find((c) => c.dataset.thread === typing.id)?.querySelector("textarea");

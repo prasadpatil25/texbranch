@@ -192,10 +192,14 @@ export const openThreads = (review) => review.threads.filter((t) => !t.resolved)
  * replaced that project's whole tree with review.json (and a merging host
  * added the file to it), so it is refused by name instead.
  */
-export async function readReview(host, branch) {
+export async function readReview(host, branch, { since = null } = {}) {
   const ref = reviewRef(branch);
   const head = await host.resolveRef(ref);
   if (!head) return { review: emptyReview(), commit: null, blob: null };
+  // The head read last time (`since`, an answer of this function): the
+  // record is what it was, and its tree and file are not read again -- the
+  // editor asks every 30 s, and nearly always nothing has moved.
+  if (since && since.commit === head.commit) return since;
   const entries = await host.readTree(head.tree);
   if (entries.some((e) => e.path !== REVIEW_FILE)) {
     throw new Error(`${ref} is a branch of its own, not the comments of ${branch}: Review cannot use it ` +

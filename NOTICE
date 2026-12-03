@@ -112,6 +112,27 @@ src/device/v86.js is our own wrapper around v86's buffer interface. It is not
 part of v86 and is covered by LICENSE at the root.
 
 
+vendor/fonts/
+-------------
+
+The pages' fonts, served with the app rather than from Google Fonts, each
+under the SIL Open Font License 1.1, whose text travels beside its files:
+
+    archivo/          Archivo, weights 500-700 (Copyright 2020 The Archivo
+                      Project Authors), as Google Fonts serves it: its
+                      variable font cut by alphabet. No reserved font name.
+    ibm-plex-sans/    IBM Plex Sans and IBM Plex Mono, weights 400-600
+    ibm-plex-mono/    (Copyright 2017 IBM Corp., Reserved Font Name "Plex"):
+                      IBM's own split woff2 files, unmodified, from the npm
+                      packages @ibm/plex-sans 2.0.0 and @ibm/plex-mono 2.5.0.
+    fonts.css         the @font-face rules: Google's for Archivo and IBM's
+                      for Plex, their URLs made local and font-display: swap
+                      added; ours, covered by LICENSE at the root.
+
+Plex's reserved name is why its files are IBM's and not a subset made here
+or by Google: a subset is a modified font, which may not carry the name.
+
+
 spikes/, traces/
 ----------------
 

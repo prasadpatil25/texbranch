@@ -72,6 +72,7 @@ export function createFakeGitHost({ owner = "smoke", repo = "rrd", login = "smok
   const toMe = [];             // {id, repo, from}: invitations to this account
   let nextInvitation = 1;
   let author = login;          // who the next commit is by (actAs())
+  let notModified = 0;         // conditional reads answered 304
   const noContent = (res) => { res.writeHead(204); res.end(); };
 
   const prefix = `/repos/${owner}/${repo}`;
@@ -203,6 +204,44 @@ export function createFakeGitHost({ owner = "smoke", repo = "rrd", login = "smok
         parents: c.parents.map((sha) => ({ sha })), committer: { date: c.date },
         author: { name: c.author || login, date: c.date }
       });
+    }
+    // Every head whose name starts with the prefix, with an ETag; asked with
+    // that ETag and nothing moved, GitHub answers 304 and no body.
+    if (method === "GET" && (m = rest.match(/^\/git\/matching-refs\/(heads\/.*)$/))) {
+      const want = decodeURIComponent(m[1]);
+      const list = [...refs].filter(([name]) => name.startsWith(want)).sort(([a], [b]) => (a < b ? -1 : 1))
+        .map(([name, sha]) => ({ ref: `refs/${name}`, object: { sha, type: "commit" } }));
+      const etag = `W/"${sha1(JSON.stringify(list))}"`;
+      if (req.headers["if-none-match"] === etag) {
+        notModified++;
+        res.writeHead(304, { etag, "cache-control": "no-store" });
+        res.end();
+        return;
+      }
+      res.writeHead(200, { "content-type": "application/json", "cache-control": "no-store", etag });
+      res.end(JSON.stringify(list));
+      return;
+    }
+    // Without ?recursive, one level, as GitHub lists it: a folder is an
+    // entry of type "tree" whose id lists what is under it.
+    if (method === "GET" && (m = rest.match(/^\/git\/trees\/([0-9a-f]{40})$/)) && !url.searchParams.has("recursive")) {
+      const t = trees.get(m[1]);
+      if (!t) return fail(res, 404, "Not Found");
+      const level = new Map();
+      for (const e of t) {
+        const slash = e.path.indexOf("/");
+        if (slash < 0) { level.set(e.path, { path: e.path, mode: "100644", type: "blob", sha: e.sha, size: e.size }); continue; }
+        const name = e.path.slice(0, slash);
+        if (!level.has(name)) level.set(name, { path: name, mode: "040000", type: "tree", entries: [] });
+        level.get(name).entries.push({ ...e, path: e.path.slice(slash + 1) });
+      }
+      const out = [...level.values()].map((entry) => {
+        if (entry.type !== "tree") return entry;
+        const id = treeId(entry.entries);
+        trees.set(id, entry.entries);
+        return { path: entry.path, mode: entry.mode, type: "tree", sha: id };
+      });
+      return json(res, 200, { sha: m[1], truncated: false, tree: out });
     }
     if (method === "GET" && (m = rest.match(/^\/git\/trees\/([0-9a-f]{40})$/))) {
       const t = trees.get(m[1]);
@@ -460,7 +499,7 @@ export function createFakeGitHost({ owner = "smoke", repo = "rrd", login = "smok
   function actAs(name) { author = name || login; }
 
   return { handle, snapshot, log, owner, repo, holdRef, held: () => hold.open, contents, runs, builds, created,
-    collaborators, invitations, inviteMe, actAs };
+    collaborators, invitations, inviteMe, actAs, notModified: () => notModified };
 }
 
 /** A one-page PDF that says `text`, with a correct cross-reference table. */

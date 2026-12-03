@@ -1000,7 +1000,9 @@ $("sbCursor").addEventListener("click", () => {
 });
 
 // Where and how Compile builds. tex.js sets these menus' values without a
-// change event, so they are read once a second; the bar is written only
+// change event and rebuilds their options, so each menu tells the bar
+// itself: its value setter wrapped (watchMenu()), its options watched,
+// its change heard. They were read once a second. The bar is written only
 // when the text moves.
 const ENGINE_WORD = { github: "GitHub", wasm: "This tab", machine: "Machine" };
 function showCompileSetup() {
@@ -1010,7 +1012,17 @@ function showCompileSetup() {
   const text = [engine, compiler, main].filter(Boolean).join(" · ");
   if ($("sbCompile").textContent !== text) $("sbCompile").textContent = text;
 }
-setInterval(showCompileSetup, 1000);
+function watchMenu(select) {
+  const own = Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, "value");
+  Object.defineProperty(select, "value", {
+    configurable: true, enumerable: true,
+    get() { return own.get.call(this); },
+    set(value) { own.set.call(this, value); queueMicrotask(showCompileSetup); }
+  });
+  select.addEventListener("change", showCompileSetup);
+  new MutationObserver(showCompileSetup).observe(select, { childList: true, subtree: true, characterData: true });
+}
+for (const id of ["engineKind", "compiler", "mainDoc"]) watchMenu($(id));
 showCompileSetup();
 $("sbCompile").addEventListener("click", (event) => {
   event.stopPropagation();

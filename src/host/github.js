@@ -95,6 +95,42 @@ export class GitHubHost extends Host {
     }
   }
 
+  /**
+   * The heads whose names start with `prefix` -- a project's branch and its
+   * helper refs, `<branch>-review` among them -- as name -> commit id, in one
+   * request where resolveRef() is two a ref. Asked again with the last
+   * answer's ETag (conditionalGet()), refs that have not moved cost a 304,
+   * which GitHub's rate limit does not count: what the editor's 30-second
+   * checks ask almost every time. `changed` is false for a 304.
+   * @returns {Promise<{heads: Map<string, string>, changed: boolean}>}
+   */
+  async headsWithPrefix(prefix) {
+    const path = this.base(`/git/matching-refs/heads/${GitHubHost.refPath(prefix)}`);
+    this._watched ??= new Map();
+    const last = this._watched.get(path) || null;
+    const answer = await this.conditionalGet(path, last && last.etag);
+    if (answer.notModified && last) return { heads: new Map(last.heads), changed: false };
+    const heads = new Map();
+    for (const entry of answer.json || []) {
+      if (entry && typeof entry.ref === "string" && entry.ref.startsWith("refs/heads/") && entry.object) {
+        heads.set(entry.ref.slice("refs/heads/".length), entry.object.sha);
+      }
+    }
+    if (answer.etag) this._watched.set(path, { etag: answer.etag, heads });
+    return { heads: new Map(heads), changed: true };
+  }
+
+  /**
+   * One level of a tree, folders included: `{ path, id, type }` with type
+   * "blob" or "tree". The project lane asks the root for its project/
+   * folder's id, one small request where the recursive read lists every
+   * chunk object of the machine as well.
+   */
+  async readTreeLevel(treeSha) {
+    const tree = await this.request("GET", this.base(`/git/trees/${treeSha}`));
+    return (tree.tree || []).map((entry) => ({ path: entry.path, id: entry.sha, type: entry.type }));
+  }
+
   async readCommit(id) {
     const commit = await this.request("GET", this.base(`/git/commits/${id}`));
     return {

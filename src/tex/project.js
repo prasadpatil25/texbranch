@@ -199,6 +199,28 @@ export function projectIndexAt(host, ref, prefix = PROJECT_PREFIX) {
 }
 
 /**
+ * The id of the project folder's own tree at `ref`, read from one level of
+ * the root where the host lists one (GitHub's readTreeLevel()); null when
+ * the branch has no project folder, undefined when the host cannot say.
+ * A head that moved with the same folder id moved nothing of the project:
+ * the machine lane's own syncs, every two idle minutes. Read whole, each
+ * such head cost the editor's check a listing of every chunk object.
+ */
+export async function projectTreeId(host, ref, prefix = PROJECT_PREFIX) {
+  if (!ref || typeof host.readTreeLevel !== "function") return undefined;
+  const name = prefix.replace(/\/$/, "");
+  const entry = (await host.readTreeLevel(ref.tree)).find((e) => e.path === name && e.type === "tree");
+  return entry ? entry.id : null;
+}
+
+/** projectIndexAt() from the project folder's own tree (projectTreeId()): its files alone. */
+export async function projectIndexOfTree(host, treeId, prefix = PROJECT_PREFIX) {
+  if (!treeId) return new Map();
+  const entries = await host.readTree(treeId);
+  return indexFromEntries(entries.map((entry) => ({ ...entry, path: prefix + entry.path })), prefix);
+}
+
+/**
  * Whether this host's commits replace the branch tree rather than merge.
  *
  * A host that replaces drops every path a commit does not name, which is fine
@@ -713,8 +735,10 @@ export async function commit(host, {
         files: fileList(send, base, prefix, carried ? carried.foreign : []),
         removed: [...drop].map(([path, id]) => ({ path: prefix + path, id }))
       });
+      // `parent`: the head this commit was made on, so a caller can tell a
+      // branch that moved only by its own commit from one others moved.
       return {
-        commit: committed.commit, index: kept, files: changed,
+        commit: committed.commit, parent: ref ? ref.commit : null, index: kept, files: changed,
         requests: committed.requests || 0, conflicts, merged
       };
     } catch (err) {

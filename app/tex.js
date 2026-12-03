@@ -1093,6 +1093,9 @@ $("boot").addEventListener("click", async (event) => {
     // name for the lease, which waits a quarter of a second for another tab
     // to object (uniqueHolderName()): it held up the restore by that much.
     const v86Version = servedV86Version();
+    // The emulator itself, which editor.html loads only now (loadV86()).
+    const emulatorLoaded = loadV86();
+    emulatorLoaded.catch(() => { /* awaited before the emulator is built */ });
     const stateFetch = new AbortController();
     const savedState = imageRecord.then((meta) => (meta && meta.state ? fetchSavedState(stateFetch.signal) : null));
     const holderName = uniqueHolderName();
@@ -1221,6 +1224,7 @@ $("boot").addEventListener("click", async (event) => {
       delete options.bzimage;
       delete options.initrd;
     }
+    await emulatorLoaded;
     state.emulator = new V86(options);
     wireSerial();
     // The restored shell printed its prompt before it was saved; a newline
@@ -2058,6 +2062,28 @@ async function fetchSavedState(signal) {
     const response = await fetch(asset(IMAGE.state), { signal });
     return response.ok ? await response.arrayBuffer() : null;
   } catch { return null; }
+}
+
+/**
+ * libv86.js, the emulator (357 KB): tex.html has it in its markup, and
+ * editor.html loads it here, when a boot first needs it. A classic script
+ * ahead of the page's modules, it held them back by its download on every
+ * open, though the editor opens most projects without their machine.
+ */
+let v86Script = null;
+function loadV86() {
+  if (typeof V86 !== "undefined") return Promise.resolve();
+  return v86Script ??= new Promise((resolve, reject) => {
+    const script = document.createElement("script");
+    script.src = new URL("../vendor/v86/libv86.js", import.meta.url).href;
+    script.onload = () => resolve();
+    script.onerror = () => {
+      v86Script = null;
+      script.remove();
+      reject(new Error("the emulator (vendor/v86/libv86.js) did not load"));
+    };
+    document.head.append(script);
+  });
 }
 
 /** The v86 build this page runs (vendor/v86/VERSION), or null. */
@@ -6987,6 +7013,12 @@ async function pushProject(prepared, { message, force = [] } = {}) {
     if (result.commit) {
       log(`project: ${result.files} file${result.files === 1 ? "" : "s"} ` +
           `-> ${result.commit.slice(0, 8)}`, "ok");
+      // Made on the head this tab last took: the branch moved by this commit
+      // alone, so the next check has nothing to read. On any other head,
+      // another writer's commit came between, and the check reads it.
+      // Not while files the last check left waiting may still differ: the
+      // next check reads the branch, as it did before.
+      if (result.parent && result.parent === state.project.seenHead && !state.project.waiting) seenAt(result.commit, undefined);
     }
     return true;
   } catch (err) {
@@ -7148,16 +7180,35 @@ async function takeIncomingFile(path, id, bytes, touched) {
  * Take the branch's changes to files this tab has not touched. Runs in the
  * sync queue, so it never overlaps a save of the same files.
  */
-async function takeIncoming() {
+async function takeIncoming(heads = null) {
   if (!state.host || !state.project || !state.project.known || !state.syncable) return;
   if (!(branchMode() || state.booted) || state.machineStarting) return;
   const branch = currentBranch();
   if (!branch) return;
+  const known = (commit) => commit === state.project.seenHead || !!(state.project.behind && state.project.behind.has(commit));
+  // The listing (watchBranch()) already says whether the head moved: when
+  // it has not, there is nothing to resolve.
+  if (heads) {
+    const head = heads.get(branch);
+    if (!head || known(head)) return;
+  }
   const ref = await state.host.resolveRef(branch);
   if (!ref) return;
   noteActivity(ref);
-  if (ref.commit === state.project.seenHead) return;
-  const theirs = await projectModule.projectIndexAt(state.host, ref);
+  // A head this tab has seen, or one it has moved past (a read that lags
+  // the branch, as GitHub's do for seconds after a push): nothing new.
+  if (known(ref.commit)) return;
+  // The project folder's own id, where the host reads one level of a tree:
+  // the same as last time, the head moved without the project (a machine
+  // sync), and nothing is read.
+  const treeId = await projectModule.projectTreeId(state.host, ref);
+  if (treeId !== undefined && treeId === state.project.seenTree) {
+    seenAt(ref.commit, treeId);
+    return;
+  }
+  const theirs = treeId !== undefined
+    ? await projectModule.projectIndexOfTree(state.host, treeId)
+    : await projectModule.projectIndexAt(state.host, ref);
   const index = state.project.index;
   const touched = (path) => owedPaths().includes(path) || pendingSaves.snapshot().has(path) ||
     (state.currentFile === path && state.dirty) || !!(state.conflicts && state.conflicts.has(path));
@@ -7169,16 +7220,22 @@ async function takeIncoming() {
     else take.push(path);
   }
   const taken = [];
+  // Read together, written one by one: each read was a round trip in a row.
+  const fetched = await projectModule.readBlobs(take.map((path) => theirs.get(path)).filter(Boolean),
+    (id) => state.host.readObject(id), { concurrency: 6 });
   for (const path of take) {
     const id = theirs.get(path);
-    const bytes = id ? await state.host.readObject(id) : null;
+    const bytes = id ? fetched.get(id) : null;
     const outcome = await takeIncomingFile(path, id, bytes, touched);
     if (outcome === "waiting") { waiting++; continue; }
     taken.push(path);
     if (outcome === "close") await closeEditor();
     else if (outcome === "reopen") await openFile(path);
   }
-  state.project.seenHead = ref.commit;
+  // A file left waiting is looked at again when the head next moves,
+  // whatever moved it: the folder's id is kept only when none was.
+  seenAt(ref.commit, waiting ? undefined : treeId);
+  state.project.waiting = waiting;
   if (taken.length) {
     await refreshFiles();
     const who = ref.author ? ` from ${ref.author}` : "";
@@ -7190,11 +7247,48 @@ async function takeIncoming() {
 }
 
 /**
- * takeIncoming() in the sync queue, tried again next round. A failure is
+ * The branch is seen at `commit` (its project folder `tree`, where known).
+ * The head it replaces is kept as one this tab has moved past, so a read
+ * that lags and answers it again is not taken for news: the files of that
+ * older head would have replaced newer ones until the next round.
+ */
+function seenAt(commit, tree) {
+  const project = state.project;
+  if (project.seenHead && project.seenHead !== commit) {
+    project.behind ??= new Set();
+    project.behind.add(project.seenHead);
+    if (project.behind.size > 32) project.behind.delete(project.behind.values().next().value);
+  }
+  project.seenHead = commit;
+  project.seenTree = tree;
+}
+
+/**
+ * The editor's 30-second check: the branch and its helper refs in one read
+ * where the host lists them (GitHub's headsWithPrefix(): conditional, so a
+ * round where nothing moved is a 304 its rate limit does not count),
+ * handed to Review ("rrd-heads") for its -review ref, then takeIncoming().
+ * The two used to read their refs each, every round: two requests for the
+ * branch's head and four for the review record, about 720 an hour of
+ * GitHub's 5,000 for a tab left open.
+ */
+async function watchBranch() {
+  const host = state.host;
+  const branch = currentBranch();
+  let heads = null;
+  if (host && branch && typeof host.headsWithPrefix === "function") {
+    heads = (await host.headsWithPrefix(branch)).heads;
+    document.dispatchEvent(new CustomEvent("rrd-heads", { detail: { host, branch, heads } }));
+  }
+  await takeIncoming(heads);
+}
+
+/**
+ * watchBranch() in the sync queue, tried again next round. A failure is
  * said once until a round succeeds: offline, it was a warning every 30 s.
  */
 function checkBranch() {
-  const run = state.syncQueue.then(takeIncoming, takeIncoming);
+  const run = state.syncQueue.then(watchBranch, watchBranch);
   state.syncQueue = run.catch(() => {});
   return run.then(() => {
     if (!state.watchFailing) return;

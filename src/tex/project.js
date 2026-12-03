@@ -213,6 +213,22 @@ export async function projectTreeId(host, ref, prefix = PROJECT_PREFIX) {
   return entry ? entry.id : null;
 }
 
+/**
+ * Whether the project's files at `commit` (an id) are those at `ref` (a
+ * resolveRef result): the same commit, or the same project folder id
+ * (projectTreeId()), since the machine lane's syncs move the head without
+ * the project. False when the host cannot say (no one-level tree read).
+ * Up to three requests: the commit's tree and one level of each root.
+ */
+export async function sameProjectFiles(host, commit, ref) {
+  if (!commit || !ref) return false;
+  if (commit === ref.commit) return true;
+  if (typeof host.readTreeLevel !== "function" || typeof host.readCommit !== "function") return false;
+  const then = await host.readCommit(commit);
+  const [a, b] = await Promise.all([projectTreeId(host, then), projectTreeId(host, ref)]);
+  return !!a && a === b;
+}
+
 /** projectIndexAt() from the project folder's own tree (projectTreeId()): its files alone. */
 export async function projectIndexOfTree(host, treeId, prefix = PROJECT_PREFIX) {
   if (!treeId) return new Map();

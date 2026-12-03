@@ -17,7 +17,7 @@
 // text here until the machine is up. That is the read-only part's reason as
 // much as the missing guest is.
 
-import { PROJECT_PREFIX, isBuildOutput, isTreePath } from "./project.js";
+import { PROJECT_PREFIX, isBuildOutput, isTreePath, sameProjectFiles } from "./project.js";
 import { candidates, chooseMain, needsSources, isDocument } from "./maindoc.js";
 import { pdfRef } from "./actions.js";
 
@@ -84,7 +84,10 @@ export async function glance(host, branch, { saved = null } = {}) {
     /**
      * The last GitHub build's PDF, when it is of this main document: the
      * build's record names the document and the commit it compiled. Null
-     * when there is none, or it is another document's.
+     * when there is none, or it is another document's. `current`: it
+     * compiled the project's files as they are -- the head, or a commit with
+     * the same project folder (sameProjectFiles()): by commit alone, any
+     * machine sync after the build called its PDF an earlier version's.
      */
     async pdf() {
       const ref = await build;
@@ -97,7 +100,8 @@ export async function glance(host, branch, { saved = null } = {}) {
       const job = main.split("/").pop().replace(/\.tex$/i, "");
       const id = outputs.get(`${job}.pdf`);
       if (!id) return null;
-      return { pdf: await host.readObject(id), record, current: record.commit === head.commit };
+      const [pdf, current] = await Promise.all([host.readObject(id), sameProjectFiles(host, record.commit, head).catch(() => false)]);
+      return { pdf, record, current };
     }
   };
 }

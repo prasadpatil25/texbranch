@@ -11,27 +11,18 @@
 # user's own 32-bit disk.
 #
 # Where TeX Live comes from (source=cache, what the page asks for):
-# - The project's own TeX Live first: the files this project's builds have
-#   opened, tens of MB in the cache. A build restored the whole repository's
-#   copy, every document's needs together (508 MB in the sandbox's cache,
-#   11 s; one document needed 20-85 MB, measured on five kinds).
-# - The repository's own TeX Live when the project has no copy yet (its
-#   first builds), the same kind of copy for every project's builds.
-# - Either is each package's whole folder (one over BIG_UNIT_MB, the files
-#   opened: ConTeXt's 43.5 MB base folder came whole for one file the
-#   graphics driver reads) and each font family's folders, every face, in
-#   the forms a build read (XeTeX the OpenType files, pdfTeX the metrics
-#   and Type 1). A build that finds its copy lacking -- a file, a font, a
-#   program no earlier build used -- compiles again on the whole tree.
-# - The whole tree when there is no copy at all, when one lacked something,
-#   and for a clean build. A build on anything but the project's copy is
-#   traced (strace: every file opened or run under the tree), and both
-#   copies are rebuilt from what their builds used, after the PDF is
+# - The repository's own TeX Live first: the files its builds have opened,
+#   each package's whole folder and each font family's folders, a few
+#   hundred MB where the whole tree is 4.9 GB (2.2 GB in the cache, 35-80 s
+#   to restore). A build that finds it lacking -- a file, a font, a program
+#   no earlier build used -- compiles again on the whole tree.
+# - The whole tree when there is no own copy yet, when the own copy lacked
+#   something, and for a clean build. That build is traced (strace: every
+#   file opened or run under the tree), and the own copy is rebuilt from
+#   the union of what it and the earlier builds used, after the PDF is
 #   published, so nobody waits for it.
 # - The whole tree is copied out of the image the first time (about three
-#   minutes) and kept in the cache before anything compiles, as one
-#   squashfs image mounted read-only (FULL_KEY): an archive of its files
-#   took 26-61 s to unpack, the image 30-48 s to restore and mount.
+#   minutes) and kept in the cache before anything compiles.
 #
 # What a build carries to the next: everything the compile wrote beside the
 # sources (.aux, .bbl, .toc, latexmk's .fdb_latexmk...), kept under state/
@@ -108,25 +99,10 @@ env:
   DEBUG: ${{ inputs.debug }}
   XREF: ${{ inputs.xref }}
   HALT: ${{ inputs.halt }}
-  # The whole tree, kept as one squashfs image and mounted read-only: an
-  # archive of its 193,509 files took 26-61 s to unpack on GitHub's runners,
-  # the image (2.0 GB) 9 s to write out (measured on the sandbox).
-  FULL_KEY: rrd-texlive-${{ inputs.image }}-sqfs-v5
-  # The archive an older workflow kept: a repository that has one makes the
-  # image from it once, rather than copy the tree out of the Docker image.
-  FULL_KEY_V4: rrd-texlive-${{ inputs.image }}-v4
-  # v2: units cut to what builds read (BIG_UNIT_MB, a family's forms); a v1
-  # copy holds what those rules leave out, so every repository starts again.
-  OWN_PREFIX: rrd-texlive-${{ inputs.image }}-own-v2-
-  # A project's own copy: <PROJ_PREFIX><the branch name's hash>-<content>
-  # (PROJ_KEY_PREFIX, set in the first step of each job).
-  PROJ_PREFIX: rrd-texlive-${{ inputs.image }}-proj-v2-
+  FULL_KEY: rrd-texlive-${{ inputs.image }}-v4
+  OWN_PREFIX: rrd-texlive-${{ inputs.image }}-own-v1-
   # The most the repository's copy may hold, in MiB of files; see the rebuild.
   OWN_LIMIT_MB: 1024
-  # The most a project's copy may hold.
-  PROJ_LIMIT_MB: 512
-  # A package folder or font family over this many MiB comes as what builds read of it.
-  BIG_UNIT_MB: 8
   GH_TOKEN: ${{ github.token }}
   REPO: ${{ github.repository }}
 
@@ -147,9 +123,6 @@ jobs:
       - name: Check the inputs
         run: |
           echo "T_START=$(date +%s%3N)" >> "$GITHUB_ENV"
-          # The project's copy is named by its branch, hashed: a branch name
-          # is text the dispatcher chose, and a cache key has rules of its own.
-          echo "PROJ_KEY_PREFIX=${PROJ_PREFIX}$(printf '%s' "$BRANCH" | sha256sum | cut -c1-16)-" >> "$GITHUB_ENV"
           case "$COMPILER" in
             pdflatex) echo "LATEXMK_ENGINE=-pdf" >> "$GITHUB_ENV" ;;
             xelatex)  echo "LATEXMK_ENGINE=-pdfxe" >> "$GITHUB_ENV" ;;
@@ -288,14 +261,8 @@ jobs:
             setenv TL_ROOT "$root"
           }
 
-          # The whole tree: the cache's image, mounted; else an older
-          # workflow's archive of it, or the tree copied out of the Docker
-          # image, each made the image once for the cache (FULL_MISS).
+          # The whole tree: the cache's copy, or copied out of the image.
           whole_tree() {
-            if [ -f ~/texlive-image/whole.sqfs ] && ! mountpoint -q ~/texlive; then
-              mkdir -p ~/texlive
-              sudo mount -t squashfs -o loop,ro ~/texlive-image/whole.sqfs ~/texlive
-            fi
             if [ ! -d ~/texlive/rrd ]; then
               setenv FULL_MISS 1
               docker pull -q "$(image)"
@@ -312,15 +279,6 @@ jobs:
               docker rmi -f "$(image)" > /dev/null
             fi
             mount_tree ~/texlive
-            # A tree that is not the image's mount was copied or unpacked
-            # here: made the image, with the font cache mount_tree just
-            # built in it, for the cache's next step. zstd level 3: 4.5 s for
-            # a 1.2 GB copy where level 15 took 39 s, 2.5% bigger.
-            if ! mountpoint -q ~/texlive; then
-              setenv FULL_MISS 1
-              mkdir -p ~/texlive-image
-              mksquashfs ~/texlive ~/texlive-image/whole.sqfs -comp zstd -Xcompression-level 3 -b 1M -noappend -quiet
-            fi
             setenv TREE whole
             command -v strace > /dev/null || sudo apt-get install -y -qq strace > /dev/null 2>&1 ||
               { sudo apt-get update -qq > /dev/null 2>&1 && sudo apt-get install -y -qq strace > /dev/null 2>&1; } || true
@@ -390,10 +348,7 @@ jobs:
 
           compile_once() {
             local traced=0 force="" dep n=0
-            # Traced on anything but the project's own copy: that copy is
-            # made from these traces (the rebuild job). strace is on the
-            # runner image (measured: no install).
-            [ "$SOURCE" = cache ] && [ "$TREE" != proj ] && command -v strace > /dev/null && traced=1
+            [ "$SOURCE" = cache ] && [ "$TREE" = whole ] && command -v strace > /dev/null && traced=1
             if [ "$1" = again ]; then
               rm -f "work/project/$JOB_DIR/$JOB.fdb_latexmk"
               while read -r dep; do rm -f "work/project/$JOB_DIR/$dep.fdb_latexmk"; done < "$RUNNER_TEMP/xref-jobs.txt"
@@ -437,14 +392,11 @@ jobs:
           }
 
           # Lines that say the tree lacked something: a file, a font, a program.
-          # pdfTeX's "cannot open ... file": a copy holds a family in the forms
-          # its builds read, and a font loaded before only for its metrics
-          # needs its outlines once a glyph of it is set.
           lacking() {
             { cat latexmk.out "work/project/$JOB_DIR/$JOB.log"
               while read -r dep; do cat "work/project/$JOB_DIR/$dep.log"; done < "$RUNNER_TEMP/xref-jobs.txt"
             } 2>/dev/null | grep -E \
-              "LaTeX Error: File \`[^']*' not found|! I can't find file|Font shape \`[^']*' undefined|kpathsea: Running mktex|The font \"[^\"]*\" cannot be found|not loadable: Metric|Latexmk: Missing input file|: not found$|command not found|Can't locate .* in @INC|I couldn't open (style|database) file|Could not find .* (style|file)|cannot open (Type 1|TrueType|OpenType) font file|cannot open encoding file" \
+              "LaTeX Error: File \`[^']*' not found|! I can't find file|Font shape \`[^']*' undefined|kpathsea: Running mktex|The font \"[^\"]*\" cannot be found|not loadable: Metric|Latexmk: Missing input file|: not found$|command not found|Can't locate .* in @INC|I couldn't open (style|database) file|Could not find .* (style|file)" \
               | sed -E 's/ on input line [0-9]+//; s/[[:space:]]+$//' | sort -u
           }
           RRD
@@ -464,21 +416,10 @@ jobs:
       - name: Mark the checkout
         run: echo "T_CHECKOUT=$(date +%s%3N)" >> "$GITHUB_ENV"
 
-      # The project's own TeX Live, the newest copy: its key is never asked
-      # for whole, only by prefix, as the repository's. A clean build asks
-      # for neither copy: it compiles on the whole tree.
-      - name: Restore the project's TeX Live
-        if: inputs.source == 'cache' && inputs.clean == ''
-        id: proj
-        uses: actions/cache/restore@v4
-        with:
-          path: ~/texlive-proj
-          key: ${{ env.PROJ_KEY_PREFIX }}none
-          restore-keys: ${{ env.PROJ_KEY_PREFIX }}
-
-      # The repository's own TeX Live, when the project has none yet.
+      # The repository's own TeX Live, the newest copy: its key is never
+      # asked for whole, only by prefix.
       - name: Restore the repository's TeX Live
-        if: inputs.source == 'cache' && inputs.clean == '' && steps.proj.outputs.cache-matched-key == ''
+        if: inputs.source == 'cache'
         id: own
         uses: actions/cache/restore@v4
         with:
@@ -487,26 +428,16 @@ jobs:
           restore-keys: ${{ env.OWN_PREFIX }}
 
       - name: Restore the whole of TeX Live
-        if: inputs.source == 'cache' && steps.proj.outputs.cache-matched-key == '' && (steps.own.outputs.cache-matched-key == '' || inputs.clean != '')
+        if: inputs.source == 'cache' && (steps.own.outputs.cache-matched-key == '' || inputs.clean != '')
         id: tl
         uses: actions/cache/restore@v4
         with:
-          path: ~/texlive-image
-          key: ${{ env.FULL_KEY }}
-
-      # Once a repository: no image yet, the archive an older workflow kept,
-      # which whole_tree makes the image.
-      - name: Restore the whole of TeX Live as an older workflow kept it
-        if: steps.tl.outcome == 'success' && steps.tl.outputs.cache-hit != 'true'
-        uses: actions/cache/restore@v4
-        with:
           path: ~/texlive
-          key: ${{ env.FULL_KEY_V4 }}
+          key: ${{ env.FULL_KEY }}
 
       - name: Get TeX Live
         id: get
         env:
-          PROJ_KEY: ${{ steps.proj.outputs.cache-matched-key }}
           OWN_KEY: ${{ steps.own.outputs.cache-matched-key }}
         run: |
           . "$RUNNER_TEMP/rrd.sh"
@@ -514,13 +445,6 @@ jobs:
           if [ "$SOURCE" = image ]; then
             docker pull -q "$(image)"
             setenv TREE image
-          elif [ -n "$PROJ_KEY" ] && [ -z "$CLEAN" ]; then
-            mount_tree ~/texlive-proj
-            setenv TREE proj
-            du -sh ~/texlive-proj
-            if [ "$(cat ~/texlive-proj/rrd/limit 2>/dev/null)" != "$PROJ_LIMIT_MB" ]; then
-              echo "prune=1" >> "$GITHUB_OUTPUT"
-            fi
           elif [ -n "$OWN_KEY" ] && [ -z "$CLEAN" ]; then
             mount_tree ~/texlive-own
             setenv TREE own
@@ -535,8 +459,6 @@ jobs:
           else
             whole_tree
           fi
-          # The tree the build began on, for build.json, whatever it falls back to.
-          setenv FIRST_TREE "$TREE"
           setenv T_PULL "$(now)"
 
       # Kept before anything compiles, so no document's run can reach it.
@@ -544,7 +466,7 @@ jobs:
         if: inputs.source == 'cache' && env.FULL_MISS == '1'
         uses: actions/cache/save@v4
         with:
-          path: ~/texlive-image
+          path: ~/texlive
           key: ${{ env.FULL_KEY }}
 
       - name: Compile
@@ -563,57 +485,31 @@ jobs:
           fi
           compile_carried
           tail -n 40 latexmk.out
-          if [ "$TREE" = own ] || [ "$TREE" = proj ]; then
+          if [ "$TREE" = own ]; then
             # Missing here and not missing on the whole tree: the copy lacks it.
-            known=~/texlive-$TREE/rrd/known.txt
+            known=~/texlive-own/rrd/known.txt
             [ -f "$known" ] || known=/dev/null
             new=$(lacking | comm -23 - "$known")
             if [ -n "$new" ]; then
-              echo "the $([ "$TREE" = proj ] && echo "project's" || echo "repository's") copy of TeX Live lacks what this build needs:"
+              echo "the repository's TeX Live lacks what this build needs:"
               echo "$new" | head -n 5
-              # For build.json: the page names what was lacking.
-              echo "$new" > "$RUNNER_TEMP/lacked.txt"
               setenv NEED_WHOLE 1
             fi
           fi
           setenv T_COMPILE "$(now)"
 
-      - name: Restore the whole of TeX Live, for what the copy lacked
+      - name: Restore the whole of TeX Live, for what the repository's lacked
         if: env.NEED_WHOLE == '1'
-        id: tl2
-        uses: actions/cache/restore@v4
-        with:
-          path: ~/texlive-image
-          key: ${{ env.FULL_KEY }}
-
-      - name: Restore it as an older workflow kept it
-        if: env.NEED_WHOLE == '1' && steps.tl2.outputs.cache-hit != 'true'
         uses: actions/cache/restore@v4
         with:
           path: ~/texlive
-          key: ${{ env.FULL_KEY_V4 }}
-
-      - name: Get the whole of TeX Live
-        if: env.NEED_WHOLE == '1'
-        run: |
-          . "$RUNNER_TEMP/rrd.sh"
-          # The compile on the copy ended at T_COMPILE; the whole tree is ready at T_WHOLE.
-          setenv T_FIRST "$T_COMPILE"
-          whole_tree
-          setenv T_WHOLE "$(now)"
-
-      # An image whole_tree made here is kept before the compile on it, as above.
-      - name: Keep the whole of TeX Live in the cache, made for what the copy lacked
-        if: env.NEED_WHOLE == '1' && env.FULL_MISS == '1'
-        uses: actions/cache/save@v4
-        with:
-          path: ~/texlive-image
           key: ${{ env.FULL_KEY }}
 
       - name: Compile on the whole of TeX Live
         if: env.NEED_WHOLE == '1'
         run: |
           . "$RUNNER_TEMP/rrd.sh"
+          whole_tree
           # The carried files came from a build on the same sources; they stay.
           compile_once again
           tail -n 40 latexmk.out
@@ -651,22 +547,15 @@ jobs:
               build: e.BUILD, branch: e.BRANCH, commit: process.argv[1], main: e.MAIN,
               compiler: e.COMPILER, image: process.argv[2], source: e.SOURCE, cache: e.FULL_MISS ? "miss" : "hit",
               // The tree the build began on; whole: it lacked something, and the whole tree compiled it.
-              tree: e.NEED_WHOLE === "1" ? e.FIRST_TREE : e.TREE, whole: e.NEED_WHOLE === "1", clean: !!e.CLEAN,
+              tree: e.NEED_WHOLE === "1" ? "own" : e.TREE, whole: e.NEED_WHOLE === "1", clean: !!e.CLEAN,
               carried: fs.readFileSync(e.RUNNER_TEMP + "/carried.txt", "utf8").split("\n").filter(Boolean).length,
               stateRetry: e.STATE_RETRY === "1", state: count("out/state"),
               // The documents compiled first for their labels, and what each gave.
               xref: fs.readFileSync(e.RUNNER_TEMP + "/xref-out.jsonl", "utf8").split("\n").filter(Boolean).map(JSON.parse),
               texlive: tl, engine,
               latexmk: n("LATEXMK_CODE"), pdf: fs.existsSync("out/" + e.JOB + ".pdf"),
-              // What a copy lacked, and the fallback apart: the compile on the
-              // copy (first), the whole tree made ready (whole), and the
-              // compile on it. compile counted all three, a restore in it.
-              lacked: fs.existsSync(e.RUNNER_TEMP + "/lacked.txt")
-                ? fs.readFileSync(e.RUNNER_TEMP + "/lacked.txt", "utf8").split("\n").filter(Boolean).slice(0, 5) : [],
               ms: { checkout: n("T_CHECKOUT") - n("T_START"), pull: n("T_PULL") - n("T_CHECKOUT"),
-                    compile: n("T_COMPILE") - (e.T_WHOLE ? n("T_WHOLE") : n("T_PULL")),
-                    ...(e.T_WHOLE ? { first: n("T_FIRST") - n("T_PULL"), whole: n("T_WHOLE") - n("T_FIRST") } : {}),
-                    job: Number(process.argv[3]) - n("T_START") }
+                    compile: n("T_COMPILE") - n("T_PULL"), job: Number(process.argv[3]) - n("T_START") }
             }, null, 2));
           ' "$head" "$digest" "$T_PUBLISH" > out/build.json
           cat out/build.json
@@ -686,8 +575,6 @@ jobs:
             cd "$GITHUB_WORKSPACE"
             cat /tmp/rrd/home/trace.txt /tmp/rrd/home/trace-xref-*.txt > "$RUNNER_TEMP/rrd-trace/trace.txt" 2>/dev/null || true
             lacking > "$RUNNER_TEMP/rrd-trace/lacking.txt"
-            # Whose build it was: the rebuild makes each project's copy from its own builds' traces.
-            echo "$PROJ_KEY_PREFIX" > "$RUNNER_TEMP/rrd-trace/project.txt"
           fi
 
       - name: Hand on what the build opened
@@ -699,9 +586,9 @@ jobs:
           retention-days: 1
 
   # After the PDF is out, on a runner of its own: the repository's own TeX
-  # Live and this project's, each rebuilt from what traced builds opened
-  # and what its earlier copy held. In a queue of its own, so a newer build
-  # of the branch never cancels it.
+  # Live, rebuilt from what a traced build opened and what the earlier copy
+  # held. In a queue of its own, so a newer build of the branch never
+  # cancels it.
   own:
     name: the repository's TeX Live
     needs: compile
@@ -715,22 +602,16 @@ jobs:
       # Every traced build's record still kept (a day), not this run's
       # alone: GitHub keeps one job waiting in a queue and cancels the one
       # it replaces, so builds finishing together left their files out of
-      # the copy until a later build traced them again. This project's
-      # builds' records apart too (project.txt), for its own copy.
+      # the copy until a later build traced them again.
       - name: Fetch what the builds opened
         run: |
-          mkdir -p traces proj-traces
-          proj="${PROJ_PREFIX}$(printf '%s' "$BRANCH" | sha256sum | cut -c1-16)-"
-          echo "PROJ_KEY_PREFIX=$proj" >> "$GITHUB_ENV"
+          mkdir -p traces
           gh api "repos/$REPO/actions/artifacts?name=rrd-trace&per_page=100" \
             --jq '.artifacts[] | select(.expired | not) | "\(.id) \(.workflow_run.id)"' |
             while read -r id run; do
               gh run download "$run" -n rrd-trace -D "traces/$id" -R "$REPO" > /dev/null 2>&1 || true
             done
-          for d in traces/*/; do
-            if [ "$(cat "$d/project.txt" 2>/dev/null)" = "$proj" ]; then cp -r "$d" proj-traces/; fi
-          done
-          echo "$(find traces -name trace.txt | wc -l) traced builds, $(find proj-traces -name trace.txt | wc -l) of this project"
+          echo "$(find traces -name trace.txt | wc -l) traced builds"
 
       - name: Restore the repository's TeX Live
         id: own
@@ -740,54 +621,24 @@ jobs:
           key: ${{ env.OWN_PREFIX }}none
           restore-keys: ${{ env.OWN_PREFIX }}
 
-      - name: Restore the project's TeX Live
-        id: proj
-        uses: actions/cache/restore@v4
-        with:
-          path: ~/texlive-proj
-          key: ${{ env.PROJ_KEY_PREFIX }}none
-          restore-keys: ${{ env.PROJ_KEY_PREFIX }}
-
       - name: Restore the whole of TeX Live
         id: tl
         uses: actions/cache/restore@v4
         with:
-          path: ~/texlive-image
+          path: ~/texlive
           key: ${{ env.FULL_KEY }}
 
-      - name: Restore it as an older workflow kept it
-        if: steps.tl.outputs.cache-hit != 'true'
-        id: tl4
-        uses: actions/cache/restore@v4
-        with:
-          path: ~/texlive
-          key: ${{ env.FULL_KEY_V4 }}
-
-      # The rebuild reads the tree at ~/texlive, the image mounted there.
-      - name: Mount the whole of TeX Live
+      - name: Rebuild the repository's TeX Live
         if: steps.tl.outputs.cache-hit == 'true'
-        run: mkdir -p ~/texlive && sudo mount -t squashfs -o loop,ro ~/texlive-image/whole.sqfs ~/texlive
-
-      - name: Rebuild the repository's TeX Live and the project's
-        if: steps.tl.outputs.cache-hit == 'true' || steps.tl4.outputs.cache-hit == 'true'
         env:
           OWN_KEY: ${{ steps.own.outputs.cache-matched-key }}
-          PROJ_KEY: ${{ steps.proj.outputs.cache-matched-key }}
         run: |
           root=$(cat ~/texlive/rrd/root)
-          # One copy: rebuild <its folder> <its traces> <its limit, MiB> <its
-          # key's prefix> <its key now> <OWN or PROJ, for the new key's name>.
-          # In a subshell, each in a folder of its own: "already holds all of
-          # it" ends this copy's rebuild, not the step.
-          rebuild() (
-          dir="$1" traces="$2" limitMB="$3" prefix="$4" oldKey="$5" name="$6"
-          [ -n "$dir" ] || exit 1
-          mkdir -p "$RUNNER_TEMP/rebuild-$name" && cd "$RUNNER_TEMP/rebuild-$name"
           old=""
-          [ -f "$dir/rrd/files.txt" ] && old="$dir/rrd/files.txt"
+          [ -f ~/texlive-own/rrd/files.txt ] && old=~/texlive-own/rrd/files.txt
           oldUsed=""
-          [ -f "$dir/rrd/used.tsv" ] && oldUsed="$dir/rrd/used.tsv"
-          OWN_LIMIT_MB="$limitMB" COPY_NAME="$name" node - "$root" ~/texlive "$traces" "$old" "$oldUsed" > files.txt <<'NODE'
+          [ -f ~/texlive-own/rrd/used.tsv ] && oldUsed=~/texlive-own/rrd/used.tsv
+          node - "$root" ~/texlive traces "$old" "$oldUsed" > files.txt <<'NODE'
           const fs = require("fs"), path = require("path");
           const [root, whole, traces, old, oldUsed] = process.argv.slice(2);
           const traceFiles = fs.readdirSync(traces, { recursive: true })
@@ -867,42 +718,6 @@ jobs:
           // Another process's open is a use (xdvipdfmx embedding the font).
           for (const rel of opened) scanned.delete(rel);
           if (scans) console.error(`${scans} font scans: ${scanned.size} font files only they opened are left out`);
-          // A unit past BIG_UNIT_MB comes as what builds read of it. ConTeXt's
-          // base folder (43.5 MB) came whole for supp-pdf.mkii, which the
-          // graphics driver reads, in every pdfLaTeX document's copy: a
-          // package's file a later build needs and lacks is "not found", and
-          // that build compiles on the whole tree and its trace brings it.
-          const big = Number(process.env.BIG_UNIT_MB || 8) * 1048576;
-          const sizes = new Map();
-          const folderSize = (rel) => {
-            if (sizes.has(rel)) return sizes.get(rel);
-            let total = 0;
-            const sum = (r) => {
-              let entries;
-              try { entries = fs.readdirSync(path.join(whole, r), { withFileTypes: true }); } catch { return; }
-              for (const d of entries) {
-                const x = path.posix.join(r, d.name);
-                if (d.isDirectory()) sum(x); else { try { total += fs.lstatSync(path.join(whole, x)).size; } catch { /* gone */ } }
-              }
-            };
-            sum(rel);
-            sizes.set(rel, total);
-            return total;
-          };
-          // A font family comes whole, every face (one left out is set in
-          // another, unseen, where a missing file stops TeX), but only in the
-          // forms its builds read it in: XeTeX the OpenType files, pdfTeX the
-          // metrics, Type 1 and encodings. In every form, a repository's copy
-          // was 1,024 MB of fonts out of 1.2 GB, 90 MB of them metrics (afm)
-          // no build opens.
-          const familyTypes = new Map();
-          for (const rel of opened) {
-            const p = rel.split("/");
-            if (p[0] === "texmf-dist" && p[1] === "fonts" && p.length > 5) {
-              if (!familyTypes.has(p[4])) familyTypes.set(p[4], new Set());
-              familyTypes.get(p[4]).add(p[2]);
-            }
-          }
           for (let rel of opened) {
             let stat;
             try { stat = fs.lstatSync(path.join(whole, rel)); } catch { continue; }
@@ -916,17 +731,14 @@ jobs:
               if (!target.startsWith("..")) { add(target); touched.add(target); }
             }
             const p = rel.split("/");
-            // A package comes whole: tex/<format>/<package>/, and bibtex's and
-            // scripts' alike; past BIG_UNIT_MB, its files opened (above).
+            // A package comes whole: tex/<format>/<package>/, and bibtex's and scripts' alike.
             if (p[0] === "texmf-dist" && ["tex", "bibtex", "scripts", "makeindex", "biber"].includes(p[1]) && p.length > 4) {
-              const folder = p.slice(0, 4).join("/");
-              if (folderSize(folder) <= big) walk(folder);
+              walk(p.slice(0, 4).join("/"));
             }
-            // A font family: fonts/<type>/<supplier>/<family>/ for every
-            // supplier, in each type its builds read it in.
+            // A font family in every form: fonts/<type>/<supplier>/<family>/ for every type and supplier.
             if (p[0] === "texmf-dist" && p[1] === "fonts" && p.length > 5 && !walked.has(p[4])) {
               walked.add(p[4]);
-              for (const type of fontTypes.filter((t) => familyTypes.get(p[4]).has(t))) {
+              for (const type of fontTypes) {
                 let suppliers = [];
                 try { suppliers = fs.readdirSync(path.join(whole, "texmf-dist/fonts", type)); } catch { continue; }
                 for (const supplier of suppliers) walk(`texmf-dist/fonts/${type}/${supplier}/${p[4]}`);
@@ -1006,51 +818,43 @@ jobs:
               dropped.push(unit);
             }
           }
-          console.error(`${process.env.COPY_NAME === "PROJ" ? "the project's" : "the repository's"} TeX Live: ${units.size} units, ${(total / 1048576).toFixed(0)} MB` +
+          console.error(`the repository's TeX Live: ${units.size} units, ${(total / 1048576).toFixed(0)} MB` +
             (unscanned.length ? `; ${unscanned.length} only a font scan reached went (${unscanned.slice(0, 8).join(", ")}${unscanned.length > 8 ? ", ..." : ""})` : "") +
             (dropped.length ? `; over ${limit / 1048576} MB, so ${dropped.length} unused longest went (${dropped.slice(0, 8).join(", ")}${dropped.length > 8 ? ", ..." : ""})` : ""));
           fs.writeFileSync("used.tsv", [...units.keys()].sort().map((unit) => `${used.get(unit)}\t${unit}`).join("\n") + "\n");
           console.log([...units.values()].flatMap((u) => u.files).sort().join("\n"));
           // END prune
           NODE
-          { find "$traces" -name lacking.txt -exec cat {} +; cat "$dir/rrd/known.txt" 2>/dev/null; } | sed '/^$/d' | sort -u > known.txt
-          echo "$limitMB" > limit
+          { find traces -name lacking.txt -exec cat {} +; cat ~/texlive-own/rrd/known.txt 2>/dev/null; } | sed '/^$/d' | sort -u > known.txt
+          echo "$OWN_LIMIT_MB" > limit
           # The same files, the same known lacks, the same days of use and
           # the same limit: nothing to keep.
-          if [ -n "$old" ] && cmp -s files.txt "$old" && cmp -s known.txt "$dir/rrd/known.txt" &&
-             cmp -s used.tsv "$dir/rrd/used.tsv" && cmp -s limit "$dir/rrd/limit"; then
-            echo "$name: the copy already holds all of it"; exit 0
+          if [ -n "$old" ] && cmp -s files.txt "$old" && cmp -s known.txt ~/texlive-own/rrd/known.txt &&
+             cmp -s used.tsv ~/texlive-own/rrd/used.tsv && cmp -s limit ~/texlive-own/rrd/limit; then
+            echo "the repository's TeX Live already holds all of it"; exit 0
           fi
-          list="$PWD/files.txt"
-          rm -rf "$dir"
-          mkdir -p "$dir/rrd"
-          (cd ~/texlive && tar -cf - --no-recursion -T "$list") | tar -xf - -C "$dir"
-          cp ~/texlive/rrd/root ~/texlive/rrd/09-texlive-fonts.conf "$dir/rrd/"
-          cp files.txt known.txt used.tsv limit "$dir/rrd/"
+          rm -rf ~/texlive-own
+          mkdir -p ~/texlive-own/rrd
+          (cd ~/texlive && tar -cf - --no-recursion -T "$GITHUB_WORKSPACE/files.txt") | tar -xf - -C ~/texlive-own
+          cp ~/texlive/rrd/root ~/texlive/rrd/09-texlive-fonts.conf ~/texlive-own/rrd/
+          cp files.txt known.txt used.tsv limit ~/texlive-own/rrd/
           # kpathsea searches the trees through ls-R; the copy needs its own.
           bin=$(echo ~/texlive/bin/*-linux)
           for t in texmf-dist texmf-var; do
-            if [ -d "$dir/$t" ]; then PATH="$bin:$PATH" "$bin/mktexlsr" "$dir/$t" > /dev/null 2>&1 || true; fi
+            if [ -d ~/texlive-own/$t ]; then PATH="$bin:$PATH" "$bin/mktexlsr" ~/texlive-own/$t > /dev/null 2>&1 || true; fi
           done
           # Its font cache, built where it runs, as the whole tree's is.
           sudo mkdir -p "$root"
-          sudo mount --bind "$dir" "$root"
-          sudo cp "$dir/rrd/09-texlive-fonts.conf" /etc/fonts/conf.d/09-texlive-fonts.conf
+          sudo mount --bind ~/texlive-own "$root"
+          sudo cp ~/texlive-own/rrd/09-texlive-fonts.conf /etc/fonts/conf.d/09-texlive-fonts.conf
           sudo rm -f /var/cache/fontconfig/*
           sudo fc-cache -s > /dev/null 2>&1 || true
-          mkdir -p "$dir/rrd/fc-cache"
-          cp -p /var/cache/fontconfig/* "$dir/rrd/fc-cache/"
+          mkdir -p ~/texlive-own/rrd/fc-cache
+          cp -p /var/cache/fontconfig/* ~/texlive-own/rrd/fc-cache/
           sudo umount "$root"
-          echo "$name: $(wc -l < files.txt) files, $(du -sh "$dir" | cut -f1)"
-          echo "${name}_NEW_KEY=${prefix}$(cat files.txt known.txt used.tsv limit | sha256sum | cut -c1-16)" >> "$GITHUB_ENV"
-          if [ -n "$oldKey" ]; then echo "${name}_OLD_KEY=$oldKey" >> "$GITHUB_ENV"; fi
-          )
-          rebuild ~/texlive-own "$GITHUB_WORKSPACE/traces" "$OWN_LIMIT_MB" "$OWN_PREFIX" "$OWN_KEY" OWN
-          # The project's: from its own builds' traces, when it has any, or
-          # to prune the copy it has.
-          if [ -n "$(find proj-traces -name trace.txt)" ] || [ -n "$PROJ_KEY" ]; then
-            rebuild ~/texlive-proj "$GITHUB_WORKSPACE/proj-traces" "$PROJ_LIMIT_MB" "$PROJ_KEY_PREFIX" "$PROJ_KEY" PROJ
-          fi
+          echo "the repository's TeX Live: $(wc -l < files.txt) files, $(du -sh ~/texlive-own | cut -f1)"
+          echo "OWN_NEW_KEY=${OWN_PREFIX}$(cat files.txt known.txt used.tsv limit | sha256sum | cut -c1-16)" >> "$GITHUB_ENV"
+          if [ -n "$OWN_KEY" ]; then echo "OWN_OLD_KEY=$OWN_KEY" >> "$GITHUB_ENV"; fi
 
       - name: Keep the repository's TeX Live in the cache
         if: env.OWN_NEW_KEY != ''
@@ -1062,14 +866,3 @@ jobs:
       - name: Drop its older copy
         if: env.OWN_NEW_KEY != '' && env.OWN_OLD_KEY != '' && env.OWN_OLD_KEY != env.OWN_NEW_KEY
         run: gh cache delete "$OWN_OLD_KEY" -R "$REPO" || true
-
-      - name: Keep the project's TeX Live in the cache
-        if: env.PROJ_NEW_KEY != ''
-        uses: actions/cache/save@v4
-        with:
-          path: ~/texlive-proj
-          key: ${{ env.PROJ_NEW_KEY }}
-
-      - name: Drop the project's older copy
-        if: env.PROJ_NEW_KEY != '' && env.PROJ_OLD_KEY != '' && env.PROJ_OLD_KEY != env.PROJ_NEW_KEY
-        run: gh cache delete "$PROJ_OLD_KEY" -R "$REPO" || true

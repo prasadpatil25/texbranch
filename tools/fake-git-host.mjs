@@ -424,10 +424,7 @@ export function createFakeGitHost({ owner = "smoke", repo = "rrd", login = "smok
     const pdf = tinyPdf(`GitHub build ${build}`);
     const log = `This is pdfTeX, Version 3.141592653-2.6-1.40.29 (TeX Live 2026) (fake runner)\n` +
       `(./${main}\n)\nOutput written on ${job}.pdf (1 page, ${pdf.length} bytes).\nTranscript written on ${job}.log.\n`;
-    // The image as the workflow records a tree from the Actions cache
-    // (`$(image) from the Actions cache`), the page's pin in it.
-    const record = { build, branch, commit: source.head, main, compiler, image: `texlive/texlive:${run.inputs.image} from the Actions cache`,
-      source: "cache", cache: "hit", xref: [],
+    const record = { build, branch, commit: source.head, main, compiler, image: "fake", source: "cache", cache: "hit",
       texlive: "TeX Live (https://tug.org/texlive) version 2026", engine: "pdfTeX (fake runner)",
       latexmk: 0, pdf: true, ms: { checkout: 900, pull: 400, compile: 700, job: 2100 } };
     const files = [

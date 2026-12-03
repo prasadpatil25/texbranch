@@ -197,7 +197,7 @@ Get-ChildItem src/test*.mjs | ForEach-Object { node $_.FullName }   # all of the
 Each prints `N passed, 0 failed` and exits non-zero on failure. There is no
 shared test library: each file defines its own `check(name, ok, detail)` /
 `eq` / `same` helpers and a header comment saying why the suite exists. Follow
-that shape when adding one. Current state: 60 suites, 4332 assertions, no
+that shape when adding one. Current state: 60 suites, 4310 assertions, no
 network, no tokens (`test-fake-github.mjs` self-skips with a reason when there
 is no POSIX shell; `test-tex-xz.mjs` compares with the system's `xz` -- Git
 Bash has one, PowerShell's PATH usually not -- and without it runs 5 of its
@@ -811,17 +811,7 @@ takes 1-2 s: the page noticed a finished job 4-6 s late at 4 s a poll,
 and read its outputs in eight requests in a row, 4.2 s; now 0-2 s and
 1.9 s, and the build 24.6-26.0 s → 19.0-22.3 s from the dispatch. The
 rest is GitHub's: the dispatch (1.6 s), a runner (3.5-4 s) and the job
-(11-16 s). **A compile with nothing changed builds nothing**
-(`lastBuildIfCurrent()` in `src/tex/actions.js`): the last build on
-`<branch>-pdf` is the answer when it compiled the same main document,
-compiler, pinned image and label documents (`xref`), worked (latexmk's 0,
-a PDF), and compiled the project's files as they are -- the head, or a
-commit with the same project folder id (`sameProjectFiles()` in
-`src/tex/project.js`: a machine sync moves the head, not the project).
-Eight requests, about a second, where a dispatch was a whole build (28 s
-on the sandbox, 2-3 s of it TeX); Clean always builds. The preview's
-"last GitHub build's PDF" is current by the same test, not by the commit
-alone.
+(11-16 s).
 
 Two things make a build fast, both the workflow's. **The repository's own
 TeX Live**: a build on the whole tree (4.9 GB, 2.2 GB in the cache, 35-80 s
@@ -853,42 +843,7 @@ same day go largest first. The copy records the limit it was pruned under
 (`rrd/limit`), and a build that restores a copy without it starts the
 rebuild once, traced or not, so a copy made before the rule shrinks by
 itself. Run on that repository's twelve traces, the rule kept 21 font
-families where the old one kept 423. **Each project has a copy of its own**
-(`PROJ_PREFIX`, named by the branch's hash), made from its own builds'
-traces (`project.txt` in each trace) beside the repository's, which serves
-a project's first builds; a build restores the project's, else the
-repository's, else the whole tree, and any build not on its project's copy
-is traced. Every build restored the one copy of every document's needs
-(508 MB in the sandbox's cache, 11 s), where one document needs 20-85 MB
-(measured on five kinds). **And a unit is what builds read of it**: a
-package folder over `BIG_UNIT_MB` (8) comes as its files opened (ConTeXt's
-43.5 MB base folder came whole for the one file the graphics driver reads),
-and a font family comes with every face but only in the forms its builds
-read (OpenType for XeTeX; metrics, Type 1 and encodings for pdfTeX), never
-fewer faces, which fontconfig would replace unseen; pdfTeX's "cannot open
-... font file" and "cannot open encoding file" are lacks (`lacking()`), so
-a family read before only for its metrics falls back once. The copies are
-`-v2-`, so every repository starts them again. Measured on the sandbox
-(`tools/actions-spike.mjs --source cache`, three samples, three rounds):
-copies of 11.6, 47.2 and 67.4 MiB and the repository's of 109 MiB, where
-it was 508; TeX Live restored in 0.0-4.2 s where it took 11 s; from the
-dispatch to the PDF 15-22 s for the two articles and 22-35 s for the
-XeLaTeX poster after the first round, which built on the whole tree
-(65-105 s). **The whole tree is kept as one squashfs image**
-(`FULL_KEY`, `-sqfs-v5`), mounted read-only at `~/texlive` (`whole_tree()`,
-and the rebuild job's mount step), where the cache kept an archive of its
-193,509 files: unpacked file by file it took 26-61 s on the runners (80 s
-in all on a user's thesis that wanted `appendix.sty`). Measured on the
-sandbox: the image restored and mounted in about 30 s on a fast runner and
-48 s on a slow one (14 s download, 21.5 s writing the 2 GB file, 12 s the
-mount itself), against 55-80 s. A repository with the older archive
-(`FULL_KEY_V4`) makes the image from it once (63 s, then 14 s to keep it),
-rather than copy the tree out of the Docker image again; the image is
-made at zstd level 3 (4.5 s for a 1.2 GB copy where 15 took 39 s, 2.5%
-bigger). A build that falls back says what the copy lacked and how long
-each part took (`lacked`, `ms.first`, `ms.whole` in `build.json`): the
-page's log had counted the restore as the compile (93.6 s, 80 of it the
-restore). A dispatch the repository's workflow refuses
+families where the old one kept 423. A dispatch the repository's workflow refuses
 for an input it does not declare (older than the page, the update
 declined) says so and makes the next compile ask again (`outdated` on
 `BuildError`). **What the last compile

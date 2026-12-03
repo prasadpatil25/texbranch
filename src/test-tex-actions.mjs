@@ -20,13 +20,9 @@ import {
   ActionsBuilder, BuildError, pdfRef, supportsActions, buildId, WORKFLOW_PATH, WORKFLOW_FILE,
   BUILD_COMPILERS, IMAGE, SOURCE, pdfRefProblem
 } from "./tex/actions.js";
-import http from "node:http";
 import { createHost } from "./host/index.js";
 import { toBase64 } from "./host/adapter.js";
 import { projectsOf } from "./tex/projects.js";
-import { commit as projectCommit, projectIndexAt } from "./tex/project.js";
-import { blobId } from "./core/objectid.js";
-import { createFakeGitHost } from "../tools/fake-git-host.mjs";
 
 let passed = 0, failed = 0;
 const failures = [];
@@ -214,7 +210,7 @@ console.log("the workflow file and what the page sends");
       else scripts.push({ lines: [run[2]] });
     }
   }
-  eq("the workflow's twelve scripts were found", scripts.length, 12);
+  eq("the workflow's nine scripts were found", scripts.length, 9);
   check("no script has an expression spliced into it", scripts.every((s) => !s.lines.join("\n").includes("${{")));
   for (const compiler of BUILD_COMPILERS) {
     check(`it knows ${compiler}`, new RegExp(`${compiler}\\)\\s+echo "LATEXMK_ENGINE=`).test(WORKFLOW));
@@ -227,10 +223,9 @@ console.log("the workflow file and what the page sends");
   const at = (name) => stepNames.indexOf(name);
   check("the whole tree is kept in the cache before the compile",
         at("Keep the whole of TeX Live in the cache") >= 0 && at("Keep the whole of TeX Live in the cache") < at("Compile"));
-  check("the repository's own copy and the project's are rebuilt after the PDF is published",
-        at("Publish to <branch>-pdf") < at("Rebuild the repository's TeX Live and the project's") &&
-        at("Rebuild the repository's TeX Live and the project's") < at("Keep the repository's TeX Live in the cache") &&
-        at("Rebuild the repository's TeX Live and the project's") < at("Keep the project's TeX Live in the cache"));
+  check("the repository's own copy is rebuilt after the PDF is published",
+        at("Publish to <branch>-pdf") < at("Rebuild the repository's TeX Live") &&
+        at("Rebuild the repository's TeX Live") < at("Keep the repository's TeX Live in the cache"));
   check("what a compile wrote is published under state/ for the next build", /out\/state\//.test(WORKFLOW) &&
         /git -C "\$prev" archive FETCH_HEAD state/.test(WORKFLOW));
   // latexmk keeps a record of the failed run and, with the sources unchanged, answered a
@@ -395,82 +390,13 @@ console.log("the repository's TeX Live stays under its limit");
     rmSync(temp, { recursive: true, force: true });
   }
   check("the copy is kept again when only the days or the limit moved, under a key that names them",
-    WORKFLOW.includes('cmp -s used.tsv "$dir/rrd/used.tsv"') && WORKFLOW.includes('cmp -s limit "$dir/rrd/limit"') &&
-    WORKFLOW.includes("cat files.txt known.txt used.tsv limit | sha256sum") && WORKFLOW.includes('cp files.txt known.txt used.tsv limit "$dir/rrd/"'));
+    WORKFLOW.includes("cmp -s used.tsv ~/texlive-own/rrd/used.tsv") && WORKFLOW.includes("cmp -s limit ~/texlive-own/rrd/limit") &&
+    WORKFLOW.includes("cat files.txt known.txt used.tsv limit | sha256sum") && WORKFLOW.includes("cp files.txt known.txt used.tsv limit ~/texlive-own/rrd/"));
   check("a copy not pruned under this limit is rebuilt after the build that restored it, traced or not",
     WORKFLOW.includes(`[ "$(cat ~/texlive-own/rrd/limit 2>/dev/null)" != "$OWN_LIMIT_MB" ]`) &&
     WORKFLOW.includes("prune: ${{ steps.get.outputs.prune }}") &&
     WORKFLOW.includes("if: (needs.compile.outputs.traced == '1' || needs.compile.outputs.prune == '1') && inputs.source == 'cache'") &&
     /^ {2}OWN_LIMIT_MB: 1024$/m.test(WORKFLOW));
-}
-
-console.log("what a copy takes of a unit");
-{
-  // Measured on five kinds of document: ConTeXt's 43.5 MB base folder came
-  // whole into every pdfLaTeX document's copy for one file the graphics
-  // driver reads, and font families in every form made a repository's copy
-  // 1,024 MB of fonts out of 1.2 GB.
-  const dedent = (text) => text.split("\n").map((line) => line.replace(/^ {10}/, "")).join("\n");
-  const script = dedent(WORKFLOW.match(/<<'NODE'\n([\s\S]*?)\n {10}NODE\n/)[1]);
-  const { mkdtempSync, mkdirSync, writeFileSync: write, rmSync } = await import("node:fs");
-  const { tmpdir } = await import("node:os");
-  const { join, dirname } = await import("node:path");
-  const { spawnSync } = await import("node:child_process");
-  const temp = mkdtempSync(join(tmpdir(), "rrd-units-"));
-  try {
-    const tree = join(temp, "texlive");
-    const put = (rel, size = 100) => { mkdirSync(dirname(join(tree, rel)), { recursive: true }); write(join(tree, rel), Buffer.alloc(size)); };
-    put("texmf.cnf", 10);
-    put("texmf-dist/web2c/texmf.cnf", 10);
-    put("texmf-dist/tex/context/base/mkii/supp-pdf.mkii", 100);   // what the graphics driver reads
-    put("texmf-dist/tex/context/base/mkiv/huge.lua", 4000);       // the rest of a big folder
-    put("texmf-dist/tex/latex/small/small.sty", 100);
-    put("texmf-dist/tex/latex/small/small-helper.def", 100);      // a small package comes whole
-    put("texmf-dist/fonts/opentype/public/fira/FiraSans-Regular.otf");
-    put("texmf-dist/fonts/opentype/public/fira/FiraSans-Bold.otf");   // a face no build used yet
-    put("texmf-dist/fonts/type1/public/fira/FiraSans-Regular.pfb");   // a form XeTeX never reads
-    put("texmf-dist/fonts/afm/public/fira/FiraSans-Regular.afm");
-    put("texmf-dist/fonts/tfm/public/cm/cmr10.tfm");
-    put("texmf-dist/fonts/type1/public/amsfonts/cm/cmr10.pfb");
-    const ROOT = "/usr/local/texlive/2026";
-    const open = (rel) => `openat(AT_FDCWD, "${ROOT}/${rel}", O_RDONLY) = 3`;
-    mkdirSync(join(temp, "traces", "1"), { recursive: true });
-    write(join(temp, "traces", "1", "trace.txt"), [
-      open("texmf-dist/tex/context/base/mkii/supp-pdf.mkii"), open("texmf-dist/tex/latex/small/small.sty"),
-      open("texmf-dist/fonts/opentype/public/fira/FiraSans-Regular.otf"), open("texmf-dist/fonts/tfm/public/cm/cmr10.tfm")
-    ].join("\n") + "\n");
-    // A 1 KiB limit for a unit, so the 4 KB folder is big and the 200 B one is not.
-    const run = spawnSync(process.execPath, ["-", ROOT, tree, join(temp, "traces"), "", ""], {
-      input: script, cwd: temp, encoding: "utf8", env: { ...process.env, OWN_LIMIT_MB: "10", BIG_UNIT_MB: String(1024 / 1048576) }
-    });
-    const got = run.stdout.trim().split("\n");
-    check("a package folder past the limit comes as the file opened", run.status === 0 &&
-      got.includes("texmf-dist/tex/context/base/mkii/supp-pdf.mkii") && !got.includes("texmf-dist/tex/context/base/mkiv/huge.lua"), run.stderr + run.stdout);
-    check("a small one comes whole", got.includes("texmf-dist/tex/latex/small/small-helper.def"), run.stdout);
-    check("a font family comes with every face, in the form read: OpenType for XeTeX",
-      got.includes("texmf-dist/fonts/opentype/public/fira/FiraSans-Bold.otf") &&
-      !got.includes("texmf-dist/fonts/type1/public/fira/FiraSans-Regular.pfb") && !got.includes("texmf-dist/fonts/afm/public/fira/FiraSans-Regular.afm"), run.stdout);
-    check("and a metric read leaves out the family's Type 1 until a build reads that",
-      got.includes("texmf-dist/fonts/tfm/public/cm/cmr10.tfm") && !got.includes("texmf-dist/fonts/type1/public/amsfonts/cm/cmr10.pfb"), run.stdout);
-  } finally {
-    rmSync(temp, { recursive: true, force: true });
-  }
-  // The project's own copy first, the repository's for its first builds, then the whole tree.
-  const steps = [...WORKFLOW.matchAll(/^ {6}- name: (.+)$/gm)].map((m) => m[1]);
-  const first = (name) => steps.indexOf(name);
-  check("a build restores the project's copy, then the repository's, then the whole tree",
-    first("Restore the project's TeX Live") >= 0 && first("Restore the project's TeX Live") < first("Restore the repository's TeX Live") &&
-    WORKFLOW.includes("if: inputs.source == 'cache' && inputs.clean == '' && steps.proj.outputs.cache-matched-key == ''") &&
-    WORKFLOW.includes("if: inputs.source == 'cache' && steps.proj.outputs.cache-matched-key == '' && (steps.own.outputs.cache-matched-key == '' || inputs.clean != '')"));
-  check("the project's copy is named by its branch, hashed",
-    WORKFLOW.includes(`echo "PROJ_KEY_PREFIX=\${PROJ_PREFIX}$(printf '%s' "$BRANCH" | sha256sum | cut -c1-16)-" >> "$GITHUB_ENV"`) &&
-    /^ {2}PROJ_PREFIX: rrd-texlive-\$\{\{ inputs\.image \}\}-proj-v2-$/m.test(WORKFLOW) && /^ {2}OWN_PREFIX: rrd-texlive-\$\{\{ inputs\.image \}\}-own-v2-$/m.test(WORKFLOW));
-  check("a build on anything but its project's copy is traced, and says whose it was",
-    WORKFLOW.includes(`[ "$SOURCE" = cache ] && [ "$TREE" != proj ] && command -v strace > /dev/null && traced=1`) &&
-    WORKFLOW.includes(`echo "$PROJ_KEY_PREFIX" > "$RUNNER_TEMP/rrd-trace/project.txt"`));
-  check("the rebuild makes the project's copy from that project's traces alone",
-    WORKFLOW.includes(`if [ "$(cat "$d/project.txt" 2>/dev/null)" = "$proj" ]; then cp -r "$d" proj-traces/; fi`) &&
-    WORKFLOW.includes(`rebuild ~/texlive-proj "$GITHUB_WORKSPACE/proj-traces" "$PROJ_LIMIT_MB" "$PROJ_KEY_PREFIX" "$PROJ_KEY" PROJ`));
 }
 
 console.log("a build that failed on what the last build left");
@@ -527,69 +453,6 @@ console.log("a build that failed on what the last build left");
     eq("and still does beside a font missing", both.runs, ["run 1", "run 2 again"]);
     const ok = attempt(0, [broken]);
     eq("a compile that worked is not run again", ok.runs, ["run 1"]);
-
-    // The workflow's lacking(), on pdfTeX's own words for a font file a copy
-    // lacks: a family is kept in the forms its builds read, and one loaded
-    // before only for its metrics needs its outlines once a glyph is set.
-    const lackingFn = WORKFLOW.match(/\n( {10}lacking\(\) \{\n[\s\S]*?\n {10}\}\n)/)[1]
-      .split("\n").map((line) => line.replace(/^ {10}/, "")).join("\n");
-    const dir = mkdtempSync(join(tmpdir(), "rrd-lacking-"));
-    try {
-      write(join(dir, "latexmk.out"), [
-        "!pdfTeX error: pdflatex (file ecrm1000.pfb): cannot open Type 1 font file for reading",
-        "!pdfTeX error: pdflatex (file cm-super-t1.enc): cannot open encoding file for reading",
-        "Output written on main.pdf (1 page)."
-      ].join("\n") + "\n");
-      const r = spawnSync(shell, [], { cwd: dir, encoding: "utf8",
-        input: ["RUNNER_TEMP=.", "JOB_DIR=.", "JOB=main", ": > xref-jobs.txt", "mkdir -p work/project", lackingFn, "lacking"].join("\n") + "\n" });
-      const said = r.stdout.trim().split("\n").filter(Boolean);
-      eq("a Type 1 font file or an encoding the copy lacks is a lack: the build compiles on the whole tree",
-         said.map((l) => /cannot open (Type 1 font|encoding) file/.test(l)), [true, true]);
-    } finally {
-      try { rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }); } catch { /* left in tmp */ }
-    }
-
-    // The workflow's whole_tree: the cache's image is mounted, and a tree
-    // that came any other way (an older workflow's archive of its files,
-    // or copied out of the Docker image) is made the image for the cache.
-    // Unpacked file by file, the whole tree took 26-61 s on the runners.
-    const wholeFn = WORKFLOW.match(/\n( {10}whole_tree\(\) \{\n[\s\S]*?\n {10}\}\n)/)[1]
-      .split("\n").map((line) => line.replace(/^ {10}/, "")).join("\n");
-    const whole = (setup) => {
-      const at = mkdtempSync(join(tmpdir(), "rrd-whole-"));
-      try {
-        const stubs = [
-          'HOME="$PWD/home"; mkdir -p "$HOME"',
-          `setenv() { echo "$1=$2" >> env.out; }`,
-          "image() { echo img; }",
-          `mount_tree() { echo "mount_tree $1" >> calls.out; }`,
-          `sudo() { echo "sudo $*" >> calls.out; if [ "$1" = mount ]; then mkdir -p "$HOME/texlive/rrd"; : > "$HOME/.mounted"; fi; }`,
-          `mountpoint() { [ -f "$HOME/.mounted" ]; }`,
-          `mksquashfs() { echo "mksquashfs $*" >> calls.out; }`,
-          `docker() { echo "docker $1" >> calls.out; case "$1" in run) echo /usr/local/texlive/2026 ;; create) echo cid ;; cp) mkdir -p "$3" ;; esac; }`,
-          "command() { return 0; }"
-        ];
-        const r = spawnSync(shell, [], { cwd: at, encoding: "utf8",
-          input: [...stubs, setup, wholeFn, "whole_tree"].join("\n") + "\n" });
-        const lines = (f) => (existsSync(join(at, f)) ? read(join(at, f), "utf8").split("\n").filter(Boolean) : []);
-        return { status: r.status, err: r.stderr, calls: lines("calls.out"), env: lines("env.out") };
-      } finally {
-        try { rmSync(at, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }); } catch { /* left in tmp */ }
-      }
-    };
-    const mounted = whole('mkdir -p "$HOME/texlive-image" && : > "$HOME/texlive-image/whole.sqfs"');
-    check("the cache's image is mounted read-only, nothing unpacked or remade",
-      mounted.status === 0 && mounted.calls.some((c) => /^sudo mount -t squashfs -o loop,ro .*texlive-image\/whole\.sqfs .*\/texlive$/.test(c)) &&
-      !mounted.calls.some((c) => /^(mksquashfs|docker)/.test(c)) && !mounted.env.includes("FULL_MISS=1") && mounted.env.includes("TREE=whole"),
-      JSON.stringify(mounted));
-    const archived = whole('mkdir -p "$HOME/texlive/rrd"');
-    check("an older workflow's archive, unpacked, is made the image once and kept (FULL_MISS)",
-      archived.calls.some((c) => /^mksquashfs .*\/texlive .*\/texlive-image\/whole\.sqfs -comp zstd -Xcompression-level 3 /.test(c)) &&
-      !archived.calls.some((c) => /^docker/.test(c)) && archived.env.includes("FULL_MISS=1"), JSON.stringify(archived));
-    const fresh = whole(":");
-    check("with neither, the tree comes out of the Docker image and is made the image",
-      fresh.calls.some((c) => c === "docker pull") && fresh.calls.some((c) => /^mksquashfs /.test(c)) && fresh.env.includes("FULL_MISS=1"),
-      JSON.stringify(fresh));
 
     // run_latexmk, with tex printing what it was handed.
     const latexmk = WORKFLOW.match(/\n( {10}run_latexmk\(\) \{\n[\s\S]*?\n {10}\}\n)/)[1]
@@ -827,66 +690,6 @@ console.log("builds that give no PDF");
     () => new ActionsBuilder(slow, { workflow: WORKFLOW, pollMs: 1000, timeoutMs: 5000, now: () => clock,
       sleep: async (ms) => { clock += ms; } }).build({ branch: "p", main: "main.tex", compiler: "pdflatex" }),
     (err) => err.kind === "timeout" && err.buildFailed && slow.cancelled === 100);
-}
-
-// Compile with nothing changed dispatched a whole build (about 30 s on
-// github.com) for the PDF already on <branch>-pdf. The last build is the
-// answer when it compiled this document, this compiler, this image, the same
-// label documents, worked, and compiled the project's files as they are --
-// a machine sync since moves the head, not the project folder. Checked on
-// the in-memory GitHub, whose contents listing, trees and commits are
-// GitHub's shapes.
-console.log("the last build, when nothing changed");
-{
-  const fake = createFakeGitHost({ owner: "me", repo: "papers", login: "me" });
-  const server = http.createServer((req, res) => fake.handle(req, res, req.url));
-  await new Promise((r) => server.listen(0, "127.0.0.1", r));
-  try {
-    const host = createHost("github", { token: "t", owner: "me", repo: "papers", endpoint: `http://127.0.0.1:${server.address().port}` });
-    const builder = new ActionsBuilder(host, { workflow: "unused here" });
-    const first = await projectCommit(host, { branch: "paper", index: new Map(), writes: [{ path: "main.tex", bytes: encode("one\n") }] });
-    const file = async (path, text) => { const bytes = typeof text === "string" ? encode(text) : text; return { path, bytes, id: await blobId(bytes) }; };
-    async function landBuild(record) {
-      const prior = await host.resolveRef("paper-pdf");
-      await host.commit({ branch: "paper-pdf", message: `build: ${record.main} (${record.compiler}) from ${record.commit}`, parent: prior ? prior.commit : null,
-        branchExists: !!prior, files: [await file("build.json", JSON.stringify(record)), await file("main.pdf", "%PDF-1.5 built"),
-          await file("main.log", "This is pdfTeX\n"), await file("main.synctex.gz", new Uint8Array([31, 139])), await file("latexmk.txt", "ok\n")] });
-    }
-    const ok = { build: "b1", branch: "paper", main: "main.tex", compiler: "pdflatex", latexmk: 0, pdf: true,
-      image: `texlive/texlive@${IMAGE.slice(IMAGE.indexOf("sha256:"))}`, commit: first.commit, xref: [] };
-    const ask = (more = {}) => builder.lastBuildIfCurrent({ branch: "paper", main: "main.tex", compiler: "pdflatex", ...more });
-
-    eq("no build yet: nothing to reuse", await ask(), null);
-    await landBuild(ok);
-    const before = host.requestCount;
-    const same = await ask();
-    eq("a build of the head is reused: its PDF, log and synctex, marked reused",
-       [same && new TextDecoder().decode(same.pdf), same && same.log, same && same.synctex.length, same && same.reused, same && same.record.build],
-       ["%PDF-1.5 built", "This is pdfTeX\n", 2, true, "b1"]);
-    eq("asked in eight requests: the -pdf listing and the head together, the record, the four files", host.requestCount - before, 8);
-
-    // A machine sync: the head moves, the project folder does not.
-    const head = await host.resolveRef("paper");
-    const tree = await host.readTree(head.tree);
-    const manifest = await file("manifest.json", "{}");
-    await host.commit({ branch: "paper", message: "sync 1: 1 chunk", parent: head.commit, branchExists: true,
-      files: [...tree.map((e) => ({ path: e.path, id: e.id, skipUpload: true })), manifest] });
-    check("after a machine sync the head is not the build's, and the build still answers", (await host.resolveRef("paper")).commit !== first.commit && !!(await ask()));
-
-    eq("another main document, another compiler, a clean compile: a build",
-       [await ask({ main: "other.tex" }), await ask({ compiler: "xelatex" }), await ask({ clean: true })], [null, null, null]);
-    eq("another set of documents compiled first for their labels: a build", await ask({ xref: [{ job: "supplement", file: "xref-S.tex" }] }), null);
-    await landBuild({ ...ok, build: "b2", latexmk: 12 });
-    eq("a build that failed is not reused", await ask(), null);
-    await landBuild({ ...ok, build: "b3", image: "texlive/texlive@sha256:0000" });
-    eq("nor one on another image than the page pins", await ask(), null);
-    await landBuild({ ...ok, build: "b4" });
-    check("the same build again answers", !!(await ask()));
-    await projectCommit(host, { branch: "paper", index: await projectIndexAt(host, await host.resolveRef("paper")), writes: [{ path: "main.tex", bytes: encode("two\n") }] });
-    eq("an edit since: a build", await ask(), null);
-  } finally {
-    server.close();
-  }
 }
 
 // The workflow force-pushes <branch>-pdf. A project named "notes-pdf"

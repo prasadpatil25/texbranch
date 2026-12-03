@@ -493,6 +493,8 @@ jobs:
             if [ -n "$new" ]; then
               echo "the repository's TeX Live lacks what this build needs:"
               echo "$new" | head -n 5
+              # For build.json: the page names what was lacking.
+              echo "$new" > "$RUNNER_TEMP/lacked.txt"
               setenv NEED_WHOLE 1
             fi
           fi
@@ -509,7 +511,11 @@ jobs:
         if: env.NEED_WHOLE == '1'
         run: |
           . "$RUNNER_TEMP/rrd.sh"
+          # The compile on the copy ended at T_COMPILE; the whole tree, restored
+          # by the step before and mounted here, is ready at T_WHOLE.
+          setenv T_FIRST "$T_COMPILE"
           whole_tree
+          setenv T_WHOLE "$(now)"
           # The carried files came from a build on the same sources; they stay.
           compile_once again
           tail -n 40 latexmk.out
@@ -554,8 +560,16 @@ jobs:
               xref: fs.readFileSync(e.RUNNER_TEMP + "/xref-out.jsonl", "utf8").split("\n").filter(Boolean).map(JSON.parse),
               texlive: tl, engine,
               latexmk: n("LATEXMK_CODE"), pdf: fs.existsSync("out/" + e.JOB + ".pdf"),
+              // What the copy lacked, and the fallback apart: the compile on the
+              // copy (first), the whole tree made ready (whole), and the
+              // compile on it. compile counted all three, a restore in it
+              // (a thesis that wanted appendix.sty: 93.6 s, 80 s the restore).
+              lacked: fs.existsSync(e.RUNNER_TEMP + "/lacked.txt")
+                ? fs.readFileSync(e.RUNNER_TEMP + "/lacked.txt", "utf8").split("\n").filter(Boolean).slice(0, 5) : [],
               ms: { checkout: n("T_CHECKOUT") - n("T_START"), pull: n("T_PULL") - n("T_CHECKOUT"),
-                    compile: n("T_COMPILE") - n("T_PULL"), job: Number(process.argv[3]) - n("T_START") }
+                    compile: n("T_COMPILE") - (e.T_WHOLE ? n("T_WHOLE") : n("T_PULL")),
+                    ...(e.T_WHOLE ? { first: n("T_FIRST") - n("T_PULL"), whole: n("T_WHOLE") - n("T_FIRST") } : {}),
+                    job: Number(process.argv[3]) - n("T_START") }
             }, null, 2));
           ' "$head" "$digest" "$T_PUBLISH" > out/build.json
           cat out/build.json

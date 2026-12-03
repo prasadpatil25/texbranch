@@ -197,7 +197,7 @@ Get-ChildItem src/test*.mjs | ForEach-Object { node $_.FullName }   # all of the
 Each prints `N passed, 0 failed` and exits non-zero on failure. There is no
 shared test library: each file defines its own `check(name, ok, detail)` /
 `eq` / `same` helpers and a header comment saying why the suite exists. Follow
-that shape when adding one. Current state: 60 suites, 4310 assertions, no
+that shape when adding one. Current state: 60 suites, 4323 assertions, no
 network, no tokens (`test-fake-github.mjs` self-skips with a reason when there
 is no POSIX shell; `test-tex-xz.mjs` compares with the system's `xz` -- Git
 Bash has one, PowerShell's PATH usually not -- and without it runs 5 of its
@@ -811,7 +811,23 @@ takes 1-2 s: the page noticed a finished job 4-6 s late at 4 s a poll,
 and read its outputs in eight requests in a row, 4.2 s; now 0-2 s and
 1.9 s, and the build 24.6-26.0 s → 19.0-22.3 s from the dispatch. The
 rest is GitHub's: the dispatch (1.6 s), a runner (3.5-4 s) and the job
-(11-16 s).
+(11-16 s). **A compile with nothing changed builds nothing**
+(`lastBuildIfCurrent()` in `src/tex/actions.js`): the last build on
+`<branch>-pdf` is the answer when it compiled the same main document,
+compiler, pinned image and label documents (`xref`), worked (latexmk's 0,
+a PDF), and compiled the project's files as they are -- the head, or a
+commit with the same project folder id (`sameProjectFiles()` in
+`src/tex/project.js`: a machine sync moves the head, not the project).
+Eight requests, about a second, where a dispatch was a whole build (28 s
+on the sandbox, 2-3 s of it TeX); Clean always builds. The preview's
+"last GitHub build's PDF" is current by the same test, not by the commit
+alone. **A build that falls back says why and where its time went**:
+`build.json` names what the repository's copy lacked (`lacked`) and times
+the fallback apart (`ms.first`, the compile on the copy; `ms.whole`, the
+whole tree's restore; `ms.compile`, the compile on it), and the page's log
+names each missing file once. It had counted the restore as the compile:
+"the compile 93.6 s" for a thesis that wanted `appendix.sty`, 80 s of it
+restoring the whole tree.
 
 Two things make a build fast, both the workflow's. **The repository's own
 TeX Live**: a build on the whole tree (4.9 GB, 2.2 GB in the cache, 35-80 s

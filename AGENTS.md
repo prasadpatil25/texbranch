@@ -197,7 +197,7 @@ Get-ChildItem src/test*.mjs | ForEach-Object { node $_.FullName }   # all of the
 Each prints `N passed, 0 failed` and exits non-zero on failure. There is no
 shared test library: each file defines its own `check(name, ok, detail)` /
 `eq` / `same` helpers and a header comment saying why the suite exists. Follow
-that shape when adding one. Current state: 60 suites, 4329 assertions, no
+that shape when adding one. Current state: 60 suites, 4320 assertions, no
 network, no tokens (`test-fake-github.mjs` self-skips with a reason when there
 is no POSIX shell; `test-tex-xz.mjs` compares with the system's `xz` -- Git
 Bash has one, PowerShell's PATH usually not -- and without it runs 5 of its
@@ -853,28 +853,7 @@ same day go largest first. The copy records the limit it was pruned under
 (`rrd/limit`), and a build that restores a copy without it starts the
 rebuild once, traced or not, so a copy made before the rule shrinks by
 itself. Run on that repository's twelve traces, the rule kept 21 font
-families where the old one kept 423. **Each project has a copy of its own**
-(`PROJ_PREFIX`, named by the branch's hash), made from its own builds'
-traces (`project.txt` in each trace) beside the repository's, which serves
-a project's first builds; a build restores the project's, else the
-repository's, else the whole tree, and any build not on its project's copy
-is traced. Every build restored the one copy of every document's needs
-(508 MB in the sandbox's cache, 11 s), where one document needs 20-85 MB
-(measured on five kinds). **And a unit is what builds read of it**: a
-package folder over `BIG_UNIT_MB` (8) comes as its files opened (ConTeXt's
-43.5 MB base folder came whole for the one file the graphics driver reads),
-and a font family comes with every face but only in the forms its builds
-read (OpenType for XeTeX; metrics, Type 1 and encodings for pdfTeX), never
-fewer faces, which fontconfig would replace unseen; pdfTeX's "cannot open
-... font file" and "cannot open encoding file" are lacks (`lacking()`), so
-a family read before only for its metrics falls back once. The copies are
-`-v2-`, so every repository starts them again. Measured on the sandbox
-(`tools/actions-spike.mjs --source cache`, three samples, three rounds):
-copies of 11.6, 47.2 and 67.4 MiB and the repository's of 109 MiB, where
-it was 508; TeX Live restored in 0.0-4.2 s where it took 11 s; from the
-dispatch to the PDF 15-22 s for the two articles and 22-35 s for the
-XeLaTeX poster after the first round, which built on the whole tree
-(65-105 s). A dispatch the repository's workflow refuses
+families where the old one kept 423. A dispatch the repository's workflow refuses
 for an input it does not declare (older than the page, the update
 declined) says so and makes the next compile ask again (`outdated` on
 `BuildError`). **What the last compile

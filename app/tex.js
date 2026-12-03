@@ -5209,8 +5209,9 @@ async function runCompile({ onlyIfCurrent = false } = {}) {
       const runner = out.record.ms || {};
       const s = (value) => value == null ? "?" : (value / 1000).toFixed(1);
       const record = out.record;
-      const copies = { proj: "this project's own copy of TeX Live", own: "the repository's own copy of TeX Live" };
-      const tree = copies[record.tree] ? (record.whole ? `${copies[record.tree]}, which lacked something, then the whole of it` : copies[record.tree])
+      const tree = record.tree === "own" ? (record.whole
+        ? "the repository's own copy of TeX Live, which lacked something, then the whole of it"
+        : "the repository's own copy of TeX Live")
         : record.tree === "whole" ? "the whole of TeX Live" : "TeX Live's image";
       if (out.reused) log(`GitHub build: the last build's PDF read back in ${s(ms)} s (latexmk exit ${exit} then)`, "ok");
       else log(`GitHub build: ${s(ms)} s from the dispatch to the PDF; on the runner, ${tree} in ${s(runner.pull)} s ` +

@@ -20,9 +20,13 @@ import {
   ActionsBuilder, BuildError, pdfRef, supportsActions, buildId, WORKFLOW_PATH, WORKFLOW_FILE,
   BUILD_COMPILERS, IMAGE, SOURCE, pdfRefProblem
 } from "./tex/actions.js";
+import http from "node:http";
 import { createHost } from "./host/index.js";
 import { toBase64 } from "./host/adapter.js";
 import { projectsOf } from "./tex/projects.js";
+import { commit as projectCommit, projectIndexAt } from "./tex/project.js";
+import { blobId } from "./core/objectid.js";
+import { createFakeGitHost } from "../tools/fake-git-host.mjs";
 
 let passed = 0, failed = 0;
 const failures = [];
@@ -690,6 +694,66 @@ console.log("builds that give no PDF");
     () => new ActionsBuilder(slow, { workflow: WORKFLOW, pollMs: 1000, timeoutMs: 5000, now: () => clock,
       sleep: async (ms) => { clock += ms; } }).build({ branch: "p", main: "main.tex", compiler: "pdflatex" }),
     (err) => err.kind === "timeout" && err.buildFailed && slow.cancelled === 100);
+}
+
+// Compile with nothing changed dispatched a whole build (about 30 s on
+// github.com) for the PDF already on <branch>-pdf. The last build is the
+// answer when it compiled this document, this compiler, this image, the same
+// label documents, worked, and compiled the project's files as they are --
+// a machine sync since moves the head, not the project folder. Checked on
+// the in-memory GitHub, whose contents listing, trees and commits are
+// GitHub's shapes.
+console.log("the last build, when nothing changed");
+{
+  const fake = createFakeGitHost({ owner: "me", repo: "papers", login: "me" });
+  const server = http.createServer((req, res) => fake.handle(req, res, req.url));
+  await new Promise((r) => server.listen(0, "127.0.0.1", r));
+  try {
+    const host = createHost("github", { token: "t", owner: "me", repo: "papers", endpoint: `http://127.0.0.1:${server.address().port}` });
+    const builder = new ActionsBuilder(host, { workflow: "unused here" });
+    const first = await projectCommit(host, { branch: "paper", index: new Map(), writes: [{ path: "main.tex", bytes: encode("one\n") }] });
+    const file = async (path, text) => { const bytes = typeof text === "string" ? encode(text) : text; return { path, bytes, id: await blobId(bytes) }; };
+    async function landBuild(record) {
+      const prior = await host.resolveRef("paper-pdf");
+      await host.commit({ branch: "paper-pdf", message: `build: ${record.main} (${record.compiler}) from ${record.commit}`, parent: prior ? prior.commit : null,
+        branchExists: !!prior, files: [await file("build.json", JSON.stringify(record)), await file("main.pdf", "%PDF-1.5 built"),
+          await file("main.log", "This is pdfTeX\n"), await file("main.synctex.gz", new Uint8Array([31, 139])), await file("latexmk.txt", "ok\n")] });
+    }
+    const ok = { build: "b1", branch: "paper", main: "main.tex", compiler: "pdflatex", latexmk: 0, pdf: true,
+      image: `texlive/texlive@${IMAGE.slice(IMAGE.indexOf("sha256:"))}`, commit: first.commit, xref: [] };
+    const ask = (more = {}) => builder.lastBuildIfCurrent({ branch: "paper", main: "main.tex", compiler: "pdflatex", ...more });
+
+    eq("no build yet: nothing to reuse", await ask(), null);
+    await landBuild(ok);
+    const before = host.requestCount;
+    const same = await ask();
+    eq("a build of the head is reused: its PDF, log and synctex, marked reused",
+       [same && new TextDecoder().decode(same.pdf), same && same.log, same && same.synctex.length, same && same.reused, same && same.record.build],
+       ["%PDF-1.5 built", "This is pdfTeX\n", 2, true, "b1"]);
+    eq("asked in eight requests: the -pdf listing and the head together, the record, the four files", host.requestCount - before, 8);
+
+    // A machine sync: the head moves, the project folder does not.
+    const head = await host.resolveRef("paper");
+    const tree = await host.readTree(head.tree);
+    const manifest = await file("manifest.json", "{}");
+    await host.commit({ branch: "paper", message: "sync 1: 1 chunk", parent: head.commit, branchExists: true,
+      files: [...tree.map((e) => ({ path: e.path, id: e.id, skipUpload: true })), manifest] });
+    check("after a machine sync the head is not the build's, and the build still answers", (await host.resolveRef("paper")).commit !== first.commit && !!(await ask()));
+
+    eq("another main document, another compiler, a clean compile: a build",
+       [await ask({ main: "other.tex" }), await ask({ compiler: "xelatex" }), await ask({ clean: true })], [null, null, null]);
+    eq("another set of documents compiled first for their labels: a build", await ask({ xref: [{ job: "supplement", file: "xref-S.tex" }] }), null);
+    await landBuild({ ...ok, build: "b2", latexmk: 12 });
+    eq("a build that failed is not reused", await ask(), null);
+    await landBuild({ ...ok, build: "b3", image: "texlive/texlive@sha256:0000" });
+    eq("nor one on another image than the page pins", await ask(), null);
+    await landBuild({ ...ok, build: "b4" });
+    check("the same build again answers", !!(await ask()));
+    await projectCommit(host, { branch: "paper", index: await projectIndexAt(host, await host.resolveRef("paper")), writes: [{ path: "main.tex", bytes: encode("two\n") }] });
+    eq("an edit since: a build", await ask(), null);
+  } finally {
+    server.close();
+  }
 }
 
 // The workflow force-pushes <branch>-pdf. A project named "notes-pdf"

@@ -5146,31 +5146,45 @@ async function runCompile({ onlyIfCurrent = false } = {}) {
         if (problem) throw new BuildError(problem, { kind: "setup" });
         state.pdfRefChecked = pdfKey;
       }
-      const fresh = await ensureWorkflow(builder);
-      if (token.requested) throw new CancelledError("compile");
-      const started = Date.now();
-      $("compilestate").textContent = "GitHub: starting…";
-      const words = {
-        queued: "GitHub: waiting for a runner…",
-        running: "GitHub: compiling…",
-        fetching: "GitHub: fetching the PDF…"
-      };
       const clean = !!state.githubClean;
       state.githubClean = false;
-      const out = await builder.build({
-        branch: currentBranch(), main: `${job}.tex`, compiler, fresh, clean, xref, halt: haltOnError(),
-        cancelled: () => token.requested,
-        onStep: (e) => {
-          if (!token.requested) $("compilestate").textContent = words[e.type] || "GitHub…";
-          log(`GitHub build: ${e.type === "queued" ? "waiting for a runner" : e.type === "running"
-            ? "compiling on the runner" : "fetching its outputs"}${e.url ? ` (${e.url})` : ""}`);
-        }
-      }).catch((err) => {
-        // A workflow older than the page, kept when the update was declined:
-        // the next compile asks again (ensureWorkflow()), as the error says.
-        if (err.outdated) builder.ready = false;
-        throw err;
-      });
+      const started = Date.now();
+      // Nothing changed since the last build of this document (the same
+      // project files, main document, compiler and image, and it worked):
+      // its PDF is this compile's, read back from <branch>-pdf in a couple of
+      // round trips, where a dispatch was a whole build. Clean always builds.
+      $("compilestate").textContent = "GitHub: checking the last build…";
+      const reused = await builder.lastBuildIfCurrent({ branch: currentBranch(), main: `${job}.tex`, compiler, xref, clean })
+        .catch((err) => { log(`GitHub build: the last build could not be checked (${err.message}); building`, "warn"); return null; });
+      if (token.requested) throw new CancelledError("compile");
+      let out = reused;
+      if (reused) {
+        log(`GitHub build: nothing changed since the last build of ${job}.tex (${reused.record.build}); its PDF, ` +
+            `no new build (Clean compiles again)`, "ok");
+      } else {
+        const fresh = await ensureWorkflow(builder);
+        if (token.requested) throw new CancelledError("compile");
+        $("compilestate").textContent = "GitHub: starting…";
+        const words = {
+          queued: "GitHub: waiting for a runner…",
+          running: "GitHub: compiling…",
+          fetching: "GitHub: fetching the PDF…"
+        };
+        out = await builder.build({
+          branch: currentBranch(), main: `${job}.tex`, compiler, fresh, clean, xref, halt: haltOnError(),
+          cancelled: () => token.requested,
+          onStep: (e) => {
+            if (!token.requested) $("compilestate").textContent = words[e.type] || "GitHub…";
+            log(`GitHub build: ${e.type === "queued" ? "waiting for a runner" : e.type === "running"
+              ? "compiling on the runner" : "fetching its outputs"}${e.url ? ` (${e.url})` : ""}`);
+          }
+        }).catch((err) => {
+          // A workflow older than the page, kept when the update was declined:
+          // the next compile asks again (ensureWorkflow()), as the error says.
+          if (err.outdated) builder.ready = false;
+          throw err;
+        });
+      }
       const ms = Date.now() - started;
       release = await guestLock.acquire();
       if (token.requested) throw new CancelledError("compile");
@@ -5199,7 +5213,8 @@ async function runCompile({ onlyIfCurrent = false } = {}) {
         ? "the repository's own copy of TeX Live, which lacked something, then the whole of it"
         : "the repository's own copy of TeX Live")
         : record.tree === "whole" ? "the whole of TeX Live" : "TeX Live's image";
-      log(`GitHub build: ${s(ms)} s from the dispatch to the PDF; on the runner, ${tree} in ${s(runner.pull)} s ` +
+      if (out.reused) log(`GitHub build: the last build's PDF read back in ${s(ms)} s (latexmk exit ${exit} then)`, "ok");
+      else log(`GitHub build: ${s(ms)} s from the dispatch to the PDF; on the runner, ${tree} in ${s(runner.pull)} s ` +
           `and the compile ${s(runner.compile)} s (latexmk exit ${exit}; ${record.texlive || "TeX Live"}` +
           (record.carried ? `; ${record.carried} files carried from the last build` : "") +
           (record.stateRetry ? ", which broke it, so it ran again from the sources" : "") +

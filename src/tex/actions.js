@@ -41,7 +41,6 @@
 
 import { GitHubHost } from "../host/github.js";
 import { toBase64 } from "../host/adapter.js";
-import { sameProjectFiles } from "./project.js";
 
 export const WORKFLOW_FILE = "rrd-compile.yml";
 export const WORKFLOW_PATH = `.github/workflows/${WORKFLOW_FILE}`;
@@ -358,42 +357,6 @@ export class ActionsBuilder {
       }
       await this.sleep(this.pollMs);
     }
-  }
-
-  /**
-   * The last build of `branch`, read back as wait() returns a build, when it
-   * still answers this compile; null when it does not, and for a compile
-   * from scratch (`clean`), which is asked for to compile again. It answers
-   * when it compiled the same main document with the same compiler on the
-   * image this page pins, compiled first the same documents for their
-   * labels (`xref`), succeeded (latexmk's 0, a PDF), and compiled the
-   * project's files as the branch holds them now (sameProjectFiles(): the
-   * same commit, or the same project folder after a machine sync). Compile
-   * with nothing changed dispatched a whole build all the same: about 30 s
-   * on github.com for the PDF already on `<branch>-pdf`. Asking costs two
-   * round trips when the build is of the head, five when the head moved.
-   */
-  async lastBuildIfCurrent({ branch, main, compiler, xref = [], clean = false }) {
-    if (clean) return null;
-    const [entries, head] = await Promise.all([this._topFolder(pdfRef(branch)), this.host.resolveRef(branch)]);
-    const recordId = entries && entries.get("build.json");
-    if (!recordId || !head) return null;
-    let record;
-    try { record = JSON.parse(new TextDecoder().decode(await this.host.readObject(recordId))); } catch { return null; }
-    const digest = IMAGE.slice(IMAGE.indexOf("sha256:"));
-    const jobs = (list) => list.map((x) => x.job).sort().join("\n");
-    if (record.branch !== branch || record.main !== main || record.compiler !== compiler ||
-        record.latexmk !== 0 || !record.pdf || !String(record.image || "").includes(digest) ||
-        jobs(record.xref || []) !== jobs(xref)) return null;
-    if (!(await sameProjectFiles(this.host, record.commit, head))) return null;
-    const job = String(record.main).split("/").pop().replace(/\.tex$/, "");
-    const read = (name) => entries.has(name) ? this.host.readObject(entries.get(name)) : Promise.resolve(null);
-    const [pdf, synctex, log, latexmk] = await Promise.all([
-      read(`${job}.pdf`), read(`${job}.synctex.gz`), read(`${job}.log`), read("latexmk.txt")
-    ]);
-    if (!pdf) return null;
-    const text = (bytes) => (bytes ? new TextDecoder().decode(bytes) : "");
-    return { record, url: null, pdf, synctex, log: text(log), latexmk: text(latexmk), reused: true };
   }
 
   /** A branch's top-level files, name to blob id, or null when there is no such branch. */

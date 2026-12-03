@@ -1194,16 +1194,6 @@ async function githubSection(branch) {
   record("the project branch holds no build output of it", !!projectPaths && !projectPaths.some((p) => /^project\/main\.(pdf|log)$/.test(p)));
   if (fake) record("one build was dispatched", fake.builds.length === 1, String(fake.builds.length));
 
-  // Compile again with nothing changed: the last build is the answer, read
-  // back from <branch>-pdf, and no build runs (lastBuildIfCurrent()).
-  const t1 = Date.now();
-  await click("#compile");
-  const reusedDone = await waitFor("the last build's PDF", `/GitHub build: the last build's PDF read back/.test(document.getElementById("log").textContent) && document.getElementById("compile").textContent !== "Stop" && !/GitHub|compiling|stopping|checking/i.test(document.getElementById("compilestate").textContent)`, REAL ? 120000 : 30000);
-  const reusedState = await page(`document.getElementById("compilestate").textContent`);
-  record("Compile with nothing changed shows the last build's PDF, building nothing",
-    reusedDone && /page/.test(reusedState) && (await page(`document.getElementById("pdfpages").childElementCount`)) > 0 &&
-    (!fake || fake.builds.length === 1), `${reusedState}, ${((Date.now() - t1) / 1000).toFixed(1)} s${fake ? `, ${fake.builds.length} builds` : ""}`);
-
   // The project remembers where it was compiled (src/tex/meta.js), so it opens that way anywhere.
   const kept = await until(async () => (await meta()).projects[branch]?.engine === "github", REAL ? 60000 : 10000);
   record("the projects record keeps its engine, compiler and main document",

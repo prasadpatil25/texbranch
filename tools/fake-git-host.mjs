@@ -342,9 +342,12 @@ export function createFakeGitHost({ owner = "smoke", repo = "rrd", login = "smok
 
     // --- Actions ---------------------------------------------------------
     // A branch's top folder, as the contents API lists it with ?ref=: how
-    // the page reads a GitHub build's outputs from <branch>-pdf.
+    // the page reads a GitHub build's outputs from <branch>-pdf. The ref
+    // may be a commit id, as on GitHub: the page reads a head it has just
+    // seen by its id.
     if (method === "GET" && (rest === "/contents" || rest === "/contents/") && url.searchParams.has("ref")) {
-      const head = refs.get(`heads/${url.searchParams.get("ref")}`);
+      const asked = url.searchParams.get("ref");
+      const head = refs.get(`heads/${asked}`) || (commits.has(asked) ? asked : null);
       if (!head) return fail(res, 404, "No commit found for the ref");
       const listing = new Map();
       for (const e of trees.get(commits.get(head).tree)) {
@@ -429,7 +432,7 @@ export function createFakeGitHost({ owner = "smoke", repo = "rrd", login = "smok
     const record = { build, branch, commit: source.head, main, compiler, image: `texlive/texlive:${run.inputs.image} from the Actions cache`,
       source: "cache", cache: "hit", xref: [],
       texlive: "TeX Live (https://tug.org/texlive) version 2026", engine: "pdfTeX (fake runner)",
-      latexmk: 0, pdf: true, ms: { checkout: 900, pull: 400, compile: 700, job: 2100 } };
+      latexmk: 0, pdf: true, halt: run.inputs.halt === "1", ms: { checkout: 900, pull: 400, compile: 700, job: 2100 } };
     const files = [
       ["build.json", Buffer.from(JSON.stringify(record, null, 2))],
       [`${job}.pdf`, pdf],

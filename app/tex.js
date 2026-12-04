@@ -5154,13 +5154,14 @@ async function runCompile({ onlyIfCurrent = false } = {}) {
       // its PDF is this compile's, read back from <branch>-pdf in a couple of
       // round trips, where a dispatch was a whole build. Clean always builds.
       $("compilestate").textContent = "GitHub: checking the last build…";
-      const reused = await builder.lastBuildIfCurrent({ branch: currentBranch(), main: `${job}.tex`, compiler, xref, clean })
+      const reused = await builder.lastBuildIfCurrent({ branch: currentBranch(), main: `${job}.tex`, compiler, xref, clean, halt: haltOnError() })
         .catch((err) => { log(`GitHub build: the last build could not be checked (${err.message}); building`, "warn"); return null; });
       if (token.requested) throw new CancelledError("compile");
       let out = reused;
       if (reused) {
-        log(`GitHub build: nothing changed since the last build of ${job}.tex (${reused.record.build}); its PDF, ` +
-            `no new build (Clean compiles again)`, "ok");
+        log(`GitHub build: nothing changed since the last build of ${job}.tex (${reused.record.build})` +
+            (reused.record.latexmk === 0 ? "" : ", which ended with errors a new build would repeat") +
+            `; its PDF and log, no new build (Clean compiles again)`, "ok");
       } else {
         const fresh = await ensureWorkflow(builder);
         if (token.requested) throw new CancelledError("compile");
@@ -5219,14 +5220,17 @@ async function runCompile({ onlyIfCurrent = false } = {}) {
       // of it the restore, on a thesis that wanted appendix.sty).
       const lacked = [...new Set((record.lacked || []).map((line) => (line.match(/[`']([^'`]+)'|"([^"]+)"|file ([^\s)'"`]+)/) || [])
         .slice(1).find(Boolean) || line.trim()))].slice(0, 3);
+      // A build whose errors left no PDF (pdfLaTeX's fatal ones) says so:
+      // "to the PDF" read as though there were one.
+      const to = out.pdf ? "the PDF" : "its outputs, no PDF";
       if (out.reused) log(`GitHub build: the last build's PDF read back in ${s(ms)} s (latexmk exit ${exit} then)`, "ok");
-      else if (record.whole && runner.whole != null) log(`GitHub build: ${s(ms)} s from the dispatch to the PDF; on the runner, ` +
+      else if (record.whole && runner.whole != null) log(`GitHub build: ${s(ms)} s from the dispatch to ${to}; on the runner, ` +
           `the repository's own copy of TeX Live in ${s(runner.pull)} s lacked ${lacked.join(", ") || "something"} ` +
           `(found in ${s(runner.first)} s), the whole of TeX Live was restored in ${s(runner.whole)} s, and the compile on it ` +
           `took ${s(runner.compile)} s (latexmk exit ${exit}; ${record.texlive || "TeX Live"}` +
           (record.carried ? `; ${record.carried} files carried from the last build` : "") + ")" +
           (out.url ? `; ${out.url}` : ""), exit === 0 ? "ok" : "warn");
-      else log(`GitHub build: ${s(ms)} s from the dispatch to the PDF; on the runner, ${tree} in ${s(runner.pull)} s ` +
+      else log(`GitHub build: ${s(ms)} s from the dispatch to ${to}; on the runner, ${tree} in ${s(runner.pull)} s ` +
           `and the compile ${s(runner.compile)} s (latexmk exit ${exit}; ${record.texlive || "TeX Live"}` +
           (record.carried ? `; ${record.carried} files carried from the last build` : "") +
           (record.stateRetry ? ", which broke it, so it ran again from the sources" : "") +

@@ -83,7 +83,7 @@ Everything is ordinary git in your repository:
 | `<project>-pdf` | The last GitHub build: the PDF, the log and what the next build reuses. Replaced on each build. |
 | `<project>-lease` | Which tab is running the project's machine, so two cannot write it at once. |
 | `rrd-projects` | `projects.json`: titles, tags, archive and trash, and each project's engine, compiler and main document. |
-| `.github/workflows/rrd-compile.yml` | The GitHub build, on your default branch, added once after you agree. |
+| `.github/workflows/tex-compile.yml` | The GitHub build, on your default branch, added once after you agree. |
 
 So `git clone` your repository and `git checkout <project>` gives you the
 project's files, ready for any LaTeX installation. Nothing about a project

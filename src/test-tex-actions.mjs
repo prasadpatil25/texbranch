@@ -1,5 +1,5 @@
 // Tests for the GitHub engine: src/tex/actions.js and the workflow it starts
-// (tools/actions/rrd-compile.yml).
+// (tools/actions/tex-compile.yml).
 //
 // A build is a conversation with three parts of GitHub's API -- the workflow
 // file on the default branch, the dispatch and its run, and the build's
@@ -17,7 +17,7 @@
 import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import {
-  ActionsBuilder, BuildError, pdfRef, supportsActions, buildId, WORKFLOW_PATH, WORKFLOW_FILE,
+  ActionsBuilder, BuildError, pdfRef, supportsActions, buildId, WORKFLOW_PATH, WORKFLOW_FILE, LEGACY_WORKFLOW_PATH, LEGACY_WORKFLOW_FILE,
   BUILD_COMPILERS, IMAGE, SOURCE, pdfRefProblem
 } from "./tex/actions.js";
 import http from "node:http";
@@ -43,7 +43,7 @@ async function rejects(name, fn, test) {
   catch (err) { check(name, test(err), `${err.kind}: ${err.message}`); }
 }
 
-const WORKFLOW = readFileSync(fileURLToPath(new URL("../tools/actions/rrd-compile.yml", import.meta.url)), "utf8");
+const WORKFLOW = readFileSync(fileURLToPath(new URL("../tools/actions/tex-compile.yml", import.meta.url)), "utf8");
 const encode = (text) => new TextEncoder().encode(text);
 
 function httpError(status, message = "") {
@@ -68,12 +68,18 @@ function httpError(status, message = "") {
 // contents listings, in order (GitHub's 502s and 504s).
 function fakeGitHub({ workflow = null, writable = true, runDetails = true, conclusion = "success",
                       staleReads = 0, polls = 2, wrongBuild = false, jobs404 = 0, publishedFirst = false,
-                      actionsLag = 0, watchable = true, jobsFail = [], listingFail = [] } = {}) {
+                      actionsLag = 0, watchable = true, jobsFail = [], listingFail = [], legacy = null, refRace = 0 } = {}) {
   const calls = [];
   // Each contents listing's ref, as asked: a branch's name or a commit id.
   const listed = [];
   const files = new Map();
   if (workflow !== null) files.set(WORKFLOW_PATH, { text: workflow, sha: "wf1" });
+  // The workflow under its old name (rrd-compile.yml).
+  if (legacy !== null) files.set(LEGACY_WORKFLOW_PATH, { text: legacy, sha: "old1" });
+  // The default branch's head (trunk), moved by each ref update, and what
+  // the git data API was asked to make on it.
+  let trunk = 1;
+  const made = { trees: [], commits: [], updates: [] };
   const refs = new Map();
   const objects = new Map();
   let runs = [];
@@ -103,6 +109,12 @@ function fakeGitHub({ workflow = null, writable = true, runDetails = true, concl
     async request(method, path, { body } = {}) {
       calls.push(`${method} ${path.replace(/\?.*$/, "")}`);
       if (method === "GET" && path === "/repos/me/papers") return { default_branch: "trunk" };
+      if (method === "GET" && path.startsWith(`/repos/me/papers/contents/${LEGACY_WORKFLOW_PATH}`)) {
+        if (!path.includes("ref=trunk")) throw httpError(400, "wrong ref");
+        const file = files.get(LEGACY_WORKFLOW_PATH);
+        if (!file) throw httpError(404, "Not Found");
+        return { content: toBase64(encode(file.text)), sha: file.sha };
+      }
       if (path.startsWith(`/repos/me/papers/contents/${WORKFLOW_PATH}`)) {
         if (method === "GET") {
           if (!path.includes("ref=trunk")) throw httpError(400, "wrong ref");
@@ -118,25 +130,50 @@ function fakeGitHub({ workflow = null, writable = true, runDetails = true, concl
           return { content: {} };
         }
       }
-      if (method === "POST" && path.endsWith(`/actions/workflows/${WORKFLOW_FILE}/dispatches`)) {
-        if (!files.has(WORKFLOW_PATH)) throw httpError(404, "Not Found");
+      // The git data API on the default branch: the workflow moved to its new name.
+      if (method === "POST" && path === "/repos/me/papers/git/trees") {
+        if (!writable) throw httpError(404, "Not Found");
+        made.trees.push(body);
+        return { sha: `tree${made.trees.length}` };
+      }
+      if (method === "POST" && path === "/repos/me/papers/git/commits") {
+        made.commits.push(body);
+        return { sha: `move${made.commits.length}` };
+      }
+      if (method === "PATCH" && path === "/repos/me/papers/git/refs/heads/trunk") {
+        made.updates.push(body);
+        if (refRace > 0) { refRace--; trunk++; throw httpError(422, "Update is not a fast forward"); }
+        for (const e of made.trees[made.trees.length - 1].tree) {
+          if (e.sha === null) files.delete(e.path);
+          else files.set(e.path, { text: e.content, sha: "moved" });
+        }
+        trunk++;
+        return { object: { sha: body.sha } };
+      }
+      const dispatchOf = /\/actions\/workflows\/([^/]+)\/dispatches$/.exec(path);
+      if (method === "POST" && dispatchOf) {
+        const named = `.github/workflows/${dispatchOf[1]}`;
+        if (!files.has(named)) throw httpError(404, "Not Found");
         if (body.return_run_details && !runDetails) throw httpError(422, "Invalid request: return_run_details is not a permitted key");
         // GitHub refuses an input the default branch's workflow does not declare.
-        const declared = new Set([...files.get(WORKFLOW_PATH).text.matchAll(/^ {6}([a-z]+):\n {8}description:/gm)].map((m) => m[1]));
+        const declared = new Set([...files.get(named).text.matchAll(/^ {6}([a-z]+):\n {8}description:/gm)].map((m) => m[1]));
         const unexpected = Object.keys(body.inputs).filter((name) => !declared.has(name));
         if (unexpected.length) throw httpError(422, `Unexpected inputs provided: ${JSON.stringify(unexpected)}`);
         for (const run of runs) if (run.inputs.branch === body.inputs.branch && run.status !== "completed") {
           // The workflow's concurrency group: a newer build cancels an older one.
           run.status = "completed"; run.conclusion = "cancelled";
         }
-        const run = { id: 100 + runs.length, inputs: body.inputs, ref: body.ref, status: "queued", polls: 0,
+        const run = { id: 100 + runs.length, inputs: body.inputs, ref: body.ref, status: "queued", polls: 0, file: dispatchOf[1],
                       html_url: `https://github.com/me/papers/actions/runs/${100 + runs.length}` };
         runs.push(run);
         host.dispatched = body;
         return body.return_run_details ? { workflow_run_id: run.id, html_url: run.html_url } : null;
       }
-      if (method === "GET" && path.includes(`/actions/workflows/${WORKFLOW_FILE}/runs`)) {
-        return { workflow_runs: runs.map((r) => ({ id: r.id, display_title: `rrd compile ${r.inputs.build}` })) };
+      const runsOf = /\/actions\/workflows\/([^/?]+)\/runs/.exec(path);
+      if (method === "GET" && runsOf) {
+        // Each workflow's own runs, titled by its run-name: the old file's is "rrd compile".
+        return { workflow_runs: runs.filter((r) => r.file === runsOf[1])
+          .map((r) => ({ id: r.id, display_title: `${r.file === LEGACY_WORKFLOW_FILE ? "rrd" : "tex"} compile ${r.inputs.build}` })) };
       }
       const runMatch = /\/actions\/runs\/(\d+)\/(cancel|jobs)$/.exec(path);
       if (runMatch) {
@@ -192,6 +229,7 @@ function fakeGitHub({ workflow = null, writable = true, runDetails = true, concl
     },
     async resolveRef(name) {
       calls.push(`ref ${name}`);
+      if (name === "trunk") return { commit: `trunk${trunk}`, tree: `trunktree${trunk}` };
       const ref = refs.get(name);
       if (!ref) return null;
       if (ref.stale > 0) { ref.stale--; return ref.previous ? { commit: ref.previous.commit, tree: ref.previous.commit } : null; }
@@ -212,14 +250,14 @@ function fakeGitHub({ workflow = null, writable = true, runDetails = true, concl
       for (const [name, ref] of refs) if (name.startsWith(prefix)) heads.set(name, ref.commit);
       return { heads, changed: true };
     },
-    calls, files, runs, listed
+    calls, files, runs, listed, made
   };
   if (!watchable) delete host.headsWithPrefix;
   return host;
 }
 
 const quick = (host, extra = {}) => new ActionsBuilder(host, {
-  workflow: WORKFLOW, workflowUrl: "https://example.test/rrd-compile.yml",
+  workflow: WORKFLOW, workflowUrl: "https://example.test/tex-compile.yml",
   pollMs: 1, sleep: async () => {}, ...extra
 });
 
@@ -228,7 +266,7 @@ console.log("the workflow file and what the page sends");
   const declared = [...WORKFLOW.matchAll(/^ {6}([a-z]+):\n {8}description:/gm)].map((m) => m[1]);
   eq("the workflow declares the inputs the dispatch sends",
      declared.filter((n) => n !== "debug"), ["branch", "main", "compiler", "image", "build", "source", "clean", "xref", "halt"]);
-  check("its run name carries the build id, which findRun() matches", /run-name: rrd compile \$\{\{ inputs\.build \}\}/.test(WORKFLOW));
+  check("its run name carries the build id, which findRun() matches", /run-name: tex compile \$\{\{ inputs\.build \}\}/.test(WORKFLOW));
   check("its commit message is the one projects.js hides -pdf refs by", /commit -q -m "build: /.test(WORKFLOW));
   check("it pushes to <branch>-pdf and nowhere else",
         [...WORKFLOW.matchAll(/HEAD:refs\/heads\/([^"]+)"/g)].map((m) => m[1]).join() === "$BRANCH-pdf");
@@ -302,14 +340,14 @@ console.log("setting up the workflow");
 {
   const none = quick(fakeGitHub());
   eq("no workflow on the default branch", await none.status(),
-     { installed: false, current: false, defaultBranch: "trunk", sha: null });
+     { installed: false, current: false, defaultBranch: "trunk", sha: null, legacy: null });
   const host = fakeGitHub();
   const builder = quick(host);
   await builder.install();
   eq("installed on the default branch", host.put.branch, "trunk");
   check("as a new file (no sha)", !("sha" in host.put));
   eq("and then it is there and current", await builder.status(),
-     { installed: true, current: true, defaultBranch: "trunk", sha: "wf2" });
+     { installed: true, current: true, defaultBranch: "trunk", sha: "wf2", legacy: null });
 
   const old = fakeGitHub({ workflow: "name: rrd compile\n# an older copy\n" });
   const stale = await quick(old).status();
@@ -323,6 +361,66 @@ console.log("setting up the workflow");
     () => quick(fakeGitHub({ writable: false })).install(),
     (err) => err instanceof BuildError && err.kind === "setup" && /workflow scope/.test(err.message) &&
              /example\.test/.test(err.message));
+}
+
+// The workflow was rrd-compile.yml until 2026-12. A repository that has it
+// is offered the move: one commit, the new file added and the old one
+// deleted, never two workflows or none. One that declines builds with the
+// old file, as an older copy declined is built with.
+console.log("the workflow's old name, rrd-compile.yml");
+{
+  const older = "name: rrd compile\n# an older copy\n";
+  const host = fakeGitHub({ legacy: older });
+  const builder = quick(host);
+  const status = await builder.status();
+  eq("a repository with the old file alone: not installed, the old one named",
+     [status.installed, status.current, status.legacy], [false, false, { sha: "old1" }]);
+  const asked = host.calls.length;
+  await builder.install(status);
+  eq("the move is one commit on the default branch's head, its own tree as the base",
+     [host.made.trees.length, host.made.trees[0].base_tree, host.made.commits.length, host.made.commits[0].parents, host.made.updates.length],
+     [1, "trunktree1", 1, ["trunk1"], 1]);
+  eq("adding tex-compile.yml (the app's text) and deleting rrd-compile.yml, nothing else",
+     host.made.trees[0].tree.map((e) => [e.path, e.sha === null ? "deleted" : e.content === WORKFLOW ? "the app's" : "other"]),
+     [[WORKFLOW_PATH, "the app's"], [LEGACY_WORKFLOW_PATH, "deleted"]]);
+  check("said in its message", /move the GitHub build workflow to tex-compile\.yml/.test(host.made.commits[0].message), host.made.commits[0].message);
+  // On GitHub the head is two reads (GitHubHost.resolveRef()): five requests.
+  eq("the head, the tree, the commit, the ref, nothing more", host.calls.slice(asked),
+     ["ref trunk", "POST /repos/me/papers/git/trees", "POST /repos/me/papers/git/commits", "PATCH /repos/me/papers/git/refs/heads/trunk"]);
+  eq("after it the new file is there, current, and the old one gone",
+     [(await builder.status()).current, host.files.has(LEGACY_WORKFLOW_PATH)], [true, false]);
+  const out = await builder.build({ branch: "paper", main: "main.tex", compiler: "pdflatex" });
+  check("and builds dispatch tex-compile.yml", !!out && host.runs.length === 1 && host.runs[0].file === WORKFLOW_FILE);
+
+  const racing = fakeGitHub({ legacy: older, refRace: 1 });
+  await quick(racing).install();
+  eq("a branch that moved meanwhile is read again and the move made on its new head",
+     [racing.made.updates.length, racing.made.commits.map((c) => c.parents[0]), racing.files.has(LEGACY_WORKFLOW_PATH)],
+     [2, ["trunk1", "trunk2"], false]);
+
+  const both = fakeGitHub({ workflow: older, legacy: older });
+  const stale = await quick(both).status();
+  eq("an old copy under each name: the move updates the new one and deletes the old, still one commit",
+     [stale.installed, stale.current, !!stale.legacy], [true, false, true]);
+  await quick(both).install(stale);
+  eq("so neither old copy is left", [both.made.commits.length, both.files.get(WORKFLOW_PATH).text === WORKFLOW, both.files.has(LEGACY_WORKFLOW_PATH)],
+     [1, true, false]);
+
+  const current = fakeGitHub({ workflow: WORKFLOW, legacy: older });
+  await quick(current).status();
+  check("a current workflow costs no look for the old one", !current.calls.some((c) => c.includes(LEGACY_WORKFLOW_PATH)), current.calls.join(" | "));
+
+  await rejects("a sign-in that may not write workflows is told so for the move too",
+    () => quick(fakeGitHub({ legacy: older, writable: false })).install(),
+    (err) => err instanceof BuildError && err.kind === "setup" && /workflow scope/.test(err.message));
+
+  // Declined: the old file's builds, found by the old run title.
+  const kept = fakeGitHub({ legacy: WORKFLOW.replace("run-name: tex compile", "run-name: rrd compile") });
+  const keeper = quick(kept);
+  keeper.keepLegacy();
+  const built = await keeper.build({ branch: "paper", main: "main.tex", compiler: "pdflatex" });
+  check("one that declines builds with rrd-compile.yml, its run found by its old title",
+    !!built && kept.runs.length === 1 && kept.runs[0].file === LEGACY_WORKFLOW_FILE && kept.made.commits.length === 0);
 }
 
 console.log("the repository's TeX Live stays under its limit");

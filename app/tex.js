@@ -53,7 +53,7 @@ import { labelsFromAux, plan as xrefPlan } from "../src/tex/xref.js";
 import { ContainerCache, idbContainerStore, indexDigest } from "../src/tex/container-cache.js";
 import { ENGINES, COMPILERS as PROJECT_COMPILERS, mainName, updateMeta, setSettings } from "../src/tex/meta.js";
 import { shellEscapeNotes, machineReason, engineMismatch, parse as parseTexLog } from "../src/tex/log.js";
-import { ActionsBuilder, BuildError, supportsActions, WORKFLOW_PATH, pdfRefProblem } from "../src/tex/actions.js";
+import { ActionsBuilder, BuildError, supportsActions, WORKFLOW_PATH, LEGACY_WORKFLOW_PATH, pdfRefProblem } from "../src/tex/actions.js";
 import { chktexCommand, parseChktex, REPORT_ON_DISK } from "../src/tex/lint.js";
 import { SyncPlanner } from "../src/tex/syncplan.js";
 import {
@@ -5594,7 +5594,7 @@ async function pushForBuild(token) {
 let actions = null;
 async function actionsBuilder() {
   if (actions && actions.host === state.host) return actions;
-  const url = new URL("../tools/actions/rrd-compile.yml", import.meta.url);
+  const url = new URL("../tools/actions/tex-compile.yml", import.meta.url);
   const response = await fetch(url, { cache: "no-cache" });
   if (!response.ok) throw new Error(`the app's build workflow did not load (${response.status} from ${url.pathname})`);
   actions = new ActionsBuilder(state.host, { workflow: await response.text(), workflowUrl: url.href });
@@ -5614,9 +5614,15 @@ async function ensureWorkflow(builder) {
   const status = await builder.status();
   const repo = `${state.host.owner}/${state.host.repo}`;
   if (status.installed && status.current) { builder.ready = true; return false; }
-  const question = status.installed
+  // The workflow's old name (rrd-compile.yml): moved to the new one in a
+  // single commit, or, declined, built with as it is.
+  const question = status.legacy && !status.installed
+    ? `GitHub builds now run ${WORKFLOW_PATH}. Move ${LEGACY_WORKFLOW_PATH} in ${repo} to it, ` +
+      `as this app's current copy, in one commit on the ${status.defaultBranch} branch?`
+    : status.installed
     ? `GitHub builds run ${WORKFLOW_PATH} in ${repo}, and the copy there is not this app's. ` +
-      `Replace it on the ${status.defaultBranch} branch?`
+      `Replace it on the ${status.defaultBranch} branch` +
+      (status.legacy ? `, and remove the old ${LEGACY_WORKFLOW_PATH}, in one commit?` : "?")
     : `GitHub builds need a workflow in ${repo}: this adds ${WORKFLOW_PATH} to its ${status.defaultBranch} branch. ` +
       "Builds run on GitHub Actions, which a private repository pays for in minutes " +
       "(about 2,000 a month on GitHub's Free plan). Add it?";
@@ -5626,11 +5632,17 @@ async function ensureWorkflow(builder) {
       builder.ready = true;
       return false;
     }
+    if (status.legacy) {
+      log(`building with ${LEGACY_WORKFLOW_PATH} in ${repo} as it is (not moved to ${WORKFLOW_PATH})`, "warn");
+      builder.keepLegacy();
+      builder.ready = true;
+      return false;
+    }
     throw new BuildError("GitHub builds need the workflow file: compile again and allow it, or choose another engine",
       { kind: "setup" });
   }
   await builder.install(status);
-  log(`${status.installed ? "updated" : "added"} ${WORKFLOW_PATH} on ${repo}@${status.defaultBranch}`, "ok");
+  log(`${status.legacy ? `moved ${LEGACY_WORKFLOW_PATH} to` : status.installed ? "updated" : "added"} ${WORKFLOW_PATH} on ${repo}@${status.defaultBranch}`, "ok");
   builder.ready = true;
   return true;
 }

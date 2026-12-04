@@ -1,7 +1,7 @@
 // The GitHub engine's spike: how long a project branch takes to become a
 // PDF when GitHub's runner compiles it with a native TeX Live.
 //
-// Option B of the GitHub engine (tools/actions/rrd-compile.yml): the
+// Option B of the GitHub engine (tools/actions/tex-compile.yml): the
 // official texlive/texlive image rather than the user's own 32-bit disk.
 // Before the page grows an engine option for it, this measures what a user
 // would wait for, from the dispatch the page would send to the moment the
@@ -43,7 +43,7 @@ import { plan as xrefPlan } from "../src/tex/xref.js";
 import { IMAGE } from "../src/tex/actions.js";
 
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), "..");
-const WORKFLOW = "rrd-compile.yml";
+const WORKFLOW = "tex-compile.yml";
 const WORKFLOW_PATH = `.github/workflows/${WORKFLOW}`;
 
 const args = process.argv.slice(2);
@@ -231,7 +231,7 @@ async function findRun(build, since) {
   for (let tries = 0; tries < 60; tries++) {
     const { json } = await api("GET",
       `/repos/${repo}/actions/workflows/${WORKFLOW}/runs?event=workflow_dispatch&per_page=50&created=${encodeURIComponent(`>=${since}`)}`);
-    const hit = json.workflow_runs.find((r) => r.display_title === `rrd compile ${build}`);
+    const hit = json.workflow_runs.find((r) => r.display_title === `tex compile ${build}`);
     if (hit) return hit.id;
     await wait(2000);
   }

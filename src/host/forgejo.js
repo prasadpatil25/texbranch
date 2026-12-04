@@ -17,7 +17,7 @@
 // concurrency on a path, not on the branch, so the compare-and-swap in P7 has no
 // direct equivalent and multi-writer safety must be re-established differently.
 
-import { Host, toBase64, fromBase64 } from "./adapter.js";
+import { Host, toBase64, fromBase64, visibilityOf } from "./adapter.js";
 import { blobId } from "../core/objectid.js";
 
 export class ForgejoHost extends Host {
@@ -78,7 +78,7 @@ export class ForgejoHost extends Host {
       login: user.login,
       name: user.full_name || "",
       private: !!repo.private,
-      visibility: repo.private ? "private" : repo.internal ? "internal" : "public",
+      visibility: visibilityOf(repo),
       canWrite: !!(repo.permissions && repo.permissions.push)
     };
   }
@@ -192,7 +192,7 @@ export class ForgejoHost extends Host {
       const r = await this.request("POST", "/user/repos", { body: {
         name, private: isPrivate, auto_init: true, default_branch: "main", readme: "Default",
         description: "LaTeX projects, one branch each (TeXBranch)" } });
-      return { fullName: r.full_name, private: !!r.private };
+      return { fullName: r.full_name, private: !!r.private, visibility: visibilityOf(r) };
     } catch (err) {
       if (err.status === 422 || err.status === 409 || err.status === 400) {
         err.message = `a repository named ${name} could not be created: ${err.message.replace(/^\S+ \S+ -> /, "")}`;
@@ -210,6 +210,7 @@ export class ForgejoHost extends Host {
         out.push({
           fullName: r.full_name,
           private: !!r.private,
+          visibility: visibilityOf(r),
           canWrite: !!(r.permissions && r.permissions.push),
           when: r.updated_at || null
         });

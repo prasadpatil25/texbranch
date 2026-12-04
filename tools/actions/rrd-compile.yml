@@ -481,7 +481,10 @@ jobs:
         run: |
           echo "T_CHECKOUT=$(date +%s%3N)" >> "$GITHUB_ENV"
           cat > "$RUNNER_TEMP/fetch.sh" <<'FETCH'
-          start=$(date +%s%3N)
+          # Timed by the uptime clock, which no adjustment of the wall clock
+          # moves: by date, one build recorded the fetch as -79 ms.
+          up_ms() { local s; read -r s _ < /proc/uptime; s=${s/./}; echo $(( 10#$s * 10 )); }
+          start=$(up_ms)
           rc=1
           for attempt in 1 2 3; do
             rm -rf work && git init -q work &&
@@ -492,7 +495,7 @@ jobs:
             git -C work checkout -q --force -B "$BRANCH" "refs/remotes/origin/$BRANCH" && { rc=0; break; }
             sleep $((attempt * 2))
           done
-          echo "$(( $(date +%s%3N) - start ))" > "$RUNNER_TEMP/fetch.ms"
+          echo "$(( $(up_ms) - start ))" > "$RUNNER_TEMP/fetch.ms"
           echo "$rc" > "$RUNNER_TEMP/fetch.rc.tmp" && mv "$RUNNER_TEMP/fetch.rc.tmp" "$RUNNER_TEMP/fetch.rc"
           FETCH
           basic=$(printf 'x-access-token:%s' "$GH_TOKEN" | base64 -w0)
@@ -532,15 +535,17 @@ jobs:
 
       - name: Wait for project/
         run: |
-          t=$(date +%s%3N)
+          up_ms() { local s; read -r s _ < /proc/uptime; s=${s/./}; echo $(( 10#$s * 10 )); }
+          t=$(up_ms)
           for _ in $(seq 1200); do [ -f "$RUNNER_TEMP/fetch.rc" ] && break; sleep 0.1; done
           cat "$RUNNER_TEMP/fetch.log"
           if [ "$(cat "$RUNNER_TEMP/fetch.rc" 2>/dev/null)" != 0 ]; then
             echo "::error::could not fetch project/ from $BRANCH"; exit 1
           fi
+          waited=$(( $(up_ms) - t ))
           echo "FETCH_MS=$(cat "$RUNNER_TEMP/fetch.ms")" >> "$GITHUB_ENV"
-          echo "WAITED_MS=$(( $(date +%s%3N) - t ))" >> "$GITHUB_ENV"
-          echo "project/ fetched in $(cat "$RUNNER_TEMP/fetch.ms") ms; waited $(( $(date +%s%3N) - t )) ms for it"
+          echo "WAITED_MS=$waited" >> "$GITHUB_ENV"
+          echo "project/ fetched in $(cat "$RUNNER_TEMP/fetch.ms") ms; waited $waited ms for it"
 
       - name: Get TeX Live
         id: get

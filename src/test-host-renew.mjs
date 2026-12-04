@@ -125,8 +125,8 @@ console.log("a GitHub App's repositories are where it is installed");
   const host = new GitHubHost({ token: "ghu_x", account: true });
   eq("an app sign-in lists the installation's repositories, newest first, with the user's own access",
      await host.repositories({ installed: true }),
-     [{ fullName: "team/shared", private: false, canWrite: false, when: "2026-11-20T00:00:00Z" },
-      { fullName: "me/papers", private: true, canWrite: true, when: "2026-11-01T00:00:00Z" }]);
+     [{ fullName: "team/shared", private: false, visibility: "public", canWrite: false, when: "2026-11-20T00:00:00Z" },
+      { fullName: "me/papers", private: true, visibility: "private", canWrite: true, when: "2026-11-01T00:00:00Z" }]);
   eq("not every repository the user can reach, as /user/repos answers",
      (await host.repositories()).map((r) => r.fullName), ["me/other-0", "me/other-1", "me/other-2"]);
 }

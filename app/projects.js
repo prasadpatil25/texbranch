@@ -640,7 +640,7 @@ $("repoCreateGo").addEventListener("click", async () => {
   show($("repoMsg"), `Making ${name}...`);
   try {
     const made = await hostFor(state.auth, { account: true }).createRepository({ name, private: $("repoNewPrivate").checked });
-    repositories.unshift({ fullName: made.fullName, private: made.private, canWrite: true, when: new Date().toISOString() });
+    repositories.unshift({ fullName: made.fullName, private: made.private, visibility: made.visibility, canWrite: true, when: new Date().toISOString() });
     closeCreate();
     renderRepositories();
     await chooseRepository(made.fullName);
@@ -680,8 +680,12 @@ function renderRepositories() {
     for (const r of group.slice(0, 200)) {
       const b = document.createElement("button");
       b.type = "button";
-      b.innerHTML = `<span class="mono"></span>${r.private ? '<span class="tag-pill">private</span>' : ""}<span class="when"></span>`;
+      // Who can read it, unless anyone can: "internal" (every signed-in user
+      // of the host) was listed as private on GitLab.
+      const visibility = r.visibility || (r.private ? "private" : "public");
+      b.innerHTML = `<span class="mono"></span>${visibility !== "public" ? '<span class="tag-pill"></span>' : ""}<span class="when"></span>`;
       b.querySelector(".mono").textContent = r.fullName;
+      if (visibility !== "public") b.querySelector(".tag-pill").textContent = visibility;
       b.querySelector(".when").textContent = r.when ? relativeTime(Date.parse(r.when)) : "";
       b.addEventListener("click", () => chooseRepository(r.fullName));
       box.append(b);

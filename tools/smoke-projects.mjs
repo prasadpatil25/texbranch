@@ -911,8 +911,8 @@ async function run() {
   record("with no search, the arrows sit next to the box (no space held for a count)",
     idle <= 6 && await page(`getComputedStyle(document.getElementById("searchCount")).display === "none"`), `${idle}px`);
   await page(`(() => { const s = document.getElementById("pdfSearch"); s.value = "e"; document.getElementById("searchNext").click(); })()`);
-  record("a search's count shows between them, as wide as it is",
-    await waitFor("search count", `(() => { const c = document.getElementById("searchCount"); return c.textContent.length > 0 && Math.abs(c.getBoundingClientRect().width - c.scrollWidth) <= 1; })()`, 10000),
+  record("a search's count shows before the box, as wide as it is",
+    await waitFor("search count", `(() => { const c = document.getElementById("searchCount"); return c.textContent.length > 0 && Math.abs(c.getBoundingClientRect().width - c.scrollWidth) <= 1 && c.getBoundingClientRect().right <= document.getElementById("pdfSearch").getBoundingClientRect().left; })()`, 10000),
     await page(`document.getElementById("searchCount").textContent`));
   await page(`(() => { const s = document.getElementById("pdfSearch"); s.value = ""; s.dispatchEvent(new Event("input")); })()`);
   record("cleared, it goes, and the gap with it", await waitFor("count cleared", `getComputedStyle(document.getElementById("searchCount")).display === "none"`, 3000) && (await gap()) <= 6);
@@ -934,6 +934,27 @@ async function run() {
   await send("Input.dispatchMouseEvent", { type: "mouseMoved", x: home.x + 600, y: home.y + 300 });
   const back = await waitFor("the mark", `getComputedStyle(document.querySelector("#home .logo")).opacity === "1"`, 3000);
   record("the logo becomes a house under the pointer, and the mark again after", atRest && hovered && back, JSON.stringify({ atRest, hovered, back }));
+  // The open file's row, an action under the pointer: the row's accent ink
+  // used to outrank the hover, the icon the colour of its own background.
+  const rowAt = await page(`(() => { const r = document.querySelector("#filetree .tree-row:has(.tree-file.on)"); if (!r) return null; r.scrollIntoView({ block: "center" }); const b = r.getBoundingClientRect(); return { x: b.x + b.width / 2, y: b.y + b.height / 2 }; })()`);
+  if (rowAt) await send("Input.dispatchMouseEvent", { type: "mouseMoved", x: rowAt.x, y: rowAt.y });
+  const actAt = await page(`(() => { const a = document.querySelector("#filetree .tree-row:has(.tree-file.on) .acts button"); if (!a || !a.offsetWidth) return null; const b = a.getBoundingClientRect(); return { x: b.x + b.width / 2, y: b.y + b.height / 2 }; })()`);
+  if (actAt) await send("Input.dispatchMouseEvent", { type: "mouseMoved", x: actAt.x, y: actAt.y });
+  await sleep(200);
+  record("an action hovered on the open file's row is ink on the surface, not the row's ink",
+    !!actAt && await page(`(() => { const a = document.querySelector("#filetree .tree-row:has(.tree-file.on) .acts button:hover"); if (!a) return false; const s = getComputedStyle(a); return s.color !== s.backgroundColor && a.matches(":hover"); })()`),
+    await page(`(() => { const a = document.querySelector("#filetree .tree-row:has(.tree-file.on) .acts button"); const s = a && getComputedStyle(a); return s ? s.color + " on " + s.backgroundColor : "no action"; })()`));
+  await contrastIn("the open file's row, an action hovered", { root: "#filetree .tree-row:has(.tree-file.on)" });
+  await send("Input.dispatchMouseEvent", { type: "mouseMoved", x: 5, y: 5 });
+  // Find and replace, from the toolbar: the page's own 12.5px, not
+  // CodeMirror's 70% and 80% of the editor's 13.5px.
+  await click('.edtools button[data-cmd="find"]');
+  record("Find and replace opens in the page's font size",
+    await waitFor("the search panel", `(() => { const p = document.querySelector("#editor .cm-search"); if (!p) return false; const sizes = [...p.querySelectorAll(".cm-textfield, .cm-button, label")].map((e) => getComputedStyle(e).fontSize); return sizes.length >= 6 && sizes.every((s) => s === "12.5px"); })()`, 5000),
+    await page(`[...document.querySelectorAll("#editor .cm-search .cm-textfield, #editor .cm-search .cm-button, #editor .cm-search label")].map((e) => e.className || e.tagName).slice(0, 3).join(",") + " " + [...document.querySelectorAll("#editor .cm-search .cm-textfield, #editor .cm-search .cm-button, #editor .cm-search label")].map((e) => getComputedStyle(e).fontSize).join(",")`));
+  await contrastIn("Find and replace", { root: "#editor .cm-search" });
+  await click('#editor .cm-search button[name=close]');
+  record("and closes", await waitFor("the panel closed", `!document.querySelector("#editor .cm-search")`, 3000));
   record("the machine says what it is", await page(`(() => { const m = document.getElementById("sbMachine"); return !m.hidden && m.textContent.trim() === ({ off: "Machine off", starting: "Machine starting", on: "Machine on" })[document.documentElement.dataset.machine]; })()`));
   record("where and how Compile builds", await waitFor("compile setup", `(() => { const t = document.getElementById("sbCompile").textContent; return t.includes(document.getElementById("compiler").selectedOptions[0].textContent.replace(/\\s*\\(.*\\)$/, "")) && t.endsWith(document.getElementById("mainDoc").value); })()`, 3000),
     await page(`document.getElementById("sbCompile").textContent`));

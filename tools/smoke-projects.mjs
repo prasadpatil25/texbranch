@@ -955,6 +955,37 @@ async function run() {
   await contrastIn("Find and replace", { root: "#editor .cm-search" });
   await click('#editor .cm-search button[name=close]');
   record("and closes", await waitFor("the panel closed", `!document.querySelector("#editor .cm-search")`, 3000));
+
+  // A phone (390 x 844): one pane at a time, chosen from the bar along the
+  // bottom. The narrow layout used to show the editor or the PDF with no
+  // way to the file tree, and the File menu alone.
+  await send("Emulation.setDeviceMetricsOverride", { width: 390, height: 844, deviceScaleFactor: 2, mobile: true });
+  await sleep(500);
+  const panesShown = () => page(`(() => { const shown = (id) => { const e = document.getElementById(id); return getComputedStyle(e).visibility === "visible" && e.getBoundingClientRect().width > 200; }; return [document.querySelector("main").dataset.pane, shown("sidebar"), shown("editorpane"), shown("pdfpane")].join(); })()`);
+  record("at phone width the pane bar shows, and the editor alone fills the window",
+    (await page(`getComputedStyle(document.getElementById("paneBar")).display === "flex"`)) && (await panesShown()) === "editor,false,true,false",
+    await panesShown());
+  record("nothing is wider than the window",
+    await page(`document.documentElement.scrollWidth <= innerWidth && [...document.querySelectorAll(".topbar, #paneBar, #statusbar")].every((e) => e.getBoundingClientRect().right <= innerWidth + 1)`));
+  await click('#paneBar [data-pane="files"]');
+  record("Files shows the tree, its files there to tap",
+    (await panesShown()) === "files,true,false,false" && await page(`document.querySelectorAll("#filetree .tree-file").length > 0`), await panesShown());
+  const fileAt = await page(`(() => { const f = document.querySelector('#filetree .tree-file[data-path="main.tex"]') || document.querySelector("#filetree .tree-file"); const r = f.getBoundingClientRect(); return { x: r.x + 24, y: r.y + r.height / 2 }; })()`);
+  for (const type of ["mousePressed", "mouseReleased"]) await send("Input.dispatchMouseEvent", { type, x: fileAt.x, y: fileAt.y, button: "left", clickCount: 1 });
+  record("a tap on a file opens it in the editor", await waitFor("the editor pane", `document.querySelector("main").dataset.pane === "editor"`, 3000));
+  await click('#paneBar [data-pane="pdf"]');
+  record("PDF shows the PDF, Compile within reach",
+    (await panesShown()) === "pdf,false,false,true" &&
+    await page(`(() => { const r = document.getElementById("compile").getBoundingClientRect(); return r.width > 0 && r.left >= 0 && r.right <= innerWidth; })()`),
+    await panesShown());
+  record("every menu can still be reached, the strip scrolling sideways",
+    await page(`(() => { const bs = [...document.querySelectorAll(".menus .menu > .menu-btn")]; return bs.length >= 6 && bs.every((b) => { b.scrollIntoView({ block: "nearest", inline: "nearest" }); const r = b.getBoundingClientRect(); return r.width > 0 && r.left >= -1 && r.right <= innerWidth + 1; }); })()`));
+  await contrastIn("the pane bar at phone width", { root: "#paneBar" });
+  await click('#paneBar [data-pane="editor"]');
+  await send("Emulation.clearDeviceMetricsOverride");
+  await sleep(500);
+  record("back at full width, the editor and the PDF side by side again",
+    await page(`["editorpane", "pdfpane"].every((id) => { const e = document.getElementById(id); return getComputedStyle(e).visibility === "visible" && e.getBoundingClientRect().width > 200; }) && getComputedStyle(document.getElementById("paneBar")).display === "none"`));
   record("the machine says what it is", await page(`(() => { const m = document.getElementById("sbMachine"); return !m.hidden && m.textContent.trim() === ({ off: "Machine off", starting: "Machine starting", on: "Machine on" })[document.documentElement.dataset.machine]; })()`));
   record("where and how Compile builds", await waitFor("compile setup", `(() => { const t = document.getElementById("sbCompile").textContent; return t.includes(document.getElementById("compiler").selectedOptions[0].textContent.replace(/\\s*\\(.*\\)$/, "")) && t.endsWith(document.getElementById("mainDoc").value); })()`, 3000),
     await page(`document.getElementById("sbCompile").textContent`));

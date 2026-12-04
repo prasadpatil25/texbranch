@@ -796,17 +796,61 @@ dialog::backdrop { background: rgba(5, 10, 9, .45); }
 #wordDialog .files { font-size: 12px; color: var(--ink-2); }
 dialog form { text-align: right; margin-top: 8px; }
 
-/* --- narrow windows: one pane at a time ---------------------------------------- */
+/* --- narrow windows and phones: one pane at a time ------------------------------ */
+/* Below 820px the three panes take turns, chosen from the bar along the
+   bottom (#paneBar; setPane() in editor-shell.js, which puts the choice on
+   main as data-pane). This used to show the editor or the PDF with no way
+   to the file tree, and the File menu alone: on a phone no file could be
+   opened, and View, Insert and Help could not be reached. The menus now
+   scroll sideways, as do the toolbars, rather than go missing or wrap. */
+.panebar { display: none; }
 @media (max-width: 820px) {
-  .menus .menu:not(:first-child), .title .branch, .topbtn .label, #syncstate { display: none; }
-  .title { position: static; transform: none; max-width: none; flex: 1; }
+  .menus { flex: 0 1 auto; min-width: 0; overflow-x: auto; scrollbar-width: none; }
+  .menus::-webkit-scrollbar { display: none; }
+  .title .branch, .topbtn .label { display: none; }
+  .title { position: static; transform: none; max-width: none; flex: 1 1 0; min-width: 48px; }
   .status { max-width: 140px; }
-  main, main.only-editor, main.only-pdf { grid-template-columns: 0 minmax(0, 1fr) 0 !important; }
-  main.only-pdf { grid-template-columns: 0 0 minmax(0, 1fr) !important; }
-  #sidebar { visibility: hidden; }
-  main:not(.only-pdf) #pdfpane, main.only-pdf #editorpane { visibility: hidden; }
+  /* The pane bar chooses the layout here; the Layout menu would only fight it. */
+  .topbar > .menu:has(> button[title="Layout"]) { display: none; }
+  main[data-pane], main[data-pane].only-editor, main[data-pane].only-pdf { grid-template-columns: 0 minmax(0, 1fr) 0 !important; }
+  main[data-pane="files"] { grid-template-columns: minmax(0, 1fr) 0 0 !important; }
+  main[data-pane="pdf"], main[data-pane="pdf"].only-editor { grid-template-columns: 0 0 minmax(0, 1fr) !important; }
+  main[data-pane] > .pane { visibility: hidden; overflow: hidden; border: 0; }
+  main[data-pane="files"] > #sidebar, main[data-pane="editor"] > #editorpane, main[data-pane="pdf"] > #pdfpane { visibility: visible; }
   #editorGrip, #sidebarGrip { display: none; }
+  .edtools, .pdftools { flex-wrap: nowrap; overflow-x: auto; scrollbar-width: thin; }
+  .edtools > *, .pdftools > * { flex: none; }
+  .pdftools .find { margin-left: 0; }
   .rail { width: 40px; }
+  .panebar {
+    flex: none; display: flex; border-top: 1px solid var(--rule); background: var(--chrome);
+    position: relative; z-index: 18;
+  }
+  .panebar button {
+    flex: 1; min-height: 48px; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 2px;
+    border: 0; background: transparent; color: var(--ink-2); font-size: 11.5px; position: relative;
+  }
+  .panebar button[aria-pressed="true"] { color: var(--accent); box-shadow: inset 0 2px 0 var(--accent); background: var(--accent-soft); }
+  .panebar .i { width: 18px; height: 18px; }
+  .panebar .badge {
+    position: absolute; top: 5px; left: calc(50% + 6px); min-width: 15px; height: 15px; padding: 0 4px; border-radius: 8px;
+    background: var(--crit); color: #fff; font-size: 10px; line-height: 15px; font-weight: 600; text-align: center;
+  }
+  .panebar .badge.new { min-width: 8px; width: 8px; height: 8px; padding: 0; top: 8px; background: var(--accent); }
+  dialog { max-width: calc(100vw - 16px); }
+  .hist-body { grid-template-columns: minmax(0, 1fr); grid-template-rows: minmax(0, 30%) minmax(0, 25%) minmax(0, 1fr); }
+}
+@media (max-width: 480px) {
+  .rail { width: 36px; }
+  .rail > button, .rail > .menu > .menu-btn { width: 30px; height: 30px; }
+  .topbar { gap: 2px; padding: 0 4px; }
+  .menus .menu > .menu-btn { padding: 5px 7px; }
+  /* The title after the menus' scrolling edge, set apart from it. */
+  .title { border-left: 1px solid var(--rule); padding-left: 6px; font-size: 12.5px; }
+  .title .sub { display: none; }
+  .topbtn { padding: 5px 7px; }
+  /* What a phone's status bar has room for: sync, errors, the message, the compile. */
+  .statusbar #sbMachine, .statusbar #sbActivity, .statusbar #sbCursor { display: none; }
 }
 </style>
 </head>
@@ -1163,6 +1207,13 @@ dialog form { text-align: right; margin-top: 8px; }
     </section>
   </div>
 </div>
+
+<!-- Below 820px: which pane fills the window (editor-shell.js setPane()). -->
+<nav class="panebar" id="paneBar" aria-label="Panes">
+  <button type="button" data-pane="files" aria-pressed="false"><svg class="i" viewBox="0 0 24 24"><path d="M3 6.5A1.5 1.5 0 0 1 4.5 5H9l2 2h8.5A1.5 1.5 0 0 1 21 8.5v9a1.5 1.5 0 0 1-1.5 1.5h-15A1.5 1.5 0 0 1 3 17.5z"/></svg><span>Files</span></button>
+  <button type="button" data-pane="editor" aria-pressed="true"><svg class="i" viewBox="0 0 24 24"><path d="M4 20h4L19 9l-4-4L4 16z"/><path d="M13.5 6.5l4 4"/></svg><span>Editor</span></button>
+  <button type="button" data-pane="pdf" aria-pressed="false"><svg class="i" viewBox="0 0 24 24"><path d="M7 3h7l5 5v13H7z"/><path d="M14 3v5h5M10 13h6M10 17h6"/></svg><span>PDF</span><span class="badge" id="paneBadge" hidden></span></button>
+</nav>
 
 <!-- The status bar, as VS Code has one (editor-shell.js). The message,
      sync, save and compile states keep the ids tex.js writes to; the rest

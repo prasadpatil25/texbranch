@@ -718,6 +718,34 @@ console.log("\nstarting a new branch on the batch-commit hosts");
         /no commits yet/.test(message), message);
 }
 {
+  // Who can read the repository, as editor.html shows it beside the title:
+  // each host says it in its own words, from the answer validate() reads.
+  const asked = async (kind, repo) => {
+    const user = kind === "gitlab" ? { username: "u" } : { login: "u" };
+    const where = kind === "gitlab" ? /\/projects\/[^/]+$/ : /\/repos\/[^/]+\/[^/]+$/;
+    const seen = mockFetch([[/\/user$/, () => ({ json: user })], [where, () => ({ json: repo })]]);
+    const info = await createHost(kind, { token: "t", owner: "o", repo: "r" }).validate();
+    return [info.visibility, info.private, seen.length];
+  };
+  const push = { permissions: { push: true } };
+  eq("GitHub: its own visibility word, private or public, in the two requests validate() made",
+     [await asked("github", { visibility: "private", private: true, ...push }), await asked("github", { visibility: "public", private: false, ...push })],
+     [["private", true, 2], ["public", false, 2]]);
+  eq("GitHub Enterprise's internal is internal, and an answer without the word goes by private",
+     [await asked("github", { visibility: "internal", private: true, ...push }), await asked("github", { private: true, ...push }),
+      await asked("github", { private: false, ...push })],
+     [["internal", true, 2], ["private", true, 2], ["public", false, 2]]);
+  const developer = { permissions: { project_access: { access_level: 30 } } };
+  eq("GitLab: private, internal and public as it says them",
+     [await asked("gitlab", { visibility: "private", ...developer }), await asked("gitlab", { visibility: "internal", ...developer }),
+      await asked("gitlab", { visibility: "public", ...developer })],
+     [["private", true, 2], ["internal", true, 2], ["public", false, 2]]);
+  eq("Forgejo: private, internal (signed-in users) and public",
+     [await asked("forgejo", { private: true, ...push }), await asked("forgejo", { private: false, internal: true, ...push }),
+      await asked("forgejo", { private: false, internal: false, ...push })],
+     [["private", true, 2], ["internal", false, 2], ["public", false, 2]]);
+}
+{
   // validate() already fetches the project, so the commit that follows it must
   // not fetch it again. A per-sync extra request is spent from the same budget
   // the whole design is bounded by.

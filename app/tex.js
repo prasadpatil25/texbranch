@@ -507,6 +507,10 @@ async function connectRepository() {
     }
     state.login = info.login;
     state.myName = info.name || "";
+    // Who can read the repository, from the answer validate() already
+    // read: editor.html shows it beside the title (editor-shell.js), since
+    // a public repository shows every project, its PDFs and its comments.
+    document.documentElement.dataset.repoVisibility = info.visibility || (info.private ? "private" : "public");
     status(`Connected as ${info.login}.`, "ok");
     try {
       localStorage.setItem("machine.repo", `${owner}/${repo}`);

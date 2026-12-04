@@ -540,6 +540,8 @@ async function run() {
     google: performance.getEntriesByType("resource").some((r) => /fonts\\.(googleapis|gstatic)\\.com/.test(r.name)),
     local: performance.getEntriesByType("resource").filter((r) => /\\/vendor\\/fonts\\/.+\\.woff2$/.test(r.name)).length }))`);
   await contrastIn("the project list");
+  record("the sidebar's name says what TeXBranch is, on hover",
+    await page(`document.querySelector("aside.side .brand").title === "TeXBranch: Write. Collaborate. Compile."`));
   record("the page's fonts load from the app, none from Google",
     faces.loaded.includes("IBM Plex Sans") && faces.loaded.includes("Archivo") && !faces.google && faces.local > 0, JSON.stringify(faces));
 
@@ -892,6 +894,46 @@ async function run() {
   // The URL's branch, not the top bar's line: that one is empty when the
   // branch reads as the title, and the status bar showed nothing then.
   record("the branch is the project's", await page(`document.querySelector("#sbBranch span").textContent === new URLSearchParams(location.search).get("branch") && !document.getElementById("sbBranch").hidden`));
+  // Who can read the repository, beside the title: the in-memory host's
+  // repository is private. A public one is drawn in the warning colour,
+  // shown for a moment here for the contrast audit, both themes.
+  record("the top bar says the repository is private, with a lock and why",
+    await page(`(() => { const v = document.getElementById("repoVis"); return !v.hidden && v.textContent.trim() === "Private" && /only the people it is shared with/.test(v.title) && v.closest(".title") && v.querySelector("svg rect"); })()`),
+    await page(`document.getElementById("repoVis").outerHTML`));
+  await page(`document.documentElement.dataset.repoVisibility = "public"`);
+  record("a public one says so in the warning colour",
+    await waitFor("public pill", `(() => { const v = document.getElementById("repoVis"); return v.textContent.trim() === "Public" && v.classList.contains("public") && /anyone can read/.test(v.title); })()`, 3000));
+  await contrastIn("the title, its repository public", { root: ".topbar .title" });
+  await page(`document.documentElement.dataset.repoVisibility = "private"`);
+  // The PDF search's count takes no room until there is something to count.
+  const gap = () => page(`document.getElementById("searchPrev").getBoundingClientRect().left - document.getElementById("pdfSearch").getBoundingClientRect().right`);
+  const idle = await gap();
+  record("with no search, the arrows sit next to the box (no space held for a count)",
+    idle <= 6 && await page(`getComputedStyle(document.getElementById("searchCount")).display === "none"`), `${idle}px`);
+  await page(`(() => { const s = document.getElementById("pdfSearch"); s.value = "e"; document.getElementById("searchNext").click(); })()`);
+  record("a search's count shows between them, as wide as it is",
+    await waitFor("search count", `(() => { const c = document.getElementById("searchCount"); return c.textContent.length > 0 && Math.abs(c.getBoundingClientRect().width - c.scrollWidth) <= 1; })()`, 10000),
+    await page(`document.getElementById("searchCount").textContent`));
+  await page(`(() => { const s = document.getElementById("pdfSearch"); s.value = ""; s.dispatchEvent(new Event("input")); })()`);
+  record("cleared, it goes, and the gap with it", await waitFor("count cleared", `getComputedStyle(document.getElementById("searchCount")).display === "none"`, 3000) && (await gap()) <= 6);
+  // The Compile button's arrow turns while a compile runs: the button as
+  // compileButton(true) leaves it (Stop, not primary), then as it ends.
+  const spinning = () => page(`document.getAnimations().some((a) => a.animationName === "compile-spin" && a.playState === "running")`);
+  const idleSpin = await spinning();
+  await page(`document.getElementById("compile").classList.remove("primary"); true`);
+  const runSpin = await spinning();
+  await page(`document.getElementById("compile").classList.add("primary"); true`);
+  record("the Compile arrow turns while a compile runs, and only then", !idleSpin && runSpin && !(await spinning()),
+    JSON.stringify({ idleSpin, runSpin }));
+  // The logo shows where it leads under the pointer: a person's hover.
+  const logoShows = (which) => page(`getComputedStyle(document.querySelector("#home .${which}")).opacity === "1"`);
+  const home = await page(`(() => { const r = document.getElementById("home").getBoundingClientRect(); return { x: r.x + r.width / 2, y: r.y + r.height / 2 }; })()`);
+  const atRest = (await logoShows("logo")) && !(await logoShows("house"));
+  await send("Input.dispatchMouseEvent", { type: "mouseMoved", x: home.x, y: home.y });
+  const hovered = await waitFor("the house", `getComputedStyle(document.querySelector("#home .house")).opacity === "1" && getComputedStyle(document.querySelector("#home .logo")).opacity === "0"`, 3000);
+  await send("Input.dispatchMouseEvent", { type: "mouseMoved", x: home.x + 600, y: home.y + 300 });
+  const back = await waitFor("the mark", `getComputedStyle(document.querySelector("#home .logo")).opacity === "1"`, 3000);
+  record("the logo becomes a house under the pointer, and the mark again after", atRest && hovered && back, JSON.stringify({ atRest, hovered, back }));
   record("the machine says what it is", await page(`(() => { const m = document.getElementById("sbMachine"); return !m.hidden && m.textContent.trim() === ({ off: "Machine off", starting: "Machine starting", on: "Machine on" })[document.documentElement.dataset.machine]; })()`));
   record("where and how Compile builds", await waitFor("compile setup", `(() => { const t = document.getElementById("sbCompile").textContent; return t.includes(document.getElementById("compiler").selectedOptions[0].textContent.replace(/\\s*\\(.*\\)$/, "")) && t.endsWith(document.getElementById("mainDoc").value); })()`, 3000),
     await page(`document.getElementById("sbCompile").textContent`));

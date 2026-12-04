@@ -175,6 +175,12 @@ button.hint { background: var(--warn-soft) !important; border-color: var(--warn)
   background: var(--accent); color: var(--accent-ink); text-decoration: none;
   font: 700 12px "Archivo", sans-serif; letter-spacing: -.4px; border: 0;
 }
+/* Where it goes, on hover or focus: the mark gives way to a house, as
+   Overleaf's does. One grid cell, so neither moves the other. */
+.home > svg { grid-area: 1 / 1; transition: opacity .15s ease, transform .15s ease; }
+.home .house { opacity: 0; transform: scale(.7); }
+.home:is(:hover, :focus-visible) .logo { opacity: 0; transform: scale(.7); }
+.home:is(:hover, :focus-visible) .house { opacity: 1; transform: none; }
 .menus { display: flex; align-items: center; gap: 1px; }
 .menu { position: relative; }
 .menu > .menu-btn, .topbtn {
@@ -210,8 +216,19 @@ button.hint { background: var(--warn-soft) !important; border-color: var(--warn)
   font-weight: 600; white-space: nowrap; overflow: hidden; line-height: 1.2; cursor: default;
 }
 .title #projTitle, .title .branch { max-width: 100%; overflow: hidden; text-overflow: ellipsis; }
-.title .branch { color: var(--ink-3); font-weight: 400; font-size: 11px; }
+.title .sub { display: flex; align-items: center; gap: 6px; max-width: 100%; min-width: 0; }
+.title .sub:not(:has(> :not([hidden], :empty))) { display: none; }
+.title .branch { color: var(--ink-3); font-weight: 400; font-size: 11px; min-width: 0; }
 .title .branch:empty { display: none; }
+/* Who can read the repository (editor-shell.js): a public one in the
+   warning colour, since every project, PDF and comment there is readable. */
+.title .vis {
+  flex: none; display: inline-flex; align-items: center; gap: 3px; padding: 0 6px; border-radius: 8px;
+  font-size: 10.5px; font-weight: 500; line-height: 15px; color: var(--ink-2); border: 1px solid var(--rule); cursor: help;
+}
+.title .vis[hidden] { display: none; }
+.title .vis .i { width: 11px; height: 11px; }
+.title .vis.public { color: var(--warn); background: var(--warn-soft); border-color: var(--warn); }
 .topbar .spacer { flex: 1; }
 .status {
   max-width: 300px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
@@ -418,6 +435,15 @@ main.only-editor #editorGrip, main.only-pdf #editorGrip { display: none; }
           mask: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='2.4' stroke-linecap='round'%3E%3Cpath d='M20 11a8 8 0 1 0-2.3 5.7M20 5v6h-6'/%3E%3C/svg%3E") center / contain no-repeat;
 }
 #compile:not(.primary) { background: var(--crit-soft) !important; color: var(--crit) !important; border-color: var(--crit) !important; }
+/* A compile running (the button is Stop, then Stopping...): its arrow turns,
+   so the build is seen to be under way. Still for reduced motion: the red
+   Stop says it already. */
+@keyframes compile-spin { to { transform: rotate(360deg); } }
+#compile:not(.primary)::before { animation: compile-spin 1s linear infinite; }
+@media (prefers-reduced-motion: reduce) {
+  #compile:not(.primary)::before { animation: none; }
+  .home > svg { transition: none; }
+}
 #compileMenuBtn { display: inline-flex; align-items: center; border-radius: 0 999px 999px 0 !important; border-left: 1px solid rgba(0,0,0,.15) !important; padding: 5px 9px !important; background: var(--accent) !important; color: var(--accent-ink) !important; border-color: var(--accent) !important; }
 .compile-pop { min-width: 290px; padding: 8px; }
 .compile-pop .row { display: grid; grid-template-columns: 96px 1fr; align-items: center; gap: 8px; padding: 4px 6px; }
@@ -436,7 +462,11 @@ main.only-editor #editorGrip, main.only-pdf #editorGrip { display: none; }
 #pageInput { width: 42px; padding: 2px 4px; text-align: right; }
 #zoomLabel { min-width: 40px; text-align: center; }
 #pdfSearch { width: 130px; padding: 3px 6px; }
-#searchCount { min-width: 40px; color: var(--ink-3); white-space: nowrap; }
+/* As wide as what it says, and nothing while there is no search: a fixed
+   40px held a gap between the box and the arrows. Digits of one width, so
+   the arrows barely move as the count changes. */
+#searchCount { color: var(--ink-3); white-space: nowrap; font-variant-numeric: tabular-nums; }
+#searchCount:empty { display: none; }
 #pdfnotice { padding: 5px 10px; font-size: 12.5px; background: var(--warn-soft); color: var(--warn); border-bottom: 1px solid var(--rule-soft); }
 #pdfnotice[hidden] { display: none; }
 
@@ -761,7 +791,7 @@ dialog form { text-align: right; margin-top: 8px; }
 <body>
 
 <header class="topbar">
-  <a class="home" id="home" href="./projects.html" title="Back to your projects. Unsaved work is synced first." aria-label="TeXBranch: back to your projects"><svg viewBox="3 0 64 64" width="21" height="21" fill="none" stroke="currentColor" stroke-width="7.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M17 8L43 56"/><path d="M30 32C35 24 41 20 49 18" stroke-width="6.5"/><circle cx="50" cy="18" r="6.5" fill="currentColor" stroke="none"/></svg></a>
+  <a class="home" id="home" href="./projects.html" title="Back to your projects. Unsaved work is synced first." aria-label="TeXBranch: back to your projects"><svg class="logo" viewBox="3 0 64 64" width="21" height="21" fill="none" stroke="currentColor" stroke-width="7.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M17 8L43 56"/><path d="M30 32C35 24 41 20 49 18" stroke-width="6.5"/><circle cx="50" cy="18" r="6.5" fill="currentColor" stroke="none"/></svg><svg class="house" viewBox="0 0 24 24" width="19" height="19" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3.5 11 12 4l8.5 7"/><path d="M6 9.5V20h4.5v-5.5h3V20H18V9.5"/></svg></a>
   <nav class="menus">
     <div class="menu" data-menu>
       <button class="menu-btn" type="button">File</button>
@@ -842,7 +872,7 @@ dialog form { text-align: right; margin-top: 8px; }
     </div>
   </nav>
 
-  <div class="title"><span id="projTitle">Project</span><span class="branch mono" id="projBranch"></span></div>
+  <div class="title"><span id="projTitle">Project</span><span class="sub"><span class="vis" id="repoVis" hidden><svg class="i" viewBox="0 0 24 24"></svg><span></span></span><span class="branch mono" id="projBranch"></span></span></div>
   <span class="spacer"></span>
 
   <button id="shareProject" class="topbtn" type="button" title="Who can open this project's repository, adding people, and the project's link">

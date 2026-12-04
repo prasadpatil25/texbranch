@@ -84,6 +84,7 @@ export class GitLabHost extends Host {
       login: user.username,
       name: user.name || "",
       private: project.visibility !== "public",
+      visibility: ["private", "public", "internal"].includes(project.visibility) ? project.visibility : "private",
       // 30 is Developer, the lowest level that may push to an ordinary branch
       canWrite: !!access && access.access_level >= 30
     };

@@ -145,7 +145,7 @@ async function connectRepository() {
     if (!info.canWrite) throw new Error(`the token cannot write to ${owner}/${repo}`);
     const caps = state.host.constructor.capabilities;
     status(
-      `Connected as ${info.login}. ${owner}/${repo} is ${info.private ? "private" : "public"}. ` +
+      `Connected as ${info.login}. ${owner}/${repo} is ${info.visibility || (info.private ? "private" : "public")}. ` +
       `${caps.batchCommit ? "Batch commit, one request per sync." : "Object writes, N+3 per sync."} ` +
       `${caps.orphanCommit ? "" : "No parentless commits, so compaction is unavailable."}`,
       "ok"

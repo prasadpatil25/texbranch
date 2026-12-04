@@ -16,7 +16,7 @@
 // fast-forward-only enforcement on the branch, so as with Forgejo the
 // compare-and-swap in P7 has no direct equivalent.
 
-import { Host, toBase64 } from "./adapter.js";
+import { Host, toBase64, visibilityOf } from "./adapter.js";
 
 export class GitLabHost extends Host {
   static get defaultEndpoint() { return "https://gitlab.com/api/v4"; }
@@ -84,7 +84,7 @@ export class GitLabHost extends Host {
       login: user.username,
       name: user.name || "",
       private: project.visibility !== "public",
-      visibility: ["private", "public", "internal"].includes(project.visibility) ? project.visibility : "private",
+      visibility: visibilityOf(project),
       // 30 is Developer, the lowest level that may push to an ordinary branch
       canWrite: !!access && access.access_level >= 30
     };
@@ -203,7 +203,7 @@ export class GitLabHost extends Host {
       const p = await this.request("POST", "/projects", { body: {
         name, path: name, visibility: isPrivate ? "private" : "public", initialize_with_readme: true,
         description: "LaTeX projects, one branch each (TeXBranch)" } });
-      return { fullName: p.path_with_namespace, private: p.visibility !== "public" };
+      return { fullName: p.path_with_namespace, private: p.visibility !== "public", visibility: visibilityOf(p) };
     } catch (err) {
       if (err.status === 422 || err.status === 409 || err.status === 400) {
         err.message = `a repository named ${name} could not be created: ${err.message.replace(/^\S+ \S+ -> /, "")}`;
@@ -222,6 +222,7 @@ export class GitLabHost extends Host {
         out.push({
           fullName: p.path_with_namespace,
           private: p.visibility !== "public",
+          visibility: visibilityOf(p),
           canWrite: true,
           when: p.last_activity_at || null
         });

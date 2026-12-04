@@ -323,7 +323,8 @@ console.log("GitHub account and repositories");
   eq("a host for the token alone needs no repository", (await account.account()).login, "me");
   const repos = await account.repositories();
   eq("pages until a short one", [repos.length, calls.length], [101, 3]);
-  eq("each with its write permission", [repos[0].canWrite, repos[1].canWrite, repos[0].private], [true, false, true]);
+  eq("each with its write permission and who can read it", [repos[0].canWrite, repos[1].canWrite, repos[0].private, repos[0].visibility, repos[1].visibility],
+     [true, false, true, "private", "public"]);
   eq("the limit caps it", (await account.repositories({ limit: 5 })).length, 5);
   await throws("a repository host still needs owner and repo", async () => createHost("github", { token: "t" }), /owner and repo/);
 }
@@ -335,7 +336,8 @@ console.log("GitLab listBranches and repositories");
   const calls = stubFetch({
     "GET /api/v4/projects/me%2Fpapers/repository/branches?per_page=100&page=1": [branch("main", true), branch("paper", false)],
     "GET /api/v4/projects?membership=true&min_access_level=30&order_by=last_activity_at&per_page=100&page=1":
-      [{ path_with_namespace: "group/papers", visibility: "private", last_activity_at: ago(MIN) }],
+      [{ path_with_namespace: "group/papers", visibility: "private", last_activity_at: ago(MIN) },
+       { path_with_namespace: "group/handbook", visibility: "internal", last_activity_at: ago(MIN) }],
     "GET /api/v4/user": { username: "me" }
   });
   const host = createHost("gitlab", { token: "t", owner: "me", repo: "papers" });
@@ -346,7 +348,9 @@ console.log("GitLab listBranches and repositories");
   const account = createHost("gitlab", { token: "t", account: true });
   eq("account", (await account.account()).login, "me");
   eq("repositories are the projects with Developer access", await account.repositories(),
-     [{ fullName: "group/papers", private: true, canWrite: true, when: ago(MIN) }]);
+     [{ fullName: "group/papers", private: true, visibility: "private", canWrite: true, when: ago(MIN) },
+      // Every signed-in user of the instance reads it: internal, not private.
+      { fullName: "group/handbook", private: true, visibility: "internal", canWrite: true, when: ago(MIN) }]);
 }
 
 console.log("Forgejo listBranches and repositories");
@@ -366,7 +370,7 @@ console.log("Forgejo listBranches and repositories");
   eq("default", listing.defaultBranch, "main");
   eq("a branch's head, headline only", listing.branches[1], { name: "paper", commit: "paper-id", when: ago(MIN), message: "headline", author: "me" });
   const repos = await createHost("forgejo", { token: "t", account: true }).repositories();
-  eq("repositories", repos.map((r) => [r.fullName, r.canWrite]), [["me/papers", true]]);
+  eq("repositories", repos.map((r) => [r.fullName, r.canWrite, r.visibility]), [["me/papers", true, "private"]]);
 }
 
 globalThis.fetch = realFetch;

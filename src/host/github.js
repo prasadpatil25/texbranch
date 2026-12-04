@@ -20,7 +20,7 @@
 // manifest -- measured on a real branch, where a project commit listing only
 // project files left a branch that could not boot.
 
-import { Host, toBase64 } from "./adapter.js";
+import { Host, toBase64, visibilityOf } from "./adapter.js";
 
 /** Tree entries per create-tree request; larger trees are chained through base_tree. */
 const TREE_BATCH = 1000;
@@ -74,8 +74,7 @@ export class GitHubHost extends Host {
       login: user.login,
       name: user.name || "",
       private: !!repo.private,
-      visibility: ["private", "public", "internal"].includes(repo.visibility) ? repo.visibility
-        : repo.private ? "private" : "public",
+      visibility: visibilityOf(repo),
       canWrite: !!(repo.permissions && repo.permissions.push)
     };
   }
@@ -281,6 +280,7 @@ export class GitHubHost extends Host {
         out.push({
           fullName: r.full_name,
           private: !!r.private,
+          visibility: visibilityOf(r),
           canWrite: !!(r.permissions && r.permissions.push),
           when: r.pushed_at || r.updated_at || null
         });
@@ -301,7 +301,7 @@ export class GitHubHost extends Host {
     try {
       const r = await this.request("POST", "/user/repos", { body: {
         name, private: isPrivate, auto_init: true, description: "LaTeX projects, one branch each (TeXBranch)" } });
-      return { fullName: r.full_name, private: !!r.private };
+      return { fullName: r.full_name, private: !!r.private, visibility: visibilityOf(r) };
     } catch (err) {
       if (err.status === 422 || err.status === 409 || err.status === 400) {
         err.message = `a repository named ${name} could not be created: ${err.message.replace(/^\S+ \S+ -> /, "")}`;
@@ -401,6 +401,7 @@ export class GitHubHost extends Host {
           out.push({
             fullName: r.full_name,
             private: !!r.private,
+            visibility: visibilityOf(r),
             // The user's own access to it; the app's write access is a given.
             canWrite: !r.permissions || !!r.permissions.push,
             when: r.pushed_at || r.updated_at || null

@@ -30,6 +30,20 @@ const INVISIBLE = /[​-‍⁠﻿]/g;
  * printable ASCII, so anything else left is refused here, by position and
  * code point -- never by echoing the token, which is a secret.
  */
+/**
+ * Who can read a repository, in one word from each host's own answer:
+ * GitHub's and GitLab's `visibility` ("internal" on GitHub Enterprise and
+ * GitLab: every signed-in user of the instance), else Forgejo's `private`
+ * and `internal` flags. "Not public" was all the hosts said once, and on
+ * GitLab an internal repository was listed as private.
+ * @returns {"private"|"public"|"internal"}
+ */
+export function visibilityOf(repo) {
+  if (["private", "public", "internal"].includes(repo && repo.visibility)) return repo.visibility;
+  if (repo && repo.private) return "private";
+  return repo && repo.internal ? "internal" : "public";
+}
+
 export function cleanToken(token) {
   const cleaned = String(token).replace(INVISIBLE, "").replace(/^[\s ]+|[\s ]+$/g, "");
   if (!cleaned) throw new Error("a token is required");
@@ -245,7 +259,8 @@ export class Host {
   /**
    * The repositories the token can see, most recently changed first, at most
    * `limit`. Works on an `account` host.
-   * @returns {Promise<Array<{fullName: string, private: boolean, canWrite: boolean, when: string|null}>>}
+   * @returns {Promise<Array<{fullName: string, private: boolean,
+   *   visibility: "private"|"public"|"internal", canWrite: boolean, when: string|null}>>}
    */
   async repositories() { throw new Error("not implemented"); }
 

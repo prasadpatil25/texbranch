@@ -797,6 +797,13 @@ console.log("project/, fetched beside the restore");
     check("the record learns the fetch's time and the wait's",
       fetched.env.some((l) => /^FETCH_MS=\d+$/.test(l)) && fetched.env.some((l) => /^WAITED_MS=\d+$/.test(l)) &&
       fetched.env.some((l) => /^T_CHECKOUT=\d+$/.test(l)), JSON.stringify(fetched.env));
+    // A wall clock set back during the build: by date, one sandbox build
+    // recorded the fetch as -79 ms. Each date here answers a second earlier.
+    const backwards = steps('date() { local n; n=$(cat date.n 2>/dev/null || echo 0); echo $((n + 1)) > date.n; echo $((1700000000000 - n * 997)); }; export -f date',
+      "Fetch project/, while TeX Live is restored", "Wait for project/");
+    check("with the wall clock going backwards, the fetch's time and the wait's are still no less than 0",
+      backwards.status === 0 && backwards.env.some((l) => /^FETCH_MS=\d+$/.test(l)) && backwards.env.some((l) => /^WAITED_MS=\d+$/.test(l)),
+      JSON.stringify(backwards.env));
     const failing = steps(": > fail", "Fetch project/, while TeX Live is restored", "Wait for project/");
     check("a fetch that fails is tried three times, and the build stops saying so",
       failing.status === 1 && failing.rc === "1" && failing.calls.filter((c) => c.startsWith("git init")).length === 3 &&

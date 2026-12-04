@@ -459,17 +459,17 @@ console.log("\ncreating a repository");
   eq("github: private, with a README, as the user's own",
      [await createHost("github", { token: "t", account: true }).createRepository({ name: "latex-projects" }),
       gh[0].method, gh[0].body.private, gh[0].body.auto_init],
-     [{ fullName: "me/latex-projects", private: true }, "POST", true, true]);
+     [{ fullName: "me/latex-projects", private: true, visibility: "private" }, "POST", true, true]);
   const fj = mockFetch([[/\/user\/repos$/, () => ({ status: 201, json: { full_name: "me/papers", private: false } })]]);
   eq("forgejo: the same, on main",
      [await createHost("forgejo", { token: "t", account: true }).createRepository({ name: "papers", private: false }),
       fj[0].body.private, fj[0].body.auto_init, fj[0].body.default_branch],
-     [{ fullName: "me/papers", private: false }, false, true, "main"]);
+     [{ fullName: "me/papers", private: false, visibility: "public" }, false, true, "main"]);
   const gl = mockFetch([[/\/projects$/, () => ({ status: 201, json: { path_with_namespace: "me/papers", visibility: "private" } })]]);
   eq("gitlab: a private project with a README",
      [await createHost("gitlab", { token: "t", account: true }).createRepository({ name: "papers" }),
       gl[0].body.visibility, gl[0].body.initialize_with_readme],
-     [{ fullName: "me/papers", private: true }, "private", true]);
+     [{ fullName: "me/papers", private: true, visibility: "private" }, "private", true]);
   mockFetch([[/\/user\/repos$/, () => ({ status: 422, json: { message: "Repository creation failed.", errors: [{ message: "name already exists on this account" }] } })]]);
   let refusal = "";
   try { await createHost("github", { token: "t", account: true }).createRepository({ name: "papers" }); } catch (err) { refusal = err.message; }
@@ -740,6 +740,11 @@ console.log("\nstarting a new branch on the batch-commit hosts");
      [await asked("gitlab", { visibility: "private", ...developer }), await asked("gitlab", { visibility: "internal", ...developer }),
       await asked("gitlab", { visibility: "public", ...developer })],
      [["private", true, 2], ["internal", true, 2], ["public", false, 2]]);
+  const { visibilityOf } = await import("./host/adapter.js");
+  eq("visibilityOf: a host's word first, else Forgejo's flags, else public",
+     [visibilityOf({ visibility: "internal", private: true }), visibilityOf({ visibility: "odd", private: true }),
+      visibilityOf({ internal: true }), visibilityOf({}), visibilityOf(null)],
+     ["internal", "private", "internal", "public", "public"]);
   eq("Forgejo: private, internal (signed-in users) and public",
      [await asked("forgejo", { private: true, ...push }), await asked("forgejo", { private: false, internal: true, ...push }),
       await asked("forgejo", { private: false, internal: false, ...push })],

@@ -152,7 +152,15 @@ export class Host {
 
   // --- to be implemented per host -------------------------------------------
 
-  /** @returns {Promise<{login: string, private: boolean, canWrite: boolean}>} */
+  /**
+   * Who signed in, and the repository as the editor shows it: `visibility`
+   * is who can read it -- "private", "public", or "internal" (every signed-in
+   * user of the instance: GitLab, Forgejo, GitHub Enterprise) -- read from
+   * the answer this already fetches. `private` is "not public", as the
+   * projects page's list has it.
+   * @returns {Promise<{login: string, private: boolean,
+   *   visibility: "private"|"public"|"internal", canWrite: boolean}>}
+   */
   async validate() { throw new Error("not implemented"); }
 
   /**

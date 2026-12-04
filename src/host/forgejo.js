@@ -78,6 +78,7 @@ export class ForgejoHost extends Host {
       login: user.login,
       name: user.full_name || "",
       private: !!repo.private,
+      visibility: repo.private ? "private" : repo.internal ? "internal" : "public",
       canWrite: !!(repo.permissions && repo.permissions.push)
     };
   }

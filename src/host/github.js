@@ -74,6 +74,8 @@ export class GitHubHost extends Host {
       login: user.login,
       name: user.name || "",
       private: !!repo.private,
+      visibility: ["private", "public", "internal"].includes(repo.visibility) ? repo.visibility
+        : repo.private ? "private" : "public",
       canWrite: !!(repo.permissions && repo.permissions.push)
     };
   }

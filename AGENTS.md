@@ -197,7 +197,7 @@ Get-ChildItem src/test*.mjs | ForEach-Object { node $_.FullName }   # all of the
 Each prints `N passed, 0 failed` and exits non-zero on failure. There is no
 shared test library: each file defines its own `check(name, ok, detail)` /
 `eq` / `same` helpers and a header comment saying why the suite exists. Follow
-that shape when adding one. Current state: 60 suites, 4359 assertions, no
+that shape when adding one. Current state: 60 suites, 4366 assertions, no
 network, no tokens (`test-fake-github.mjs` self-skips with a reason when there
 is no POSIX shell; `test-tex-xz.mjs` compares with the system's `xz` -- Git
 Bash has one, PowerShell's PATH usually not -- and without it runs 5 of its
@@ -530,7 +530,9 @@ tree's column is 0 by an `!important` rule over tex.js's inline
 `--sidebar-w`, the tree kept a hidden grid item; the folded panel is not
 displayed), where tex.html keeps both strips for their toggles. **A status
 bar runs along the bottom of editor.html** (`#statusbar`, VS Code's
-shape): the branch, sync (a click syncs), the machine, the last compile's
+shape): the branch (always, from the URL: the top bar's line under the
+title leaves it out when it reads as the title, and the bar copied that
+line once), sync (a click syncs), the machine, the last compile's
 error and warning counts (a click opens the log view), the message, the
 cursor's line and column (a click is Go to line), the open file's save
 state, where and how Compile builds (engine, compiler, main document; a
@@ -541,7 +543,13 @@ passes are tex.js's own elements (`#status`, `#syncstate`, `#savestate`,
 with their ids; the rest the shell draws, the compile setup told by its
 menus themselves (`watchMenu()`: each value setter wrapped, the options
 watched), since tex.js sets them without a change event; it was read once
-a second. **The main document follows the open
+a second. **The top bar says who can read the repository** (`#repoVis`,
+under the title): Private, Internal (every signed-in user of the host),
+or Public in the warning colour, since a public repository shows every
+project, its PDFs and its comments. It costs no request: each host's
+`validate()` reads it from the repository answer it already fetches
+(`visibility`), and tex.js sets `data-repo-visibility` on the root
+element for the shell. **The main document follows the open
 tab** when that tab is a document of its own (a root `.tex` that
 `isDocument()`): a chapter, `.bib` or `.sty` keeps the last one, which
 is what a chapter compiles through; the Compile menu's "Main document

@@ -965,6 +965,29 @@ const showBranch = () => {
 new MutationObserver(showBranch).observe($("projBranch"), { childList: true, characterData: true, subtree: true });
 showBranch();
 
+// Who can read the repository, beside the branch: tex.js sets it on the
+// root element from what the host answered when it connected.
+const VISIBILITY = {
+  private: { label: "Private", icon: '<rect x="5" y="11" width="14" height="9" rx="2"/><path d="M8 11V8a4 4 0 0 1 8 0v3"/>',
+    tip: "Private repository: only the people it is shared with can read this project, its PDFs and its comments" },
+  internal: { label: "Internal", icon: '<circle cx="9" cy="8" r="3.2"/><path d="M3.5 19c.6-3.2 2.8-5 5.5-5s4.9 1.8 5.5 5M16 6.5a3 3 0 0 1 0 5.5M17.5 14c1.8.6 2.8 2.3 3 5"/>',
+    tip: "Internal repository: everyone signed in to this host can read this project, its PDFs and its comments" },
+  public: { label: "Public", icon: '<circle cx="12" cy="12" r="8.5"/><path d="M3.5 12h17M12 3.5c2.4 2.3 3.6 5.1 3.6 8.5s-1.2 6.2-3.6 8.5c-2.4-2.3-3.6-5.1-3.6-8.5s1.2-6.2 3.6-8.5"/>',
+    tip: "Public repository: anyone can read this project, its PDFs and its comments" }
+};
+const showVisibility = () => {
+  const kind = VISIBILITY[document.documentElement.dataset.repoVisibility];
+  const pill = $("repoVis");
+  pill.hidden = !kind;
+  if (!kind) return;
+  pill.className = `vis ${document.documentElement.dataset.repoVisibility}`;
+  pill.querySelector("svg").innerHTML = kind.icon;
+  pill.querySelector("span").textContent = kind.label;
+  pill.title = kind.tip;
+};
+new MutationObserver(showVisibility).observe(document.documentElement, { attributes: true, attributeFilter: ["data-repo-visibility"] });
+showVisibility();
+
 // The problems: the log view's counts, opening it.
 function showProblems() {
   const counts = diagnosticCounts(logs.items);

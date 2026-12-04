@@ -90,6 +90,22 @@ import * as pdfjs from "../vendor/pdfjs/build/pdf.mjs";
 pdfjs.GlobalWorkerOptions.workerSrc =
   new URL("../vendor/pdfjs/build/pdf.worker.mjs", import.meta.url).href;
 
+// What pdf.js fetches for a PDF that needs it, from the folders it ships:
+// its WebAssembly decoders (JBIG2, JPEG 2000), the standard fonts a PDF
+// names without embedding, CJK CMaps and ICC profiles. Opened without
+// them, a JBIG2 image was dropped, and the Type 3 glyphs drawn with such
+// images: the LaTeX brochure's font sheet (sample-crop.pdf, an old
+// pdfTeX PDF) showed as two empty boxes in the file view and in the
+// compiled PDF, which poppler draws whole. Each is fetched only when a
+// PDF asks for it.
+const pdfData = (folder) => new URL(`../vendor/pdfjs/${folder}/`, import.meta.url).href;
+const PDF_OPTIONS = {
+  wasmUrl: pdfData("wasm"),
+  standardFontDataUrl: pdfData("standard_fonts"),
+  cMapUrl: pdfData("cmaps"),
+  iccUrl: pdfData("iccs")
+};
+
 /** After this long of quiet, the buffer is written to the disk. */
 const SAVE_DEBOUNCE_MS = 2000;
 /** And after this long of further quiet, the project lane commits (src/tex/syncplan.js). */
@@ -3874,7 +3890,7 @@ async function showPreview(name, bytes) {
       box.append(img, caption);
     } else if (kind && kind.kind === "pdf") {
       // Its own document, not the viewer's: the compiled PDF stays where it is.
-      preview.pdf = await pdfjs.getDocument({ data: bytes.slice() }).promise;
+      preview.pdf = await pdfjs.getDocument({ data: bytes.slice(), ...PDF_OPTIONS }).promise;
       const page = await preview.pdf.getPage(1);
       const base = page.getViewport({ scale: 1 });
       const width = Math.max(200, box.clientWidth - 24);
@@ -6421,7 +6437,7 @@ async function showPdf(bytes) {
   }
   // pdf.js takes ownership of the buffer it is given, so hand it a copy: the
   // bytes also belong to the compile result, which the publish button reuses.
-  const doc = await pdfjs.getDocument({ data: bytes.slice() }).promise;
+  const doc = await pdfjs.getDocument({ data: bytes.slice(), ...PDF_OPTIONS }).promise;
   // Every page's size is needed before the first is placed, and pdf.js answers
   // getPage() from its worker: asked one at a time, a long document waited a
   // worker round trip a page before the viewer appeared. Asked together, the

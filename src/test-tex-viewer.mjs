@@ -133,5 +133,29 @@ console.log("\nsearching the PDF's text");
   eq("items with no string do not break the page", searchPages([[{}, { str: "x" }]], "x").length, 1);
 }
 
+// pdf.js opened without its data folders dropped every JBIG2 image, and the
+// Type 3 glyphs drawn with them: the LaTeX brochure's font sheet
+// (sample-crop.pdf) showed as two empty boxes, in the file view and in the
+// compiled PDF, while poppler drew it whole. Every PDF the page opens gets
+// the folders, and each holds what pdf.js asks it for.
+console.log("pdf.js gets its decoders, fonts, CMaps and colour profiles");
+{
+  const { readFileSync, existsSync } = await import("node:fs");
+  const { fileURLToPath } = await import("node:url");
+  const here = (path) => fileURLToPath(new URL(path, import.meta.url));
+  const tex = readFileSync(here("../app/tex.js"), "utf8");
+  const opens = [...tex.matchAll(/pdfjs\.getDocument\((.*)\)\.promise/g)].map((m) => m[1]);
+  check("every PDF the page opens is handed PDF_OPTIONS", opens.length >= 2 && opens.every((args) => args.includes("...PDF_OPTIONS")),
+        JSON.stringify(opens));
+  const folders = Object.fromEntries([...tex.matchAll(/(\w+): pdfData\("(\w+)"\)/g)].map((m) => [m[1], m[2]]));
+  eq("the four options, each a folder pdf.js ships",
+     folders, { wasmUrl: "wasm", standardFontDataUrl: "standard_fonts", cMapUrl: "cmaps", iccUrl: "iccs" });
+  // The files pdf.js fetches by these names (its own worker's spelling).
+  const wanted = ["wasm/jbig2.wasm", "wasm/openjpeg.wasm", "wasm/qcms_bg.wasm", "standard_fonts/FoxitSerif.pfb",
+                  "cmaps/UniJIS-UTF16-H.bcmap", "iccs/CGATS001Compat-v2-micro.icc"];
+  const missing = wanted.filter((f) => !existsSync(here("../vendor/pdfjs/" + f)));
+  eq("and the vendored pdf.js has them", missing, []);
+}
+
 console.log(`\n${passed} passed, ${failed} failed`);
 if (failed) { console.log("failures: " + failures.join("; ")); process.exit(1); }

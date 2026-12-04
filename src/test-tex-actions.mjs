@@ -246,7 +246,13 @@ console.log("the workflow file and what the page sends");
       else scripts.push({ lines: [run[2]] });
     }
   }
-  eq("the workflow's eleven scripts were found", scripts.length, 11);
+  eq("the workflow's twelve scripts were found", scripts.length, 12);
+  // A script handed to node in single quotes ends at its first quote: a
+  // comment's "project/'s" cut the build record's script short on the
+  // runner, and the suite, which runs that script itself, never saw it.
+  const quoted = [...WORKFLOW.matchAll(/node -e '\r?\n([\s\S]*?)\r?\n *'/g)].map((m) => m[1]);
+  eq("each of the three scripts quoted for node holds no quote of its own",
+     [quoted.length, quoted.filter((body) => body.includes("'")).length], [3, 0]);
   check("no script has an expression spliced into it", scripts.every((s) => !s.lines.join("\n").includes("${{")));
   for (const compiler of BUILD_COMPILERS) {
     check(`it knows ${compiler}`, new RegExp(`${compiler}\\)\\s+echo "LATEXMK_ENGINE=`).test(WORKFLOW));
@@ -469,6 +475,8 @@ console.log("build.json, when the repository's copy lacked something");
     const fell = record({ NEED_WHOLE: "1", T_FIRST: "5000", T_WHOLE: "60000" });
     eq("one that fell back names what was lacking, and times the copy's compile, the restore and the compile apart",
        [fell.lacked, fell.ms], [["! LaTeX Error: File `appendix.sty' not found."], { checkout: 1000, pull: 2000, compile: 3000, first: 2000, whole: 55000, job: 64000 }]);
+    eq("with project/ fetched beside the restore, its time and the wait's are kept apart",
+       record({ FETCH_MS: "1500", WAITED_MS: "0" }).ms, { checkout: 1000, pull: 2000, compile: 60000, fetch: 1500, waited: 0, job: 64000 });
     eq("the record says whether the build stopped at its first error, which the page's reuse compares",
        [plain.halt, record({ HALT: "1", LATEXMK_CODE: "12" }).halt], [false, true]);
   } finally {
@@ -599,6 +607,203 @@ console.log("a build that failed on what the last build left");
     check("a traced run keeps strace's own -f (follow forks) and halts latexmk",
           traced.slice(0, 2).join(" ") === "strace -f" && traced.includes("-halt-on-error") &&
           traced.filter((a) => a === "-f").length === 1, traced.join(" "));
+  }
+}
+
+// The preflight sends a build to the whole tree before compiling when the
+// repository's copy lacks a package the main document loads by name. A
+// wrong "lacks" costs every build of that project the whole tree's
+// restore (26-50 s), so what the copy can lack and the whole tree would
+// not -- the project's own package, one filecontents writes, one no TeX
+// Live has -- must never send it there.
+console.log("the preflight before the compile on the repository's copy");
+{
+  const fnText = WORKFLOW.match(/\n( {10}preflight_packages\(\) \{\n[\s\S]*?\n {10}JS\n[\s\S]*?\n {10}\}\n)/)[1]
+    .split("\n").map((line) => line.replace(/^ {10}/, "")).join("\n");
+  const js = fnText.match(/<<'JS'\n([\s\S]*?)\nJS\n/)[1];
+  const { mkdtempSync, mkdirSync, writeFileSync: write, readFileSync: read, existsSync, rmSync } = await import("node:fs");
+  const { tmpdir } = await import("node:os");
+  const { join } = await import("node:path");
+  const { spawnSync } = await import("node:child_process");
+  const tmp = (prefix, body) => {
+    const dir = mkdtempSync(join(tmpdir(), prefix));
+    try { return body(dir); } finally {
+      try { rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }); } catch { /* left in tmp */ }
+    }
+  };
+  // The script that names the packages to ask kpsewhich about, run by Node
+  // as the runner runs it: the project, the main document, known.txt.
+  const named = (files, known) => tmp("rrd-preflight-", (dir) => {
+    for (const [path, text] of Object.entries(files)) {
+      mkdirSync(join(dir, "project", path, ".."), { recursive: true });
+      write(join(dir, "project", path), text);
+    }
+    if (known != null) write(join(dir, "known.txt"), known);
+    const r = spawnSync(process.execPath, ["-", join(dir, "project"), "paper/main.tex", join(dir, "known.txt")],
+                        { input: js, encoding: "utf8" });
+    return r.status === 0 ? r.stdout.split("\n").filter(Boolean) : `exit ${r.status}: ${r.stderr}`;
+  });
+  const main = [
+    "\\documentclass{article}",
+    "\\usepackage[utf8]{inputenc}",
+    "\\usepackage{amsmath, beamerposter}",
+    "\\RequirePackage[draft]{own}",
+    "\\usepackage {written}",
+    "\\usepackage{nowhere}\\usepackage{gone}",
+    "% \\usepackage{commented}",
+    "a line\\\\% \\usepackage{afterbreak}",
+    "50\\%\\usepackage{afterpercent}",
+    "\\usepackage{styles/local}",
+    "\\usepackage{hidden}",
+    "\\input{defs}"
+  ].join("\r\n");
+  const project = {
+    "paper/main.tex": main,
+    "paper/defs.tex": "\\begin{filecontents*}[overwrite]{written.sty}\n\\ProvidesPackage{written}\n\\end{filecontents*}\n",
+    "sty/own.sty": "\\ProvidesPackage{own}\n",
+    ".git/hidden.sty": ""
+  };
+  const known = "./paper/main.tex:6: LaTeX Error: File `nowhere.sty' not found.\n" +
+                "Latexmk: Missing input file 'gone.sty' (or dependence on it) from following:\n";
+  eq("it asks about what main.tex loads by name, less what the project ships or writes and what no TeX Live has",
+     named(project, known), ["inputenc.sty", "amsmath.sty", "beamerposter.sty", "afterpercent.sty", "hidden.sty"]);
+  eq("without known.txt (no copy's record yet) it asks about those too",
+     named(project, null), ["inputenc.sty", "amsmath.sty", "beamerposter.sty", "nowhere.sty", "gone.sty", "afterpercent.sty", "hidden.sty"]);
+  eq("a document that loads nothing asks nothing", named({ "paper/main.tex": "\\documentclass{article}\n" }, ""), []);
+
+  const { findShell } = await import("../tools/fake-github.mjs");
+  const shell = findShell();
+  if (!shell) {
+    console.log("  SKIP  no POSIX shell here to run preflight_packages on");
+  } else {
+    // The function under bash -e, as a run step is: node prints the names
+    // it is handed, tex is a kpsewhich over the copy's files.
+    const preflight = (names, copy, setup = "") => tmp("rrd-preflight-sh-", (dir) => {
+      write(join(dir, "names.txt"), names.map((n) => n + "\n").join(""));
+      const script = [
+        "set -e",
+        'RUNNER_TEMP=.; HOME="$PWD/home"; SOURCE=cache; TREE=own; MAIN=paper/main.tex',
+        `setenv() { echo "$1=$2" >> env.out; }`,
+        `node() { echo "node $*" >> calls.out; cat names.txt; }`,
+        `tex() { echo "tex $*" >> calls.out; [ "$1" = kpsewhich ] || return 2; shift; local f rc=0;`,
+        `  for f; do case " ${copy.join(" ")} " in *" $f "*) echo "/usr/local/texlive/2026/texmf-dist/tex/latex/x/$f" ;; *) rc=1 ;; esac; done; return $rc; }`,
+        setup,
+        fnText,
+        "preflight_packages",
+        "echo done"
+      ].join("\n") + "\n";
+      const r = spawnSync(shell, [], { cwd: dir, input: script, encoding: "utf8" });
+      const lines = (f) => (existsSync(join(dir, f)) ? read(join(dir, f), "utf8").split("\n").filter(Boolean) : []);
+      return { status: r.status, out: r.stdout + r.stderr, calls: lines("calls.out").map((c) => c.replace(/ \S*home\//, " ~/")),
+               env: lines("env.out"), lacked: lines("lacked.txt") };
+    });
+    const lacks = preflight(["amsmath.sty", "beamerposter.sty", "newpkg.sty"], ["amsmath.sty"]);
+    eq("one kpsewhich for every package, and the build goes to the whole tree for the two the copy lacks",
+       [lacks.status, lacks.calls, lacks.env],
+       [0, ["node - work/project paper/main.tex ~/texlive-own/rrd/known.txt", "tex kpsewhich amsmath.sty beamerposter.sty newpkg.sty"], ["NEED_WHOLE=1"]]);
+    // The page's own reading of a lacked line (app/tex.js): the file it names.
+    const pageNames = lacks.lacked.map((line) => (line.match(/[`']([^'`]+)'|"([^"]+)"|file ([^\s)'"`]+)/) || []).slice(1).find(Boolean));
+    eq("build.json's lacked lines name each file as the page reads them", pageNames, ["beamerposter.sty", "newpkg.sty"]);
+    check("and the log says so", lacks.out.includes("lacks what paper/main.tex loads: beamerposter.sty,newpkg.sty") &&
+      lacks.out.trim().endsWith("done"), lacks.out);
+    const has = preflight(["amsmath.sty", "beamerposter.sty"], ["amsmath.sty", "beamerposter.sty"]);
+    eq("a copy with all of them compiles on the copy, nothing recorded",
+       [has.status, has.env, has.lacked, has.out.trim()], [0, [], [], "done"]);
+    const empty = preflight([], []);
+    eq("no package, no kpsewhich", [empty.status, empty.calls.length, empty.env], [0, 1, []]);
+    const bare = preflight(["amsmath.sty"], []);
+    eq("a copy that finds none of them: each one lacked", [bare.status, bare.env, bare.lacked.length], [0, ["NEED_WHOLE=1"], 1]);
+    const whole = preflight(["beamerposter.sty"], [], "TREE=whole");
+    eq("on the whole tree there is nothing to ask", [whole.status, whole.calls, whole.env], [0, [], []]);
+    const image = preflight(["beamerposter.sty"], [], "SOURCE=image");
+    eq("nor on the image", [image.status, image.calls, image.env], [0, [], []]);
+  }
+
+  // The compile step: the preflight first; a compile that worked is still
+  // asked what the copy lacked (a substituted font, an optional file
+  // skipped), as before the preflight.
+  const compileAt = WORKFLOW.indexOf("      - name: Compile\n");
+  const compileStep = WORKFLOW.slice(compileAt, WORKFLOW.indexOf("\n      - name: ", compileAt + 1));
+  check("the preflight runs before the compile on the copy, and the lacking check after any compile on it",
+    compileStep.indexOf("preflight_packages") > 0 && compileStep.indexOf("preflight_packages") < compileStep.indexOf("compile_carried") &&
+    compileStep.includes(`if [ "$TREE" = own ] && [ "\${NEED_WHOLE:-0}" != 1 ]; then`) && !compileStep.includes(`[ "$LATEXMK_CODE" != 0 ]`));
+}
+
+// project/ is fetched in the background while TeX Live is restored: one
+// after the other they were 1.3-1.9 s and 3.3-4.7 s on the runners. The
+// workflow's two steps run through a shell, git, setsid and sleep stubbed.
+console.log("project/, fetched beside the restore");
+{
+  const stepNames = [...WORKFLOW.matchAll(/^ {6}- name: (.+)$/gm)].map((m) => m[1]);
+  const at = (name) => stepNames.indexOf(name);
+  check("the fetch starts before the restores, and the build waits for it after them, before TeX Live is mounted",
+    at("Fetch project/, while TeX Live is restored") === at("Check the inputs") + 1 &&
+    at("Fetch project/, while TeX Live is restored") < at("Restore the repository's TeX Live") &&
+    at("Wait for project/") > at("Restore the whole of TeX Live") && at("Wait for project/") === at("Get TeX Live") - 1);
+  check("and actions/checkout, which ran on its own, is gone", !/uses: actions\/checkout/.test(WORKFLOW));
+  // A step's script as the runner gets it: the lines under its `run: |`.
+  const stepScript = (name) => {
+    const lines = WORKFLOW.split(/\r?\n/);
+    let i = lines.indexOf(`      - name: ${name}`);
+    while (!/^ {8}run: \|$/.test(lines[++i]));
+    const out = [];
+    for (i++; i < lines.length && (!lines[i].trim() || /^ {10}/.test(lines[i])); i++) out.push(lines[i].replace(/^ {10}/, ""));
+    return out.join("\n").trimEnd();
+  };
+  const { findShell } = await import("../tools/fake-github.mjs");
+  const shell = findShell();
+  if (!shell) {
+    console.log("  SKIP  no POSIX shell here to run the fetch on");
+  } else {
+    const { mkdtempSync, existsSync, readFileSync: read, rmSync } = await import("node:fs");
+    const { tmpdir } = await import("node:os");
+    const { join } = await import("node:path");
+    const { spawnSync } = await import("node:child_process");
+    // Each git call with whether the token was in its environment; the
+    // checkout makes project/, unless the fetch is to fail.
+    const stubs = [
+      'mkdir -p tmp; export RUNNER_TEMP="$PWD/tmp" GITHUB_ENV="$PWD/env.out" GH_TOKEN=secret-token REPO=me/papers BRANCH=paper',
+      `git() { echo "git $* |\${GIT_CONFIG_VALUE_0:+ token in env}" >> calls.out; [ "$1 $2" = "init -q" ] && mkdir -p "$3/.git";`,
+      '  if [ "$1" = -C ] && [ "$3" = checkout ]; then [ -f fail ] && return 128; mkdir -p work/project && echo x > work/project/main.tex; fi; return 0; }',
+      "sleep() { :; }",
+      'setsid() { [ "$1" = -f ] && shift; "$@"; }',
+      "export -f git sleep"
+    ];
+    const steps = (setup, ...names) => {
+      const dir = mkdtempSync(join(tmpdir(), "rrd-fetch-"));
+      try {
+        const r = spawnSync(shell, [], { cwd: dir, encoding: "utf8",
+          input: [...stubs, setup, ...names.map(stepScript)].join("\n") + "\n" });
+        const lines = (f) => (existsSync(join(dir, f)) ? read(join(dir, f), "utf8").split("\n").filter(Boolean) : []);
+        return { status: r.status, out: r.stdout + r.stderr, calls: lines("calls.out"), env: lines("env.out"),
+                 project: existsSync(join(dir, "work", "project", "main.tex")), rc: lines("tmp/fetch.rc")[0] };
+      } finally {
+        try { rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }); } catch { /* left in tmp */ }
+      }
+    };
+    const fetched = steps(":", "Fetch project/, while TeX Live is restored", "Wait for project/");
+    check("the branch alone, depth 1, no blobs but project/'s, then checked out, and the wait finds it",
+      fetched.status === 0 && fetched.project && fetched.rc === "0" &&
+      fetched.calls.some((c) => c.startsWith("git -C work remote add origin https://github.com/me/papers |")) &&
+      fetched.calls.some((c) => c.startsWith("git -C work sparse-checkout set --cone project")) &&
+      fetched.calls.some((c) => /fetch -q --no-tags --no-recurse-submodules --depth=1 --filter=blob:none origin \+refs\/heads\/paper:refs\/remotes\/origin\/paper/.test(c)) &&
+      fetched.calls.some((c) => c.startsWith("git -C work checkout -q --force -B paper refs/remotes/origin/paper")),
+      JSON.stringify(fetched));
+    const basic = Buffer.from("x-access-token:secret-token").toString("base64");
+    check("the token travels in the fetch's environment, never in a command line or a URL",
+      fetched.calls.filter((c) => !c.startsWith("git init")).every((c) => c.endsWith("| token in env")) &&
+      fetched.calls.every((c) => !c.includes("secret-token") && !c.includes(basic)) &&
+      fetched.out.includes(`::add-mask::${basic}`), JSON.stringify(fetched.calls));
+    check("the record learns the fetch's time and the wait's",
+      fetched.env.some((l) => /^FETCH_MS=\d+$/.test(l)) && fetched.env.some((l) => /^WAITED_MS=\d+$/.test(l)) &&
+      fetched.env.some((l) => /^T_CHECKOUT=\d+$/.test(l)), JSON.stringify(fetched.env));
+    const failing = steps(": > fail", "Fetch project/, while TeX Live is restored", "Wait for project/");
+    check("a fetch that fails is tried three times, and the build stops saying so",
+      failing.status === 1 && failing.rc === "1" && failing.calls.filter((c) => c.startsWith("git init")).length === 3 &&
+      failing.out.includes("::error::could not fetch project/ from paper"), JSON.stringify({ status: failing.status, out: failing.out }));
+    const never = steps(":", "Wait for project/");
+    check("a fetch that never ends is given up, not waited on for ever", never.status === 1 &&
+      never.out.includes("::error::could not fetch project/"), never.out);
   }
 }
 

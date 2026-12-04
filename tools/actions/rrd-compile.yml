@@ -16,9 +16,9 @@
 #   hundred MB where the whole tree is 4.9 GB (2.2 GB in the cache, 35-80 s
 #   to restore). A build that finds it lacking -- a file, a font, a program
 #   no earlier build used -- compiles again on the whole tree.
-# - A fast preflight detects missing directly declared .sty packages before
-#   starting XeLaTeX on the smaller cache. Other missing dependencies still
-#   trigger the existing fallback after a normal compilation attempt.
+#   Before that compile, a package the main document loads by name that
+#   the copy lacks sends the build to the whole tree at once (a preflight);
+#   what such a package loads in turn is the compile's to find, as before.
 # - The whole tree when there is no own copy yet, when the own copy lacked
 #   something, and for a clean build. That build is traced (strace: every
 #   file opened or run under the tree), and the own copy is rebuilt from
@@ -338,37 +338,54 @@ jobs:
             done
           }
 
-            # Fast-path preflight for directly declared LaTeX packages.  This is
-          # intentionally conservative: only an absent .sty triggers fallback;
-          # nested dependencies and dynamically loaded packages are still
-          # detected by the normal compile-and-retry path.
+          # Before the compile on the repository's copy: a package the main
+          # document loads by name (\usepackage, \RequirePackage) that the
+          # copy lacks sends the build to the whole tree at once, where the
+          # compile would stop at it first (1.7-4.1 s on inria's
+          # beamerposter). Left out, or every build of such a project would
+          # restore the whole tree for nothing: a package the project ships,
+          # anywhere in it (a latexmkrc or \input@path reaches a subfolder,
+          # which kpsewhich in the document's folder does not), one a
+          # filecontents environment writes, and one no TeX Live has
+          # (known.txt, what traced builds of the whole tree still lacked).
+          # What a package or class loads in turn is the compile's to find.
+          # One kpsewhich for them all: each is a process under setpriv.
           preflight_packages() {
             [ "$SOURCE" = cache ] && [ "$TREE" = own ] || return 0
-            local names="$RUNNER_TEMP/direct-packages.txt" missing="$RUNNER_TEMP/preflight-missing.txt"
-            node - "work/project/$MAIN" > "$names" <<'JS'
-          const fs = require('fs');
-          const src = fs.readFileSync(process.argv[2], 'utf8')
-            .split(/\r?\n/).map(line => line.replace(/(?<!\\)%.*$/, '')).join('\n');
-          const packages = new Set();
-          for (const m of src.matchAll(/\\(?:usepackage|RequirePackage)(?:\s*\[[^\]]*\])?\s*\{([^}]+)\}/g)) {
-            for (const name of m[1].split(',')) {
-              const pkg = name.trim();
-              if (/^[A-Za-z0-9_-]+$/.test(pkg)) packages.add(pkg + '.sty');
-            }
-          }
-          console.log([...packages].join('\n'));
+            local names="$RUNNER_TEMP/direct-packages.txt" found missing
+            node - work/project "$MAIN" ~/texlive-own/rrd/known.txt > "$names" <<'JS'
+          const fs = require("fs"), path = require("path");
+          const [root, main, knownFile] = process.argv.slice(2);
+          // A line without its comment: a % that no backslash escapes
+          // (after \\, a line break, it is a comment again).
+          const text = (file) => fs.readFileSync(file, "utf8").split(/\r?\n/)
+            .map((line) => line.replace(/((?:^|[^\\])(?:\\\\)*)%.*$/, "$1")).join("\n");
+          const files = [];
+          const walk = (dir) => fs.readdirSync(dir, { withFileTypes: true }).forEach((d) =>
+            d.isDirectory() ? d.name === ".git" || walk(path.join(dir, d.name)) : files.push(path.join(dir, d.name)));
+          walk(root);
+          const shipped = new Set(files.map((f) => path.basename(f)));
+          for (const f of files.filter((f) => /\.(tex|ltx)$/i.test(f)))
+            for (const m of text(f).matchAll(/\\begin\s*\{filecontents\*?\}\s*(?:\[[^\]]*\]\s*)?\{([^}]+)\}/g))
+              shipped.add(path.basename(m[1].trim()));
+          let known = "";
+          try { known = fs.readFileSync(knownFile, "utf8"); } catch { /* no copy's record yet */ }
+          const names = new Set();
+          for (const m of text(path.join(root, main)).matchAll(/\\(?:usepackage|RequirePackage)\s*(?:\[[^\]]*\]\s*)?\{([^}]+)\}/g))
+            for (const name of m[1].split(",").map((n) => n.trim()))
+              if (/^[A-Za-z0-9_-]+$/.test(name)) names.add(name + ".sty");
+          // known.txt holds TeX's and latexmk's own lines: `x.sty' and 'x.sty'.
+          for (const name of names)
+            if (!shipped.has(name) && !known.includes("`" + name + "'") && !known.includes("'" + name + "'")) console.log(name);
           JS
-            : > "$missing"
-            while IFS= read -r pkg; do
-              [ -n "$pkg" ] || continue
-              # kpsewhich uses TeX Live's search database and local project path.
-              if ! tex kpsewhich "$pkg" >/dev/null 2>&1; then
-                printf '%s\n' "$pkg" >> "$missing"
-              fi
-            done < "$names"
-            if [ -s "$missing" ]; then
-              echo "direct package(s) absent from optimized TeX Live: $(paste -sd, "$missing")"
-              sed "s/^/Preflight missing package: /" "$missing" > "$RUNNER_TEMP/lacked.txt"
+            [ -s "$names" ] || return 0
+            # kpsewhich prints the files it found and fails when any is not.
+            found=$(tex kpsewhich $(cat "$names") 2> /dev/null | sed 's|.*/||') || true
+            missing=$(printf '%s\n' "$found" | grep -vxF -f - "$names") || true
+            if [ -n "$missing" ]; then
+              echo "the repository's TeX Live lacks what $MAIN loads: $(echo "$missing" | paste -sd, -)"
+              # For build.json, in the compile's words: the page names each file.
+              echo "$missing" | sed "s/.*/File \`&' not found, before compiling/" > "$RUNNER_TEMP/lacked.txt"
               setenv NEED_WHOLE 1
             fi
           }
@@ -454,18 +471,36 @@ jobs:
           mkdir -p /tmp/rrd/home /tmp/rrd/project
           chmod 777 /tmp/rrd/home
 
-      - name: Fetch project/
-        uses: actions/checkout@v4
-        with:
-          ref: ${{ inputs.branch }}
-          path: work
-          filter: blob:none
-          sparse-checkout: project
-          sparse-checkout-cone-mode: true
-          persist-credentials: false
-
-      - name: Mark the checkout
-        run: echo "T_CHECKOUT=$(date +%s%3N)" >> "$GITHUB_ENV"
+      # project/ is fetched in the background while TeX Live is restored:
+      # one after the other they were 1.3-1.9 s and 3.3-4.7 s on the
+      # runners, both waiting on the network. The fetch is the one
+      # actions/checkout made (the branch alone, depth 1, no blobs but
+      # project/'s), and as there the token is kept out of work/.git: it
+      # travels in the environment of the fetch alone, never in a URL.
+      - name: Fetch project/, while TeX Live is restored
+        run: |
+          echo "T_CHECKOUT=$(date +%s%3N)" >> "$GITHUB_ENV"
+          cat > "$RUNNER_TEMP/fetch.sh" <<'FETCH'
+          start=$(date +%s%3N)
+          rc=1
+          for attempt in 1 2 3; do
+            rm -rf work && git init -q work &&
+            git -C work remote add origin "https://github.com/$REPO" &&
+            git -C work sparse-checkout set --cone project &&
+            git -C work -c protocol.version=2 fetch -q --no-tags --no-recurse-submodules --depth=1 --filter=blob:none \
+              origin "+refs/heads/$BRANCH:refs/remotes/origin/$BRANCH" &&
+            git -C work checkout -q --force -B "$BRANCH" "refs/remotes/origin/$BRANCH" && { rc=0; break; }
+            sleep $((attempt * 2))
+          done
+          echo "$(( $(date +%s%3N) - start ))" > "$RUNNER_TEMP/fetch.ms"
+          echo "$rc" > "$RUNNER_TEMP/fetch.rc.tmp" && mv "$RUNNER_TEMP/fetch.rc.tmp" "$RUNNER_TEMP/fetch.rc"
+          FETCH
+          basic=$(printf 'x-access-token:%s' "$GH_TOKEN" | base64 -w0)
+          echo "::add-mask::$basic"
+          export GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0="http.https://github.com/.extraheader" GIT_CONFIG_VALUE_0="AUTHORIZATION: basic $basic"
+          # Its own session, its output in a file: the step ends at once,
+          # and the fetch goes on through the restore's steps.
+          setsid -f bash "$RUNNER_TEMP/fetch.sh" > "$RUNNER_TEMP/fetch.log" 2>&1 < /dev/null
 
       # The repository's own TeX Live, the newest copy: its key is never
       # asked for whole, only by prefix.
@@ -494,6 +529,18 @@ jobs:
         with:
           path: ~/texlive
           key: ${{ env.FULL_KEY }}
+
+      - name: Wait for project/
+        run: |
+          t=$(date +%s%3N)
+          for _ in $(seq 1200); do [ -f "$RUNNER_TEMP/fetch.rc" ] && break; sleep 0.1; done
+          cat "$RUNNER_TEMP/fetch.log"
+          if [ "$(cat "$RUNNER_TEMP/fetch.rc" 2>/dev/null)" != 0 ]; then
+            echo "::error::could not fetch project/ from $BRANCH"; exit 1
+          fi
+          echo "FETCH_MS=$(cat "$RUNNER_TEMP/fetch.ms")" >> "$GITHUB_ENV"
+          echo "WAITED_MS=$(( $(date +%s%3N) - t ))" >> "$GITHUB_ENV"
+          echo "project/ fetched in $(cat "$RUNNER_TEMP/fetch.ms") ms; waited $(( $(date +%s%3N) - t )) ms for it"
 
       - name: Get TeX Live
         id: get
@@ -553,7 +600,10 @@ jobs:
             : > latexmk.out
             setenv LATEXMK_CODE 12
           fi
-          if [ "$TREE" = own ] && [ "${NEED_WHOLE:-0}" != 1 ] && [ "$LATEXMK_CODE" != 0 ]; then
+          # Asked after a compile that worked too: one that set a substituted
+          # font, or went on without an optional file, made a PDF the whole
+          # tree would make otherwise.
+          if [ "$TREE" = own ] && [ "${NEED_WHOLE:-0}" != 1 ]; then
             # Missing here and not missing on the whole tree: the copy lacks it.
             known=~/texlive-own/rrd/known.txt
             [ -f "$known" ] || known=/dev/null
@@ -649,6 +699,8 @@ jobs:
               ms: { checkout: n("T_CHECKOUT") - n("T_START"), pull: n("T_PULL") - n("T_CHECKOUT"),
                     compile: n("T_COMPILE") - (e.T_WHOLE ? n("T_WHOLE") : n("T_PULL")),
                     ...(e.T_WHOLE ? { first: n("T_FIRST") - n("T_PULL"), whole: n("T_WHOLE") - n("T_FIRST") } : {}),
+                    // The fetch of project/ beside the restore, and how long the build still waited for it.
+                    ...(e.FETCH_MS ? { fetch: n("FETCH_MS"), waited: n("WAITED_MS") } : {}),
                     job: Number(process.argv[3]) - n("T_START") }
             }, null, 2));
           ' "$head" "$digest" "$T_PUBLISH" > out/build.json

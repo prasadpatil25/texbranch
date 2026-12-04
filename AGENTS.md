@@ -197,7 +197,7 @@ Get-ChildItem src/test*.mjs | ForEach-Object { node $_.FullName }   # all of the
 Each prints `N passed, 0 failed` and exits non-zero on failure. There is no
 shared test library: each file defines its own `check(name, ok, detail)` /
 `eq` / `same` helpers and a header comment saying why the suite exists. Follow
-that shape when adding one. Current state: 60 suites, 4346 assertions, no
+that shape when adding one. Current state: 60 suites, 4359 assertions, no
 network, no tokens (`test-fake-github.mjs` self-skips with a reason when there
 is no POSIX shell; `test-tex-xz.mjs` compares with the system's `xz` -- Git
 Bash has one, PowerShell's PATH usually not -- and without it runs 5 of its
@@ -866,7 +866,26 @@ traced builds opened -- each package's whole folder, each font family's
 folders in every form -- into a copy of its own (183 MB in the cache for
 the five `texs/` samples, 2-4.5 s to restore). A build on that copy whose
 log says something was not found that the whole tree found compiles again
-on the whole tree, traced, and the copy grows. **It is kept under a limit**
+on the whole tree, traced, and the copy grows; it is asked after a compile
+that worked too, since a substituted font or a skipped optional file still
+makes a PDF. **A package the main document loads by name that the copy
+lacks** sends the build to the whole tree before any compile
+(`preflight_packages()`, one `kpsewhich` for all of them), where the
+compile would stop at it first (1.7-4.1 s on inria's beamerposter). Left
+out of it: a package the project ships anywhere in its folder, one a
+`filecontents` environment writes, and one `known.txt` says no TeX Live
+has; each would send every build of its project to the whole tree for
+nothing. **`project/` is fetched in the background while TeX Live is
+restored** (the fetch actions/checkout made: the branch alone, depth 1, no
+blobs but `project/`'s; the token in the fetch's environment, never in a
+URL or `work/.git`), and waited for just before TeX Live is mounted;
+`build.json` keeps the fetch's time and the wait's (`ms.fetch`,
+`ms.waited`). Measured on the sandbox, six builds each way: the checkout
+had been 1.3-3.8 s on the path; the fetch took 0.8-1.1 s beside the
+restore and the build waited 20-109 ms for it, and the job less the
+restore went from 3.7-6.6 s (4.9 s on average) to 2.6-3.4 s, one build at
+6.7 s (3.6 s on average). The restore alone moves 9.8-16.3 s from build to
+build, so a single build's total shows none of it. **It is kept under a limit**
 (`OWN_LIMIT_MB`, 1 GiB): each unit (a package's folder, a font family, a
 lone file) carries the day a trace last reached it (`rrd/used.tsv`), and
 past the limit the units unused longest go first, never one this

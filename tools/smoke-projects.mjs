@@ -889,7 +889,9 @@ async function run() {
     (await inBar("status")) && (await inBar("syncstate")) && (await inBar("savestate")) && (await inBar("compilestate")) && (await inBar("passes")));
   record("it sits along the bottom of the window",
     await page(`(() => { const r = document.getElementById("statusbar").getBoundingClientRect(); return r.height >= 20 && r.height <= 28 && Math.abs(r.bottom - window.innerHeight) < 2; })()`));
-  record("the branch is the project's", await page(`document.querySelector("#sbBranch span").textContent === document.getElementById("projBranch").textContent.trim() && !document.getElementById("sbBranch").hidden`));
+  // The URL's branch, not the top bar's line: that one is empty when the
+  // branch reads as the title, and the status bar showed nothing then.
+  record("the branch is the project's", await page(`document.querySelector("#sbBranch span").textContent === new URLSearchParams(location.search).get("branch") && !document.getElementById("sbBranch").hidden`));
   record("the machine says what it is", await page(`(() => { const m = document.getElementById("sbMachine"); return !m.hidden && m.textContent.trim() === ({ off: "Machine off", starting: "Machine starting", on: "Machine on" })[document.documentElement.dataset.machine]; })()`));
   record("where and how Compile builds", await waitFor("compile setup", `(() => { const t = document.getElementById("sbCompile").textContent; return t.includes(document.getElementById("compiler").selectedOptions[0].textContent.replace(/\\s*\\(.*\\)$/, "")) && t.endsWith(document.getElementById("mainDoc").value); })()`, 3000),
     await page(`document.getElementById("sbCompile").textContent`));

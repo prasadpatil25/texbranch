@@ -952,10 +952,13 @@ function showActivity() {
 document.addEventListener("rrd-activity", (event) => { activity = event.detail; showActivity(); });
 setInterval(showActivity, 30000);
 
+// The status bar names the branch this tab syncs, always. The top bar's
+// second line leaves it out when it reads as the title does (`Personal`),
+// and the status bar used to copy that line: every project whose branch
+// had no dash or underscore, and was not renamed, showed no branch there.
 const showBranch = () => {
-  const branch = $("projBranch").textContent.trim();
   $("sbBranch").hidden = !branch;
-  $("sbBranch").querySelector("span").textContent = branch;
+  $("sbBranch").querySelector("span").textContent = branch || "";
   // The top bar may cut either line: the whole of both on hover.
   $("projTitle").parentElement.title = [$("projTitle").textContent, branch && `Branch: ${branch}`].filter(Boolean).join("\n");
 };

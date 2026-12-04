@@ -35,7 +35,7 @@
 // GitHub Actions, as the GitHub engine meets it (src/tex/actions.js): the
 // contents API for the workflow file, a dispatch (404 without the file), a
 // run that is queued, then in progress, then done, and a runner that does
-// what tools/actions/rrd-compile.yml does with its result -- a parentless
+// what tools/actions/tex-compile.yml does with its result -- a parentless
 // commit of the PDF, log, synctex and build.json on `<branch>-pdf`. It
 // compiles nothing: the PDF is one page naming the build, and `builds`
 // records the main document's text as the runner read it off the branch,
@@ -86,6 +86,56 @@ export function createFakeGitHost({ owner = "smoke", repo = "rrd", login = "smok
 
   function treeId(entries) {
     return sha1(JSON.stringify(entries.map((e) => [e.path, e.sha])));
+  }
+  // The default branch, when the repository has one: a contents-API write
+  // is a commit on it, as on GitHub, and `contents` is its files from then
+  // on (followMain()), so a commit made through the git data API -- the
+  // page moving its workflow to a new name -- is what the contents API
+  // reads and what Actions runs.
+  function commitToMain(message, files) {
+    const head = refs.get("heads/main");
+    if (!head) return;
+    const entries = new Map(trees.get(commits.get(head).tree).map((e) => [e.path, e]));
+    for (const [path, bytes] of files) {
+      const id = gitBlobId(bytes);
+      blobs.set(id, bytes);
+      entries.set(path, { path, sha: id, size: bytes.length });
+    }
+    const list = [...entries.values()].sort((a, b) => (a.path < b.path ? -1 : 1));
+    const tree = treeId(list);
+    trees.set(tree, list);
+    clock += 1000;
+    const date = new Date(clock).toISOString();
+    const id = sha1(JSON.stringify([message, tree, [head], date]));
+    commits.set(id, { tree, parents: [head], message, date, author });
+    refs.set("heads/main", id);
+  }
+  /** A first commit on main holding `files` ({path: text}), for a driver. */
+  function seedMain(files, message = "Initial commit") {
+    const list = Object.entries(files).map(([path, text]) => {
+      const bytes = Buffer.from(text, "utf8");
+      const id = gitBlobId(bytes);
+      blobs.set(id, bytes);
+      return { path, sha: id, size: bytes.length };
+    }).sort((a, b) => (a.path < b.path ? -1 : 1));
+    const tree = treeId(list);
+    trees.set(tree, list);
+    clock += 1000;
+    const date = new Date(clock).toISOString();
+    const id = sha1(JSON.stringify([message, tree, [], date]));
+    commits.set(id, { tree, parents: [], message, date, author });
+    refs.set("heads/main", id);
+    followMain();
+    return id;
+  }
+  /** Main's head commit: its message and parents, for a driver. */
+  const mainHead = () => { const id = refs.get("heads/main"); return id ? { id, ...commits.get(id) } : null; };
+  function followMain() {
+    const head = refs.get("heads/main");
+    if (!head) return;
+    const files = trees.get(commits.get(head).tree);
+    contents.clear();
+    for (const e of files) contents.set(e.path, blobs.get(e.sha));
   }
 
   async function body(req) {
@@ -295,6 +345,13 @@ export function createFakeGitHost({ owner = "smoke", repo = "rrd", login = "smok
           return fail(res, 422, "tree.path contains a malformed path component");
         }
         if (e.sha === null) { entries.delete(e.path); continue; }
+        if (typeof e.content === "string") {
+          const bytes = Buffer.from(e.content, "utf8");
+          const id = gitBlobId(bytes);
+          blobs.set(id, bytes);
+          entries.set(e.path, { path: e.path, sha: id, size: bytes.length });
+          continue;
+        }
         if (!blobs.has(e.sha)) return fail(res, 422, `tree.sha ${e.sha} is not a valid blob`);
         entries.set(e.path, { path: e.path, sha: e.sha, size: blobs.get(e.sha).length });
       }
@@ -332,6 +389,7 @@ export function createFakeGitHost({ owner = "smoke", repo = "rrd", login = "smok
       if (!commits.has(sha)) return fail(res, 422, "Object does not exist");
       if (!force && !isAncestor(refs.get(name), sha)) return fail(res, 422, "Update is not a fast forward");
       refs.set(name, sha);
+      if (name === "heads/main") followMain();
       return json(res, 200, { ref: `refs/${name}`, object: { sha } });
     }
     if (method === "DELETE" && (m = rest.match(/^\/git\/refs\/(heads\/.+)$/))) {
@@ -368,10 +426,11 @@ export function createFakeGitHost({ owner = "smoke", repo = "rrd", login = "smok
         return json(res, 200, { path: file, sha: gitBlobId(bytes), encoding: "base64", content: bytes.toString("base64") });
       }
       if (method === "PUT") {
-        const { content, sha } = await body(req);
+        const { content, sha, message = "contents" } = await body(req);
         if (contents.has(file) && sha !== gitBlobId(contents.get(file))) return fail(res, 409, `${file} does not match ${sha}`);
         const bytes = Buffer.from(content || "", "base64");
         contents.set(file, bytes);
+        commitToMain(message, [[file, bytes]]);
         return json(res, contents.size ? 200 : 201, { content: { path: file, sha: gitBlobId(bytes) } });
       }
     }
@@ -384,7 +443,7 @@ export function createFakeGitHost({ owner = "smoke", repo = "rrd", login = "smok
       }
       const run = { id: 9000 + runs.length, ref, inputs, status: "queued", conclusion: null,
         html_url: `https://github.com/${owner}/${repo}/actions/runs/${9000 + runs.length}`,
-        display_title: `rrd compile ${inputs.build || ""}`, created_at: new Date().toISOString() };
+        display_title: `${m[1] === "rrd-compile.yml" ? "rrd" : "tex"} compile ${inputs.build || ""}`, created_at: new Date().toISOString() };
       runs.push(run);
       setTimeout(() => { if (run.status === "queued") run.status = "in_progress"; }, 1000);
       setTimeout(() => {
@@ -416,7 +475,7 @@ export function createFakeGitHost({ owner = "smoke", repo = "rrd", login = "smok
     return fail(res, 404, `not modelled: ${method} ${rest}`);
   }
 
-  /** The runner's work, as rrd-compile.yml does it, minus the TeX. */
+  /** The runner's work, as tex-compile.yml does it, minus the TeX. */
   function land(run) {
     const { branch, main, compiler, build } = run.inputs;
     const source = snapshot(branch);
@@ -504,7 +563,7 @@ export function createFakeGitHost({ owner = "smoke", repo = "rrd", login = "smok
   /** Commits from now on are by `name` (another person editing); null is the signed-in login again. */
   function actAs(name) { author = name || login; }
 
-  return { handle, snapshot, log, owner, repo, holdRef, held: () => hold.open, contents, runs, builds, created,
+  return { handle, snapshot, log, owner, repo, holdRef, held: () => hold.open, contents, runs, builds, created, seedMain, mainHead,
     collaborators, invitations, inviteMe, actAs, notModified: () => notModified };
 }
 

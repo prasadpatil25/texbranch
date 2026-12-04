@@ -68,7 +68,7 @@ src/tex/           project.js (the project lane), merge.js (the three-way
                   from: beside the app, or an asset host assets.json names
                   for the page's hostname; IMAGE.url stays the image's name),
                   actions (the GitHub engine: a compile run on GitHub's
-                  runner by tools/actions/rrd-compile.yml, dispatched and
+                  runner by tools/actions/tex-compile.yml, dispatched and
                   followed through the API, its outputs read back from
                   `<branch>-pdf`), glance (a project's files read from its
                   branch before its machine is up, and the last GitHub
@@ -129,7 +129,7 @@ texs/             sample documents baked into the TeX image's /project;
                   like need them in place
 tools/            bridge.mjs (loopback reach into a machine), fake-github.mjs;
                   contrast.mjs (the WCAG contrast audit the smoke tests run);
-                  actions/rrd-compile.yml (the GitHub engine's workflow, the
+                  actions/tex-compile.yml (the GitHub engine's workflow, the
                   copy the page installs; rrd-compile.previous.yml is the
                   version before the font-scan rule, byte for byte, to copy
                   back over it if the new one misbehaves) and
@@ -197,7 +197,7 @@ Get-ChildItem src/test*.mjs | ForEach-Object { node $_.FullName }   # all of the
 Each prints `N passed, 0 failed` and exits non-zero on failure. There is no
 shared test library: each file defines its own `check(name, ok, detail)` /
 `eq` / `same` helpers and a header comment saying why the suite exists. Follow
-that shape when adding one. Current state: 60 suites, 4368 assertions, no
+that shape when adding one. Current state: 60 suites, 4381 assertions, no
 network, no tokens (`test-fake-github.mjs` self-skips with a reason when there
 is no POSIX shell; `test-tex-xz.mjs` compares with the system's `xz` -- Git
 Bash has one, PowerShell's PATH usually not -- and without it runs 5 of its
@@ -814,10 +814,19 @@ is rebuilt weekly and becomes TeX Live 2027 on its release, while the
 machine and the tab are 2026; a new pin is a new cache key, so each
 repository copies the tree again once), kept in the repository's Actions cache, running latexmk with
 pdfLaTeX, XeLaTeX or LuaLaTeX, biber and Python included, no network. The
-workflow (`tools/actions/rrd-compile.yml`) must be on the repository's
+workflow (`tools/actions/tex-compile.yml`) must be on the repository's
 default branch; the first GitHub compile asks before writing it there
 (`ensureWorkflow()`), and a sign-in without the right to write workflows
-is told what it needs. A job that fails, or no PDF in 25 minutes, falls
+is told what it needs. **It was `rrd-compile.yml` until 2026-12**: a
+repository that has the old file is offered the move, one commit on its
+default branch through the git data API (its own tree as the base, the
+new file added and the old one deleted; `_move()` in
+`src/tex/actions.js`), where the contents API would make two commits and
+leave one with both workflows or neither. Declined, builds dispatch the
+old file (`keepLegacy()`), and `findRun()` takes either run title,
+`tex compile <build>` or `rrd compile <build>`. The TeX Live cache keys
+keep their `rrd-texlive-` names: renamed, every repository would copy the
+whole tree into its cache again. A job that fails, or no PDF in 25 minutes, falls
 back to the machine, as a BusyTeX crash does. The page follows the run's
 `compile` job, not the run: a second job may still be rebuilding the
 repository's TeX Live (below) when the PDF is out. **It reads the outputs

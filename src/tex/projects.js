@@ -36,7 +36,7 @@ const HELPER = /^(.+)-(lease|site|pdf|review)$/;
 const LEASE_MESSAGE = /^(held|released) by /;
 /** The publish lane's default message (src/core/publish.js). */
 const SITE_MESSAGE = /^publish \d+ files/;
-/** The build workflow's commit message (tools/actions/rrd-compile.yml). */
+/** The build workflow's commit message (tools/actions/tex-compile.yml). */
 const PDF_MESSAGE = /^build: /;
 // ...and of the review record's (src/tex/review.js): comments and suggestions.
 const REVIEW_MESSAGE = /^review: /;

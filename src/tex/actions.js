@@ -1,5 +1,5 @@
 // The GitHub engine: a compile run on GitHub's own runner, with a native
-// 64-bit TeX Live 2026, by the workflow tools/actions/rrd-compile.yml.
+// 64-bit TeX Live 2026, by the workflow tools/actions/tex-compile.yml.
 //
 // The page cannot run code on GitHub; a repository can. The workflow lives
 // in the repository that holds the projects (.github/workflows/), and a
@@ -36,7 +36,7 @@
 // successful job with a log.
 //
 // Two things a build carries, both the workflow's (tools/actions/
-// rrd-compile.yml): the repository's own TeX Live, the files its builds
+// tex-compile.yml): the repository's own TeX Live, the files its builds
 // opened, restored in seconds where the whole tree takes 35-80 s; and what
 // the last compile of the document wrote beside its sources (state/ on
 // `<branch>-pdf`), so latexmk reruns only what changed. A clean build
@@ -46,8 +46,15 @@ import { GitHubHost } from "../host/github.js";
 import { toBase64 } from "../host/adapter.js";
 import { sameProjectFiles } from "./project.js";
 
-export const WORKFLOW_FILE = "rrd-compile.yml";
+export const WORKFLOW_FILE = "tex-compile.yml";
 export const WORKFLOW_PATH = `.github/workflows/${WORKFLOW_FILE}`;
+/**
+ * The workflow's name until 2026-12: a repository that has it is offered
+ * the move, one commit that adds WORKFLOW_PATH and deletes this, and one
+ * that declines builds with it as it is.
+ */
+export const LEGACY_WORKFLOW_FILE = "rrd-compile.yml";
+export const LEGACY_WORKFLOW_PATH = `.github/workflows/${LEGACY_WORKFLOW_FILE}`;
 /** The compilers the workflow runs (its latexmk -pdf, -pdfxe, -pdflua). */
 export const BUILD_COMPILERS = ["pdflatex", "xelatex", "lualatex"];
 /**
@@ -71,7 +78,7 @@ export function pdfRef(branch) { return `${branch}-pdf`; }
  * the workflow force-pushes it, so a ref of that name that is not a build's
  * -- a project named "x-pdf" beside a project "x", made before the suffix
  * was kept for builds -- would be replaced. A build's head always says
- * "build: " (tools/actions/rrd-compile.yml); a head with no message to read
+ * "build: " (tools/actions/tex-compile.yml); a head with no message to read
  * is not refused.
  */
 export async function pdfRefProblem(host, branch) {
@@ -150,7 +157,13 @@ export class ActionsBuilder {
     this.sleep = sleep;
     this.now = now;
     this._defaultBranch = null;
+    // The workflow builds dispatch: the old name when a repository kept it
+    // (keepLegacy()).
+    this.file = WORKFLOW_FILE;
   }
+
+  /** Build with the repository's old rrd-compile.yml, the move declined. */
+  keepLegacy() { this.file = LEGACY_WORKFLOW_FILE; }
 
   path(suffix) { return this.host.base(suffix); }
 
@@ -162,18 +175,25 @@ export class ActionsBuilder {
   /**
    * The workflow on the repository's default branch: there, current (the
    * app's text), or neither. workflow_dispatch runs the default branch's copy.
+   * `legacy`: the old rrd-compile.yml is there too (its blob sha), asked
+   * for only when the workflow is not current -- one request, once.
    */
   async status() {
     const branch = await this.defaultBranch();
-    try {
-      const file = await this.host.request("GET",
-        this.path(`/contents/${WORKFLOW_PATH}?ref=${encodeURIComponent(branch)}`));
-      const text = new TextDecoder().decode(decodeBase64(file.content || ""));
-      return { installed: true, current: same(text, this.workflow), defaultBranch: branch, sha: file.sha };
-    } catch (err) {
-      if (err.status === 404) return { installed: false, current: false, defaultBranch: branch, sha: null };
-      throw err;
-    }
+    const read = async (path) => {
+      try {
+        return await this.host.request("GET", this.path(`/contents/${path}?ref=${encodeURIComponent(branch)}`));
+      } catch (err) {
+        if (err.status === 404) return null;
+        throw err;
+      }
+    };
+    const file = await read(WORKFLOW_PATH);
+    const text = file ? new TextDecoder().decode(decodeBase64(file.content || "")) : null;
+    const current = file !== null && same(text, this.workflow);
+    const legacy = current ? null : await read(LEGACY_WORKFLOW_PATH);
+    return { installed: file !== null, current, defaultBranch: branch, sha: file ? file.sha : null,
+             legacy: legacy ? { sha: legacy.sha } : null };
   }
 
   /**
@@ -185,14 +205,17 @@ export class ActionsBuilder {
   async install(status = null) {
     const current = status || await this.status();
     try {
-      await this.host.request("PUT", this.path(`/contents/${WORKFLOW_PATH}`), {
-        body: {
-          message: current.installed ? "rrd: update the GitHub build workflow" : "rrd: add the GitHub build workflow",
-          content: toBase64(new TextEncoder().encode(this.workflow)),
-          branch: current.defaultBranch,
-          ...(current.sha ? { sha: current.sha } : {})
-        }
-      });
+      if (current.legacy) await this._move(current);
+      else {
+        await this.host.request("PUT", this.path(`/contents/${WORKFLOW_PATH}`), {
+          body: {
+            message: current.installed ? "rrd: update the GitHub build workflow" : "rrd: add the GitHub build workflow",
+            content: toBase64(new TextEncoder().encode(this.workflow)),
+            branch: current.defaultBranch,
+            ...(current.sha ? { sha: current.sha } : {})
+          }
+        });
+      }
     } catch (err) {
       if (err.status === 403 || err.status === 404) {
         throw new BuildError(
@@ -203,7 +226,42 @@ export class ActionsBuilder {
       }
       throw err;
     }
-    return { installed: true, current: true, defaultBranch: current.defaultBranch };
+    this.file = WORKFLOW_FILE;
+    return { installed: true, current: true, defaultBranch: current.defaultBranch, legacy: null };
+  }
+
+  /**
+   * The old rrd-compile.yml moved to WORKFLOW_PATH (the app's text) in one
+   * commit on the default branch, where the contents API would make two
+   * and leave a commit with both workflows, or neither. On the branch's
+   * own tree (base_tree): this commit adds one file and removes one, and
+   * nothing else on the default branch is the app's to rewrite. Five
+   * requests, once per repository; a ref that moved meanwhile is read again.
+   */
+  async _move(current) {
+    const branch = current.defaultBranch;
+    for (let attempt = 1; ; attempt++) {
+      const head = await this.host.resolveRef(branch);
+      const tree = await this.host.request("POST", this.path("/git/trees"), {
+        body: {
+          base_tree: head.tree,
+          tree: [
+            { path: WORKFLOW_PATH, mode: "100644", type: "blob", content: this.workflow },
+            { path: LEGACY_WORKFLOW_PATH, mode: "100644", type: "blob", sha: null }
+          ]
+        }
+      });
+      const made = await this.host.request("POST", this.path("/git/commits"), {
+        body: { message: `rrd: move the GitHub build workflow to ${WORKFLOW_FILE}`, tree: tree.sha, parents: [head.commit] }
+      });
+      try {
+        await this.host.request("PATCH", this.path(`/git/refs/heads/${GitHubHost.refPath(branch)}`), { body: { sha: made.sha } });
+        return;
+      } catch (err) {
+        // Not a fast-forward: someone committed to the branch meanwhile.
+        if (err.status !== 422 || attempt >= 3) throw err;
+      }
+    }
   }
 
   /** Start a build. Returns its id and, when GitHub says, its run. */
@@ -222,7 +280,7 @@ export class ActionsBuilder {
     const body = { ref, inputs: { branch, main, compiler, image: IMAGE, build, source: SOURCE, clean: clean ? "1" : "" } };
     if (xref.length) body.inputs.xref = JSON.stringify(xref);
     if (halt) body.inputs.halt = "1";
-    const path = this.path(`/actions/workflows/${WORKFLOW_FILE}/dispatches`);
+    const path = this.path(`/actions/workflows/${this.file}/dispatches`);
     const since = this.now() - 60_000;
     let answer;
     try {
@@ -236,7 +294,7 @@ export class ActionsBuilder {
       }
     } catch (err) {
       if (err.status === 404 || err.status === 403) {
-        throw new BuildError(`GitHub would not start ${WORKFLOW_FILE} on ${this.host.owner}/${this.host.repo} ` +
+        throw new BuildError(`GitHub would not start ${this.file} on ${this.host.owner}/${this.host.repo} ` +
           `(${err.status}): the workflow is missing, Actions are off for the repository, or this sign-in ` +
           "may not run workflows", { kind: "setup" });
       }
@@ -265,9 +323,11 @@ export class ActionsBuilder {
   async findRun(build, since) {
     const created = encodeURIComponent(`>=${new Date(since).toISOString()}`);
     const list = await this.host.request("GET",
-      this.path(`/actions/workflows/${WORKFLOW_FILE}/runs?event=workflow_dispatch&per_page=30&created=${created}`));
-    const run = (list.workflow_runs || []).find((r) => r.display_title === `rrd compile ${build}`
-      || r.name === `rrd compile ${build}`);
+      this.path(`/actions/workflows/${this.file}/runs?event=workflow_dispatch&per_page=30&created=${created}`));
+    // "tex compile", or "rrd compile" from a repository that kept the old
+    // rrd-compile.yml (keepLegacy()).
+    const titles = [`tex compile ${build}`, `rrd compile ${build}`];
+    const run = (list.workflow_runs || []).find((r) => titles.includes(r.display_title) || titles.includes(r.name));
     return run ? run.id : null;
   }
 

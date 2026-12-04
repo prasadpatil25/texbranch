@@ -49,8 +49,8 @@
 #   image's own fontconfig registration and a font cache built for it:
 #   given a fontconfig file of its own, XeTeX picked other faces than the
 #   image's (Fira Mono Oblique for upright).
-name: rrd compile
-run-name: rrd compile ${{ inputs.build }}
+name: tex compile
+run-name: tex compile ${{ inputs.build }}
 
 on:
   workflow_dispatch:
@@ -122,7 +122,7 @@ jobs:
     timeout-minutes: 30
     # A newer build of the branch replaces one still compiling.
     concurrency:
-      group: rrd-compile-${{ inputs.branch }}
+      group: tex-compile-${{ inputs.branch }}
       cancel-in-progress: true
     outputs:
       traced: ${{ steps.publish.outputs.traced }}

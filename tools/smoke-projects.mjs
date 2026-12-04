@@ -1164,7 +1164,14 @@ async function leaseSection(branch) {
   const goHome = async () => { await click("#home"); return waitFor("projects page", `location.pathname.endsWith("/projects.html")`, 120000); };
 
   // 1. Another device holds it, and its lease lapses: waited out, then taken.
-  record("another device takes the lease (25 s)", await deviceTakes("laptop-smoke", 25000));
+  // 90 s, not less: the lease must outlast the boot and the three checks
+  // after it, and a boot on a busy host took over 25 s, so the tab found
+  // the lease lapsed at boot and the notice never showed (two runs of four
+  // on 2026-12-04, when it was 25 s). The page waits until the expiry it
+  // read, so the take-over is waited for until then, plus its 3 s and slack.
+  const DEVICE_TTL_MS = 90000;
+  const heldAt = Date.now();
+  record("another device takes the lease (90 s)", await deviceTakes("laptop-smoke", DEVICE_TTL_MS));
   record("the project still opens", await openEditor());
   const text = await banner();
   record("above the editor it says another device holds it, naming it", /laptop-smoke/.test(text), text);
@@ -1173,7 +1180,8 @@ async function leaseSection(branch) {
   await sleep(300);
   const said = await page(`document.getElementById("status").textContent`);
   record("Sync explains instead of failing", /held by laptop-smoke/.test(said) && !/ERROR/.test(await consoleText()), said);
-  const lapsed = await waitFor("take-over at expiry", `document.getElementById("leasebar").style.display === "none"`, REAL ? 120000 : 60000);
+  const lapsed = await waitFor("take-over at expiry", `document.getElementById("leasebar").style.display === "none"`,
+    Math.max(10000, heldAt + DEVICE_TTL_MS - Date.now()) + (REAL ? 90000 : 30000));
   record("when that lease lapses, the tab takes over by itself", lapsed && /now holds/.test(await consoleText()));
   const first = await tabName();
   record("and the lease names this tab", await until(async () => (await holderNow()) === first));
@@ -1259,6 +1267,9 @@ async function githubSection(branch) {
   record("its compilers are pdfLaTeX, XeLaTeX and LuaLaTeX", compilers === "pdflatex,xelatex,lualatex", compilers);
   const mark = `% compiled on GitHub ${RUN}`;
   await page(`(() => { const v = window.__smoke.view; v.dispatch({ changes: { from: v.state.doc.length, insert: ${JSON.stringify(`${mark}\n`)} } }); return true; })()`);
+  // A repository with the workflow under its old name (rrd-compile.yml):
+  // the page moves it to tex-compile.yml, in one commit.
+  const seeded = fake ? fake.seedMain({ "README.md": "papers\n", ".github/workflows/rrd-compile.yml": "name: rrd compile\n# an older copy\n" }) : null;
   const t0 = Date.now();
   await click("#compile"); // the workflow's confirm() is accepted by the driver
   const done = await waitFor("the GitHub build", `/GitHub build: [0-9.]+ s from the dispatch/.test(document.getElementById("log").textContent) && document.getElementById("compile").textContent !== "Stop" && !/GitHub|compiling|stopping/i.test(document.getElementById("compilestate").textContent)`, REAL ? 900000 : 120000);
@@ -1269,10 +1280,18 @@ async function githubSection(branch) {
     `${shown}, ${backend}, ${((Date.now() - t0) / 1000).toFixed(1)} s${done ? "" : `; ${(await consoleText()).slice(-300)}`}`);
 
   const repoInfo = await host.request("GET", host.base(""));
-  const file = await host.request("GET", host.base(`/contents/.github/workflows/rrd-compile.yml?ref=${repoInfo.default_branch}`)).catch(() => null);
-  const ours = readFileSync(join(ROOT, "tools/actions/rrd-compile.yml"), "utf8").replace(/\r\n/g, "\n");
+  const file = await host.request("GET", host.base(`/contents/.github/workflows/tex-compile.yml?ref=${repoInfo.default_branch}`)).catch(() => null);
+  const ours = readFileSync(join(ROOT, "tools/actions/tex-compile.yml"), "utf8").replace(/\r\n/g, "\n");
   record("the workflow is on the default branch, the app's own copy",
     !!file && Buffer.from(file.content, "base64").toString("utf8").replace(/\r\n/g, "\n") === ours);
+  if (fake) {
+    const old = await host.request("GET", host.base(`/contents/.github/workflows/rrd-compile.yml?ref=${repoInfo.default_branch}`)).catch(() => null);
+    const head = fake.mainHead();
+    record("the old rrd-compile.yml was moved to it, in one commit on the default branch",
+      !old && !!head && head.parents.length === 1 && head.parents[0] === seeded && /move the GitHub build workflow to tex-compile\.yml/.test(head.message) &&
+      /moved \.github\/workflows\/rrd-compile\.yml to \.github\/workflows\/tex-compile\.yml/.test(await consoleText()),
+      JSON.stringify({ old: !!old, message: head && head.message, parents: head && head.parents }));
+  }
 
   const pdfHead = await host.resolveRef(`${branch}-pdf`);
   const entries = pdfHead ? new Map((await host.readTree(pdfHead.tree)).map((e) => [e.path, e.id])) : new Map();

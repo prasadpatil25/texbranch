@@ -60,9 +60,18 @@ function httpError(status, message = "") {
 // `publishedFirst`: the job reports its Publish step done one poll before
 // the job itself completes, as GitHub does (the steps after it, then the
 // job's own close, took 1-2 s on github.com).
+// `actionsLag`: the runner has pushed <branch>-pdf, and the jobs API goes on
+// saying the job is in progress, its Publish step queued, for that many
+// polls more (measured on github.com: about a minute, twice).
+// `watchable`: the host lists heads (headsWithPrefix(), GitHubHost's).
+// `jobsFail`, `listingFail`: errors thrown by the next jobs requests and
+// contents listings, in order (GitHub's 502s and 504s).
 function fakeGitHub({ workflow = null, writable = true, runDetails = true, conclusion = "success",
-                      staleReads = 0, polls = 2, wrongBuild = false, jobs404 = 0, publishedFirst = false } = {}) {
+                      staleReads = 0, polls = 2, wrongBuild = false, jobs404 = 0, publishedFirst = false,
+                      actionsLag = 0, watchable = true, jobsFail = [], listingFail = [] } = {}) {
   const calls = [];
+  // Each contents listing's ref, as asked: a branch's name or a commit id.
+  const listed = [];
   const files = new Map();
   if (workflow !== null) files.set(WORKFLOW_PATH, { text: workflow, sha: "wf1" });
   const refs = new Map();
@@ -132,6 +141,7 @@ function fakeGitHub({ workflow = null, writable = true, runDetails = true, concl
       const runMatch = /\/actions\/runs\/(\d+)\/(cancel|jobs)$/.exec(path);
       if (runMatch) {
         const run = runs.find((r) => r.id === Number(runMatch[1]));
+        if (runMatch[2] === "jobs" && jobsFail.length) throw jobsFail.shift();
         // A run just named: GitHub can answer 404 for its jobs for a while.
         if (runMatch[2] === "jobs" && jobs404 > 0) { jobs404--; throw httpError(404, "Not Found"); }
         if (runMatch[2] === "cancel") { if (run.status !== "completed") { run.status = "completed"; run.conclusion = "cancelled"; } host.cancelled = run.id; return null; }
@@ -147,8 +157,12 @@ function fakeGitHub({ workflow = null, writable = true, runDetails = true, concl
             run.status = "in_progress";
             steps = [steps[0], { ...steps[1], status: "completed", conclusion: "success" }];
           } else if (run.polls > polls + (publishedFirst ? 1 : 0)) {
-            run.status = "completed"; run.conclusion = conclusion;
-            if (conclusion === "success" && !publishedFirst) land(run);
+            // The runner is done; with actionsLag the API says so later.
+            if (actionsLag && conclusion === "success" && !run.landed) { land(run); run.landed = run.polls; }
+            if (!actionsLag || run.polls > run.landed + actionsLag) {
+              run.status = "completed"; run.conclusion = conclusion;
+              if (conclusion === "success" && !publishedFirst && !actionsLag) land(run);
+            } else run.status = "in_progress";
           } else run.status = "in_progress";
         }
         const jobs = [{ name: "compile", status: run.status, conclusion: run.conclusion || null, html_url: `${run.html_url}/job/1`, steps }];
@@ -158,8 +172,18 @@ function fakeGitHub({ workflow = null, writable = true, runDetails = true, concl
       // A branch's top folder (the contents API), lagging as ref reads do.
       const listing = /^\/repos\/me\/papers\/contents\?ref=([^&]+)$/.exec(path);
       if (method === "GET" && listing) {
-        let ref = refs.get(decodeURIComponent(listing[1]));
+        const asked = decodeURIComponent(listing[1]);
+        listed.push(asked);
+        if (listingFail.length) throw listingFail.shift();
+        let ref = refs.get(asked);
         if (ref && ref.stale > 0) { ref.stale--; ref = ref.previous; }
+        // A commit id, as GitHub's contents API takes one: never stale.
+        if (!ref) {
+          for (const r of refs.values()) {
+            if (r.commit === asked) ref = r;
+            else if (r.previous && r.previous.commit === asked) ref = r.previous;
+          }
+        }
         if (!ref) throw httpError(404, "No commit found for the ref");
         return ref.tree.map((e) => ({ type: "file", name: e.path, path: e.path, sha: e.id }))
           .concat([{ type: "dir", name: "state", path: "state", sha: "d1" }]);
@@ -181,8 +205,16 @@ function fakeGitHub({ workflow = null, writable = true, runDetails = true, concl
       throw httpError(404, "tree");
     },
     async readObject(id) { return objects.get(id); },
-    calls, files, runs
+    // GitHubHost's, minus the ETag: the heads whose names start with prefix.
+    async headsWithPrefix(prefix) {
+      calls.push(`heads ${prefix}`);
+      const heads = new Map();
+      for (const [name, ref] of refs) if (name.startsWith(prefix)) heads.set(name, ref.commit);
+      return { heads, changed: true };
+    },
+    calls, files, runs, listed
   };
+  if (!watchable) delete host.headsWithPrefix;
   return host;
 }
 
@@ -425,7 +457,7 @@ console.log("build.json, when the repository's copy lacked something");
     write(join(dir, "carried.txt"), "");
     write(join(dir, "xref-out.jsonl"), "");
     const env = { ...process.env, RUNNER_TEMP: dir, JOB: "main", BUILD: "b1", MAIN: "main.tex", BRANCH: "thesis", COMPILER: "pdflatex",
-      SOURCE: "cache", TREE: "own", LATEXMK_CODE: "0", T_START: "0", T_CHECKOUT: "1000", T_PULL: "3000", T_COMPILE: "63000" };
+      SOURCE: "cache", TREE: "own", LATEXMK_CODE: "0", T_START: "0", T_CHECKOUT: "1000", T_PULL: "3000", T_COMPILE: "63000", HALT: "" };
     const record = (more) => {
       const r = spawnSync(process.execPath, ["-e", script, "head", "img", "64000"], { cwd: dir, encoding: "utf8", env: { ...env, ...more } });
       return r.status === 0 ? JSON.parse(r.stdout) : { error: r.stderr };
@@ -437,6 +469,8 @@ console.log("build.json, when the repository's copy lacked something");
     const fell = record({ NEED_WHOLE: "1", T_FIRST: "5000", T_WHOLE: "60000" });
     eq("one that fell back names what was lacking, and times the copy's compile, the restore and the compile apart",
        [fell.lacked, fell.ms], [["! LaTeX Error: File `appendix.sty' not found."], { checkout: 1000, pull: 2000, compile: 3000, first: 2000, whole: 55000, job: 64000 }]);
+    eq("the record says whether the build stopped at its first error, which the page's reuse compares",
+       [plain.halt, record({ HALT: "1", LATEXMK_CODE: "12" }).halt], [false, true]);
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
@@ -751,6 +785,62 @@ console.log("a run GitHub has just named");
   check("a 404 for its jobs is no job yet, not a failure", out.record.compiler === "pdflatex");
 }
 
+// Measured on github.com (2026-12-04, a benchmark document): two builds'
+// runners were done about a minute before the page showed their PDFs, the
+// jobs API still saying the job ran (one job marked complete 35 s after its
+// last step). The Publish step had pushed <branch>-pdf all along.
+console.log("an Actions API that lags the runner");
+{
+  const lag = 6;
+  const watched = fakeGitHub({ workflow: WORKFLOW, actionsLag: lag });
+  const steps = [];
+  const out = await quick(watched).build({ branch: "paper", main: "main.tex", compiler: "pdflatex", onStep: (e) => steps.push(e.type) });
+  const jobPolls = (host) => host.calls.filter((c) => /actions\/runs\/\d+\/jobs$/.test(c)).length;
+  check("the outputs are read from <branch>-pdf once it holds the build, the job still reported running",
+        out.record.build === watched.dispatched.inputs.build && watched.runs[0].status === "in_progress" &&
+        steps.at(-1) === "fetching", JSON.stringify({ status: watched.runs[0].status, steps }));
+  eq("read at the head's commit id, which no lagging read of the name can answer", watched.listed, ["c100"]);
+  const unwatched = fakeGitHub({ workflow: WORKFLOW, actionsLag: lag, watchable: false });
+  await quick(unwatched).build({ branch: "paper", main: "main.tex", compiler: "pdflatex" });
+  eq("job polls: the watch's three against the lagging API's ten", [jobPolls(watched), jobPolls(unwatched)], [3, 3 + lag + 1]);
+
+  // The second build of a branch: the first's head is where the watch
+  // starts, not news, so it is never read again.
+  await quick(watched).build({ branch: "paper", main: "main.tex", compiler: "xelatex" });
+  eq("the build before is not read again; the next head is", watched.listed, ["c100", "c101"]);
+  check("and the watch asks for the branch's heads, not its ref", watched.calls.includes("heads paper-pdf") &&
+        !watched.calls.some((c) => c.startsWith("ref ")));
+  const other = fakeGitHub({ workflow: WORKFLOW, actionsLag: lag, wrongBuild: true });
+  await rejects("a head that is another build's is read once and waited past, and the job's end still decides",
+    () => quick(other).build({ branch: "p", main: "main.tex", compiler: "pdflatex" }),
+    (err) => err.kind === "failed" && /p-pdf does not hold it/.test(err.message) && other.listed[0] === "c100");
+}
+
+// The jobs of those runs answered 502 and 504 minutes later; one such
+// answer to one poll failed the whole compile, the build going on fine.
+console.log("GitHub's passing errors while a build runs");
+{
+  const flaky = (n, make = () => httpError(502, "Server Error")) => Array.from({ length: n }, make);
+  const out = await quick(fakeGitHub({ workflow: WORKFLOW, jobsFail: [httpError(502, "Server Error"), httpError(504, "timeout")] }))
+    .build({ branch: "p", main: "main.tex", compiler: "pdflatex" });
+  check("a 502 and a 504 on the job's polls are asked again", out.record.compiler === "pdflatex");
+  const dropped = Object.assign(new Error("GET api.github.com/... got no response"), { network: true });
+  const after = await quick(fakeGitHub({ workflow: WORKFLOW, jobsFail: [dropped] })).build({ branch: "p", main: "main.tex", compiler: "pdflatex" });
+  check("so is a poll with no answer at all", after.record.compiler === "pdflatex");
+  const most = await quick(fakeGitHub({ workflow: WORKFLOW, jobsFail: flaky(14) })).build({ branch: "p", main: "main.tex", compiler: "pdflatex" });
+  check("fourteen in a row are still followed through", most.record.compiler === "pdflatex");
+  await rejects("fifteen in a row are GitHub's trouble said, not a wait to the timeout",
+    () => quick(fakeGitHub({ workflow: WORKFLOW, jobsFail: flaky(15) })).build({ branch: "p", main: "main.tex", compiler: "pdflatex" }),
+    (err) => err.status === 502 && !(err instanceof BuildError));
+  await rejects("a refusal (403) is an answer, at once",
+    () => quick(fakeGitHub({ workflow: WORKFLOW, jobsFail: [httpError(403, "Resource not accessible")] }))
+      .build({ branch: "p", main: "main.tex", compiler: "pdflatex" }),
+    (err) => err.status === 403);
+  const listingFlaky = fakeGitHub({ workflow: WORKFLOW, listingFail: [httpError(502, "Server Error")] });
+  const read = await quick(listingFlaky).build({ branch: "p", main: "main.tex", compiler: "pdflatex" });
+  check("a 502 reading the outputs is read again", read.record.compiler === "pdflatex" && listingFlaky.listed.length === 2);
+}
+
 console.log("builds that give no PDF");
 {
   await rejects("no workflow: a setup problem, not the document's",
@@ -835,8 +925,22 @@ console.log("the last build, when nothing changed");
     eq("another main document, another compiler, a clean compile: a build",
        [await ask({ main: "other.tex" }), await ask({ compiler: "xelatex" }), await ask({ clean: true })], [null, null, null]);
     eq("another set of documents compiled first for their labels: a build", await ask({ xref: [{ job: "supplement", file: "xref-S.tex" }] }), null);
+    // A document whose every build ends in errors (latexmk 12) rebuilt on
+    // every Compile with nothing changed: 76 s for the same PDF, measured.
     await landBuild({ ...ok, build: "b2", latexmk: 12 });
-    eq("a build that failed is not reused", await ask(), null);
+    eq("a build with errors from a workflow that kept no halt is built again", await ask(), null);
+    await landBuild({ ...ok, build: "b2h", latexmk: 12, halt: false });
+    const failed = await ask();
+    check("one with errors that made a PDF, the same stop-on-first-error, is reused",
+          !!failed && failed.reused && failed.record.build === "b2h" && failed.record.latexmk === 12);
+    eq("but not for a compile that would stop at the first error", await ask({ halt: true }), null);
+    await landBuild({ ...ok, build: "b2s", latexmk: 12, halt: true });
+    eq("and one that stopped answers only a compile that would stop",
+       [await ask(), !!(await ask({ halt: true }))], [null, true]);
+    await landBuild({ ...ok, build: "b2n", latexmk: 12, halt: false, pdf: false });
+    eq("one whose errors left no PDF is built again", await ask(), null);
+    await landBuild({ ...ok, build: "b2o", halt: true });
+    check("a build with no errors answers either way", !!(await ask()) && !!(await ask({ halt: true })));
     await landBuild({ ...ok, build: "b3", image: "texlive/texlive@sha256:0000" });
     eq("nor one on another image than the page pins", await ask(), null);
     await landBuild({ ...ok, build: "b4" });

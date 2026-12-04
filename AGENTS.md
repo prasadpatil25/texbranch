@@ -197,7 +197,7 @@ Get-ChildItem src/test*.mjs | ForEach-Object { node $_.FullName }   # all of the
 Each prints `N passed, 0 failed` and exits non-zero on failure. There is no
 shared test library: each file defines its own `check(name, ok, detail)` /
 `eq` / `same` helpers and a header comment saying why the suite exists. Follow
-that shape when adding one. Current state: 60 suites, 4328 assertions, no
+that shape when adding one. Current state: 60 suites, 4346 assertions, no
 network, no tokens (`test-fake-github.mjs` self-skips with a reason when there
 is no POSIX shell; `test-tex-xz.mjs` compares with the system's `xz` -- Git
 Bash has one, PowerShell's PATH usually not -- and without it runs 5 of its
@@ -811,15 +811,33 @@ takes 1-2 s: the page noticed a finished job 4-6 s late at 4 s a poll,
 and read its outputs in eight requests in a row, 4.2 s; now 0-2 s and
 1.9 s, and the build 24.6-26.0 s → 19.0-22.3 s from the dispatch. The
 rest is GitHub's: the dispatch (1.6 s), a runner (3.5-4 s) and the job
-(11-16 s). **A compile with nothing changed builds nothing**
+(11-16 s). **The page also watches `<branch>-pdf` itself**, the branch the
+Publish step pushes: each poll lists its head (`headsWithPrefix()`, a 304
+the rate limit does not count while it has not moved), and a head it has
+not seen is read by its commit id, so a lagging read of the name cannot
+answer the build before. GitHub's Actions API reported two builds of one
+document about a minute after their runners had published (one job marked
+complete 35 s after its last step; the PDFs on the page 55-60 s after the
+push, a third 7 s), and the jobs of those runs answered 502 and 504 when
+read again. **A 5xx or no answer while following a build is asked again**
+at the next poll (`passing()`), up to 15 polls in a row; a 4xx is an
+answer at once. One such answer had failed the whole compile.
+**A compile with nothing changed builds nothing**
 (`lastBuildIfCurrent()` in `src/tex/actions.js`): the last build on
 `<branch>-pdf` is the answer when it compiled the same main document,
-compiler, pinned image and label documents (`xref`), worked (latexmk's 0,
-a PDF), and compiled the project's files as they are -- the head, or a
+compiler, pinned image and label documents (`xref`), made a PDF, and
+compiled the project's files as they are -- the head, or a
 commit with the same project folder id (`sameProjectFiles()` in
 `src/tex/project.js`: a machine sync moves the head, not the project).
 Eight requests, about a second, where a dispatch was a whole build (28 s
-on the sandbox, 2-3 s of it TeX); Clean always builds. The preview's
+on the sandbox, 2-3 s of it TeX); Clean always builds. A build that
+ended with errors (latexmk not 0) answers too when its record says it ran
+with the same Stop on first error (`halt` in `build.json`), which decides
+whether errors leave a PDF: the same files give the same errors, and
+latexmk handed that build's state does nothing (1.1 s on the runner, 76 s
+from the dispatch to the same PDF, for a document whose every build ended
+in an error). A record without `halt`, from an older workflow, is built
+again. The preview's
 "last GitHub build's PDF" is current by the same test, not by the commit
 alone. **A build that falls back says why and where its time went**:
 `build.json` names what the repository's copy lacked (`lacked`) and times

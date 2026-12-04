@@ -23,14 +23,17 @@
 // How a build is followed: the dispatch is asked for the run's id
 // (`return_run_details`); a GitHub that does not answer with one is
 // searched by the run's name, which carries the build's id. The run's
-// compile job is polled, one request every few seconds, until it ends; then
-// the ref is read once and its build.json must name this build. Not the run:
-// after a build on the whole of TeX Live, a second job rebuilds the
-// repository's own copy of it, and the PDF is out before that starts. A ref
-// read alone would cost two requests a poll, and a failed job would be seen
-// only at the timeout. A job that ends without a PDF is a failure of the
-// build, not of the document: latexmk runs with -f, so LaTeX's own errors
-// still end in a successful job with a log.
+// compile job is polled, one request every few seconds, until its Publish
+// step has succeeded; then the ref is read once and its build.json must
+// name this build. Not the run: after a build on the whole of TeX Live, a
+// second job rebuilds the repository's own copy of it, and the PDF is out
+// before that starts. The ref is watched beside the job, a conditional
+// listing a poll (free while it has not moved): GitHub's Actions API
+// reported two builds' steps about a minute after the PDF was on the ref.
+// The job is still polled, or a failed one would be seen only at the
+// timeout. A job that ends without a PDF is a failure of the build, not of
+// the document: latexmk runs with -f, so LaTeX's own errors still end in a
+// successful job with a log.
 //
 // Two things a build carries, both the workflow's (tools/actions/
 // rrd-compile.yml): the repository's own TeX Live, the files its builds
@@ -106,6 +109,18 @@ export class BuildError extends Error {
 
 const same = (a, b) => String(a).replace(/\r\n/g, "\n") === String(b).replace(/\r\n/g, "\n");
 
+/**
+ * Whether a failed request while following a build is GitHub's passing
+ * trouble rather than an answer: a 5xx, or no response at all (the host
+ * already asked a GET again three times). A build is followed on, through
+ * up to MAX_FAILED_POLLS such polls in a row; a 504 takes GitHub about ten
+ * seconds to give, so that is minutes of trouble, not one bad answer.
+ */
+function passing(err) {
+  return !!err && !(err instanceof BuildError) && (err.network === true || (typeof err.status === "number" && err.status >= 500));
+}
+const MAX_FAILED_POLLS = 15;
+
 function decodeBase64(text) {
   const binary = atob(String(text).replace(/\s+/g, ""));
   const bytes = new Uint8Array(binary.length);
@@ -122,8 +137,9 @@ export class ActionsBuilder {
    */
   // pollMs: measured on github.com, a build of a CV (25 s from the dispatch
   // to the outputs read) spent 4-6 s between its job ending and the page
-  // noticing at 4 s a poll. 2 s is 30 requests a minute while a build runs,
-  // a fifth of the page's governor (150).
+  // noticing at 4 s a poll. 2 s is 30 polls a minute while a build runs,
+  // each the job's request and the -pdf listing, whose 304s the rate limit
+  // does not count; the governor (150 a minute) paces writes, not these.
   constructor(host, { workflow, workflowUrl = null, pollMs = 2000, timeoutMs = 25 * 60_000,
                       sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms)), now = Date.now } = {}) {
     this.host = host;
@@ -272,6 +288,10 @@ export class ActionsBuilder {
     let url = null;
     let said = null;
     const step = (type) => { if (type !== said) { said = type; onStep({ type, url }); } };
+    // `<branch>-pdf`'s head when the watch first asked (undefined until
+    // then; null for no such branch), and each head it has read since.
+    let pdfHead;
+    let failures = 0;
     step("queued");
     for (;;) {
       if (cancelled()) {
@@ -283,43 +303,69 @@ export class ActionsBuilder {
         throw new BuildError(`the GitHub build gave no PDF in ${Math.round(this.timeoutMs / 60000)} minutes`,
           { kind: "timeout", url });
       }
-      if (!id) id = await this.findRun(build, since);
-      if (id) {
-        // A run GitHub has just named can still answer 404 for its jobs:
-        // its reads lag its writes (measured: the dispatch's run id, asked
-        // at once). That is no job yet, as an empty list is; the timeout
-        // bounds it.
-        let answer;
-        try {
-          answer = await this.host.request("GET", this.path(`/actions/runs/${id}/jobs`));
-        } catch (err) {
-          if (err.status !== 404) throw err;
-          answer = { jobs: [] };
-        }
-        // No job yet: the run is still waiting for a runner.
-        const job = (answer.jobs || []).find((j) => j.name === "compile");
-        if (job) {
-          url = job.html_url || url;
-          // The outputs are on <branch>-pdf once the job's Publish step has
-          // succeeded: the steps after it (the trace's upload, the checkout's
-          // clean-up) and GitHub closing the job took 1-2 s more, measured.
-          const publish = (job.steps || []).find((s) => /^Publish to /.test(s.name || ""));
-          if (job.status !== "completed" && publish && publish.status === "completed" && publish.conclusion === "success") {
-            step("fetching");
-            return await this.outputs(branch, build, url);
+      try {
+        // The branch the Publish step writes, asked first: GitHub's Actions
+        // API can report a job's steps a minute after they ran (measured on
+        // github.com: a runner done at 00:29:28, its job marked complete at
+        // 00:30:03, the PDF on the page at 00:30:28; another 55 s late; one
+        // 7 s), while the branch moves with the push. A head that has not
+        // moved is a 304, which the rate limit does not count. Only a head
+        // the watch has not seen is read, by its commit id, so a lagging
+        // read of the branch's name cannot answer the build before.
+        if (this.host.headsWithPrefix) {
+          const { heads } = await this.host.headsWithPrefix(pdfRef(branch));
+          const at = heads.get(pdfRef(branch)) || null;
+          if (pdfHead === undefined) pdfHead = at;
+          else if (at && at !== pdfHead) {
+            const out = await this._outputsAt(at, build, url, () => step("fetching"));
+            if (out) return out;
+            pdfHead = at;
           }
-          if (job.status === "completed") {
-            if (job.conclusion === "cancelled") {
-              throw new BuildError("a newer build of this project cancelled this one on GitHub", { kind: "superseded", url });
-            }
-            if (job.conclusion !== "success") {
-              throw new BuildError(`the GitHub build ${job.conclusion || "failed"} before it made a PDF`, { kind: "failed", url });
-            }
-            step("fetching");
-            return await this.outputs(branch, build, url);
-          }
-          step(job.status === "in_progress" ? "running" : "queued");
         }
+        if (!id) id = await this.findRun(build, since);
+        if (id) {
+          // A run GitHub has just named can still answer 404 for its jobs:
+          // its reads lag its writes (measured: the dispatch's run id, asked
+          // at once). That is no job yet, as an empty list is; the timeout
+          // bounds it.
+          let answer;
+          try {
+            answer = await this.host.request("GET", this.path(`/actions/runs/${id}/jobs`));
+          } catch (err) {
+            if (err.status !== 404) throw err;
+            answer = { jobs: [] };
+          }
+          // No job yet: the run is still waiting for a runner.
+          const job = (answer.jobs || []).find((j) => j.name === "compile");
+          if (job) {
+            url = job.html_url || url;
+            // The outputs are on <branch>-pdf once the job's Publish step has
+            // succeeded: the steps after it (the trace's upload, the checkout's
+            // clean-up) and GitHub closing the job took 1-2 s more, measured.
+            const publish = (job.steps || []).find((s) => /^Publish to /.test(s.name || ""));
+            if (job.status !== "completed" && publish && publish.status === "completed" && publish.conclusion === "success") {
+              step("fetching");
+              return await this.outputs(branch, build, url);
+            }
+            if (job.status === "completed") {
+              if (job.conclusion === "cancelled") {
+                throw new BuildError("a newer build of this project cancelled this one on GitHub", { kind: "superseded", url });
+              }
+              if (job.conclusion !== "success") {
+                throw new BuildError(`the GitHub build ${job.conclusion || "failed"} before it made a PDF`, { kind: "failed", url });
+              }
+              step("fetching");
+              return await this.outputs(branch, build, url);
+            }
+            step(job.status === "in_progress" ? "running" : "queued");
+          }
+        }
+        failures = 0;
+      } catch (err) {
+        // A 502 or 504 from GitHub (seen on the jobs of these very runs) or
+        // no answer at all says nothing about the build, which goes on: ask
+        // again at the next poll. It failed the whole compile before.
+        if (!passing(err) || ++failures >= MAX_FAILED_POLLS) throw err;
       }
       await this.sleep(this.pollMs);
     }
@@ -339,20 +385,13 @@ export class ActionsBuilder {
    */
   async outputs(branch, build, url = null) {
     for (let attempt = 1; ; attempt++) {
-      const entries = await this._topFolder(pdfRef(branch));
-      const recordId = entries && entries.get("build.json");
-      if (recordId) {
-        const record = JSON.parse(new TextDecoder().decode(await this.host.readObject(recordId)));
-        if (record.build === build) {
-          const job = String(record.main || "").split("/").pop().replace(/\.tex$/, "");
-          const read = (name) => entries.has(name) ? this.host.readObject(entries.get(name)) : Promise.resolve(null);
-          const [pdf, synctex, log, latexmk] = await Promise.all([
-            read(`${job}.pdf`), read(`${job}.synctex.gz`), read(`${job}.log`), read("latexmk.txt")
-          ]);
-          const text = (bytes) => (bytes ? new TextDecoder().decode(bytes) : "");
-          return { record, url, pdf, synctex, log: text(log), latexmk: text(latexmk) };
-        }
+      let out = null;
+      try {
+        out = await this._outputsAt(pdfRef(branch), build, url);
+      } catch (err) {
+        if (!passing(err) || attempt >= 5) throw err;
       }
+      if (out) return out;
       if (attempt >= 5) {
         throw new BuildError(`the GitHub build finished but ${pdfRef(branch)} does not hold it`, { kind: "failed", url });
       }
@@ -361,19 +400,48 @@ export class ActionsBuilder {
   }
 
   /**
+   * The build's files at `ref` (a branch's name, or a commit id), read
+   * once; null when the build.json there names another build. `matched` is
+   * called when it names this one, before the files are read.
+   */
+  async _outputsAt(ref, build, url = null, matched = () => {}) {
+    const entries = await this._topFolder(ref);
+    const recordId = entries && entries.get("build.json");
+    if (!recordId) return null;
+    const record = JSON.parse(new TextDecoder().decode(await this.host.readObject(recordId)));
+    if (record.build !== build) return null;
+    matched();
+    const job = String(record.main || "").split("/").pop().replace(/\.tex$/, "");
+    const read = (name) => entries.has(name) ? this.host.readObject(entries.get(name)) : Promise.resolve(null);
+    const [pdf, synctex, log, latexmk] = await Promise.all([
+      read(`${job}.pdf`), read(`${job}.synctex.gz`), read(`${job}.log`), read("latexmk.txt")
+    ]);
+    const text = (bytes) => (bytes ? new TextDecoder().decode(bytes) : "");
+    return { record, url, pdf, synctex, log: text(log), latexmk: text(latexmk) };
+  }
+
+  /**
    * The last build of `branch`, read back as wait() returns a build, when it
    * still answers this compile; null when it does not, and for a compile
    * from scratch (`clean`), which is asked for to compile again. It answers
    * when it compiled the same main document with the same compiler on the
    * image this page pins, compiled first the same documents for their
-   * labels (`xref`), succeeded (latexmk's 0, a PDF), and compiled the
-   * project's files as the branch holds them now (sameProjectFiles(): the
-   * same commit, or the same project folder after a machine sync). Compile
-   * with nothing changed dispatched a whole build all the same: about 30 s
-   * on github.com for the PDF already on `<branch>-pdf`. Asking costs two
-   * round trips when the build is of the head, five when the head moved.
+   * labels (`xref`), made a PDF, and compiled the project's files as the
+   * branch holds them now (sameProjectFiles(): the same commit, or the
+   * same project folder after a machine sync). Compile with nothing changed
+   * dispatched a whole build all the same: about 30 s on github.com for the
+   * PDF already on `<branch>-pdf`. Asking costs two round trips when the
+   * build is of the head, five when the head moved.
+   *
+   * A build that ended with errors (latexmk not 0) answers too, when its
+   * record says it compiled with the same stop-on-first-error (`halt`),
+   * which decides whether errors leave a PDF: the same files compile to the
+   * same errors, and latexmk, handed that build's state, does nothing
+   * (measured: 1.1 s on the runner, 76 s from the dispatch to the same
+   * PDF, for a document whose every build ends in an error). A record from
+   * a workflow that kept no `halt` is built again.
    */
-  async lastBuildIfCurrent({ branch, main, compiler, xref = [], clean = false }) {
+  async lastBuildIfCurrent({ branch, main, compiler, xref = [], clean = false, halt = false }) {
     if (clean) return null;
     const [entries, head] = await Promise.all([this._topFolder(pdfRef(branch)), this.host.resolveRef(branch)]);
     const recordId = entries && entries.get("build.json");
@@ -382,8 +450,9 @@ export class ActionsBuilder {
     try { record = JSON.parse(new TextDecoder().decode(await this.host.readObject(recordId))); } catch { return null; }
     const digest = IMAGE.slice(IMAGE.indexOf("sha256:"));
     const jobs = (list) => list.map((x) => x.job).sort().join("\n");
+    const answered = record.latexmk === 0 || (typeof record.halt === "boolean" && record.halt === !!halt);
     if (record.branch !== branch || record.main !== main || record.compiler !== compiler ||
-        record.latexmk !== 0 || !record.pdf || !String(record.image || "").includes(digest) ||
+        !answered || !record.pdf || !String(record.image || "").includes(digest) ||
         jobs(record.xref || []) !== jobs(xref)) return null;
     if (!(await sameProjectFiles(this.host, record.commit, head))) return null;
     const job = String(record.main).split("/").pop().replace(/\.tex$/, "");

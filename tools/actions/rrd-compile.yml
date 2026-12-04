@@ -589,6 +589,10 @@ jobs:
               xref: fs.readFileSync(e.RUNNER_TEMP + "/xref-out.jsonl", "utf8").split("\n").filter(Boolean).map(JSON.parse),
               texlive: tl, engine,
               latexmk: n("LATEXMK_CODE"), pdf: fs.existsSync("out/" + e.JOB + ".pdf"),
+              // Stopped at the first error, or went on past it: with errors,
+              // whether there is a PDF. The page reuses such a build only
+              // for a compile asking the same.
+              halt: !!e.HALT,
               // What the copy lacked, and the fallback apart: the compile on the
               // copy (first), the whole tree made ready (whole), and the
               // compile on it. compile counted all three, a restore in it

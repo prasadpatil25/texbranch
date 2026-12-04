@@ -528,7 +528,17 @@ markup, so tex.html is unchanged. **The rail is the way to the file tree
 and the bottom panel**: collapsed, each takes no room in editor.html (the
 tree's column is 0 by an `!important` rule over tex.js's inline
 `--sidebar-w`, the tree kept a hidden grid item; the folded panel is not
-displayed), where tex.html keeps both strips for their toggles. **A status
+displayed), where tex.html keeps both strips for their toggles. **Below
+820px one pane fills the window**, the file tree, the editor or the PDF,
+chosen from a bar along the bottom (`#paneBar`, `setPane()` in
+editor-shell.js, kept on `main` as `data-pane`, which wider windows
+ignore): a file chosen in the tree opens in the editor, the Files pane
+opens a collapsed tree, the Layout menu's choice is the pane shown, and
+the PDF tab carries the error count and a dot for a PDF not yet looked at
+(the rail's badge has no room there). The menus and the toolbars scroll
+sideways rather than go missing or wrap; it used to show the editor or
+the PDF with no way to the tree, and the File menu alone. smoke-projects
+drives it at 390 x 844 with real taps. **A status
 bar runs along the bottom of editor.html** (`#statusbar`, VS Code's
 shape): the branch (always, from the URL: the top bar's line under the
 title leaves it out when it reads as the title, and the bar copied that

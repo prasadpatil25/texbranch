@@ -387,8 +387,60 @@ function applyLayout() {
 }
 
 for (const b of document.querySelectorAll("[data-layout]")) {
-  b.addEventListener("click", () => { layout = b.dataset.layout; applyLayout(); });
+  b.addEventListener("click", () => {
+    layout = b.dataset.layout;
+    applyLayout();
+    // One pane at a time below 820px: the layout chosen is the pane shown.
+    if (NARROW.matches) setPane(layout === "pdf" ? "pdf" : "editor");
+  });
 }
+
+// ------------------------------------------------------------------ narrow windows and phones
+// Below 820px (editor.html's rules) one pane fills the window, the file
+// tree, the editor or the PDF, chosen from the bar along the bottom
+// (#paneBar) and kept on main as data-pane; wider, data-pane changes
+// nothing. A file chosen in the tree opens in the editor. The rail's error
+// badge has no room there, so the PDF tab carries the count, and a dot when
+// a compile wrote a PDF that has not been looked at.
+const NARROW = window.matchMedia("(max-width: 820px)");
+const PANE_KEY = "editor.pane";
+let pane = "editor";
+let unseenPdf = false;
+let paneErrors = 0;
+try { if (["files", "editor", "pdf"].includes(sessionStorage.getItem(PANE_KEY))) pane = sessionStorage.getItem(PANE_KEY); } catch { /* ignore */ }
+
+function showPaneBadge() {
+  const badge = $("paneBadge");
+  badge.hidden = !paneErrors && !unseenPdf;
+  badge.classList.toggle("new", !paneErrors && unseenPdf);
+  badge.textContent = paneErrors ? String(paneErrors) : "";
+  const pdf = document.querySelector('#paneBar [data-pane="pdf"]');
+  pdf.setAttribute("aria-label", "PDF" + (paneErrors ? `, ${paneErrors} error${paneErrors > 1 ? "s" : ""}` : unseenPdf ? ", a new PDF" : ""));
+}
+
+function setPane(next) {
+  pane = next;
+  document.querySelector("main").dataset.pane = pane;
+  for (const b of document.querySelectorAll("#paneBar [data-pane]")) b.setAttribute("aria-pressed", String(b.dataset.pane === pane));
+  // A collapsed tree shows nothing: in a window this narrow, collapsing it
+  // means nothing, so the Files pane opens it.
+  if (pane === "files" && NARROW.matches && $("sidebar").classList.contains("collapsed")) $("sidebarToggle").click();
+  if (pane === "pdf") { unseenPdf = false; showPaneBadge(); }
+  try { sessionStorage.setItem(PANE_KEY, pane); } catch { /* ignore */ }
+}
+for (const b of document.querySelectorAll("#paneBar [data-pane]")) b.addEventListener("click", () => setPane(b.dataset.pane));
+$("filetree").addEventListener("click", (event) => {
+  if (!NARROW.matches || pane !== "files") return;
+  if (event.target.closest(".tree-file") && !event.target.closest(".acts")) setTimeout(() => setPane("editor"), 0);
+});
+document.addEventListener("rrd-diagnostics", (event) => {
+  const { items = [], pdf = true, fresh = false } = event.detail || {};
+  paneErrors = items.filter((i) => i.severity === "error").length;
+  if (fresh && pdf && NARROW.matches && pane !== "pdf") unseenPdf = true;
+  showPaneBadge();
+});
+setPane(pane);
+showPaneBadge();
 const BUILD_KEY = "editor.showBuild";
 let showBuild = false;
 try { showBuild = localStorage.getItem(BUILD_KEY) === "1"; } catch { /* ignore */ }

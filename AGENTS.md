@@ -197,7 +197,7 @@ Get-ChildItem src/test*.mjs | ForEach-Object { node $_.FullName }   # all of the
 Each prints `N passed, 0 failed` and exits non-zero on failure. There is no
 shared test library: each file defines its own `check(name, ok, detail)` /
 `eq` / `same` helpers and a header comment saying why the suite exists. Follow
-that shape when adding one. Current state: 60 suites, 4381 assertions, no
+that shape when adding one. Current state: 61 suites, 4407 assertions, no
 network, no tokens (`test-fake-github.mjs` self-skips with a reason when there
 is no POSIX shell; `test-tex-xz.mjs` compares with the system's `xz` -- Git
 Bash has one, PowerShell's PATH usually not -- and without it runs 5 of its
@@ -1293,7 +1293,17 @@ and folds environments and sections (`foldEnd()` in `src/tex/assist.js`);
 Ctrl+B and Ctrl+I wrap the selection in `\textbf`/`\textit` or take the
 wrapping off (`toggleWrap()`), bound ahead of the default keymap, whose
 Mod-i selects a syntax node the legacy stex mode does not have; the Keys
-button lists the editor's shortcuts. The PDF has a page box, and its links
+button lists the editor's shortcuts. **Format document** (editor.html's
+Format menu, Shift+Alt+F; `src/tex/format.js`, our own) indents the
+selected lines, or the file, by their environments and brace groups at the
+editor's indent unit: verbatim environments (verbatim, lstlisting, minted,
+comment, ...) are left as they are, `document` adds no level, and only
+lines whose indentation changes are edited, each its own change in one
+transaction, so one undo takes it back. Its suite runs it over every
+`texs/` source and checks it changes nothing but leading whitespace and is
+the same run twice. The editor page's extensions are kept per sender
+(`source` on "rrd-editor-extensions"): with one list for all, the
+formatter's keys replaced Review's highlights. The PDF has a page box, and its links
 work: pdf.js draws pages onto canvases, so each link annotation gets an
 anchor over it (`addLinks()`), into the document or out of it to the web
 or mail only. A machine compile over a minute is offered the

@@ -189,6 +189,49 @@ export function createFakeGitHost({ owner = "smoke", repo = "rrd", login = "smok
     // refs/heads/ with its head commit, in one page. The query's text is not
     // read; its answer is shaped as GitHub's.
     if (method === "POST" && route === "/graphql") {
+      const asked = await body(req);
+      // The project lane's save (GitHubHost.commitOnBranch): the changes
+      // applied onto the head's tree, as GitHub does, with the head the
+      // caller read as the compare-and-swap. GitHub answers its refusals
+      // with a 200 and `errors`: STALE_DATA for a head that moved, NOT_FOUND
+      // for a deletion of a path the head lacks.
+      if (/createCommitOnBranch/.test(asked.query || "")) {
+        const input = asked.variables.input;
+        const name = `heads/${input.branch.branchName}`;
+        const refused = (type, message) => json(res, 200, { data: { createCommitOnBranch: null }, errors: [{ type, message }] });
+        if (hold.ms && name === hold.name) {
+          hold.open++;
+          try { await new Promise((resolve) => setTimeout(resolve, hold.ms)); } finally { hold.open--; }
+        }
+        const head = refs.get(name);
+        if (!head) return refused("NOT_FOUND", `Could not resolve to a Ref named '${input.branch.branchName}'`);
+        if (head !== input.expectedHeadOid) return refused("STALE_DATA", `Expected branch to point to "${input.expectedHeadOid}" but it did not.`);
+        const entries = new Map(trees.get(commits.get(head).tree).map((e) => [e.path, e]));
+        for (const { path: gone } of input.fileChanges.deletions || []) {
+          if (!entries.has(gone)) return refused("NOT_FOUND", "A path was requested for deletion which does not exist as of commit oid");
+          entries.delete(gone);
+        }
+        for (const { path: at, contents } of input.fileChanges.additions || []) {
+          if (String(at).split("/").some((part) => part === "" || part === "." || part === ".." || /^\.git[. ]*$/i.test(part))) {
+            return refused("UNPROCESSABLE", "A path contains a malformed path component");
+          }
+          const bytes = Buffer.from(contents, "base64");
+          const id = gitBlobId(bytes);
+          blobs.set(id, bytes);
+          entries.set(at, { path: at, sha: id, size: bytes.length });
+        }
+        const list = [...entries.values()].sort((a, b) => (a.path < b.path ? -1 : 1));
+        const tree = treeId(list);
+        trees.set(tree, list);
+        clock += 1000;
+        const date = new Date(clock).toISOString();
+        const message = input.message.body ? `${input.message.headline}\n\n${input.message.body}` : input.message.headline;
+        const id = sha1(JSON.stringify([message, tree, [head], date]));
+        commits.set(id, { tree, parents: [head], message, date, author });
+        refs.set(name, id);
+        if (name === "heads/main") followMain();
+        return json(res, 200, { data: { createCommitOnBranch: { commit: { oid: id } } } });
+      }
       const nodes = [...refs].filter(([name]) => name.startsWith("heads/")).map(([name, sha]) => ({
         name: name.slice("heads/".length),
         target: {

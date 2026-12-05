@@ -198,11 +198,13 @@ function formatView(view) {
   view.dispatch({ changes: edits, userEvent: "input.format" });
   flash(`Formatted ${what}: ${edits.length} line${edits.length === 1 ? "" : "s"} changed.`, "ok");
 }
-// Shift+Alt+F, as in VS Code; ahead of the default keymap.
-document.dispatchEvent(new CustomEvent("rrd-editor-extensions", { detail: {
-  source: "format",
-  extensions: [Prec.high(keymap.of([{ key: "Shift-Alt-f", run: (v) => { formatView(v); return true; } }]))]
-} }));
+// Shift+Alt+F, as in VS Code; ahead of the default keymap. Handed over now
+// and again when tex.js says its editor is there ("rrd-editor-ready"):
+// tex.js can still be loading at this point, and the key was lost.
+const formatKeys = [Prec.high(keymap.of([{ key: "Shift-Alt-f", run: (v) => { formatView(v); return true; } }]))];
+const handOverFormat = () => document.dispatchEvent(new CustomEvent("rrd-editor-extensions", { detail: { source: "format", extensions: formatKeys } }));
+handOverFormat();
+document.addEventListener("rrd-editor-ready", handOverFormat);
 
 // The Insert and Format menus, from the lists their module keeps.
 for (const [kind, label] of Object.entries(INSERTIONS)) {

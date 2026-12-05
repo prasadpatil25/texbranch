@@ -2899,6 +2899,13 @@ const view = new EditorView({
   parent: $("editor"),
   state: EditorState.create({ doc: "", extensions: editorExtensions })
 });
+// This module's imports can still be loading when the editor page's shell
+// runs (a module with a top-level await below it puts this one after the
+// next script), and an "rrd-editor-extensions" sent before the listener
+// above was heard by no one: Visual and Format document's keys never reached
+// the editor, while Review, which hands over again on "rrd-session", did.
+// Senders hand over again when this says the editor is here.
+document.dispatchEvent(new CustomEvent("rrd-editor-ready"));
 
 function applyTheme() {
   const mode = themeMode();

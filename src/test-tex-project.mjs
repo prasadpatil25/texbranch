@@ -21,7 +21,7 @@
 //
 // Run with: node src/test-tex-project.mjs
 
-import { commit, pull, isBuildOutput, isTreePath, recordBase, baseText, newOnDisk, diskIndex, cleanable, BASE_PATH, textMerger } from "./tex/project.js";
+import { commit, pull, isBuildOutput, isTreePath, recordBase, baseText, newOnDisk, diskIndex, cleanable, BASE_PATH, textMerger, GRAPHQL_COMMIT_BYTES } from "./tex/project.js";
 import { guestChanges } from "./tex/editing.js";
 import { Machine } from "./core/machine.js";
 import { MemoryDevice } from "./device/memory.js";
@@ -1445,6 +1445,155 @@ console.log("\na machine made on a branch the project lane made keeps its files"
   try { await machine.load({ diskSize: DISK, chunkSize: CHUNK, base: "base.img", baseIsBlank: true, projectOnly: true }); }
   catch (err) { refused = err.message; }
   check("a branch with a machine already is refused as a project-only one", /has a machine already/.test(refused || ""), refused || "loaded");
+}
+
+// ------------------------------------------ GitHub's one-request commit (GraphQL)
+
+/**
+ * GitHub with createCommitOnBranch, as measured on github.com: the changes
+ * are applied onto the head's tree (nothing to carry), one request; a head
+ * other than `expectedHead` is STALE_DATA, a deletion of a path the head
+ * lacks NOT_FOUND, each in a 200 answer. `refuse` plays a token or server
+ * without GraphQL (a 403).
+ */
+class GraphqlHost extends ReplacingHost {
+  constructor() {
+    super();
+    this.graphqlCalls = 0;
+    this.refuse = false;
+    this.beforeGraphql = null;
+  }
+
+  async commitOnBranch({ branch, expectedHead, message, files = [], removed = [] }) {
+    this.requestCount++;
+    this.graphqlCalls++;
+    if (this.beforeGraphql) {
+      const hook = this.beforeGraphql;
+      this.beforeGraphql = null;
+      await hook();
+    }
+    if (this.refuse) throw Object.assign(new Error("POST /graphql -> 403 Resource not accessible"), { status: 403, graphql: true });
+    const head = this.branches.get(branch);
+    if (head !== expectedHead) {
+      throw Object.assign(new Error("GraphQL commit: Expected branch to point to x"), { graphql: true, types: ["STALE_DATA"], lostRace: true });
+    }
+    const tree = new Map(this.trees.get(this.commits.get(head).tree).map((e) => [e.path, e.id]));
+    for (const path of removed) {
+      if (!tree.has(path)) throw Object.assign(new Error("GraphQL commit: A path was requested for deletion which does not exist"), { graphql: true, types: ["NOT_FOUND"] });
+      tree.delete(path);
+    }
+    for (const file of files) {
+      const id = await blobId(file.bytes);
+      this.objects.set(id, file.bytes);
+      tree.set(file.path, id);
+    }
+    const treeId = this._id("tree");
+    this.trees.set(treeId, [...tree].map(([path, id]) => ({ path, id })));
+    const commitId = this._id("commit");
+    this.commits.set(commitId, { tree: treeId, parents: [head], message });
+    this.previousHeads.set(branch, head);
+    this.branches.set(branch, commitId);
+    return { commit: commitId, requests: 1 };
+  }
+}
+
+console.log("\na save on GitHub is one GraphQL request, applied onto the head");
+{
+  const host = new GraphqlHost();
+  const { objectId } = await seedMachine(host, "g");
+  const first = await commit(host, { branch: "g", writes: [{ path: "main.tex", bytes: enc.encode("a\n") }, { path: "b.tex", bytes: enc.encode("b\n") }], index: new Map() });
+  eq("the first save went the GraphQL way", host.graphqlCalls, 1);
+  eq("the machine's files stay without being named", host.paths("g"), [MANIFEST, objectPath(objectId), "project/b.tex", "project/main.tex"].sort());
+
+  // The page's save: checked against the branch's copy.
+  let before = host.requestCount;
+  const reads = host.treeReads;
+  const second = await commit(host, { branch: "g", writes: [{ path: "main.tex", bytes: enc.encode("a2\n") }], index: first.index, check: true });
+  eq("a checked save costs four requests: the ref (2), the tree, the commit", host.requestCount - before, 4);
+  eq("its commit is one request", second.requests, 1);
+  eq("the tree is read once, for the check", host.treeReads - reads, 1);
+  same("the edit is on the branch", host.bytesAt("g", "project/main.tex"), enc.encode("a2\n"));
+  eq("nothing went through the REST blobs", host.uploads.filter((p) => p.startsWith("project/")), []);
+
+  // Unchecked, nothing is read but the ref.
+  before = host.requestCount;
+  const third = await commit(host, { branch: "g", writes: [{ path: "b.tex", bytes: enc.encode("b2\n") }], removes: ["main.tex"], index: second.index });
+  eq("an unchecked save reads no tree: three requests", host.requestCount - before, 3);
+  eq("the removal and the write both landed", host.paths("g"), [MANIFEST, objectPath(objectId), "project/b.tex"].sort());
+  check("the index follows", !third.index.has("main.tex") && third.index.get("b.tex") === await blobId(enc.encode("b2\n")));
+
+  // Another writer's file is kept: the commit is applied onto the head.
+  await host.commitOnBranch({ branch: "g", expectedHead: host.branches.get("g"), message: "web edit",
+    files: [{ path: "project/web.tex", bytes: enc.encode("web\n") }] });
+  await commit(host, { branch: "g", writes: [{ path: "b.tex", bytes: enc.encode("b3\n") }], index: third.index, check: true });
+  check("a file another writer added stays", host.paths("g").includes("project/web.tex"));
+}
+
+console.log("\na head that moved before the GraphQL commit is a lost race, and the save replays");
+{
+  const host = new GraphqlHost();
+  await seedMachine(host, "r");
+  const first = await commit(host, { branch: "r", writes: [{ path: "a.tex", bytes: enc.encode("a\n") }, { path: "b.tex", bytes: enc.encode("b\n") }], index: new Map() });
+  // Another tab edits b.tex between this save's read and its commit.
+  host.beforeGraphql = () => host.commitOnBranch({ branch: "r", expectedHead: host.branches.get("r"), message: "other tab",
+    files: [{ path: "project/b.tex", bytes: enc.encode("theirs\n") }] });
+  const calls = host.graphqlCalls;
+  const result = await commit(host, { branch: "r", writes: [{ path: "a.tex", bytes: enc.encode("mine\n") }], index: first.index, check: true });
+  eq("the refused commit and its replay, plus the other tab's", host.graphqlCalls - calls, 3);
+  same("this save's edit landed", host.bytesAt("r", "project/a.tex"), enc.encode("mine\n"));
+  same("and the other tab's stayed", host.bytesAt("r", "project/b.tex"), enc.encode("theirs\n"));
+  eq("no conflict: they changed different files", result.conflicts, []);
+
+  // Both changed one file: held back, as on REST.
+  const held = await commit(host, { branch: "r", writes: [{ path: "b.tex", bytes: enc.encode("mine too\n") }], index: result.index, check: true });
+  eq("a file both changed is held back and named", held.conflicts.map((c) => c.path), ["b.tex"]);
+  same("the branch keeps their copy", host.bytesAt("r", "project/b.tex"), enc.encode("theirs\n"));
+}
+
+console.log("\nGraphQL is used only where it was measured faster, and a refusal goes the REST way");
+{
+  const host = new GraphqlHost();
+  const { objectId } = await seedMachine(host, "s");
+  const first = await commit(host, { branch: "s", writes: [{ path: "a.tex", bytes: enc.encode("a\n") }], index: new Map() });
+
+  // Over the cap: REST, whose blobs travel in parallel.
+  check("the cap is the measured 4 MB", GRAPHQL_COMMIT_BYTES === 4 * 1024 * 1024, GRAPHQL_COMMIT_BYTES);
+  const big = new Uint8Array(GRAPHQL_COMMIT_BYTES + 1);
+  let calls = host.graphqlCalls;
+  let before = host.requestCount;
+  const second = await commit(host, { branch: "s", writes: [{ path: "fig.png", bytes: big }], index: first.index, check: true });
+  eq("a save over the cap makes no GraphQL request", host.graphqlCalls - calls, 0);
+  eq("and costs REST's N+6", host.requestCount - before, 7);
+  same("its file landed", host.bytesAt("s", "project/fig.png"), big);
+  const atCap = await commit(host, { branch: "s", writes: [{ path: "fig.png", bytes: new Uint8Array(GRAPHQL_COMMIT_BYTES) }], index: second.index });
+  eq("one exactly at the cap goes the GraphQL way", host.graphqlCalls - calls, 1);
+
+  // A deletion the head no longer has: GraphQL refuses it, REST does not care.
+  calls = host.graphqlCalls;
+  const gone = await commit(host, { branch: "s", writes: [{ path: "a.tex", bytes: enc.encode("a2\n") }],
+    removes: ["ghost.tex"], index: new Map([...atCap.index, ["ghost.tex", "deadbeef"]]) });
+  eq("a refused deletion is asked once, then committed by REST", host.graphqlCalls - calls, 1);
+  check("the save landed", gone.commit && host.bytesAt("s", "project/a.tex") && new TextDecoder().decode(host.bytesAt("s", "project/a.tex")) === "a2\n");
+  check("the machine's files are carried on that REST commit", host.paths("s").includes(MANIFEST) && host.paths("s").includes(objectPath(objectId)));
+  check("and GraphQL stays on for the next save", host.graphqlCommits !== false);
+
+  // A token or server without GraphQL: REST now and for the rest of the session.
+  host.refuse = true;
+  calls = host.graphqlCalls;
+  before = host.requestCount;
+  const refused = await commit(host, { branch: "s", writes: [{ path: "a.tex", bytes: enc.encode("a3\n") }], index: gone.index, check: true });
+  check("a 403 falls back to REST and the save lands", !!refused.commit && new TextDecoder().decode(host.bytesAt("s", "project/a.tex")) === "a3\n");
+  eq("the refusal cost one request over REST's own", host.requestCount - before, 8);
+  eq("and GraphQL is off for this host", host.graphqlCommits, false);
+  await commit(host, { branch: "s", writes: [{ path: "a.tex", bytes: enc.encode("a4\n") }], index: refused.index, check: true });
+  eq("the next save does not ask it again", host.graphqlCalls - calls, 1);
+  check("and the machine's files are still there", host.paths("s").includes(MANIFEST));
+
+  // A host without the method (GitLab, Forgejo, the suites' fakes) never asks.
+  const plain = new ReplacingHost();
+  await seedMachine(plain, "p");
+  const r = await commit(plain, { branch: "p", writes: [{ path: "a.tex", bytes: enc.encode("a\n") }], index: new Map() });
+  eq("a host without it commits as ever", r.requests, 4);
 }
 
 console.log(`\n${passed} passed, ${failed} failed`);

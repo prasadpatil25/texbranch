@@ -967,12 +967,13 @@ async function run() {
   await page(`(() => { const v = window.__smoke.view; const end = v.state.doc.length; v.dispatch({ changes: { from: end, insert: ${JSON.stringify(visualText)} } });
     v.dispatch({ selection: { anchor: v.state.doc.length }, scrollIntoView: true }); return true; })()`);
   await click("#modeVisual");
-  const headingLine = () => page(`(() => { const h = document.querySelector("#editor .cm-line.cm-vis-h2"); return h ? h.textContent : null; })()`);
+  // The template has a heading and a citation of its own: the inserted ones are the last.
+  const headingLine = () => page(`(() => { const h = [...document.querySelectorAll("#editor .cm-line.cm-vis-h2")].pop(); return h ? h.textContent : null; })()`);
   record("Visual draws a section as a heading, its markup hidden",
-    await waitFor("the heading", `(() => { const h = document.querySelector("#editor .cm-line.cm-vis-h2"); return !!h && h.textContent === "Visual heading" && parseFloat(getComputedStyle(h).fontSize) > parseFloat(getComputedStyle(document.querySelector("#editor .cm-content")).fontSize); })()`, 5000),
+    await waitFor("the heading", `(() => { const h = [...document.querySelectorAll("#editor .cm-line.cm-vis-h2")].pop(); return !!h && h.textContent === "Visual heading" && parseFloat(getComputedStyle(h).fontSize) > parseFloat(getComputedStyle(document.querySelector("#editor .cm-content")).fontSize); })()`, 5000),
     String(await headingLine()));
   record("an item is its bullet, bold is bold, a citation a chip",
-    await page(`(() => { const m = document.querySelector("#editor .cm-vis-marker"); const b = document.querySelector("#editor .cm-vis-bold"); const c = document.querySelector("#editor .cm-vis-cite");
+    await page(`(() => { const m = document.querySelector("#editor .cm-vis-marker"); const b = document.querySelector("#editor .cm-vis-bold"); const c = [...document.querySelectorAll("#editor .cm-vis-cite")].pop();
       return !!m && m.textContent === "\u2022" && !!b && b.textContent === "bold" && getComputedStyle(b).fontWeight >= 600 && !!c && c.textContent === "[knuth84]"; })()`),
     await page(`[...document.querySelectorAll("#editor .cm-vis-marker, #editor .cm-vis-bold, #editor .cm-vis-cite")].map((e) => e.className + ":" + e.textContent).join(" | ")`));
   record("a figure shows the compiled PDF's first page, and a missing one says so",
@@ -982,7 +983,7 @@ async function run() {
   await contrastIn("the editor in Visual mode", { root: "#editor .cm-content" });
   await page(`(() => { const v = window.__smoke.view; const at = v.state.doc.toString().lastIndexOf("Visual heading"); v.dispatch({ selection: { anchor: at + 3 } }); return true; })()`);
   record("the cursor in the heading shows its markup",
-    await waitFor("markup shown", `(() => { const h = document.querySelector("#editor .cm-line.cm-vis-h2"); return !!h && h.textContent === "\\\\section{Visual heading}"; })()`, 3000),
+    await waitFor("markup shown", `(() => { const h = [...document.querySelectorAll("#editor .cm-line.cm-vis-h2")].pop(); return !!h && h.textContent === "\\\\section{Visual heading}"; })()`, 3000),
     String(await headingLine()));
   await click("#modeCode");
   record("Code shows the source as typed, and Visual changed none of it",

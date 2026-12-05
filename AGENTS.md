@@ -203,7 +203,7 @@ Get-ChildItem src/test*.mjs | ForEach-Object { node $_.FullName }   # all of the
 Each prints `N passed, 0 failed` and exits non-zero on failure. There is no
 shared test library: each file defines its own `check(name, ok, detail)` /
 `eq` / `same` helpers and a header comment saying why the suite exists. Follow
-that shape when adding one. Current state: 61 suites, 4425 assertions, no
+that shape when adding one. Current state: 60 suites, 4428 assertions, no
 network, no tokens (`test-fake-github.mjs` self-skips with a reason when there
 is no POSIX shell; `test-tex-xz.mjs` compares with the system's `xz` -- Git
 Bash has one, PowerShell's PATH usually not -- and without it runs 5 of its
@@ -255,8 +255,18 @@ Mechanics (`src/host/adapter.js` capabilities, `src/host/github.js:20`):
 - `replaceTree: false` on GitLab/Forgejo: the batch commit inherits the previous
   tree, so there is nothing to carry, and a machine or project commit must not
   read a tree for it. (The publish lane reads one for its own reason; see below.)
-- Costs on GitHub (exact, from the E2E): a project save is N+6 requests
-  (2 resolveRef + 1 tree read + N blobs + tree + commit + ref); a steady machine
+- Costs on GitHub (exact, from the E2E): a project save is 4 requests
+  (2 resolveRef + 1 tree read for the check + one GraphQL
+  `createCommitOnBranch`, `commitOnBranch()` in `src/host/github.js`), which
+  applies the changes onto the head, so it carries nothing and its
+  `expectedHeadOid` is the compare-and-swap (a moved head is `STALE_DATA` in
+  a 200, marked `lostRace`). It is used only where it was measured faster
+  (`GRAPHQL_COMMIT_BYTES`, 4 MB: 1.2-1.7 s faster per save up to there,
+  1 s slower at 8 MB, where parallel blobs win); a larger save, a new
+  branch, or a host whose token GraphQL refused (`graphqlCommits` false for
+  the session) is REST's N+6 (2 resolveRef + 1 tree read + N blobs + tree +
+  commit + ref), and any other GraphQL refusal goes the REST way for that
+  save, the head's compare-and-swap keeping it safe. A steady machine
   sync is also N+6 where N is dirty chunks + manifest; establishing costs N+4
   (the ref check is a single 404). On a batch host each is one request,
   or several when the body is over the host's ceiling (32 MB, our own

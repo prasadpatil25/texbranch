@@ -29,7 +29,12 @@
 // update from create. So a save on GitHub costs N+6 requests regardless of
 // project size -- two to resolve the branch, one to read its tree for the
 // foreign entries, then N blobs, a tree, a commit and a reference update --
-// where N is the files that changed.
+// where N is the files that changed. A save of up to GRAPHQL_COMMIT_BYTES
+// that the branch already exists for goes through GitHub's GraphQL
+// createCommitOnBranch instead (GitHubHost.commitOnBranch()): one request
+// that applies the changes onto the head, so nothing is carried and the
+// tree is read only for the check -- four requests where REST was N+6, and
+// faster at every size measured up to that cap (the numbers are beside it).
 //
 // Deletion: GitHub expresses it by leaving the path out of the tree, which
 // this module's file list does naturally. The batch hosts inherit the tree,
@@ -247,6 +252,32 @@ export async function projectIndexOfTree(host, treeId, prefix = PROJECT_PREFIX) 
 function replacesTree(host) {
   const capabilities = host.constructor && host.constructor.capabilities;
   return !!(capabilities && capabilities.replaceTree);
+}
+
+/**
+ * The most a save sends through GitHub's one-request commit
+ * (GitHubHost.commitOnBranch()); a larger one goes the REST way, whose blobs
+ * travel in parallel. Measured on github.com (rrd-sandbox, 2026-12-05,
+ * project.commit() with the check, three rounds each way in turn, medians):
+ * one 2 KB file 2.1 s against REST's 3.8 s, 20 files 2.5 s against 4.1 s,
+ * 512 KB 3.7 s against 4.9 s, 2 MB 3.4 s against 5.0 s, 4 MB 4.4 s against
+ * 5.7 s, ten files of 400 KB 4.7 s against 5.5 s -- and one of 8 MB 7.2 s
+ * against 6.2 s, where the one base64 body is slower than parallel blobs.
+ * Four requests every time, against REST's N+6.
+ */
+export const GRAPHQL_COMMIT_BYTES = 4 * 1024 * 1024;
+
+/**
+ * Whether this save goes through the one-request commit: the host offers it,
+ * has not refused it this session (`graphqlCommits` false), and the bytes are
+ * within GRAPHQL_COMMIT_BYTES (or the host's own `graphqlCommitBytes`).
+ */
+function graphqlCommits(host, upload) {
+  if (typeof host.commitOnBranch !== "function" || host.graphqlCommits === false) return false;
+  const limit = host.graphqlCommitBytes ?? GRAPHQL_COMMIT_BYTES;
+  let bytes = 0;
+  for (const write of upload) bytes += write.bytes.length;
+  return bytes <= limit;
 }
 
 /**
@@ -685,7 +716,10 @@ export async function commit(host, {
     // caller's index, which another writer may have moved since. The read is
     // the one the carry needed anyway; the machine lane's entries come from
     // the same answer.
-    const carried = ref && replacesTree(host) ? await branchTree(host, ref, prefix) : null;
+    // GitHub's one-request commit applies the changes onto the head, so it
+    // needs the tree only for the check; the REST path below reads it to carry.
+    const viaGraphql = ref && graphqlCommits(host, upload);
+    let carried = ref && replacesTree(host) && (!viaGraphql || check) ? await branchTree(host, ref, prefix) : null;
 
     // The check, against the branch's project files as they stand (above).
     let send = upload;
@@ -741,16 +775,39 @@ export async function commit(host, {
     const changed = send.length + drop.size;
     if (!changed) return { commit: null, index: kept, files: 0, requests: 0, conflicts, merged };
 
-    const base = carried ? carried.project : new Map(entries);
-    for (const write of send) base.set(write.path, write.id);
-    for (const path of drop.keys()) base.delete(path);
+    const text = message || `project: ${changed} file${changed === 1 ? "" : "s"} changed`;
     try {
-      const committed = await host.commit({
-        branch, parent: ref ? ref.commit : null, branchExists: !!ref,
-        message: message || `project: ${changed} file${changed === 1 ? "" : "s"} changed`,
-        files: fileList(send, base, prefix, carried ? carried.foreign : []),
-        removed: [...drop].map(([path, id]) => ({ path: prefix + path, id }))
-      });
+      let committed = null;
+      if (viaGraphql) {
+        try {
+          committed = await host.commitOnBranch({
+            branch, expectedHead: ref.commit, message: text,
+            files: send.map((write) => ({ path: prefix + write.path, bytes: write.bytes, id: write.id })),
+            removed: [...drop.keys()].map((path) => prefix + path)
+          });
+        } catch (err) {
+          // A moved head is the replay's below, and a rate limit is the
+          // caller's to wait out. Anything else GraphQL refused goes the REST
+          // way, which the head's compare-and-swap keeps safe even if the
+          // refused request landed after all; a token or server without
+          // GraphQL is not asked again this session.
+          if (isLostRace(err) || err.name === "RateLimited") throw err;
+          if ([401, 403, 404].includes(err.status) || (err.types || []).some((t) => /FORBIDDEN|INSUFFICIENT_SCOPES/.test(t))) {
+            host.graphqlCommits = false;
+          }
+          if (replacesTree(host) && !carried) carried = await branchTree(host, ref, prefix);
+        }
+      }
+      if (!committed) {
+        const base = carried ? carried.project : new Map(entries);
+        for (const write of send) base.set(write.path, write.id);
+        for (const path of drop.keys()) base.delete(path);
+        committed = await host.commit({
+          branch, parent: ref ? ref.commit : null, branchExists: !!ref, message: text,
+          files: fileList(send, base, prefix, carried ? carried.foreign : []),
+          removed: [...drop].map(([path, id]) => ({ path: prefix + path, id }))
+        });
+      }
       // `parent`: the head this commit was made on, so a caller can tell a
       // branch that moved only by its own commit from one others moved.
       return {

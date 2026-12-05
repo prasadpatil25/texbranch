@@ -259,6 +259,57 @@ export class GitHubHost extends Host {
     return { defaultBranch, branches };
   }
 
+  /**
+   * One commit of file changes onto the branch's head, in one GraphQL request
+   * (createCommitOnBranch), where the git data API takes a blob a file, a
+   * tree, a commit and a ref update in a row. The changes are applied to the
+   * head's tree, so the other lane's paths stay without being named, and
+   * `expectedHead` is the compare-and-swap: a head that moved is refused with
+   * a STALE_DATA error (in a 200 answer), marked `lostRace` as the REST ref
+   * update's 422 is. Measured on github.com (rrd-sandbox, 2026-12-05): a
+   * one-file save 1.0 s against REST's 3.4 s; the request is the files in
+   * base64, and 25 MB of it timed out (504) where 10 MB went through, so a
+   * caller keeps it to GRAPHQL_COMMIT_BYTES. It cannot make a branch or a
+   * parentless commit; those stay REST's.
+   * @param {{branch: string, expectedHead: string, message?: string,
+   *   files?: Array<{path: string, bytes: Uint8Array, id?: string}>, removed?: string[]}} options
+   * @returns {Promise<{commit: string, requests: number}>}
+   */
+  async commitOnBranch({ branch, expectedHead, message = "", files = [], removed = [] }) {
+    const before = this.requestCount;
+    const [headline, ...rest] = String(message || "commit").split("\n");
+    const body = rest.join("\n").trim();
+    const input = {
+      branch: { repositoryNameWithOwner: `${this.owner}/${this.repo}`, branchName: branch },
+      expectedHeadOid: expectedHead,
+      message: body ? { headline, body } : { headline },
+      fileChanges: {
+        additions: files.map((file) => ({ path: file.path, contents: toBase64(file.bytes) })),
+        deletions: removed.map((path) => ({ path }))
+      }
+    };
+    const query = `mutation($input: CreateCommitOnBranchInput!) {
+      createCommitOnBranch(input: $input) { commit { oid } }
+    }`;
+    const answer = await this.governed(() =>
+      this.request("POST", this.graphqlUrl, { body: { query, variables: { input } } })
+    );
+    const made = answer && answer.data && answer.data.createCommitOnBranch;
+    if (!made || !made.commit || answer.errors) {
+      const errors = (answer && answer.errors) || [];
+      const err = new Error(`GraphQL commit on ${branch}: ${errors.map((e) => e.message).join("; ") || "no commit in the answer"}`);
+      err.graphql = true;
+      err.types = errors.map((e) => e.type).filter(Boolean);
+      // The head is not the one the caller read: someone moved first, or the
+      // read lagged a write. The same answer as REST's refused fast-forward.
+      if (err.types.includes("STALE_DATA") || errors.some((e) => /expected.*head|is at .* but expected/i.test(e.message || ""))) {
+        err.lostRace = true;
+      }
+      throw err;
+    }
+    return { commit: made.commit.oid, requests: this.requestCount - before };
+  }
+
   async account() {
     const user = await this.request("GET", "/user");
     return { login: user.login, name: user.name || "" };

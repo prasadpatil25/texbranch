@@ -540,7 +540,11 @@ saves and the branch see what Code shows. A view plugin may not hide a line
 break, so markup over two lines is styled, not hidden. The editor page's
 extensions are kept per sender (`source` on "rrd-editor-extensions":
 Review's, Format document's keys, Visual's); one list for all let the last
-sender replace the rest. Overleaf's Visual Editor parses with a Lezer
+sender replace the rest. And a sender hands its list over again on
+"rrd-editor-ready", which tex.js says once its editor exists: tex.js can
+still be loading when the shell runs, and a list sent then reached no one
+(Visual drew nothing; Review only worked by handing over again on
+"rrd-session"). Overleaf's Visual Editor parses with a Lezer
 grammar and is AGPL; this reader is ours, one pass, no dependency.
 **editor.html keeps every opened file as a tab** (editor-shell.js; each
 file's undo, cursor and scroll were already kept, `Buffers` in

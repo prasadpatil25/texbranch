@@ -739,10 +739,14 @@ const waitOpen = async (path, ms = 6000) => {
 review = initReview({ editorView, openPath: () => openPath, waitOpen, onOpen: () => setLogs(false) });
 
 // Visual mode's extension, handed over once the open file and the file list
-// it reads are declared above.
-document.dispatchEvent(new CustomEvent("rrd-editor-extensions", { detail: { source: "visual", extensions: [visualEditor({
+// it reads are declared above, and again when tex.js says its editor is
+// there ("rrd-editor-ready"): tex.js can still be loading at this point.
+const visualExtensions = [visualEditor({
   active: () => visualOn && isVisualFile(openPath), files: () => files || [], from: () => openPath, preview: figure
-})] } }));
+})];
+const handOverVisual = () => document.dispatchEvent(new CustomEvent("rrd-editor-extensions", { detail: { source: "visual", extensions: visualExtensions } }));
+handOverVisual();
+document.addEventListener("rrd-editor-ready", handOverVisual);
 setVisual(visualOn);
 
 /** The file at the error's line in the editor, and its lines. */

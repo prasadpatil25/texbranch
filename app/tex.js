@@ -2795,12 +2795,17 @@ const spellExtension = () => spellOn
  */
 const wrapCompartment = new Compartment();
 // What the editor page adds to the editor (its review highlights,
-// app/review.js), handed over as "rrd-editor-extensions": every file's
-// state takes it, kept or fresh, through reconfigureEditor().
+// app/review.js; the shell's keys, Format document), handed over as
+// "rrd-editor-extensions": every file's state takes it, kept or fresh,
+// through reconfigureEditor(). Each sender's list is its own (`source`):
+// one list for all, the last sender's replaced the others'.
 const shellCompartment = new Compartment();
 let shellExtensions = [];
+const shellSources = new Map();
 document.addEventListener("rrd-editor-extensions", (event) => {
-  shellExtensions = (event.detail && event.detail.extensions) || [];
+  const { source = "review", extensions = [] } = event.detail || {};
+  shellSources.set(source, extensions);
+  shellExtensions = [...shellSources.values()].flat();
   reconfigureEditor();
 });
 let wrapOn = true;
@@ -2894,6 +2899,13 @@ const view = new EditorView({
   parent: $("editor"),
   state: EditorState.create({ doc: "", extensions: editorExtensions })
 });
+// This module's imports can still be loading when the editor page's shell
+// runs (a module with a top-level await below it puts this one after the
+// next script), and an "rrd-editor-extensions" sent before the listener
+// above was heard by no one: Visual and Format document's keys never reached
+// the editor, while Review, which hands over again on "rrd-session", did.
+// Senders hand over again when this says the editor is here.
+document.dispatchEvent(new CustomEvent("rrd-editor-ready"));
 
 function applyTheme() {
   const mode = themeMode();
@@ -3914,6 +3926,45 @@ async function showPreview(name, bytes) {
     if (!caption.isConnected) box.append(caption);
   }
 }
+
+/**
+ * A figure's preview for the editor page's Visual mode (app/visual.js asks
+ * with "rrd-figure"): an image's own bytes, a PDF's first page drawn, as an
+ * object URL the asker keeps, or null for a type no browser shows (EPS).
+ * The bytes come as Download's do: the branch's copy before the machine is
+ * up, else the page's copy of the file, else the disk.
+ */
+async function figurePreview(path) {
+  const kind = previewKind(path);
+  if (!kind || !state.files.includes(path)) return null;
+  let bytes;
+  if (!state.booted && (state.branchSession || state.glance)) {
+    bytes = await (state.branchSession ? sessionRead(state.branchSession, path) : state.glance.read(path));
+  } else if (state.booted) {
+    bytes = copies.get(path) || await guestLock.run(() => readProjectFile(path));
+  } else {
+    return null;
+  }
+  if (kind.kind === "image") return URL.createObjectURL(new Blob([bytes], { type: kind.type }));
+  const pdf = await pdfjs.getDocument({ data: bytes.slice(), ...PDF_OPTIONS }).promise;
+  try {
+    const page = await pdf.getPage(1);
+    const base = page.getViewport({ scale: 1 });
+    const viewport = page.getViewport({ scale: Math.min(2, 480 / base.width) * (devicePixelRatio || 1) });
+    const canvas = document.createElement("canvas");
+    canvas.width = Math.ceil(viewport.width);
+    canvas.height = Math.ceil(viewport.height);
+    await page.render({ canvasContext: canvas.getContext("2d"), viewport }).promise;
+    const blob = await new Promise((resolve) => canvas.toBlob(resolve, "image/png"));
+    return blob ? URL.createObjectURL(blob) : null;
+  } finally {
+    destroyPdf(pdf);
+  }
+}
+document.addEventListener("rrd-figure", (event) => {
+  const { path, reply } = event.detail || {};
+  if (typeof reply === "function") reply(figurePreview(path));
+});
 
 function hidePreview() {
   if (preview.url) { URL.revokeObjectURL(preview.url); preview.url = null; }

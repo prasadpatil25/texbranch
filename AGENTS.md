@@ -58,6 +58,9 @@ src/tex/           project.js (the project lane), merge.js (the three-way
                   sign-in, the Suggest fix key, the private databases),
                   insert (the editor page's Insert menu: figure, table, lists,
                   math, references, each with what it leaves selected),
+                  visual (Visual mode's reading of a source: the spans it
+                  draws and their markup, and a figure's file as LaTeX
+                  finds it),
                   meta (titles, tags, archive and trash, engine and
                   compiler: projects.json on the
                   `rrd-projects` branch), templates (the starter documents a
@@ -106,6 +109,9 @@ app/editor.html+editor-shell.js  the Overleaf-shaped editor: the same tex.js
 app/review.js     editor.html's Review: threads in the PDF pane, highlights
                   in the editor (tex.js takes its extension, "rrd-editor-
                   extensions"), Comment and Suggest in the toolbar
+app/visual.js     editor.html's Visual mode: the CodeMirror plugin that
+                  draws src/tex/visual.js's spans (its figures asked of
+                  tex.js with "rrd-figure")
 app/share.js      the Share dialog, both pages': who can reach the
                   repository, adding and removing them, the project's link
                   (its own markup and styles; tex.js opens it on "rrd-share")
@@ -528,6 +534,28 @@ browser's choice is the default for a project with none. A project's
 compiler is the same on every engine that runs it (`showCompiler()`):
 with each engine's own memory, GitHub ran XeLaTeX where the tab ran
 pdfLaTeX for one project. A copy takes its original's.
+**editor.html has a Code/Visual switch** (the toolbar's first control,
+this browser's `editor.visual`): Visual draws the open `.tex` file as a
+document while it is edited as source (`app/visual.js`, reading spans from
+`src/tex/visual.js`): headings set large, `\textbf`/`\textit`/`\emph` and
+their kin styled, an `\item` its bullet, number or label, `\cite`, `\ref`
+and `\label` chips, and `\includegraphics` the figure (tex.js answers
+"rrd-figure" with an object URL: the image's bytes, or a PDF's first page
+drawn by pdf.js, read as Download reads the file; null for EPS). Each
+span's markup is hidden while no cursor or selection touches it and shown
+the moment one does, so it is edited as typed. Math, comments and the list
+environments' lines stay source, styled apart. The text is never changed:
+Visual decorates the same document, so undo, search, Review's anchors,
+saves and the branch see what Code shows. A view plugin may not hide a line
+break, so markup over two lines is styled, not hidden. The editor page's
+extensions are kept per sender (`source` on "rrd-editor-extensions":
+Review's, Format document's keys, Visual's); one list for all let the last
+sender replace the rest. And a sender hands its list over again on
+"rrd-editor-ready", which tex.js says once its editor exists: tex.js can
+still be loading when the shell runs, and a list sent then reached no one
+(Visual drew nothing; Review only worked by handing over again on
+"rrd-session"). Overleaf's Visual Editor parses with a Lezer
+grammar and is AGPL; this reader is ours, one pass, no dependency.
 **editor.html keeps every opened file as a tab** (editor-shell.js; each
 file's undo, cursor and scroll were already kept, `Buffers` in
 `src/tex/editing.js`), remembered per project in this browser. The shell

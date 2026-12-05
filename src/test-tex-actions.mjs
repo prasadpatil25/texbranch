@@ -43,7 +43,10 @@ async function rejects(name, fn, test) {
   catch (err) { check(name, test(err), `${err.kind}: ${err.message}`); }
 }
 
-const WORKFLOW = readFileSync(fileURLToPath(new URL("../tools/actions/tex-compile.yml", import.meta.url)), "utf8");
+// As the repository holds it: a Windows checkout (core.autocrlf) writes CRLF,
+// and the checks that read the workflow's lines and run its scripts in a
+// shell then failed or stopped with no summary.
+const WORKFLOW = readFileSync(fileURLToPath(new URL("../tools/actions/tex-compile.yml", import.meta.url)), "utf8").replace(/\r\n/g, "\n");
 const encode = (text) => new TextEncoder().encode(text);
 
 function httpError(status, message = "") {

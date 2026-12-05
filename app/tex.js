@@ -2795,12 +2795,17 @@ const spellExtension = () => spellOn
  */
 const wrapCompartment = new Compartment();
 // What the editor page adds to the editor (its review highlights,
-// app/review.js), handed over as "rrd-editor-extensions": every file's
-// state takes it, kept or fresh, through reconfigureEditor().
+// app/review.js; the shell's keys, Format document), handed over as
+// "rrd-editor-extensions": every file's state takes it, kept or fresh,
+// through reconfigureEditor(). Each sender's list is its own (`source`):
+// one list for all, the last sender's replaced the others'.
 const shellCompartment = new Compartment();
 let shellExtensions = [];
+const shellSources = new Map();
 document.addEventListener("rrd-editor-extensions", (event) => {
-  shellExtensions = (event.detail && event.detail.extensions) || [];
+  const { source = "review", extensions = [] } = event.detail || {};
+  shellSources.set(source, extensions);
+  shellExtensions = [...shellSources.values()].flat();
   reconfigureEditor();
 });
 let wrapOn = true;

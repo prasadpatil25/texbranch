@@ -986,6 +986,37 @@ async function run() {
   await sleep(500);
   record("back at full width, the editor and the PDF side by side again",
     await page(`["editorpane", "pdfpane"].every((id) => { const e = document.getElementById(id); return getComputedStyle(e).visibility === "visible" && e.getBoundingClientRect().width > 200; }) && getComputedStyle(document.getElementById("paneBar")).display === "none"`));
+  // Format document (src/tex/format.js), by its key on the selected lines:
+  // a real Shift+Alt+F, one undo for the formatting, the file as it was after.
+  const docBefore = await page(`window.__smoke.view.state.doc.toString()`);
+  // The editor takes keys once it has the focus: a person's click in it
+  // (a script's focus() does not hold in a headless window).
+  // The middle of what the editor shows: the content's own box starts above
+  // the window once the file has scrolled.
+  const textAt = await page(`(() => { const r = document.querySelector("#editor .cm-scroller").getBoundingClientRect(); return { x: r.x + r.width / 2, y: r.y + r.height / 2 }; })()`);
+  for (const type of ["mousePressed", "mouseReleased"]) await send("Input.dispatchMouseEvent", { type, x: textAt.x, y: textAt.y, button: "left", clickCount: 1 });
+  await page(`(() => { const v = window.__smoke.view; v.dispatch({ changes: { from: v.state.doc.length, insert: "\\n\\\\begin{itemize}\\n\\\\item formatted   \\n\\\\end{itemize}" } });
+    const n = v.state.doc.lines; v.dispatch({ selection: { anchor: v.state.doc.line(n - 2).from, head: v.state.doc.length } }); return true; })()`);
+  for (const type of ["rawKeyDown", "keyUp"]) await send("Input.dispatchKeyEvent", { type, modifiers: 9, key: "F", code: "KeyF", windowsVirtualKeyCode: 70 });
+  const lastLines = () => page(`window.__smoke.view.state.doc.toString().split("\\n").slice(-3)`);
+  const formatted = await lastLines();
+  const didFormat = JSON.stringify(formatted) === JSON.stringify(["\\begin{itemize}", "  \\item formatted", "\\end{itemize}"]);
+  record("Shift+Alt+F formats the selected lines, by their structure",
+    didFormat && /Formatted lines/.test(await page(`document.getElementById("status").textContent`)), JSON.stringify(formatted));
+  let undone = null;
+  if (didFormat) {
+    await click('[data-cmd="undo"]');
+    undone = await lastLines();
+    await click('[data-cmd="undo"]');
+  }
+  // Whatever happened above, the file goes back as it was: never an undo
+  // too many, which would take back an earlier step of this test.
+  if ((await page(`window.__smoke.view.state.doc.toString()`)) !== docBefore) {
+    await page(`(() => { const v = window.__smoke.view; v.dispatch({ changes: { from: 0, to: v.state.doc.length, insert: ${JSON.stringify(docBefore)} } }); return true; })()`);
+  }
+  record("one undo takes the formatting back, and the file is as it was after the next",
+    didFormat && JSON.stringify(undone) === JSON.stringify(["\\begin{itemize}", "\\item formatted   ", "\\end{itemize}"]), JSON.stringify(undone));
+  record("the Format menu offers it, with its key", await page(`(() => { const b = document.getElementById("formatDocument"); return !!b && b.closest("#formatMenu") && /Shift\\+Alt\\+F/.test(b.textContent); })()`));
   record("the machine says what it is", await page(`(() => { const m = document.getElementById("sbMachine"); return !m.hidden && m.textContent.trim() === ({ off: "Machine off", starting: "Machine starting", on: "Machine on" })[document.documentElement.dataset.machine]; })()`));
   record("where and how Compile builds", await waitFor("compile setup", `(() => { const t = document.getElementById("sbCompile").textContent; return t.includes(document.getElementById("compiler").selectedOptions[0].textContent.replace(/\\s*\\(.*\\)$/, "")) && t.endsWith(document.getElementById("mainDoc").value); })()`, 3000),
     await page(`document.getElementById("sbCompile").textContent`));

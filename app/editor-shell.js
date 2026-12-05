@@ -14,11 +14,13 @@
 // enables Close project (#switch). A boot that failed enables Open (#boot)
 // again with the machine still not running.
 
-import { EditorView, runScopeHandlers } from "@codemirror/view";
-import { EditorSelection } from "@codemirror/state";
+import { EditorView, runScopeHandlers, keymap } from "@codemirror/view";
+import { EditorSelection, Prec } from "@codemirror/state";
+import { indentUnit } from "@codemirror/language";
 import { undo, redo, toggleComment, selectAll } from "@codemirror/commands";
 import { openSearchPanel, gotoLine } from "@codemirror/search";
 import { toggleWrap } from "../src/tex/assist.js";
+import { formatEdits } from "../src/tex/format.js";
 import { insertion, INSERTIONS, HEADINGS, STYLES } from "../src/tex/insert.js";
 import { titleOf, readAuth, relativeTime } from "../src/tex/projects.js";
 import { isBuildOutput } from "../src/tex/project.js";
@@ -159,7 +161,8 @@ const COMMANDS = {
   gotoLine: (v) => gotoLine(v),
   comment: (v) => toggleComment(v),
   selectAll: (v) => selectAll(v),
-  save: (v) => press(v, "s")
+  save: (v) => press(v, "s"),
+  format: (v) => formatView(v)
 };
 
 function runEditor(fn) {
@@ -172,11 +175,34 @@ function runEditor(fn) {
   view.focus();
 }
 
-function flash(text) {
+function flash(text, kind = "warn") {
   const el = $("status");
-  el.className = "status warn";
+  el.className = `status ${kind}`;
   el.textContent = text;
 }
+
+/**
+ * Format document (src/tex/format.js): the whole file, or with a selection
+ * the lines it touches, at the levels of the whole file, in the editor's
+ * own indent unit. One transaction of the changed lines alone, so the
+ * cursor stays where it was and one undo takes it all back.
+ */
+function formatView(view) {
+  const { state } = view;
+  const { from, to, empty } = state.selection.main;
+  const fromLine = empty ? 1 : state.doc.lineAt(from).number;
+  const toLine = empty ? state.doc.lines : state.doc.lineAt(to).number;
+  const edits = formatEdits(state.doc.toString(), { indent: state.facet(indentUnit), fromLine, toLine });
+  const what = empty ? "the file" : (fromLine === toLine ? "the line" : `lines ${fromLine}-${toLine}`);
+  if (!edits.length) { flash(`Formatted: ${what} needed no change.`, "ok"); return; }
+  view.dispatch({ changes: edits, userEvent: "input.format" });
+  flash(`Formatted ${what}: ${edits.length} line${edits.length === 1 ? "" : "s"} changed.`, "ok");
+}
+// Shift+Alt+F, as in VS Code; ahead of the default keymap.
+document.dispatchEvent(new CustomEvent("rrd-editor-extensions", { detail: {
+  source: "format",
+  extensions: [Prec.high(keymap.of([{ key: "Shift-Alt-f", run: (v) => { formatView(v); return true; } }]))]
+} }));
 
 // The Insert and Format menus, from the lists their module keeps.
 for (const [kind, label] of Object.entries(INSERTIONS)) {
@@ -204,6 +230,13 @@ for (const [kind, label] of Object.entries(INSERTIONS)) {
     b.textContent = label;
     menu.append(b);
   }
+  menu.append(document.createElement("hr"));
+  const format = document.createElement("button");
+  format.dataset.cmd = "format";
+  format.id = "formatDocument";
+  format.title = "Indent by structure and trim trailing spaces; with a selection, its lines only. Verbatim blocks are left as they are.";
+  format.innerHTML = '<span>Format document</span><span class="kbd">Shift+Alt+F</span>';
+  menu.append(format);
 }
 
 document.addEventListener("click", (event) => {

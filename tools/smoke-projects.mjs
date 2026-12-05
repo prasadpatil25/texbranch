@@ -956,6 +956,40 @@ async function run() {
   await click('#editor .cm-search button[name=close]');
   record("and closes", await waitFor("the panel closed", `!document.querySelector("#editor .cm-search")`, 3000));
 
+  // Visual mode (app/visual.js): the same source, drawn. A heading's markup
+  // is hidden while the cursor is elsewhere and shown when it comes in, an
+  // item is its bullet, a citation a chip, a figure its picture (the
+  // compile's own PDF, page 1, drawn by tex.js); Code shows the source again,
+  // and the text never changed.
+  const visualBefore = await page(`window.__smoke.view.state.doc.toString()`);
+  const visualText = "\n\\section{Visual heading}\n\\begin{itemize}\n\\item first \\textbf{bold} \\cite{knuth84}\n\\end{itemize}\n" +
+    "\\includegraphics[width=3cm]{main.pdf}\n\\includegraphics{no-such-figure}\n";
+  await page(`(() => { const v = window.__smoke.view; const end = v.state.doc.length; v.dispatch({ changes: { from: end, insert: ${JSON.stringify(visualText)} } });
+    v.dispatch({ selection: { anchor: v.state.doc.length }, scrollIntoView: true }); return true; })()`);
+  await click("#modeVisual");
+  const headingLine = () => page(`(() => { const h = document.querySelector("#editor .cm-line.cm-vis-h2"); return h ? h.textContent : null; })()`);
+  record("Visual draws a section as a heading, its markup hidden",
+    await waitFor("the heading", `(() => { const h = document.querySelector("#editor .cm-line.cm-vis-h2"); return !!h && h.textContent === "Visual heading" && parseFloat(getComputedStyle(h).fontSize) > parseFloat(getComputedStyle(document.querySelector("#editor .cm-content")).fontSize); })()`, 5000),
+    String(await headingLine()));
+  record("an item is its bullet, bold is bold, a citation a chip",
+    await page(`(() => { const m = document.querySelector("#editor .cm-vis-marker"); const b = document.querySelector("#editor .cm-vis-bold"); const c = document.querySelector("#editor .cm-vis-cite");
+      return !!m && m.textContent === "\u2022" && !!b && b.textContent === "bold" && getComputedStyle(b).fontWeight >= 600 && !!c && c.textContent === "[knuth84]"; })()`),
+    await page(`[...document.querySelectorAll("#editor .cm-vis-marker, #editor .cm-vis-bold, #editor .cm-vis-cite")].map((e) => e.className + ":" + e.textContent).join(" | ")`));
+  record("a figure shows the compiled PDF's first page, and a missing one says so",
+    await waitFor("the figure", `(() => { const img = document.querySelector("#editor .cm-vis-figure img"); const miss = document.querySelector("#editor .cm-vis-figure.missing");
+      return !!img && img.complete && img.naturalWidth > 0 && !!miss && /no-such-figure: not in the project/.test(miss.textContent); })()`, 15000),
+    await page(`[...document.querySelectorAll("#editor .cm-vis-figure")].map((e) => e.className + ":" + e.textContent).join(" | ")`));
+  await contrastIn("the editor in Visual mode", { root: "#editor .cm-content" });
+  await page(`(() => { const v = window.__smoke.view; const at = v.state.doc.toString().lastIndexOf("Visual heading"); v.dispatch({ selection: { anchor: at + 3 } }); return true; })()`);
+  record("the cursor in the heading shows its markup",
+    await waitFor("markup shown", `(() => { const h = document.querySelector("#editor .cm-line.cm-vis-h2"); return !!h && h.textContent === "\\\\section{Visual heading}"; })()`, 3000),
+    String(await headingLine()));
+  await click("#modeCode");
+  record("Code shows the source as typed, and Visual changed none of it",
+    await waitFor("code mode", `!document.querySelector("#editor .cm-vis-h, #editor .cm-vis-marker, #editor .cm-vis-chip, #editor .cm-vis-figure")`, 3000) &&
+    (await page(`window.__smoke.view.state.doc.toString()`)) === visualBefore + visualText);
+  await page(`(() => { const v = window.__smoke.view; v.dispatch({ changes: { from: 0, to: v.state.doc.length, insert: ${JSON.stringify(visualBefore)} } }); return true; })()`);
+
   // A phone (390 x 844): one pane at a time, chosen from the bar along the
   // bottom. The narrow layout used to show the editor or the PDF with no
   // way to the file tree, and the File menu alone.

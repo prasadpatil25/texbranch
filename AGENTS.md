@@ -58,6 +58,9 @@ src/tex/           project.js (the project lane), merge.js (the three-way
                   sign-in, the Suggest fix key, the private databases),
                   insert (the editor page's Insert menu: figure, table, lists,
                   math, references, each with what it leaves selected),
+                  visual (Visual mode's reading of a source: the spans it
+                  draws and their markup, and a figure's file as LaTeX
+                  finds it),
                   meta (titles, tags, archive and trash, engine and
                   compiler: projects.json on the
                   `rrd-projects` branch), templates (the starter documents a
@@ -106,6 +109,9 @@ app/editor.html+editor-shell.js  the Overleaf-shaped editor: the same tex.js
 app/review.js     editor.html's Review: threads in the PDF pane, highlights
                   in the editor (tex.js takes its extension, "rrd-editor-
                   extensions"), Comment and Suggest in the toolbar
+app/visual.js     editor.html's Visual mode: the CodeMirror plugin that
+                  draws src/tex/visual.js's spans (its figures asked of
+                  tex.js with "rrd-figure")
 app/share.js      the Share dialog, both pages': who can reach the
                   repository, adding and removing them, the project's link
                   (its own markup and styles; tex.js opens it on "rrd-share")
@@ -197,7 +203,7 @@ Get-ChildItem src/test*.mjs | ForEach-Object { node $_.FullName }   # all of the
 Each prints `N passed, 0 failed` and exits non-zero on failure. There is no
 shared test library: each file defines its own `check(name, ok, detail)` /
 `eq` / `same` helpers and a header comment saying why the suite exists. Follow
-that shape when adding one. Current state: 61 suites, 4407 assertions, no
+that shape when adding one. Current state: 60 suites, 4428 assertions, no
 network, no tokens (`test-fake-github.mjs` self-skips with a reason when there
 is no POSIX shell; `test-tex-xz.mjs` compares with the system's `xz` -- Git
 Bash has one, PowerShell's PATH usually not -- and without it runs 5 of its
@@ -249,8 +255,18 @@ Mechanics (`src/host/adapter.js` capabilities, `src/host/github.js:20`):
 - `replaceTree: false` on GitLab/Forgejo: the batch commit inherits the previous
   tree, so there is nothing to carry, and a machine or project commit must not
   read a tree for it. (The publish lane reads one for its own reason; see below.)
-- Costs on GitHub (exact, from the E2E): a project save is N+6 requests
-  (2 resolveRef + 1 tree read + N blobs + tree + commit + ref); a steady machine
+- Costs on GitHub (exact, from the E2E): a project save is 4 requests
+  (2 resolveRef + 1 tree read for the check + one GraphQL
+  `createCommitOnBranch`, `commitOnBranch()` in `src/host/github.js`), which
+  applies the changes onto the head, so it carries nothing and its
+  `expectedHeadOid` is the compare-and-swap (a moved head is `STALE_DATA` in
+  a 200, marked `lostRace`). It is used only where it was measured faster
+  (`GRAPHQL_COMMIT_BYTES`, 4 MB: 1.2-1.7 s faster per save up to there,
+  1 s slower at 8 MB, where parallel blobs win); a larger save, a new
+  branch, or a host whose token GraphQL refused (`graphqlCommits` false for
+  the session) is REST's N+6 (2 resolveRef + 1 tree read + N blobs + tree +
+  commit + ref), and any other GraphQL refusal goes the REST way for that
+  save, the head's compare-and-swap keeping it safe. A steady machine
   sync is also N+6 where N is dirty chunks + manifest; establishing costs N+4
   (the ref check is a single 404). On a batch host each is one request,
   or several when the body is over the host's ceiling (32 MB, our own
@@ -518,6 +534,28 @@ browser's choice is the default for a project with none. A project's
 compiler is the same on every engine that runs it (`showCompiler()`):
 with each engine's own memory, GitHub ran XeLaTeX where the tab ran
 pdfLaTeX for one project. A copy takes its original's.
+**editor.html has a Code/Visual switch** (the toolbar's first control,
+this browser's `editor.visual`): Visual draws the open `.tex` file as a
+document while it is edited as source (`app/visual.js`, reading spans from
+`src/tex/visual.js`): headings set large, `\textbf`/`\textit`/`\emph` and
+their kin styled, an `\item` its bullet, number or label, `\cite`, `\ref`
+and `\label` chips, and `\includegraphics` the figure (tex.js answers
+"rrd-figure" with an object URL: the image's bytes, or a PDF's first page
+drawn by pdf.js, read as Download reads the file; null for EPS). Each
+span's markup is hidden while no cursor or selection touches it and shown
+the moment one does, so it is edited as typed. Math, comments and the list
+environments' lines stay source, styled apart. The text is never changed:
+Visual decorates the same document, so undo, search, Review's anchors,
+saves and the branch see what Code shows. A view plugin may not hide a line
+break, so markup over two lines is styled, not hidden. The editor page's
+extensions are kept per sender (`source` on "rrd-editor-extensions":
+Review's, Format document's keys, Visual's); one list for all let the last
+sender replace the rest. And a sender hands its list over again on
+"rrd-editor-ready", which tex.js says once its editor exists: tex.js can
+still be loading when the shell runs, and a list sent then reached no one
+(Visual drew nothing; Review only worked by handing over again on
+"rrd-session"). Overleaf's Visual Editor parses with a Lezer
+grammar and is AGPL; this reader is ours, one pass, no dependency.
 **editor.html keeps every opened file as a tab** (editor-shell.js; each
 file's undo, cursor and scroll were already kept, `Buffers` in
 `src/tex/editing.js`), remembered per project in this browser. The shell

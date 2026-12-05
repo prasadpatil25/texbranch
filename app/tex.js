@@ -3927,6 +3927,45 @@ async function showPreview(name, bytes) {
   }
 }
 
+/**
+ * A figure's preview for the editor page's Visual mode (app/visual.js asks
+ * with "rrd-figure"): an image's own bytes, a PDF's first page drawn, as an
+ * object URL the asker keeps, or null for a type no browser shows (EPS).
+ * The bytes come as Download's do: the branch's copy before the machine is
+ * up, else the page's copy of the file, else the disk.
+ */
+async function figurePreview(path) {
+  const kind = previewKind(path);
+  if (!kind || !state.files.includes(path)) return null;
+  let bytes;
+  if (!state.booted && (state.branchSession || state.glance)) {
+    bytes = await (state.branchSession ? sessionRead(state.branchSession, path) : state.glance.read(path));
+  } else if (state.booted) {
+    bytes = copies.get(path) || await guestLock.run(() => readProjectFile(path));
+  } else {
+    return null;
+  }
+  if (kind.kind === "image") return URL.createObjectURL(new Blob([bytes], { type: kind.type }));
+  const pdf = await pdfjs.getDocument({ data: bytes.slice(), ...PDF_OPTIONS }).promise;
+  try {
+    const page = await pdf.getPage(1);
+    const base = page.getViewport({ scale: 1 });
+    const viewport = page.getViewport({ scale: Math.min(2, 480 / base.width) * (devicePixelRatio || 1) });
+    const canvas = document.createElement("canvas");
+    canvas.width = Math.ceil(viewport.width);
+    canvas.height = Math.ceil(viewport.height);
+    await page.render({ canvasContext: canvas.getContext("2d"), viewport }).promise;
+    const blob = await new Promise((resolve) => canvas.toBlob(resolve, "image/png"));
+    return blob ? URL.createObjectURL(blob) : null;
+  } finally {
+    destroyPdf(pdf);
+  }
+}
+document.addEventListener("rrd-figure", (event) => {
+  const { path, reply } = event.detail || {};
+  if (typeof reply === "function") reply(figurePreview(path));
+});
+
 function hidePreview() {
   if (preview.url) { URL.revokeObjectURL(preview.url); preview.url = null; }
   if (preview.pdf) { destroyPdf(preview.pdf); preview.pdf = null; }

@@ -311,6 +311,37 @@ console.log("GitHub listBranches falls back to REST");
   await throws("a server error is not a reason to fall back", () => host.listBranches(), /500/);
 }
 
+console.log("GitHub commitOnBranch (GraphQL createCommitOnBranch)");
+{
+  const calls = stubFetch({ "POST /graphql": { data: { createCommitOnBranch: { commit: { oid: "c2" } } } } });
+  const host = createHost("github", { token: "t", owner: "me", repo: "papers" });
+  const made = await host.commitOnBranch({ branch: "paper", expectedHead: "c1", message: "project: one\n\nwhy it changed",
+    files: [{ path: "project/main.tex", bytes: new TextEncoder().encode("é\n") }], removed: ["project/old.tex"] });
+  eq("one request, and the new head", [calls.length, made.commit, made.requests], [1, "c2", 1]);
+  const input = calls[0].body.variables.input;
+  eq("the branch by repository and name", input.branch, { repositoryNameWithOwner: "me/papers", branchName: "paper" });
+  eq("the head it was read at is the compare-and-swap", input.expectedHeadOid, "c1");
+  eq("the message's first line is the headline, the rest its body", input.message, { headline: "project: one", body: "why it changed" });
+  eq("files as base64 of their bytes", input.fileChanges.additions, [{ path: "project/main.tex", contents: "w6kK" }]);
+  eq("removals by path", input.fileChanges.deletions, [{ path: "project/old.tex" }]);
+  check("the mutation is createCommitOnBranch", /createCommitOnBranch/.test(calls[0].body.query));
+
+  stubFetch({ "POST /graphql": { data: { createCommitOnBranch: null }, errors: [{ type: "STALE_DATA", message: "Expected branch to point to \"c1\" but it did not." }] } });
+  let err = null;
+  try { await host.commitOnBranch({ branch: "paper", expectedHead: "c1", message: "m", files: [] }); } catch (e) { err = e; }
+  check("a moved head (STALE_DATA, in a 200) is a lost race", !!err && err.lostRace === true && err.graphql === true, err && err.message);
+
+  stubFetch({ "POST /graphql": { data: { createCommitOnBranch: null }, errors: [{ type: "NOT_FOUND", message: "A path was requested for deletion which does not exist" }] } });
+  err = null;
+  try { await host.commitOnBranch({ branch: "paper", expectedHead: "c1", message: "m", removed: ["x"] }); } catch (e) { err = e; }
+  check("any other error is a GraphQL refusal, not a race", !!err && err.graphql && !err.lostRace && err.types[0] === "NOT_FOUND", err && err.message);
+
+  stubFetch({ "POST /graphql": new Response(JSON.stringify({ message: "Resource not accessible" }), { status: 403 }) });
+  err = null;
+  try { await host.commitOnBranch({ branch: "paper", expectedHead: "c1", message: "m" }); } catch (e) { err = e; }
+  eq("an HTTP refusal keeps its status", err && err.status, 403);
+}
+
 console.log("GitHub account and repositories");
 {
   const page1 = Array.from({ length: 100 }, (_, i) => ({ full_name: `me/r${i}`, private: i % 2 === 0, permissions: { push: i !== 1 }, pushed_at: ago(i * MIN) }));
@@ -405,6 +436,22 @@ console.log("GitHubHost against tools/fake-git-host.mjs");
     const copy = (await host.listBranches()).branches.find((b) => b.name === "paper-copy");
     eq("the copy is a branch at the same head", copy.commit, rows[0].commit);
     eq("its files read back", (await projectFiles(host, "paper-copy")).map((f) => f.path), ["main.tex"]);
+
+    // The project lane's save through the real adapter and the fake's GraphQL.
+    const lane = await import("./tex/project.js");
+    const head = await host.resolveRef("paper-copy");
+    const index = await lane.projectIndexAt(host, head);
+    const before = host.requestCount;
+    const saved = await lane.commit(host, { branch: "paper-copy", writes: [{ path: "main.tex", bytes: enc.encode("hello, again") }],
+      index, check: true, message: "project: an edit" });
+    eq("a checked save is four requests: the ref, its commit, the tree and one GraphQL commit", host.requestCount - before, 4);
+    const after = await host.resolveRef("paper-copy");
+    eq("the branch moved to the GraphQL commit, parented on the head", [after.commit, (await host.readCommit(saved.commit)).parents], [saved.commit, [head.commit]]);
+    eq("the machine lane's manifest stays beside the edit", (await host.readTree(after.tree)).map((e) => e.path).sort(), ["manifest.json", "project/main.tex"]);
+    eq("the edit reads back", new TextDecoder().decode(await host.readObject(saved.index.get("main.tex"))), "hello, again");
+    let stale = null;
+    try { await host.commitOnBranch({ branch: "paper-copy", expectedHead: head.commit, message: "late", files: [] }); } catch (err) { stale = err; }
+    check("the fake refuses a head that moved as GitHub does, a lost race", !!stale && stale.lostRace === true, stale && stale.message);
     await deleteProject(host, { ...rows[0], open: false });
     eq("delete leaves only the copy", (await host.listBranches()).branches.map((b) => b.name), ["paper-copy"]);
   } finally {

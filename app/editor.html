@@ -52,6 +52,7 @@
 <link rel="modulepreload" href="../src/tex/hints.js">
 <link rel="modulepreload" href="../src/tex/opentype.js">
 <link rel="modulepreload" href="../src/tex/review.js">
+<link rel="modulepreload" href="../src/tex/visual.js">
 <link rel="modulepreload" href="../src/tex/xz.js">
 <link rel="modulepreload" href="../vendor/codemirror/@codemirror/streamparser/dist/index.js">
 <link rel="modulepreload" href="../vendor/codemirror/@lezer/common/dist/index.js">
@@ -397,6 +398,42 @@ main.only-editor #editorGrip, main.only-pdf #editorGrip { display: none; }
 .edtools .b { font-weight: 700; font-family: "IBM Plex Serif", Georgia, serif; }
 .edtools .it { font-style: italic; font-family: Georgia, serif; }
 .edtools .tx { font-family: "IBM Plex Mono", monospace; font-size: 12px; }
+.edtools .modeswitch { display: inline-flex; border: 1px solid var(--rule); border-radius: 6px; overflow: hidden; margin-right: 4px; }
+.edtools .modeswitch button { min-width: 0; height: 24px; padding: 0 10px; border-radius: 0; font-size: 12.5px; color: var(--ink-2); }
+.edtools .modeswitch button + button { border-left: 1px solid var(--rule); }
+.edtools .modeswitch button[aria-pressed="true"] { background: var(--accent-soft); color: var(--accent); font-weight: 600; }
+/* Visual mode (app/visual.js): the source drawn as a document, its markup
+   hidden until the cursor reaches it. */
+#editor .cm-vis-h { font-weight: 700; color: var(--ink); }
+#editor .cm-vis-h0 { font-size: 1.6em; }
+#editor .cm-vis-h1 { font-size: 1.45em; }
+#editor .cm-vis-h2 { font-size: 1.3em; }
+#editor .cm-vis-h3 { font-size: 1.15em; }
+#editor .cm-vis-h4 { font-size: 1.05em; }
+#editor .cm-vis-bold { font-weight: 700; }
+#editor .cm-vis-italic { font-style: italic; }
+#editor .cm-vis-underline { text-decoration: underline; }
+#editor .cm-vis-mono { font-family: "IBM Plex Mono", monospace; }
+#editor .cm-vis-smallcaps { font-variant: small-caps; }
+#editor .cm-vis-markup, #editor .cm-vis-markup span { color: var(--ink-3); }
+#editor .cm-vis-comment, #editor .cm-vis-comment span { color: var(--ink-3); font-style: italic; }
+#editor .cm-vis-env, #editor .cm-vis-env span { color: var(--ink-3); }
+#editor .cm-vis-math { background: var(--code-bg); border-radius: 3px; }
+#editor .cm-vis-marker { display: inline-block; min-width: 1.3em; color: var(--accent); font-weight: 700; }
+#editor .cm-vis-term { min-width: 0; margin-right: .35em; color: var(--ink); }
+#editor .cm-vis-chip { display: inline-block; padding: 0 6px; border-radius: 9px; font-size: .9em; line-height: 1.45; cursor: text; }
+#editor .cm-vis-cite { background: var(--info-soft); color: var(--info); }
+#editor .cm-vis-ref { background: var(--accent-soft); color: var(--accent); }
+#editor .cm-vis-label { background: var(--surface-2); color: var(--ink-2); }
+#editor .cm-vis-source { background: var(--code-bg); border-radius: 3px; }
+#editor .cm-vis-figure {
+  display: inline-flex; flex-direction: column; gap: 4px; vertical-align: top; max-width: min(100%, 420px);
+  padding: 6px; border: 1px solid var(--rule); border-radius: 6px; background: var(--surface); cursor: text;
+}
+#editor .cm-vis-figure img { max-width: 100%; max-height: 260px; object-fit: contain; background: #fff; border-radius: 3px; }
+#editor .cm-vis-caption { font-size: 12px; color: var(--ink-2); overflow-wrap: anywhere; }
+#editor .cm-vis-figure.missing { border-color: var(--warn); }
+#editor .cm-vis-figure.missing .cm-vis-caption { color: var(--warn); }
 #recoverbar { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; padding: 6px 10px; font-size: 12.5px; background: var(--warn-soft); color: var(--warn); border-bottom: 1px solid var(--rule-soft); }
 #recoverbar[hidden] { display: none; }
 #recoverbar span { flex: 1; min-width: 12em; }
@@ -1029,6 +1066,10 @@ dialog form { text-align: right; margin-top: 8px; }
             <span class="spacer"></span>
           </div>
           <div class="edtools" id="edtools">
+            <div class="modeswitch" role="group" aria-label="Editor mode">
+              <button id="modeCode" aria-pressed="true" title="Code: the source as typed">Code</button>
+              <button id="modeVisual" aria-pressed="false" title="Visual: headings, lists, emphasis, citations and figures drawn in place; the markup shows where the cursor is">Visual</button>
+            </div>
             <button data-cmd="undo" title="Undo (Ctrl+Z)"><svg class="i" viewBox="0 0 24 24"><path d="M9 14L4 9l5-5"/><path d="M4 9h11a5 5 0 0 1 0 10h-3"/></svg></button>
             <button data-cmd="redo" title="Redo (Ctrl+Shift+Z)"><svg class="i" viewBox="0 0 24 24"><path d="M15 14l5-5-5-5"/><path d="M20 9H9a5 5 0 0 0 0 10h3"/></svg></button>
             <span class="sep"></span>

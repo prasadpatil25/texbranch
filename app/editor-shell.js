@@ -27,6 +27,7 @@ import { isBuildOutput } from "../src/tex/project.js";
 import { isDocument } from "../src/tex/maindoc.js";
 import { diagnosticCounts } from "../src/tex/editing.js";
 import { initReview } from "./review.js";
+import { visualEditor, isVisualFile } from "./visual.js";
 import {
   PROVIDERS, providerById, buildPrompt, askModel, parseFix, planEdits, FixError,
   readFixSettings, writeFixSettings, forgetFixKey, consented, consent
@@ -103,6 +104,61 @@ for (const item of document.querySelectorAll("[data-proxy]")) {
   new MutationObserver(mirror).observe(target, { attributes: true, attributeFilter: ["disabled"] });
   item.addEventListener("click", () => target.click());
 }
+
+// ------------------------------------------------------------- visual mode
+
+// Code or Visual (app/visual.js): the same source either way, Visual drawing
+// headings, lists, emphasis, citations and figures in place with their
+// markup hidden until the cursor reaches it. Overleaf's switch, kept in this
+// browser. The extension is always in the editor and draws only while
+// Visual is on and the open file is a LaTeX source; a change of either is
+// an empty transaction, which the plugin reads.
+const VISUAL_KEY = "editor.visual";
+let visualOn = false;
+try { visualOn = localStorage.getItem(VISUAL_KEY) === "1"; } catch { /* ignore */ }
+
+// A figure's preview, asked of tex.js once per file ("rrd-figure"), which
+// reads it as Download does; dropped when the file leaves the project, and
+// asked again after a failure.
+const figures = new Map();   // path -> Promise<string|null>
+function figure(path) {
+  if (!figures.has(path)) {
+    const asked = new Promise((resolve) => {
+      let answered = false;
+      document.dispatchEvent(new CustomEvent("rrd-figure", { detail: { path, reply: (answer) => { answered = true; resolve(answer); } } }));
+      if (!answered) resolve(null);
+    });
+    figures.set(path, asked);
+    asked.catch(() => { if (figures.get(path) === asked) figures.delete(path); });
+  }
+  return figures.get(path);
+}
+function forgetFigures() {
+  let gone = false;
+  for (const [path, asked] of [...figures]) {
+    if (files && files.has(path)) continue;
+    figures.delete(path);
+    gone = true;
+    asked.then((url) => { if (url) URL.revokeObjectURL(url); }, () => {});
+  }
+  if (gone || visualOn) refreshVisual();
+}
+
+function refreshVisual() {
+  const view = editorView();
+  if (view) view.dispatch({});
+}
+
+function setVisual(on) {
+  visualOn = on;
+  try { localStorage.setItem(VISUAL_KEY, on ? "1" : "0"); } catch { /* ignore */ }
+  $("modeCode").setAttribute("aria-pressed", String(!on));
+  $("modeVisual").setAttribute("aria-pressed", String(on));
+  document.documentElement.dataset.editorMode = on ? "visual" : "code";
+  refreshVisual();
+}
+$("modeCode").addEventListener("click", () => setVisual(false));
+$("modeVisual").addEventListener("click", () => setVisual(true));
 
 // ------------------------------------------------------------------ the editor
 
@@ -351,6 +407,7 @@ function fileOpened(path) {
   if (!path || path === openPath) { renderTabs(); return; }
   const from = tabs.indexOf(openPath);
   openPath = path;
+  refreshVisual();
   if (!tabs.includes(path)) {
     tabs.splice(from < 0 ? tabs.length : from + 1, 0, path);
     keepTabs();
@@ -374,6 +431,7 @@ function fromSaveLine() {
 }
 document.addEventListener("rrd-files", (event) => {
   files = new Set(event.detail.files);
+  forgetFigures();
   // A file gone (deleted, renamed, removed on the branch) takes its tab.
   const kept = tabs.filter((path) => files.has(path));
   if (kept.length !== tabs.length) { tabs = kept; keepTabs(); }
@@ -714,6 +772,17 @@ const waitOpen = async (path, ms = 6000) => {
 
 // Review: comments and suggested changes, in the PDF pane as the log view is.
 review = initReview({ editorView, openPath: () => openPath, waitOpen, onOpen: () => setLogs(false) });
+
+// Visual mode's extension, handed over once the open file and the file list
+// it reads are declared above, and again when tex.js says its editor is
+// there ("rrd-editor-ready"): tex.js can still be loading at this point.
+const visualExtensions = [visualEditor({
+  active: () => visualOn && isVisualFile(openPath), files: () => files || [], from: () => openPath, preview: figure
+})];
+const handOverVisual = () => document.dispatchEvent(new CustomEvent("rrd-editor-extensions", { detail: { source: "visual", extensions: visualExtensions } }));
+handOverVisual();
+document.addEventListener("rrd-editor-ready", handOverVisual);
+setVisual(visualOn);
 
 /** The file at the error's line in the editor, and its lines. */
 async function openForFix(item, target) {

@@ -438,6 +438,49 @@ async function run() {
       await page(`!document.getElementById("repoInstall").hidden && document.getElementById("repoInstallLink").href.includes("/apps/texbranch-test/installations/new")`));
     record("the token, 40 s long, was renewed through the relay before the list was read",
       await until(async () => relayRenewals > 0, 15000), `${relayRenewals} renewals`);
+    // A sign-in that has ended: the stored token expired and its refresh token
+    // one GitHub no longer accepts (spent by another tab, as on the live site).
+    // The editor's opening screen offered the token form with the dead token in
+    // it; now it says so and signs in again, back to the same project.
+    await page(`(() => { const a = JSON.parse(localStorage.getItem("rrd.auth"));
+      localStorage.setItem("rrd.auth", JSON.stringify({ ...a, repo: "me/ended-signin", refresh: "ghr_spent", expiresAt: Date.now() - 1000 })); return true; })()`);
+    const endedEditor = `http://localhost:${PORT}/app/editor.html?host=github&repo=${encodeURIComponent("me/ended-signin")}&branch=ended-signin&api=${encodeURIComponent(`http://localhost:${PORT}/__github`)}`;
+    await go(endedEditor);
+    record("an editor whose sign-in ended says so, and offers signing in again rather than the token form",
+      await waitFor("the sign-in card", `!document.getElementById("signinAgain").hidden && document.getElementById("conn").hidden &&
+        /sign in again/i.test(document.getElementById("openingError").textContent) &&
+        !/bad_refresh_token/.test(document.getElementById("openingError").textContent)`, 20000),
+      await page(`document.getElementById("openingError").textContent + " | conn hidden: " + document.getElementById("conn").hidden`));
+    await contrastIn("the editor's ended sign-in card", { root: "#opening" });
+    await page(`document.getElementById("signinAgain").click(); true`);
+    record("Sign in again is the projects page's sign-in card, said why, the address clean",
+      await waitFor("the projects sign-in", `location.pathname.endsWith("/projects.html") && !document.getElementById("tokenStep").hidden &&
+        /has ended/.test(document.getElementById("signinMsg").textContent) && !/[?&](signin|return)=/.test(location.search) &&
+        localStorage.getItem("rrd.auth") === null`, 15000),
+      await page(`location.search + " | " + document.getElementById("signinMsg").textContent`));
+    record("Keep me signed in as it was", await page(`document.getElementById("remember").checked`));
+    await page(`document.getElementById("githubAppSignIn").click(); true`);
+    record("and signing in there comes back to the same project, its repository kept",
+      await waitFor("back in the editor", `location.pathname.endsWith("/editor.html") &&
+        new URLSearchParams(location.search).get("branch") === "ended-signin" &&
+        (JSON.parse(localStorage.getItem("rrd.auth") || "null") || {}).repo === "me/ended-signin"`, 30000),
+      await page(`[location.href, document.getElementById("signinMsg")?.textContent, sessionStorage.getItem("rrd.signin.again"),
+        document.getElementById("repoStep") && !document.getElementById("repoStep").hidden ? "repo step" : "",
+        (JSON.parse(localStorage.getItem("rrd.auth") || "null") || {}).repo].join(" | ")`));
+    // The projects page removes nothing on a link's word: with a good sign-in,
+    // ?signin=again goes straight back to the editor, and one naming another
+    // site is ignored.
+    const signedNow = await page(`localStorage.getItem("rrd.auth")`);
+    await go(`http://localhost:${PORT}/app/projects.html?signin=again&return=${encodeURIComponent(new URL(endedEditor).pathname + new URL(endedEditor).search)}&api=${encodeURIComponent(`http://localhost:${PORT}/__github`)}`);
+    record("a ?signin=again link signs no one out: with a good sign-in it goes straight back to the project",
+      await waitFor("back in the editor", `location.pathname.endsWith("/editor.html") && localStorage.getItem("rrd.auth") === ${JSON.stringify(signedNow)}`, 15000),
+      await page(`location.href`));
+    await go(`http://localhost:${PORT}/app/projects.html?signin=again&return=${encodeURIComponent("https://evil.example/app/editor.html?branch=x")}&api=${encodeURIComponent(`http://localhost:${PORT}/__github`)}`);
+    await sleep(1500);
+    record("and an address that is not this site's editor is not followed",
+      await page(`location.origin === "http://localhost:${PORT}" && location.pathname.endsWith("/projects.html") && !/return=/.test(location.search) &&
+        localStorage.getItem("rrd.auth") === ${JSON.stringify(signedNow)}`),
+      await page(`location.href`));
     // Sign in with GitHub, the OAuth App: listed by /user/repos, never as the GitHub App
     // (live, its token was taken for the app's and sent to /user/installations: 403).
     await page(`localStorage.clear(); sessionStorage.clear(); true`);

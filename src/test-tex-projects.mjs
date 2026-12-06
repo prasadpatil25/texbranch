@@ -16,7 +16,7 @@ import http from "node:http";
 import {
   projectsOf, leaseOpen, titleOf, slugify, branchProblem, copyName, relativeTime,
   refsOf, copyProject, deleteProject, projectFiles, readAuth, writeAuth, clearAuth, AUTH_KEY,
-  findProjectRepositories, suggestRepoName, DEFAULT_REPO_NAME, devEndpoint, isLoopback
+  findProjectRepositories, suggestRepoName, DEFAULT_REPO_NAME, devEndpoint, isLoopback, editorReturn, returnTarget
 } from "./tex/projects.js";
 import { createHost } from "./host/index.js";
 import { TTL_MS } from "./core/lease.js";
@@ -480,6 +480,27 @@ console.log("\nthe first repository");
   eq("the default name", DEFAULT_REPO_NAME, "latex-projects");
   eq("suggested when the account has no repository of that name", suggestRepoName([{ fullName: "lab/latex-projects" }], "ana"), "latex-projects");
   eq("numbered when it has, in any case", suggestRepoName([{ fullName: "ana/Latex-Projects" }, { fullName: "ana/latex-projects-2" }], "ana"), "latex-projects-3");
+}
+
+console.log("\nback to the project after signing in again: the editor beside the page, nothing else");
+{
+  const page = "https://prasadpatil25.github.io/texbranch/app/projects.html?signin=again";
+  eq("the editor's own address is taken, as a path and query",
+     editorReturn("/texbranch/app/editor.html?host=github&repo=me%2Fpapers&branch=thesis", page),
+     "/texbranch/app/editor.html?host=github&repo=me%2Fpapers&branch=thesis");
+  eq("relative to the page too", editorReturn("./editor.html?branch=x", page), "/texbranch/app/editor.html?branch=x");
+  for (const [why, value] of [
+    ["another site", "https://evil.example/texbranch/app/editor.html?x"],
+    ["a protocol-relative address", "//evil.example/texbranch/app/editor.html"],
+    ["a script", "javascript:alert(1)"],
+    ["another page of the site", "/texbranch/app/tex.html?branch=x"],
+    ["an editor of another site under the same host", "/other/app/editor.html?x"],
+    ["nothing", ""], ["no parameter", null]
+  ]) eq(`not ${why}`, editorReturn(value, page), null);
+  eq("the repository and host come from the address itself",
+     returnTarget("./editor.html?host=github&repo=me%2Fpapers&branch=thesis", page),
+     { back: "/texbranch/app/editor.html?host=github&repo=me%2Fpapers&branch=thesis", kind: "github", repo: "me/papers" });
+  eq("and nothing from an address that is not the editor's", returnTarget("https://evil.example/app/editor.html?repo=x", page), null);
 }
 
 console.log(`\n${passed} passed, ${failed} failed`);

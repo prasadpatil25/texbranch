@@ -369,3 +369,36 @@ export function clearAuth({ session, local } = {}) {
     try { store && store.removeItem(AUTH_KEY); } catch { /* ignore */ }
   }
 }
+
+/**
+ * Where the projects page goes back to once a sign-in that ended is made
+ * again: the editor sends `?signin=again&return=<its address>`. Only the
+ * editor page beside this one is taken, as a path and query on this origin;
+ * anything else -- another site, another page, a scheme of its own -- is
+ * null, so a crafted link cannot send a fresh sign-in somewhere else.
+ * @param {string|null} value the `return` parameter
+ * @param {string} pageHref the projects page's own location.href
+ * @returns {string|null} the editor's path and query, or null
+ */
+export function editorReturn(value, pageHref) {
+  if (typeof value !== "string" || !value) return null;
+  try {
+    const url = new URL(value, pageHref);
+    const editor = new URL("./editor.html", pageHref);
+    if (url.origin !== editor.origin || url.pathname !== editor.pathname) return null;
+    return url.pathname + url.search;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * The editor's address (`editorReturn()`) and the repository it opens,
+ * read back from that address: what a sign-in made again goes back to.
+ */
+export function returnTarget(path, pageHref) {
+  const back = editorReturn(path, pageHref);
+  if (!back) return null;
+  const query = new URL(back, pageHref).searchParams;
+  return { back, kind: query.get("host") || "", repo: query.get("repo") || "" };
+}

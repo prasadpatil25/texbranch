@@ -203,7 +203,7 @@ Get-ChildItem src/test*.mjs | ForEach-Object { node $_.FullName }   # all of the
 Each prints `N passed, 0 failed` and exits non-zero on failure. There is no
 shared test library: each file defines its own `check(name, ok, detail)` /
 `eq` / `same` helpers and a header comment saying why the suite exists. Follow
-that shape when adding one. Current state: 60 suites, 4428 assertions, no
+that shape when adding one. Current state: 62 suites, 4495 assertions, no
 network, no tokens (`test-fake-github.mjs` self-skips with a reason when there
 is no POSIX shell; `test-tex-xz.mjs` compares with the system's `xz` -- Git
 Bash has one, PowerShell's PATH usually not -- and without it runs 5 of its
@@ -1494,7 +1494,38 @@ in (the relay adds that client's secret) under one Web Lock for the
 site's tabs, reading the stored sign-in again first: a refresh token works
 once, and another tab may have spent it. Both pages pass the renewal to
 their hosts (`renewal()` in `app/projects.js`, `tokenRenewal()` in
-`app/tex.js`, for the token the page opened with). **Which app signed in is
+`app/tex.js`, for the token the page opened with). **The lock alone did
+not cover tabs that keep their own copy**: without "Keep me signed in" the
+sign-in is in each tab's sessionStorage, and a project opened in a new tab
+takes a copy. The first tab to renew spent the refresh token and kept the
+new pair to itself; the other's next renewal was refused
+(`bad_refresh_token`, on the live site, the projects page and an editor
+open past 8 hours). So each page keeps a `signinPeers()` for its life (a
+BroadcastChannel, `rrd-auth`): a renewal is announced and the other tabs
+keep the newer pair of the same account in their own store, and a tab
+whose refresh token is refused asks the others for theirs (400 ms) before
+giving up -- the question carries no access token, and only a newer pair
+of the same account answers it. **A sign-in that is over is said once, with
+the way back**: the renewal's `signedOut` error (refused, past six months,
+gone from the browser) makes tex.js say it in a bar above the editor
+(`signedOutNow()`, "Sign in again"; both pages) and tell the editor page,
+whose opening screen showed the token form with the dead token in it and
+now shows the message and **Sign in again** ("rrd-signed-out"). That
+removes the dead sign-in (`leaveForSignin()`, only while the stored one is
+still the one this tab gave up on) and goes to
+`projects.html?signin=again&return=<the editor's address>`, which keeps the
+repository and the address in this tab (`rrd.signin.again`, an hour),
+strips the parameters, and shows the sign-in card; the next sign-in on the
+same host goes straight back to the project. The projects page removes
+nothing on a link's word: with a sign-in in place it goes straight back.
+Removing it there instead let a crafted link sign anyone out, and kept a
+revoked sign-in whose token had not yet expired, which sent the page back
+to the editor to fail again. The address is taken only when it is the
+editor beside the page (`editorReturn()` in `src/tex/projects.js`), so a
+crafted link cannot send a fresh sign-in elsewhere. The projects page's
+own renewal that ends removes it and shows the card without the address
+(`signinEnded()`), where the list failed request after request. Edits made
+meanwhile are in the journal. **Which app signed in is
 recorded, never guessed** (`appFields(answer, now, app)`): the OAuth App
 has opted into expiring tokens, so its answer carries a refresh token too;
 taken for the GitHub App's, its token was sent to `/user/installations`
@@ -1506,7 +1537,10 @@ repository the user can reach, measured: 16 listed, the app installed on 1)
 and links the app's install page.
 The fake GitHub has a test app whose tokens expire after 40 s
 (`Iv23.test-app-do-not-trust` in `app/idp.js`); the smoke test signs in
-through it and sees the list's token renewed through the relay.
+through it and sees the list's token renewed through the relay, then gives
+the stored sign-in a spent refresh token and opens an editor: the card
+offers Sign in again, the projects page says why, and GitHub's sign-in
+lands back in the same project.
 
 **Deploying on a static host.** GitHub Pages publishes the code (at most
 1 GB, no file over 100 MB); the files under `spikes/tex/` (about 2.3 GB with

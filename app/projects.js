@@ -22,12 +22,12 @@
 import { createHost } from "../src/host/index.js";
 import { DeviceLogin } from "../src/host/device-flow.js";
 import { loadSignin } from "../src/host/signin.js";
-import { githubAppRenewer, appFields } from "../src/host/session.js";
+import { githubAppRenewer, appFields, signinPeers } from "../src/host/session.js";
 import { zip, unzip, projectEntries } from "../src/tex/zip.js";
 import {
   projectsOf, titleOf, slugify, branchProblem, relativeTime, refsOf,
-  copyProject, deleteProject, projectFiles, readAuth, writeAuth,
-  findProjectRepositories, suggestRepoName, DEFAULT_REPO_NAME, devEndpoint
+  copyProject, deleteProject, projectFiles, readAuth, writeAuth, clearAuth,
+  findProjectRepositories, suggestRepoName, DEFAULT_REPO_NAME, devEndpoint, returnTarget
 } from "../src/tex/projects.js";
 import { META_REF } from "../src/tex/meta.js";
 import { openShare } from "./share.js";
@@ -125,10 +125,17 @@ function hostFor(auth, { account = false } = {}) {
     : { token: auth.token, owner, repo, endpoint: API, ...renewal(auth) });
 }
 
+// This tab's part in sharing a renewed sign-in with the site's other tabs
+// (src/host/session.js), for the page's life.
+const authPeers = signinPeers({ stores: stores(), readAuth, writeAuth });
+
 /**
  * A GitHub App sign-in's token expires after 8 hours: the host renews it
  * (src/host/adapter.js) through the relay, under one lock for every tab
- * (src/host/session.js), and this page's copy of the sign-in follows.
+ * (src/host/session.js), and this page's copy of the sign-in follows. A
+ * renewal that says the sign-in is over (`signedOut`) takes the page back
+ * to the sign-in card (signinEnded()), where the list behind it failed with
+ * the dead sign-in, request after request.
  */
 function renewal(auth) {
   if (!auth || !auth.refresh) return {};
@@ -136,12 +143,73 @@ function renewal(auth) {
     expiresAt: auth.expiresAt,
     renew: async (current) => {
       const signin = await signinReady;
-      const next = await githubAppRenewer({ signin, stores: stores(), readAuth, writeAuth })(current);
+      let next;
+      try {
+        next = await githubAppRenewer({ signin, stores: stores(), readAuth, writeAuth, peers: authPeers })(current);
+      } catch (err) {
+        if (err && err.signedOut) signinEnded(err.message);
+        throw err;
+      }
       const stored = readAuth(stores());
       if (state.auth && stored && stored.refresh) Object.assign(state.auth, stored);
       return next;
     }
   };
+}
+
+/**
+ * A sign-in that has ended, here or in the editor (`?signin=again`): the
+ * dead record goes, and what to go back to after the next sign-in is kept
+ * in this tab -- the repository, "Keep me signed in" as it was, and the
+ * project when the editor sent the page here (`AGAIN_KEY`, consumed by
+ * signedIn(); not secret, and an hour at most).
+ */
+const AGAIN_KEY = "rrd.signin.again";
+function keepAgain({ kind = "", repo = "", remember = false, back = null }) {
+  try { sessionStorage.setItem(AGAIN_KEY, JSON.stringify({ kind, repo, remember, back, at: Date.now() })); } catch { /* storage refused */ }
+}
+function readAgain({ take = false } = {}) {
+  let again = null;
+  try {
+    again = JSON.parse(sessionStorage.getItem(AGAIN_KEY) || "null");
+    if (take) sessionStorage.removeItem(AGAIN_KEY);
+  } catch { /* none */ }
+  return again && Date.now() - again.at < 60 * 60 * 1000 ? again : null;
+}
+const AGAIN_NOTE = "Your GitHub sign-in has ended. Sign in again to carry on where you were.";
+
+function signinEnded(message) {
+  if (!state.auth) return;   // every request the dead sign-in failed says so; once is enough
+  keepAgain({ kind: state.auth.kind, repo: state.auth.repo, remember: state.auth.remember });
+  clearAuth(stores());
+  state.auth = null;
+  state.host = null;
+  state.listing = null;
+  showSignin("token");
+  show($("signinMsg"), message || AGAIN_NOTE, "bad");
+}
+
+// Sent here by the editor, whose sign-in could not be renewed: the address
+// to go back to (only the editor beside this page, editorReturn()). The
+// editor removed the dead sign-in before it came (tex.js signedOutNow()):
+// this page removes nothing on a link's word, so ?signin=again signs no one
+// out. With no sign-in, the card asks for one and the next goes back to the
+// project; with one (another tab's, made meanwhile), straight back. The
+// parameters come off the address at once, so a reload or the GitHub
+// sign-in's round trip does not do this again.
+{
+  const query = new URLSearchParams(location.search);
+  if (query.get("signin") === "again") {
+    const target = returnTarget(query.get("return"), location.href);
+    const keep = query.get("keep") === "1";
+    query.delete("signin");
+    query.delete("return");
+    query.delete("keep");
+    const rest = query.toString();
+    try { window.history.replaceState(window.history.state, "", location.pathname + (rest ? `?${rest}` : "")); } catch { /* the address stays */ }
+    if (target && state.auth) location.replace(target.back);
+    else if (target) keepAgain({ kind: target.kind, repo: target.repo, remember: keep, back: target.back });
+  }
 }
 
 function editorUrl(branch, { seed = null } = {}) {
@@ -334,6 +402,17 @@ async function signedIn(kind, token, extra = {}) {
   rememberSigninWith(state.signingWithToken ? "token" : "github");
   $("token").value = "";
   show($("signinMsg"), "");
+  // A sign-in made again after one ended: back to the repository it had,
+  // and to the project when the editor sent the page here, its host the
+  // same as the one just signed in to.
+  const again = readAgain({ take: true });
+  if (again && again.kind === kind && again.repo) {
+    state.auth.repo = again.repo;
+    writeAuth(stores(), state.auth);
+    if (again.back) { location.assign(again.back); return; }
+    openProjects();
+    return;
+  }
   showSignin("repo");
   // From the sign-in as kept, so a GitHub App's expiring token is renewed for
   // the list as for everything after it (the host above only asked who it is).
@@ -1472,6 +1551,15 @@ addEventListener("pageshow", (event) => { if (event.persisted && state.host) ref
 // ------------------------------------------------------------------ start
 
 if (webReturn) finishWebSignIn(webReturn);
-else if (!state.auth) showSignin("token");
+else if (!state.auth) {
+  showSignin("token");
+  // Here because a sign-in ended: say so, with the choices it was made with.
+  const again = readAgain();
+  if (again) {
+    if (again.kind && TOKEN_HINTS[again.kind]) { $("hostKind").value = again.kind; $("tokenHint").innerHTML = TOKEN_HINTS[again.kind]; }
+    $("remember").checked = !!again.remember;
+    show($("signinMsg"), AGAIN_NOTE, "bad");
+  }
+}
 else if (!state.auth.repo) { showSignin("repo"); loadRepositories(); }
 else openProjects();

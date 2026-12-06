@@ -12,7 +12,8 @@
 
 import {
   SaveGate, DirtyPaths, Buffers, FileCopies, PendingSaves, isBinary, projectFile, placeDiagnostics,
-  listDiagnostics, diagnosticCounts, previewKind, guestChanges, renames, filesUnder, checkNewPath, isCompiledPdf
+  listDiagnostics, diagnosticCounts, previewKind, guestChanges, renames, filesUnder, checkNewPath, isCompiledPdf,
+  stopProblem, rememberKey, rememberedKey
 } from "./tex/editing.js";
 import { parse as parseLog } from "./tex/log.js";
 import { candidates as mainCandidates, chooseMain, needsSources, isDocument, jobOf } from "./tex/maindoc.js";
@@ -411,6 +412,38 @@ console.log("\nwhich PDFs are a document's output");
   eq("only a root PDF beside a root .tex of its name is output; every other PDF is a source",
      files.filter((f) => isCompiledPdf(f, files)), ["__memoria.pdf", "main.pdf"]);
   eq("a scan's Map answers the same", isCompiledPdf("__memoria.pdf", new Map(files.map((f) => [f, ""]))), true);
+}
+
+console.log("\nwhen the machine may be stopped");
+{
+  // Stopping destroys the emulator, whose disk is the only copy of what the
+  // branch does not hold: each way to lose work refuses, with why.
+  const idle = { engine: "github" };
+  eq("idle on GitHub's engine, nothing owed: it may stop", stopProblem(idle), null);
+  eq("and on the tab's", stopProblem({ engine: "wasm" }), null);
+  check("not while Compile runs on the machine", /choose the tab or GitHub/.test(stopProblem({ engine: "machine" })));
+  check("not while it starts", /still starting/.test(stopProblem({ ...idle, starting: true })));
+  check("not when boot could not read the branch's files", /were not read when the machine started/.test(stopProblem({ ...idle, known: false })));
+  check("not during a compile", /compile is running/.test(stopProblem({ ...idle, compiling: true })));
+  check("not during a terminal command", /terminal command/.test(stopProblem({ ...idle, terminal: true })));
+  check("not while another tab holds the branch, named",
+    /does not hold b \(tab-x does\)/.test(stopProblem({ ...idle, leaseWait: { branch: "b", holder: "tab-x" } })));
+  check("not with an edit short of the disk", /has not reached the machine's disk/.test(stopProblem({ ...idle, unsaved: true })) &&
+    /has not reached the machine's disk/.test(stopProblem({ ...idle, pending: 1 })));
+  eq("not with files owed to the branch, counted", [stopProblem({ ...idle, owed: 1 }), stopProblem({ ...idle, owed: 3 })],
+    ["1 file has not reached the branch", "3 files have not reached the branch"]);
+  check("not with the disk changed since the sync", /changed after the last sync/.test(stopProblem({ ...idle, machineOwed: true })));
+}
+
+console.log("\na choice kept per project");
+{
+  const one = rememberKey(null, "gh/o/r#a");
+  eq("a first key starts the list", JSON.parse(one), ["gh/o/r#a"]);
+  check("and is remembered; another project's is not", rememberedKey(one, "gh/o/r#a") && !rememberedKey(one, "gh/o/r#b"));
+  eq("a key again moves to the end, not twice", JSON.parse(rememberKey(rememberKey(one, "b"), "gh/o/r#a")), ["b", "gh/o/r#a"]);
+  eq("past the limit the oldest go", JSON.parse(rememberKey(JSON.stringify(["a", "b", "c"]), "d", 3)), ["b", "c", "d"]);
+  eq("stored text that is not a list starts again", [JSON.parse(rememberKey("{oops", "k")), JSON.parse(rememberKey('{"a":1}', "k"))], [["k"], ["k"]]);
+  check("and reads as nothing remembered", !rememberedKey("{oops", "k") && !rememberedKey(null, "k") && !rememberedKey('[1,"j"]', "k"));
 }
 
 console.log(`\n${passed} passed, ${failed} failed`);

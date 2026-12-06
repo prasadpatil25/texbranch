@@ -1080,7 +1080,7 @@ new MutationObserver(() => {
 const MACHINE = {
   off: "The machine is off: this project edits and compiles without it. The terminal starts it.",
   starting: "The machine is starting.",
-  on: "The machine is running: the terminal, its compiler and chktex are there."
+  on: "The machine is running: the terminal, its compiler and chktex are there. With the tab or GitHub compiling, the terminal stops it."
 };
 function showMachine() {
   const value = document.documentElement.dataset.machine;

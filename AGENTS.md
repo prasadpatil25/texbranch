@@ -203,7 +203,7 @@ Get-ChildItem src/test*.mjs | ForEach-Object { node $_.FullName }   # all of the
 Each prints `N passed, 0 failed` and exits non-zero on failure. There is no
 shared test library: each file defines its own `check(name, ok, detail)` /
 `eq` / `same` helpers and a header comment saying why the suite exists. Follow
-that shape when adding one. Current state: 62 suites, 4532 assertions, no
+that shape when adding one. Current state: 62 suites, 4551 assertions, no
 network, no tokens (`test-fake-github.mjs` self-skips with a reason when there
 is no POSIX shell; `test-tex-xz.mjs` compares with the system's `xz` -- Git
 Bash has one, PowerShell's PATH usually not -- and without it runs 5 of its
@@ -507,7 +507,30 @@ below); the editor is read-only while it boots, and the page is a
 machine's from then on, the lease the boot's: the machine's disk is chunks
 no check can merge. (When a session held a lease, the boot's own
 `uniqueHolderName()` found the session's name taken by the same tab, minted
-another, and waited out its own lease, measured on github.com.) **A new
+another, and waited out its own lease, measured on github.com.) **And it
+stops again** (`stopMachine()`, "Stop the machine" beside the terminal's
+input, offered while the tab or GitHub compiles, and once a session in a
+bar above the editor when the engine turns away from a running machine):
+it ran until the tab closed, a gigabyte of the tab's memory and the
+lease's commit every four minutes for nothing but the terminal. The stop
+syncs both lanes first and refuses while anything is still owed, a compile
+or a terminal command runs, another tab holds the branch, or the boot's
+pull failed (`stopProblem()` in `src/tex/editing.js`); the editor takes no
+edit meanwhile (a `changeFilter`). Then the lease is released, the
+emulator destroyed with what the boot learned of it (the formats in its
+tmpfs, the probe's answers, the file copies), and the page is a branch
+session built from the project index the sync left equal to the disk,
+its files read by blob id (`sessionFromMachine()`), not from the branch's
+ref, whose reads lag the sync's push on GitHub. The open file keeps its
+undo history and the PDF stays; a command starts the machine again, a
+second boot in the same page. That second boot hung at its first console
+command in two of three smoke runs, and passed in three of three once the
+runner failed a command whose machine changed (`guest` in `makeRunner()`,
+the page's emulator): a command left to the stopped machine held
+`serialize()`'s queue for its five-minute timeout. Which command it was was
+not caught. The page also builds the emulator with `disable_speaker`: v86's
+`destroy()` closes the speaker's AudioContext, and a stopped machine's page
+then reported "AudioContext is closed". **A new
 project opens without its machine too** (`createProjectBranch()`): with
 GitHub or the tab's engine, its branch is made by one project commit of
 its first files (the projects page's seed, or the starter) and nothing
@@ -1370,7 +1393,11 @@ nothing in it needs the machine -- an engine BusyTeX has, no program run
 through shell escape, BusyTeX's assets served: the
 machine's pdfTeX runs on an emulated x86, and the ETSII thesis template
 took 4-6 minutes a pass there against 45 s for the whole compile in the
-tab, and 15 s for the next one (measured in `--etsii-machine`).
+tab, and 15 s for the next one (measured in `--etsii-machine`). Its ×
+(`#tryWasmNo`, in both pages) declines it for that project in this
+browser (`tex.tabOfferDeclined`, `rememberKey()`): it had no way to say
+no and stayed in the PDF's toolbar until taken. Per project, since the
+answer is usually the document's.
 
 Dev loop: there is no HMR. After changing anything under `app/`, the user
 reloads the page. A machine that is mid-session keeps its state on the branch,

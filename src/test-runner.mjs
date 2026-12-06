@@ -474,5 +474,33 @@ console.log("\nthe marker is the whole status and the prompt after it");
   eq("the flush command is unchanged", sent, "sync; echo flushed=$?");
 }
 
+// ------------------------------------------------------ a machine that went
+
+console.log("\na command whose machine stopped");
+{
+  // The page stops a machine and may start another (app/tex.js
+  // stopMachine()). A command the stopped one never answered polled for its
+  // whole timeout, holding serialize()'s queue, and the next machine's boot
+  // waited at its first command (the smoke test's second start, twice).
+  let machine = { id: 1 };
+  const silent = { send() {}, tail: () => "", reset() {} };
+  const run = serialize(makeRunner({ ...silent, pollMs: 5, guest: () => machine }));
+  const t0 = Date.now();
+  const stuck = run("never answered", { timeoutMs: 60000 }).then(() => "finished", (err) => err.message);
+  setTimeout(() => { machine = null; }, 20);
+  const outcome = await stuck;
+  check("fails as soon as its machine is gone, not at its timeout",
+    /machine stopped before it answered: never answered/.test(outcome) && Date.now() - t0 < 5000, `${outcome} after ${Date.now() - t0} ms`);
+
+  // The next machine's commands are not held behind it.
+  machine = { id: 2 };
+  const guest = dribblingGuest({ reply: "ok\nrc=0\n~% ", perTick: 64 });
+  const next = serialize(makeRunner({ send: guest.send, tail: guest.tail, reset: guest.reset, pollMs: 5, guest: () => machine }));
+  const timer = setInterval(() => guest.tick(), 2);
+  const answer = await next("true; echo rc=$?", { timeoutMs: 5000 }).catch((err) => `error: ${err.message}`);
+  clearInterval(timer);
+  check("a command to a machine that stays finishes as before", /rc=0/.test(answer), answer);
+}
+
 console.log(`\n${passed} passed, ${failed} failed`);
 if (failed) { console.log("failures: " + failures.join("; ")); process.exit(1); }

@@ -51,8 +51,14 @@ export const MAX_LINE_BYTES = 900;
  *   deadlines and cancellation. Measured on the TeX image: a `true` round
  *   trip cost 126 ms polled at 120 ms, nearly all of it the sleep, and boot
  *   and a compile each make dozens of round trips.
+ * @param {() => unknown} [options.guest] the machine a command goes to (the
+ *   page's emulator). A command whose machine is no longer the one this
+ *   names fails at once: the page stops a machine and may start another, and
+ *   a command the stopped one never answered polled for its whole timeout
+ *   (five minutes), holding serialize()'s queue, so the next machine's boot
+ *   waited behind it at its first command.
  */
-export function makeRunner({ send, tail, reset, prompt, pollMs = 120, onOutput = null }) {
+export function makeRunner({ send, tail, reset, prompt, pollMs = 120, onOutput = null, guest = null }) {
   if (typeof send !== "function") throw new Error("send is required");
   if (typeof tail !== "function") throw new Error("tail is required");
 
@@ -85,11 +91,13 @@ export function makeRunner({ send, tail, reset, prompt, pollMs = 120, onOutput =
     if (cancel && cancel.requested) throw new CancelledError(command);
 
     if (reset) reset();
+    const target = guest ? guest() : null;
     send(wire);
 
     const deadline = Date.now() + timeoutMs;
     let interruptedAt = 0;
     for (;;) {
+      if (guest && guest() !== target) throw new Error(`the machine stopped before it answered: ${command}`);
       if (until ? until(tail()) : atPrompt(tail(), prompt ? { prompt } : undefined)) {
         if (interruptedAt) throw new CancelledError(command);
         break;

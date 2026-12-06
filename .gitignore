@@ -62,6 +62,10 @@ spikes/tex/image/
 texs/
 # Scratch files: screenshots and the like.
 tmp/
+# Captured output of a test run or an image build (a smoke run's and six
+# image builds' logs were once committed by mistake).
+/*.log
+spikes/tex/*.log
 # A personal to-do list, kept locally (the planning notes that were
 # TODOs.md are merged into it).
 TODO.md

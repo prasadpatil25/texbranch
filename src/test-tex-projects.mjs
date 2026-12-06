@@ -14,7 +14,7 @@
 
 import http from "node:http";
 import {
-  projectsOf, leaseOpen, titleOf, slugify, branchProblem, copyName, relativeTime,
+  projectsOf, leaseOpen, titleOf, slugify, branchProblem, relativeTime,
   refsOf, copyProject, deleteProject, projectFiles, readAuth, writeAuth, clearAuth, AUTH_KEY,
   findProjectRepositories, suggestRepoName, DEFAULT_REPO_NAME, devEndpoint, isLoopback, editorReturn, returnTarget
 } from "./tex/projects.js";
@@ -126,8 +126,6 @@ console.log("names");
   check("the build's suffix is refused", /-pdf/.test(branchProblem("x-pdf", taken)));
   check("a folder of branches is refused", /folder/.test(branchProblem("drafts", taken)));
   check("an empty name is refused", /letter or digit/.test(branchProblem("", taken)));
-  eq("copyName", copyName("paper", taken), "paper-copy");
-  eq("copyName skips taken copies", copyName("paper", new Set(["paper-copy", "paper-copy-2"])), "paper-copy-3");
 }
 
 console.log("relativeTime");

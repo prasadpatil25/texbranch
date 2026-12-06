@@ -160,14 +160,6 @@ export function branchProblem(name, taken) {
   return null;
 }
 
-/** A name for a copy of `branch` that is not taken: "x-copy", then "x-copy-2"... */
-export function copyName(branch, taken) {
-  const set = taken instanceof Set ? taken : new Set(taken);
-  const base = `${branch}-copy`;
-  if (!branchProblem(base, set)) return base;
-  for (let n = 2; ; n++) if (!branchProblem(`${base}-${n}`, set)) return `${base}-${n}`;
-}
-
 /** "just now", "5 minutes ago", "3 months ago": Overleaf's column, in its words. */
 export function relativeTime(when, now = Date.now()) {
   if (when == null) return "";

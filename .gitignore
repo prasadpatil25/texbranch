@@ -12,7 +12,7 @@
 # something this repository redistributes.
 node_modules/
 
-# The manuscript is under review and is not published here. Nothing under
+# Local only, never published. Nothing under
 # paper/ is tracked: not the PDF, not the LaTeX source, not the bibliography,
 # not the build scripts. They all stay local.
 paper/

@@ -159,14 +159,14 @@ node tools/smoke-projects.mjs                                         # the page
 `AGENTS.md` is the working manual: how the parts fit, what must not break,
 and how each change is verified.
 
-## The research behind it
+## The engine behind it
 
 TeXBranch is built on **Repo as Root Disk**, a Linux VM in the browser whose
 disk is committed to a git repository, so a machine's state has a version
-history and can be rebuilt on any device. It is the artifact of a paper under
-review. Its documentation, including how to reproduce every number in the
-paper, is in [`docs/repo-as-root-disk.md`](docs/repo-as-root-disk.md)
-([Reproducing the paper](docs/repo-as-root-disk.md#reproducing-the-paper)).
+history and can be rebuilt on any device. Its documentation, including the
+measurement harnesses and how to run them, is in
+[`docs/repo-as-root-disk.md`](docs/repo-as-root-disk.md)
+([Measurements](docs/repo-as-root-disk.md#measurements)).
 
 ## Licence
 

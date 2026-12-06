@@ -1,6 +1,6 @@
 # Shell scripts must keep LF endings whatever platform commits them. A build.sh
 # checked out with CRLF fails on Linux with "bad interpreter: /bin/sh^M", which
-# is a miserable first impression for anyone trying to reproduce the paper.
+# is a miserable first impression for anyone trying to reproduce the measurements.
 *.sh text eol=lf
 
 # Everything else that is text can normalise normally.

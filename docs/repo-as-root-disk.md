@@ -301,14 +301,14 @@ then open `/app/`. Nothing else is needed: the emulator, its wasm, the BIOS and
 the ISO are all committed, and a blank disk is built in the tab rather than
 downloaded, so no disk image is fetched at all.
 
-`spike-b/` and `spike-c/` are earlier prototypes, kept for their
-measurements. Those two still load a blank image from disk, so if you
-want to run them, create the zeros they expect:
+`spike-c/` is an earlier prototype, kept for its measurements; the older
+general app loads its emulator, BIOS and ISO. (`spike-b/`, the one before
+it, was removed: its binaries were the same files.) It still loads a blank
+image from disk, so if you want to run it, create the zeros it expects:
 
 ```
 truncate -s 16M  spike-c/images/blank-16mb.img
 truncate -s 256M spike-c/images/blank-256mb.img
-truncate -s 16M  spike-b/images/blank-16mb.img
 ```
 
 ## Reaching the machine from another tab

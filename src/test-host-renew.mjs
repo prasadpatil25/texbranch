@@ -9,10 +9,16 @@
 // before. Across tabs, the renewer must take another tab's fresher token
 // rather than spend a refresh token that tab already spent.
 //
+// Two tabs that each keep the sign-in in their own sessionStorage ("Keep me
+// signed in" unticked, a project opened in a new tab) cannot read each
+// other's renewal: the second tab's refresh token was already spent, and
+// GitHub refused it (bad_refresh_token), signing it out. They share the
+// renewal over a channel instead (signinPeers()).
+//
 // Run with: node src/test-host-renew.mjs
 
 import { GitHubHost } from "./host/github.js";
-import { githubAppRenewer, appFields, RENEW_LOCK } from "./host/session.js";
+import { githubAppRenewer, appFields, signinPeers, RENEW_LOCK, AUTH_CHANNEL } from "./host/session.js";
 import { readAuth, writeAuth } from "./tex/projects.js";
 
 let passed = 0, failed = 0;
@@ -201,6 +207,118 @@ console.log("renewing across tabs (src/host/session.js)");
     fetchImpl: oauthFetch, locks, now: () => clock })({ token: "gho_0", force: true });
   eq("an expiring OAuth App sign-in renews through the OAuth App's client, and stays one",
      [oauthAsked[0]?.client_id, renewed.token, readAuth(oauthStores).app], ["Ov23oauth", "gho_1", undefined]);
+}
+
+console.log("tabs that each keep their own copy of the sign-in share a renewal");
+{
+  class Store {
+    constructor() { this.map = new Map(); }
+    getItem(k) { return this.map.has(k) ? this.map.get(k) : null; }
+    setItem(k, v) { this.map.set(k, String(v)); }
+    removeItem(k) { this.map.delete(k); }
+  }
+  // BroadcastChannel as the browser has it: every other channel of the name
+  // gets a copy of the message, later, never the sender.
+  const open = new Set();
+  class Channel {
+    constructor(name) { this.name = name; this.onmessage = null; open.add(this); }
+    postMessage(data) {
+      const copy = structuredClone(data);
+      for (const other of open) {
+        if (other !== this && other.name === this.name) setTimeout(() => other.onmessage && other.onmessage({ data: copy }), 0);
+      }
+    }
+    close() { open.delete(this); }
+  }
+  const settle = () => new Promise((resolve) => setTimeout(resolve, 5));
+  // The relay as GitHub answers: a refresh token works once.
+  let clock = 9_000_000;
+  let issued = 0;
+  const live = new Set(["ghr_0"]);
+  const relay = [];
+  const relayFetch = async (url, init) => {
+    const { refresh_token: refresh } = Object.fromEntries(new URLSearchParams(init.body));
+    relay.push(refresh);
+    if (!live.delete(refresh)) return new Response(JSON.stringify({ error: "bad_refresh_token" }), { status: 200 });
+    issued += 1;
+    live.add(`ghr_${issued}`);
+    return new Response(JSON.stringify({ access_token: `ghu_${issued}`, refresh_token: `ghr_${issued}`,
+      expires_in: 28800, refresh_token_expires_in: 15897600 }), { status: 200 });
+  };
+  const signin = { relay: "https://relay.example", app: { clientId: "Iv23app" } };
+  const locks = { request: async (name, fn) => fn() };
+  const signedIn = { kind: "github", token: "ghu_0", repo: "me/papers", login: "me", remember: false,
+    app: true, refresh: "ghr_0", expiresAt: clock + 60e3, refreshExpiresAt: clock + 100 * 86400e3 };
+  const tab = ({ peers = true, wait } = {}) => {
+    const stores = { session: new Store(), local: new Store() };
+    writeAuth(stores, signedIn);
+    const own = peers ? signinPeers({ stores, readAuth, writeAuth, Channel, wait }) : null;
+    return { stores, peers: own,
+      renew: githubAppRenewer({ signin, stores, readAuth, writeAuth, fetchImpl: relayFetch, locks, now: () => clock, peers: own }) };
+  };
+
+  // As it was: no channel, and the second tab's refresh token is spent.
+  {
+    const a = tab({ peers: false });
+    const b = tab({ peers: false });
+    await a.renew({ token: "ghu_0", force: true });
+    await rejects("without the channel, the second tab is signed out by a refresh token the first spent",
+      () => b.renew({ token: "ghu_0", force: true }), (err) => err.signedOut === true && err.code === "bad_refresh_token");
+  }
+
+  live.clear(); live.add("ghr_0"); issued = 0; relay.length = 0;
+  const a = tab();
+  const b = tab();
+  eq("each tab listens on the site's channel", [...open].map((c) => c.name), [AUTH_CHANNEL, AUTH_CHANNEL]);
+  await a.renew({ token: "ghu_0", force: true });
+  await settle();
+  const kept = readAuth(b.stores);
+  eq("a renewal is announced, and the other tab keeps the new pair in its own store, its own choices as they were",
+     [kept.token, kept.refresh, kept.repo, kept.remember], ["ghu_1", "ghr_1", "me/papers", false]);
+  const taken = await b.renew({ token: "ghu_0" });
+  eq("so its next renewal takes that token, spending nothing", [taken.token, relay.length], ["ghu_1", 1]);
+
+  // A tab that missed the announcement (made after it, or asleep) asks.
+  const late = tab();
+  const answered = await late.renew({ token: "ghu_0", force: true });
+  eq("a tab whose refresh token was spent asks the others, and takes their newer pair",
+     [answered.token, readAuth(late.stores).refresh, relay.length], ["ghu_1", "ghr_1", 2]);
+  const heard = [];
+  const listener = new Channel(AUTH_CHANNEL);
+  listener.onmessage = ({ data }) => heard.push(data);
+  const quiet = tab();
+  await quiet.renew({ token: "ghu_0", force: true });
+  await settle();
+  const question = heard.find((m) => m.type === "ask");
+  check("the question names the account and its refresh token, never the asker's access token",
+     !!question && question.auth.login === "me" && question.auth.refresh === "ghr_0" && !("token" in question.auth), JSON.stringify(question));
+  const answers = heard.filter((m) => m.type === "answer");
+  check("and is answered only with a newer pair of the same account",
+     answers.length > 0 && answers.every((m) => m.auth.login === "me" && m.auth.refresh === "ghr_1"), JSON.stringify(answers));
+  listener.close();
+
+  // The newer pair about to expire too: renewed with the other tab's refresh token.
+  clock += 8 * 3600e3;
+  const stale = tab();
+  const renewed = await stale.renew({ token: "ghu_0", force: true });
+  eq("a pair from another tab that is about to expire is renewed with its refresh token",
+     [renewed.token, relay.slice(-2)], ["ghu_2", ["ghr_0", "ghr_1"]]);
+
+  // Another account's tab does not answer, and nobody else is open.
+  for (const c of [...open]) c.close();
+  const stranger = { session: new Store(), local: new Store() };
+  writeAuth(stranger, { ...signedIn, login: "someone-else", refresh: "ghr_2", expiresAt: clock + 9e6 });
+  signinPeers({ stores: stranger, readAuth, writeAuth, Channel, wait: 20 });
+  const alone = tab({ wait: 20 });
+  let refused = null;
+  try { await alone.renew({ token: "ghu_0", force: true }); } catch (err) { refused = err; }
+  check("with no tab of the same account to answer, a refused refresh token is a sign-in to make again",
+     !!refused && refused.signedOut === true && /sign in again/i.test(refused.message), refused && refused.message);
+  eq("said in plain words, GitHub's code kept apart",
+     [!!refused && refused.message.includes("bad_refresh_token"), refused && refused.code], [false, "bad_refresh_token"]);
+  for (const c of [...open]) c.close();
+  eq("without BroadcastChannel there are no peers, and renewing works as before",
+     signinPeers({ stores: stranger, readAuth, writeAuth, Channel: null }), null);
 }
 
 console.log(`\n${passed} passed, ${failed} failed`);

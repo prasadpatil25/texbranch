@@ -1026,9 +1026,31 @@ function failed(message) {
   $("openingStep").textContent = "The project did not open.";
   $("openingError").hidden = !message;
   $("openingError").textContent = message || "";
+  if (signedOut) { signedOutCard(); return; }
   $("conn").hidden = false;
   $("token").value ? $("boot").focus() : $("token").focus();
 }
+
+// The sign-in is over (tex.js signedOutNow(), "rrd-signed-out"): the card
+// says so and offers signing in again, which comes back to this project.
+// It showed the token form with the dead token in it, whose Connect and
+// Open failed the same way again. Once the project is open, tex.js's bar
+// above the editor says it instead.
+let signedOut = null;   // { message, go }: tex.js's message, and its way to the sign-in
+function signedOutCard() {
+  opening.classList.add("failed");
+  $("openingStep").textContent = "The project did not open.";
+  $("openingError").hidden = false;
+  $("openingError").textContent = signedOut.message;
+  $("conn").hidden = true;
+  $("signinAgain").hidden = false;
+  $("signinAgain").focus();
+}
+$("signinAgain").addEventListener("click", () => { if (signedOut) signedOut.go(); });
+document.addEventListener("rrd-signed-out", (event) => {
+  signedOut = { message: event.detail.message, go: event.detail.go };
+  if (!opening.hidden && !opening.classList.contains("done")) signedOutCard();
+});
 
 function opened() {
   opening.classList.add("done");

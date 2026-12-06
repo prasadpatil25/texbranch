@@ -42,10 +42,10 @@ import {
   countWords, nonProse, foldEnd, toggleWrap, COMMANDS, ENVIRONMENTS
 } from "../src/tex/assist.js";
 import { zip, unzip, projectEntries } from "../src/tex/zip.js";
-import { readAuth, writeAuth } from "../src/tex/projects.js";
+import { readAuth, writeAuth, clearAuth } from "../src/tex/projects.js";
 import { openShare } from "./share.js";
 import { merge3, mergeableText, replacement } from "../src/tex/merge.js";
-import { githubAppRenewer } from "../src/host/session.js";
+import { githubAppRenewer, signinPeers } from "../src/host/session.js";
 import { loadSignin } from "../src/host/signin.js";
 import { asset, partsUrl } from "../src/tex/assets.js";
 import { idbSeedStore, takeSeed, dropSeed } from "../src/tex/seed.js";
@@ -161,6 +161,8 @@ const state = {
   // The last workspace scan (path -> size and mtime), the main document, and
   // whether the editor pane is showing a binary file's preview.
   scan: null, mainDoc: null, previewing: false,
+  // The sign-in is over (signedOutNow()): its message, said once.
+  signedOut: null,
   // The branch's files shown before the boot (showGlance()), and whether the editor holds one.
   glance: null, glanceShown: false,
   // chktex's last report per file, and whether the machine has chktex at all.
@@ -466,6 +468,17 @@ $("engineKind").addEventListener("change", () => {
   status(`Engine: ${$("engineKind").selectedOptions[0].textContent}.`, "idle");
 });
 
+function authStores() {
+  const out = {};
+  try { out.session = sessionStorage; } catch { /* unavailable */ }
+  try { out.local = localStorage; } catch { /* unavailable */ }
+  return out;
+}
+// This tab's part in sharing a renewed sign-in with the site's other tabs
+// (src/host/session.js): kept for the page's life, since a tab that never
+// renews is the one that must keep another tab's new pair.
+const authPeers = signinPeers({ stores: authStores(), readAuth, writeAuth });
+
 /**
  * A GitHub App sign-in's token expires after 8 hours, and an editor can be
  * open longer: the host renews it (src/host/adapter.js) through the relay,
@@ -476,15 +489,100 @@ $("engineKind").addEventListener("change", () => {
 function tokenRenewal(token) {
   const auth = state.authRecord;
   if (!auth || !auth.refresh || auth.token !== token) return {};
-  const stores = { session: sessionStorage, local: localStorage };
+  const stores = authStores();
   return {
     expiresAt: auth.expiresAt,
     renew: async (current) => {
-      const next = await githubAppRenewer({ signin: await loadSignin(), stores, readAuth, writeAuth })(current);
+      let next;
+      try {
+        next = await githubAppRenewer({ signin: await loadSignin(), stores, readAuth, writeAuth, peers: authPeers })(current);
+      } catch (err) {
+        // The stored sign-in as it stood when this gave up on it: the one to
+        // remove before signing in again (leaveForSignin()).
+        if (err && err.signedOut) signedOutNow(err.message, readAuth(stores));
+        throw err;
+      }
       log("renewed the GitHub sign-in (its token lasts 8 hours)");
       return next;
     }
   };
+}
+
+/**
+ * Where to sign in again: the projects page's sign-in card, told the
+ * sign-in ended, and the address to come back to (taken there only when it
+ * is the editor's, src/tex/projects.js editorReturn()). A new project's
+ * `seed` is not carried: its files were written when it opened. The
+ * projects page's development seam (`?api=`, taken only on this computer)
+ * goes with it, so a local run signs in where it was signed in before.
+ */
+function signinAgainUrl() {
+  const here = new URLSearchParams(location.search);
+  const back = new URLSearchParams(here);
+  back.delete("seed");
+  const rest = back.toString();
+  const query = new URLSearchParams({ signin: "again", return: location.pathname + (rest ? `?${rest}` : "") });
+  // "Keep me signed in" as it was, for the card's tick.
+  if (deadSignin && deadSignin.remember) query.set("keep", "1");
+  if (here.get("api")) query.set("api", here.get("api"));
+  return `./projects.html?${query}`;
+}
+
+/**
+ * To the projects page to sign in again, the dead sign-in removed first:
+ * the projects page removes nothing on a link's word (?signin=again), and
+ * left in place, a revoked sign-in whose token had not yet expired sent the
+ * page back here to fail again. Removed only while it is still the one this
+ * tab gave up on: another tab that renewed meanwhile left a good one, which
+ * the projects page then takes straight back to this project.
+ */
+let deadSignin = null;
+function leaveForSignin() {
+  const stores = authStores();
+  const now = readAuth(stores);
+  if (now && deadSignin && now.token === deadSignin.token && now.refresh === deadSignin.refresh) clearAuth(stores);
+  location.assign(signinAgainUrl());
+}
+
+/**
+ * The sign-in is over (a refresh token refused, past its six months, or
+ * gone from this browser): no request will work until it is made again. It
+ * was said as a failed request, every time one was tried, and the opening
+ * screen offered the token form with the dead token in it. Now it is said
+ * once, in a bar above the editor with the way to sign in again, and the
+ * editor page's opening screen turns into that ("rrd-signed-out"). Edits
+ * keep going to this browser's journal meanwhile and are offered back when
+ * the project opens again.
+ */
+function signedOutNow(message, held = null) {
+  if (state.signedOut) return;
+  state.signedOut = message;
+  deadSignin = held;
+  document.documentElement.dataset.signedOut = "1";
+  log(message, "warn");
+  let bar = document.getElementById("signinbar");
+  if (!bar) {
+    bar = document.createElement("div");
+    bar.id = "signinbar";
+    bar.setAttribute("role", "alert");
+    bar.style.cssText = "display:flex;flex-wrap:wrap;align-items:center;gap:8px;padding:6px 10px;font-size:12.5px;" +
+      "background:var(--warn-soft);color:var(--warn);border-bottom:1px solid var(--rule-soft)";
+    const span = document.createElement("span");
+    span.id = "signinText";
+    span.style.cssText = "flex:1;min-width:12em";
+    const button = document.createElement("button");
+    button.id = "signinAgainBar";
+    button.type = "button";
+    button.className = "btn";
+    button.textContent = "Sign in again";
+    button.title = "Sign in on the projects page, then come back to this project";
+    button.addEventListener("click", leaveForSignin);
+    bar.append(span, button);
+    $("editorpane").insertBefore(bar, $("recoverbar"));
+  }
+  document.getElementById("signinText").textContent =
+    `${message} Nothing reaches the branch until then; your edits are kept in this browser.`;
+  document.dispatchEvent(new CustomEvent("rrd-signed-out", { detail: { message, go: leaveForSignin } }));
 }
 
 async function connectRepository() {

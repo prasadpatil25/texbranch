@@ -14,14 +14,98 @@
 // The host adapter asks for a renewal (src/host/adapter.js renewToken());
 // this answers it. A refresh token that is refused or past its own expiry
 // is a sign-in that is over, said as such (`signedOut`).
+//
+// Without "Keep me signed in" the sign-in is in each tab's sessionStorage,
+// and a project opened in a new tab takes a copy of it: the lock above does
+// not help there, since each tab reads its own copy. The first tab to renew
+// spent the refresh token and kept the new pair to itself, and the other
+// tab's next renewal was refused (bad_refresh_token, seen on the live site
+// with the projects page and an editor open past the token's 8 hours). So
+// the tabs also talk (`signinPeers()`, a BroadcastChannel): a tab that
+// renews says so and the others keep the new pair, and a tab whose refresh
+// token is refused asks the others for theirs before giving up.
 
 export const RENEW_LOCK = "rrd-auth-renew";
 
 /** A token taken from another tab must have this long left to be worth taking. */
 const STILL_GOOD_MS = 60 * 1000;
 
-function signedOut(message) {
-  return Object.assign(new Error(message), { signedOut: true });
+function signedOut(message, code = "") {
+  return Object.assign(new Error(message), { signedOut: true, ...(code ? { code } : {}) });
+}
+
+/** The channel the site's tabs share a renewed sign-in over. */
+export const AUTH_CHANNEL = "rrd-auth";
+
+/** How long a tab whose refresh token was refused waits for another tab's answer. */
+const ASK_MS = 400;
+
+/** A sign-in's renewable fields, as one tab hands them to another. */
+function shared(auth) {
+  return { kind: auth.kind, login: auth.login || "", ...(auth.app ? { app: true } : {}), token: auth.token,
+    refresh: auth.refresh, expiresAt: auth.expiresAt || 0, refreshExpiresAt: auth.refreshExpiresAt || 0 };
+}
+
+/** Theirs is the same account's sign-in, renewed after mine: another refresh token, a later expiry. */
+function newer(theirs, mine) {
+  return !!(theirs && mine && theirs.kind === mine.kind && (theirs.login || "") === (mine.login || "") &&
+    !!theirs.app === !!mine.app && typeof theirs.refresh === "string" && theirs.refresh &&
+    theirs.refresh !== mine.refresh && (theirs.expiresAt || 0) > (mine.expiresAt || 0));
+}
+
+/**
+ * This tab's part in sharing a renewed sign-in (see above): it keeps a pair
+ * another tab announces when it is newer than its own, answers a tab that
+ * asks with its own pair when that is newer than the asker's, and offers
+ * `announce(auth)` and `ask(auth)` to the renewer. Null without
+ * BroadcastChannel. A page makes one for its life, whether or not it ever
+ * renews: a tab that never renews is the one that must keep the new pair.
+ * @param {{stores: object, readAuth: Function, writeAuth: Function, Channel?: Function, wait?: number}} options
+ */
+export function signinPeers({ stores, readAuth, writeAuth, Channel = globalThis.BroadcastChannel, wait = ASK_MS }) {
+  if (typeof Channel !== "function") return null;
+  let channel;
+  try { channel = new Channel(AUTH_CHANNEL); } catch { return null; }
+  const pending = new Map();
+  const mine = () => { try { return readAuth(stores); } catch { return null; } };
+  channel.onmessage = ({ data }) => {
+    if (!data || typeof data !== "object" || !data.auth) return;
+    if (data.type === "renewed") {
+      const own = mine();
+      // The account's own fields only: this tab's repository and its choice of store stay.
+      if (own && own.refresh && newer(data.auth, own)) {
+        const { token, refresh, expiresAt, refreshExpiresAt } = data.auth;
+        try { writeAuth(stores, { ...own, token, refresh, expiresAt, refreshExpiresAt }); } catch { /* no storage */ }
+      }
+    } else if (data.type === "ask") {
+      const own = mine();
+      if (own && own.refresh && newer(own, data.auth)) channel.postMessage({ type: "answer", id: data.id, auth: shared(own) });
+    } else if (data.type === "answer" && pending.has(data.id)) {
+      pending.get(data.id)(data.auth);
+    }
+  };
+  return {
+    announce(auth) {
+      try { channel.postMessage({ type: "renewed", auth: shared(auth) }); } catch { /* closed */ }
+    },
+    /** Another tab's newer pair for this sign-in, or null when none answers in time. */
+    ask(auth) {
+      const id = Math.random().toString(36).slice(2) + Date.now().toString(36);
+      // The asker's own token is not sent: what to compare by is enough.
+      const { token, ...about } = shared(auth);
+      return new Promise((resolve) => {
+        const timer = setTimeout(() => { pending.delete(id); resolve(null); }, wait);
+        pending.set(id, (theirs) => {
+          if (!newer(theirs, auth)) return;
+          clearTimeout(timer);
+          pending.delete(id);
+          resolve(theirs);
+        });
+        try { channel.postMessage({ type: "ask", id, auth: about }); } catch { clearTimeout(timer); pending.delete(id); resolve(null); }
+      });
+    },
+    close() { try { channel.close(); } catch { /* closed */ } }
+  };
 }
 
 /**
@@ -45,41 +129,60 @@ export function appFields(answer, now = Date.now(), app = false) {
 
 /**
  * A renewer for the host adapter's `renew`: ({token, force}) -> {token, expiresAt}.
+ * `peers`: this page's signinPeers(), so a renewal is shared with the other
+ * tabs and a refused one asks them first.
  * @param {{signin: {relay: string, app: {clientId: string}}, stores: object,
- *          readAuth: Function, writeAuth: Function, fetchImpl?: Function, locks?: object, now?: Function}} options
+ *          readAuth: Function, writeAuth: Function, fetchImpl?: Function, locks?: object,
+ *          now?: Function, peers?: object}} options
  */
-export function githubAppRenewer({ signin, stores, readAuth, writeAuth, fetchImpl, locks, now = () => Date.now() }) {
+export function githubAppRenewer({ signin, stores, readAuth, writeAuth, fetchImpl, locks, now = () => Date.now(), peers = null }) {
   const doFetch = fetchImpl || ((...args) => globalThis.fetch(...args));
   const lockManager = locks !== undefined ? locks : (globalThis.navigator && globalThis.navigator.locks) || null;
   return ({ token, force = false } = {}) => {
     const run = async () => {
       const stored = readAuth(stores);
       if (!stored || !stored.refresh) {
-        throw signedOut("This browser no longer holds the GitHub sign-in: sign in again on the projects page.");
+        throw signedOut("This browser no longer holds the GitHub sign-in: sign in again.");
       }
       // Another tab renewed it meanwhile: its token, unspent.
       if (stored.token !== token && stored.expiresAt > now() + STILL_GOOD_MS) {
         return { token: stored.token, expiresAt: stored.expiresAt };
       }
       if (stored.refreshExpiresAt && now() >= stored.refreshExpiresAt) {
-        throw signedOut("Your GitHub sign-in has expired (after six months): sign in again on the projects page.");
+        throw signedOut("Your GitHub sign-in has expired (after six months): sign in again.");
       }
       // Renewed by the client that signed in: the GitHub App's, or the OAuth App's.
       const client = stored.app ? signin && signin.app && signin.app.clientId : signin && signin.clientId;
-      if (!client) throw signedOut("This site cannot renew the GitHub sign-in: sign in again on the projects page.");
-      const response = await doFetch(`${signin.relay}/login/oauth/access_token`, {
-        method: "POST",
-        headers: { "Content-Type": "application/x-www-form-urlencoded", Accept: "application/json" },
-        body: new URLSearchParams({ client_id: client, grant_type: "refresh_token", refresh_token: stored.refresh }).toString()
-      });
-      const answer = await response.json().catch(() => ({}));
-      if (!answer.access_token) {
-        throw signedOut(`Your GitHub sign-in could not be renewed (${answer.error || `HTTP ${response.status}`}): ` +
-          "sign in again on the projects page.");
+      if (!client) throw signedOut("This site cannot renew the GitHub sign-in: sign in again.");
+      const exchange = async (refresh) => {
+        const response = await doFetch(`${signin.relay}/login/oauth/access_token`, {
+          method: "POST",
+          headers: { "Content-Type": "application/x-www-form-urlencoded", Accept: "application/json" },
+          body: new URLSearchParams({ client_id: client, grant_type: "refresh_token", refresh_token: refresh }).toString()
+        });
+        const answer = await response.json().catch(() => ({}));
+        return { answer, refused: answer.error || `HTTP ${response.status}` };
+      };
+      let { answer, refused } = await exchange(stored.refresh);
+      let base = stored;
+      if (!answer.access_token && peers) {
+        // Spent by another tab, which kept the new pair in its own storage.
+        const theirs = await peers.ask(stored);
+        if (theirs) {
+          base = { ...stored, token: theirs.token, refresh: theirs.refresh,
+            expiresAt: theirs.expiresAt, refreshExpiresAt: theirs.refreshExpiresAt || stored.refreshExpiresAt };
+          writeAuth(stores, base);
+          if (base.expiresAt > now() + STILL_GOOD_MS) return { token: base.token, expiresAt: base.expiresAt };
+          ({ answer, refused } = await exchange(base.refresh));
+        }
       }
-      const next = { ...stored, token: answer.access_token, ...appFields(answer, now(), stored.app === true) };
-      if (!next.refreshExpiresAt) next.refreshExpiresAt = stored.refreshExpiresAt;
+      if (!answer.access_token) {
+        throw signedOut("Your GitHub sign-in could not be renewed: GitHub no longer accepts it. Sign in again.", refused);
+      }
+      const next = { ...base, token: answer.access_token, ...appFields(answer, now(), base.app === true) };
+      if (!next.refreshExpiresAt) next.refreshExpiresAt = base.refreshExpiresAt;
       writeAuth(stores, next);
+      if (peers) peers.announce(next);
       return { token: next.token, expiresAt: next.expiresAt };
     };
     return lockManager && lockManager.request ? lockManager.request(RENEW_LOCK, run) : run();

@@ -18,7 +18,7 @@ import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import {
   ActionsBuilder, BuildError, pdfRef, supportsActions, buildId, WORKFLOW_PATH, WORKFLOW_FILE, LEGACY_WORKFLOW_PATH, LEGACY_WORKFLOW_FILE,
-  BUILD_COMPILERS, IMAGE, SOURCE, pdfRefProblem
+  BUILD_COMPILERS, IMAGE, SOURCE, pdfRefProblem, latexmkRuns
 } from "./tex/actions.js";
 import http from "node:http";
 import { createHost } from "./host/index.js";
@@ -1277,6 +1277,21 @@ console.log("a project named like a build");
     /notes-pdf is a branch of its own, not notes's builds/.test(await pdfRefProblem(host, "notes") || ""));
   eq("a build's ref, no ref, or a head with no message to read is not",
     [await pdfRefProblem(host, "paper"), await pdfRefProblem(host, "fresh"), await pdfRefProblem(host, "old")], [null, null, null]);
+}
+
+console.log("\nhow many times latexmk ran TeX on the document");
+{
+  const banner = "Latexmk: This is Latexmk, John Collins, 7 Jan. 2026. Version 4.87.\n";
+  const run = (n, rule = "pdflatex") => `------------\nRun number ${n} of rule '${rule}'\n------------\n`;
+  eq("two runs of pdflatex, bibtex between them not counted",
+     latexmkRuns(banner + run(1) + run(1, "bibtex main") + run(2)), 2);
+  eq("xelatex and lualatex count too", latexmkRuns(banner + run(1, "xelatex") + run(2, "lualatex")), 2);
+  eq("only the compiled document's: the label documents' runs come first",
+     latexmkRuns(banner + run(1) + run(2) + run(3) + "xref: xref-2.tex from supplement.aux, 28 labels (latexmk exit 0)\n" + banner + run(1)), 1);
+  eq("nothing to do is no run", latexmkRuns(banner + "Latexmk: All targets (main.pdf) are up-to-date\n"), 0);
+  eq("output that says neither is unknown", latexmkRuns("something else\n"), null);
+  eq("no output", latexmkRuns(""), null);
+  eq("no text at all", latexmkRuns(undefined), null);
 }
 
 console.log(`\n${passed} passed, ${failed} failed`);

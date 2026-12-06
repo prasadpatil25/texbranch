@@ -301,6 +301,22 @@ export class Host {
   /** The host's web address, from its API endpoint. */
   webBase() { return this.endpoint.replace(/\/api\/v\d+\/?$/, ""); }
 
+  /**
+   * A branch's folder on the host's own website (the editor's status bar
+   * links its branch name there, to `project/`: the branch's top level is
+   * mostly the machine lane's chunk objects). Each host spells the address
+   * its own way (`webPath()`); a branch name's slashes stay, each part
+   * escaped.
+   */
+  branchPage(branch, path = "") {
+    const parts = (value) => String(value).split("/").filter(Boolean).map(encodeURIComponent).join("/");
+    const tail = path ? `/${parts(path)}` : "";
+    return `${this.webBase()}/${this.owner}/${this.repo}/${this.webPath(parts(branch))}${tail}`;
+  }
+
+  /** The part of a branch's address between the repository and the branch's own path. */
+  webPath(branch) { return `tree/${branch}`; }
+
   // --- shared plumbing -------------------------------------------------------
 
   /**

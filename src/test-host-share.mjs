@@ -75,6 +75,14 @@ console.log("GitHub: collaborators by invitation");
     check("and removed", !fake.collaborators.has("cara"));
     eq("the page for what the app cannot do", host.accessPage(), `${endpoint}/ana/papers/settings/access`);
     eq("github.com's own", createHost("github", { token: "t", owner: "o", repo: "r" }).accessPage(), "https://github.com/o/r/settings/access");
+    // The editor's status bar links the branch here: its project folder, the
+    // branch's top level being mostly the machine's chunk objects.
+    const site = createHost("github", { token: "t", owner: "o", repo: "r" });
+    eq("a branch's project folder on github.com", site.branchPage("thesis", "project"), "https://github.com/o/r/tree/thesis/project");
+    eq("a branch name's slashes kept, each part escaped", site.branchPage("ana/draft #2", "project"), "https://github.com/o/r/tree/ana/draft%20%232/project");
+    eq("the branch alone", site.branchPage("thesis"), "https://github.com/o/r/tree/thesis");
+    eq("on another GitHub, its own site", createHost("github", { token: "t", owner: "o", repo: "r", endpoint: "https://git.example.org/api/v3" }).branchPage("b", "project"),
+       "https://git.example.org/o/r/tree/b/project");
 
     const account = createHost("github", { token: "t", account: true, endpoint });
     const invitation = fake.inviteMe({ repo: "dan/thesis", from: "dan" });
@@ -149,6 +157,7 @@ console.log("\nGitLab: members at once, an email address invited");
   check("a member removed by id, an invitation by its email", calls.some((c) => c.key === "DELETE /api/v4/projects/ana%2Fpapers/members/2") &&
     calls.some((c) => c.key === "DELETE /api/v4/projects/ana%2Fpapers/invitations/cara%40example.org"));
   eq("its members page", host.accessPage(), "https://gitlab.com/ana/papers/-/project_members");
+  eq("its page for a branch's folder", host.branchPage("thesis", "project"), "https://gitlab.com/ana/papers/-/tree/thesis/project");
   const head = await host.resolveRef("p");
   eq("the head's author", [head.author, head.when], ["Ben", "2026-12-01T10:00:00Z"]);
   eq("no invitations to answer in the app", await createHost("gitlab", { token: "t", account: true }).invitationsToMe(), []);
@@ -175,6 +184,8 @@ console.log("\nForgejo: collaborators at once, with their permission");
   check("removed", calls.some((c) => c.key === "DELETE /api/v1/repos/ana/papers/collaborators/ben"));
   eq("Codeberg's collaboration page", createHost("forgejo", { token: "t", owner: "ana", repo: "papers", endpoint: "https://codeberg.org/api/v1" }).accessPage(),
      "https://codeberg.org/ana/papers/settings/collaboration");
+  eq("Codeberg's page for a branch's folder", createHost("forgejo", { token: "t", owner: "ana", repo: "papers", endpoint: "https://codeberg.org/api/v1" }).branchPage("thesis", "project"),
+     "https://codeberg.org/ana/papers/src/branch/thesis/project");
   eq("the head's author", (await host.resolveRef("p")).author, "Ben");
 }
 

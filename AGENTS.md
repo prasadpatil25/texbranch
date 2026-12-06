@@ -203,7 +203,7 @@ Get-ChildItem src/test*.mjs | ForEach-Object { node $_.FullName }   # all of the
 Each prints `N passed, 0 failed` and exits non-zero on failure. There is no
 shared test library: each file defines its own `check(name, ok, detail)` /
 `eq` / `same` helpers and a header comment saying why the suite exists. Follow
-that shape when adding one. Current state: 62 suites, 4493 assertions, no
+that shape when adding one. Current state: 62 suites, 4532 assertions, no
 network, no tokens (`test-fake-github.mjs` self-skips with a reason when there
 is no POSIX shell; `test-tex-xz.mjs` compares with the system's `xz` -- Git
 Bash has one, PowerShell's PATH usually not -- and without it runs 5 of its
@@ -580,12 +580,26 @@ drives it at 390 x 844 with real taps. **A status
 bar runs along the bottom of editor.html** (`#statusbar`, VS Code's
 shape): the branch (always, from the URL: the top bar's line under the
 title leaves it out when it reads as the title, and the bar copied that
-line once), sync (a click syncs), the machine, the last compile's
+line once; a click opens its `project/` folder on the host's site in a
+new tab, `branchPage()` in `src/host/adapter.js`, each host's address its
+own, given once tex.js says the host on "rrd-session": the branch's top
+level is mostly the machine lane's chunk objects), sync (a click syncs), the machine, the last compile's
 error and warning counts (a click opens the log view), the message, the
 cursor's line and column (a click is Go to line), the open file's save
 state, where and how Compile builds (engine, compiler, main document; a
 click opens the compile options), the last compile's state and its passes
-(each in the tooltip). The message, sync, save, compile states and the
+(each in the tooltip). **The passes say how many times TeX ran and why
+that many** (`passSummary()` in `src/tex/compile.js`, on `#passes` as
+`data-summary` and `data-why`): every engine runs TeX until another run
+would print the same, so a recompile is usually one, and "1 pass" with
+nothing said read as a setting of one pass. The machine's chain says why
+it stopped (`stopped` on its result: `settled`, `unresolved`, `error`,
+`ceiling`); the tab's compile counts its engine runs and those BusyTeX
+left out as repeats, and GitHub's its latexmk's (`latexmkRuns()` in
+`src/tex/actions.js`, the compiled document's part of `latexmk.txt`).
+Those two were one row named "pass 1" whatever they ran. No setting
+chooses the number: a fixed count wastes passes or stops with ?? and a
+stale table of contents, and Clean is the way to compile from scratch. The message, sync, save, compile states and the
 passes are tex.js's own elements (`#status`, `#syncstate`, `#savestate`,
 `#compilestate`, `#passes`, hidden and summed up), moved into the bar
 with their ids; the rest the shell draws, the compile setup told by its
@@ -1347,7 +1361,10 @@ exists: tex.js can still be loading when the shell runs, and the key sent
 then reached no one. The PDF has a page box, and its links
 work: pdf.js draws pages onto canvases, so each link annotation gets an
 anchor over it (`addLinks()`), into the document or out of it to the web
-or mail only. A machine compile over a minute is offered the
+or mail only. Its search runs as it is typed, a quarter second after
+typing pauses (`SEARCH_TYPING_MS`), from two characters: one letter
+matches most of a page; Enter and the arrows step through the matches,
+at most 500 boxes drawn. A machine compile over a minute is offered the
 tab's engine ("Compile in the tab", `offerTab()`), once a session, when
 nothing in it needs the machine -- an engine BusyTeX has, no program run
 through shell escape, BusyTeX's assets served: the

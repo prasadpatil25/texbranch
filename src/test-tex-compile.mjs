@@ -14,7 +14,7 @@ import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { compile, upToDate, BIB_AUXES } from "./tex/compile.js";
+import { compile, upToDate, passSummary, BIB_AUXES } from "./tex/compile.js";
 import { labelsFromAux, xrefFile } from "./tex/xref.js";
 import { tar } from "./tex/archive.js";
 import { parseOwnerMap } from "./tex/packages.js";
@@ -201,6 +201,7 @@ console.log("\na document with citations settles in two passes and a bibtex");
   check("the PDF round-tripped", new TextDecoder().decode(result.pdf).startsWith("%PDF"));
   eq("no synctex was written", result.synctex, null);
   eq("and it is considered finished", result.converged, true);
+  eq("the passes stopped because nothing was owed", result.stopped, "settled");
   eq("the steps say what happened", steps.filter((t) => t === "pass").length, 2);
   check("bibtex was one of them", steps.includes("bibtex"));
 
@@ -392,6 +393,7 @@ console.log("\na hard error stops after the pass that found it");
   const result = await compile(guest, emulator, {});
   eq("one pass", result.passes.length, 1);
   eq("the error was read", result.log.errors.length, 1);
+  eq("and stopped the passes", result.stopped, "error");
   eq("error's line number", result.log.errors[0].line, 4);
   eq("not converged", result.converged, false);
   check("but the PDF it still wrote came back", result.pdf instanceof Uint8Array);
@@ -1598,6 +1600,7 @@ console.log("\na reference no pass can define ends the compile once the .aux sta
   eq("the .aux came with the tools' question after pass 1, not one of its own", stateCalls(guest).length, 1);
   check("the tools' question asked for it", words(stateCalls(guest)[0]).includes("aux"), stateCalls(guest)[0]);
   eq("and the compile is not called converged", result.converged, false);
+  eq("it stopped on what no pass can resolve", result.stopped, "unresolved");
 }
 {
   // A first compile has no .aux before it; pass 2 reads pass 1's and writes it back.
@@ -1610,6 +1613,7 @@ console.log("\na reference no pass can define ends the compile once the .aux sta
   const { emulator, guest } = toolGuest((call) => ({ aux: d(call) }), { log: unresolvedLog, auxBefore: d("c") });
   const result = await compile(guest, emulator, { maxPasses: 4 });
   eq("an .aux that keeps moving still runs to the ceiling", result.passes.length, 4);
+  eq("and says it stopped there", result.stopped, "ceiling");
 }
 {
   const rerunLog = new TextEncoder().encode(
@@ -2004,6 +2008,41 @@ console.log("\nthe other document's passes load the stock format's uncompressed 
   const nested = guest.seen.filter((c) => c.includes("pdflatex") && c.includes("supplement.tex"));
   check("the dependency's pass names the base format",
         nested.length > 0 && nested.every((c) => c.includes("/run/rrd-fmt/base-pdflatex")), JSON.stringify(nested));
+}
+
+console.log("\nwhat the status bar says of a compile's passes, and why that many");
+{
+  // "1 pass" with nothing said read as a setting of one pass; the tab's and
+  // GitHub's compiles were one row named "pass 1" whatever they ran.
+  const machine = (n, stopped) => passSummary({ passes: Array.from({ length: n }, (_, i) => ({ pass: i + 1 })), stopped });
+  const one = machine(1, "settled");
+  eq("one pass that settled", one.label, "1 pass");
+  check("is said to be enough, the last compile's files already right", /enough/.test(one.why) && /already right/.test(one.why), one.why);
+  check("with Clean the way to compile from scratch", /Clean compiles from scratch/.test(one.why), one.why);
+  const three = machine(3, "settled");
+  eq("three passes", three.label, "3 passes");
+  check("stopped when the last changed nothing", /changed nothing/.test(three.why), three.why);
+  check("an error says another pass would print it again", /print them again/.test(machine(1, "error").why));
+  check("an unresolved reference says no pass resolves it", /no further pass/.test(machine(2, "unresolved").why));
+  check("the ceiling says to compile again", /most passes/.test(machine(4, "ceiling").why) && /4/.test(machine(4, "ceiling").why));
+  eq("a result without `stopped` still counts its passes", machine(2, undefined), { label: "2 passes", why: "" });
+  const upToDate = passSummary({ upToDate: true, passes: [] });
+  eq("nothing changed: up to date", upToDate.label, "up to date");
+  check("and no pass ran", /no pass ran/.test(upToDate.why), upToDate.why);
+
+  const tab = (runs, skipped) => passSummary({ backend: "busytex", passes: [{ pass: 1, runs, skipped }] });
+  eq("the tab counts its TeX runs", tab(3, 0).label, "3 TeX runs");
+  check("BusyTeX runs TeX until another run would print the same", /^BusyTeX, in this tab, runs TeX until/.test(tab(3, 0).why), tab(3, 0).why);
+  check("and names the runs it left out as repeats", /left out 2 runs that would have repeated/.test(tab(1, 2).why), tab(1, 2).why);
+  check("one run is said to be enough", /One was enough/.test(tab(1, 2).why));
+  check("no repeats, nothing said of them", !/left out/.test(tab(3, 0).why));
+  eq("a worker that did not count", tab(null, 0).label, "compiled in the tab");
+  const github = (runs) => passSummary({ backend: "github", passes: [{ pass: 1, runs }] });
+  eq("GitHub's latexmk runs, counted", github(2).label, "2 TeX runs");
+  check("said to be latexmk's", /^Latexmk, on GitHub, runs TeX until/.test(github(2).why), github(2).why);
+  eq("latexmk with nothing to run", github(0).label, "no TeX run");
+  check("says nothing changed", /found nothing changed/.test(github(0).why), github(0).why);
+  eq("latexmk's output not read", github(null).label, "built on GitHub");
 }
 
 console.log(`\n${passed} passed, ${failed} failed`);

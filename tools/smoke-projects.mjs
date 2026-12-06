@@ -937,6 +937,12 @@ async function run() {
   // The URL's branch, not the top bar's line: that one is empty when the
   // branch reads as the title, and the status bar showed nothing then.
   record("the branch is the project's", await page(`document.querySelector("#sbBranch span").textContent === new URLSearchParams(location.search).get("branch") && !document.getElementById("sbBranch").hidden`));
+  // And a click opens its project folder on the host's site, in a new tab.
+  record("the branch opens its project folder on the host's site, in a new tab",
+    await waitFor("branch link", `(() => { const a = document.getElementById("sbBranch"); const b = new URLSearchParams(location.search).get("branch");
+      return a.tagName === "A" && a.href.endsWith("/tree/" + b.split("/").map(encodeURIComponent).join("/") + "/project") &&
+        a.target === "_blank" && /noopener/.test(a.rel) && /^Open the project's files on /.test(a.title); })()`, 5000),
+    await page(`document.getElementById("sbBranch").href + " | " + document.getElementById("sbBranch").title`));
   // Who can read the repository, beside the title: the in-memory host's
   // repository is private. A public one is drawn in the warning colour,
   // shown for a moment here for the contrast audit, both themes.
@@ -959,6 +965,17 @@ async function run() {
     await page(`document.getElementById("searchCount").textContent`));
   await page(`(() => { const s = document.getElementById("pdfSearch"); s.value = ""; s.dispatchEvent(new Event("input")); })()`);
   record("cleared, it goes, and the gap with it", await waitFor("count cleared", `getComputedStyle(document.getElementById("searchCount")).display === "none"`, 3000) && (await gap()) <= 6);
+  // Searched as it is typed, no Enter: two characters, a pause, the matches
+  // highlighted. One character searches nothing and takes the highlights away.
+  const typeSearch = (value) => page(`(() => { const s = document.getElementById("pdfSearch"); s.value = ${JSON.stringify(value)}; s.dispatchEvent(new Event("input")); })()`);
+  await typeSearch("in");
+  record("typing in the PDF's search highlights the matches, with no Enter",
+    await waitFor("typed search", `/^\\d+ \\/ \\d+$/.test(document.getElementById("searchCount").textContent) && document.querySelectorAll("#pdfpages .pdfhit").length > 0 && document.querySelectorAll("#pdfpages .pdfhit.current").length > 0`, 5000),
+    await page(`document.getElementById("searchCount").textContent + " | " + document.querySelectorAll("#pdfpages .pdfhit").length + " boxes"`));
+  await typeSearch("i");
+  record("one character searches nothing, and the highlights go",
+    await waitFor("short search", `document.querySelectorAll("#pdfpages .pdfhit").length === 0 && getComputedStyle(document.getElementById("searchCount")).display === "none"`, 3000));
+  await typeSearch("");
   // The Compile button's arrow turns while a compile runs: the button as
   // compileButton(true) leaves it (Stop, not primary), then as it ends.
   const spinning = () => page(`document.getAnimations().some((a) => a.animationName === "compile-spin" && a.playState === "running")`);
@@ -1098,8 +1115,12 @@ async function run() {
   record("the machine says what it is", await page(`(() => { const m = document.getElementById("sbMachine"); return !m.hidden && m.textContent.trim() === ({ off: "Machine off", starting: "Machine starting", on: "Machine on" })[document.documentElement.dataset.machine]; })()`));
   record("where and how Compile builds", await waitFor("compile setup", `(() => { const t = document.getElementById("sbCompile").textContent; return t.includes(document.getElementById("compiler").selectedOptions[0].textContent.replace(/\\s*\\(.*\\)$/, "")) && t.endsWith(document.getElementById("mainDoc").value); })()`, 3000),
     await page(`document.getElementById("sbCompile").textContent`));
-  record("the last compile's passes, each in its tooltip",
-    await page(`(() => { const p = document.getElementById("sbPasses"); return !p.hidden && /pass/.test(p.textContent) && /pass 1/.test(p.title); })()`),
+  // The count as the engine ran it, why that many first in the tooltip,
+  // then each row: "1 pass" alone read as a setting of one pass.
+  record("the last compile's passes, why that many, then each in its tooltip",
+    await page(`(() => { const p = document.getElementById("sbPasses"); const [why, rows] = p.title.split("\\n\\n");
+      return !p.hidden && /^(\\d+ (pass|passes|TeX runs?)|up to date|no TeX run)$/.test(p.textContent) &&
+        /enough|Stopped|runs TeX|Nothing changed|found nothing/.test(why || "") && /pass 1|in the tab|on GitHub|up to date/.test(rows || ""); })()`),
     await page(`document.getElementById("sbPasses").textContent + " | " + document.getElementById("sbPasses").title`));
   await page(`(() => { const v = window.__smoke.view; const l = v.state.doc.line(Math.min(5, v.state.doc.lines)); v.dispatch({ selection: { anchor: l.from + Math.min(2, l.length) } }); v.focus(); document.getElementById("editor").dispatchEvent(new KeyboardEvent("keyup", { bubbles: true })); return true; })()`);
   record("the cursor's line and column", await waitFor("cursor", `/^Ln 5, Col 3$/.test(document.getElementById("sbCursor").textContent)`, 3000),

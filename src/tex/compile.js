@@ -140,6 +140,9 @@ import { decodeCaretEscapes } from "./bibtex8.js";
  *   dvi: Uint8Array|null,
  *   synctex: Object|null,
  *   converged: boolean,
+ *   stopped: "settled"|"unresolved"|"error"|"ceiling", why the passes
+ *     stopped: nothing owed, only references no pass can resolve, an error
+ *     (another pass prints it again), or `maxPasses`
  *   format: {used: boolean, rejected: boolean},
  *   programs: Array<Object>, what the machine has of the programs a failed
  *     compile ran through shell escape (shellPrograms() in files.js)
@@ -341,6 +344,10 @@ export async function compile(run, emulator, {
   // Whether the passes stopped because nothing was owed -- another would
   // print the same -- and not at an error or the ceiling.
   let fixed = false;
+  // And which of those it was, for the page to say beside the passes'
+  // count: one pass is the usual answer when the last compile's files were
+  // already right, and the count alone read as if only one ever ran.
+  let stopped = "ceiling";
 
   for (let pass = 1; pass <= maxPasses; pass++) {
     rerun = false;
@@ -402,7 +409,7 @@ export async function compile(run, emulator, {
     // A hard error does not clear by rerunning: the same missing backslash is
     // missing on every pass. Show it now rather than spending three more
     // passes to confirm the compiler is consistent about it.
-    if (log.errors.length) break;
+    if (log.errors.length) { stopped = "error"; break; }
 
     // The digest of the .aux this pass wrote, when a question below already
     // asked for it; undefined when nothing has asked yet. And the read-back
@@ -469,6 +476,7 @@ export async function compile(run, emulator, {
 
     if (!rerun && settled(log, { citationsFinal })) {
       fixed = true;
+      stopped = "settled";
       break;
     }
     if (pass === maxPasses) break;
@@ -488,6 +496,7 @@ export async function compile(run, emulator, {
           citations: citationsFinal ? [] : log.citations.map((c) => c.name)
         });
         fixed = true;
+        stopped = "unresolved";
         break;
       }
     }
@@ -637,6 +646,7 @@ export async function compile(run, emulator, {
     tools,
     stale,
     converged: settled(log),
+    stopped,
     format: formatOutcome,
     programs,
     digest,
@@ -653,6 +663,60 @@ export async function compile(run, emulator, {
  * on the rare one with nothing changed.
  */
 export const DIGEST_AFTER_MS = 30000;
+
+const plural = (n, one, many = `${one}s`) => `${n} ${n === 1 ? one : many}`;
+
+/**
+ * How many times a compile ran TeX, and why that many, for the status bar
+ * and its tooltip. Every engine runs TeX until another run would print the
+ * same, so a recompile after an edit is usually one run: the files the last
+ * compile left (.aux, .toc, .bbl) are already right. Shown as "1 pass" with
+ * nothing said, it read as a setting of one pass. And the tab's and GitHub's
+ * compiles were shown as one row named "pass 1" whatever they ran: BusyTeX
+ * counts its engine runs (`runs`, and those left out as repeats, `skipped`),
+ * and latexmk says its own (latexmkRuns() in actions.js).
+ *
+ * @returns {{label: string, why: string}}
+ */
+export function passSummary(result) {
+  const scratch = " Clean compiles from scratch.";
+  if (result.upToDate) {
+    return { label: "up to date", why: "Nothing changed since the last compile: its PDF is shown, and no pass ran." + scratch };
+  }
+  const first = (result.passes || [])[0] || {};
+  if (result.backend === "busytex" || result.backend === "github") {
+    const runs = Number.isInteger(first.runs) ? first.runs : null;
+    const who = result.backend === "busytex" ? "BusyTeX, in this tab," : "latexmk, on GitHub,";
+    if (runs === null) {
+      return { label: result.backend === "busytex" ? "compiled in the tab" : "built on GitHub",
+        why: `${who[0].toUpperCase()}${who.slice(1, -1)} runs TeX as many times as the document needs.` };
+    }
+    if (runs === 0) {
+      return { label: "no TeX run", why: `${who.slice(0, -1)} found nothing changed since the last build, so TeX did not run.` };
+    }
+    const skipped = Number.isInteger(first.skipped) && first.skipped > 0
+      ? ` It left out ${plural(first.skipped, "run")} that would have repeated the one before.` : "";
+    const enough = runs === 1 ? " One was enough: the files the last compile left were already right." : "";
+    return { label: plural(runs, "TeX run"),
+      why: `${who[0].toUpperCase()}${who.slice(1)} runs TeX until another run would print the same.${enough}${skipped}${runs === 1 ? scratch : ""}` };
+  }
+  const n = (result.passes || []).length;
+  const label = plural(n, "pass", "passes");
+  switch (result.stopped) {
+    case "settled":
+      return { label, why: n === 1
+        ? "One pass was enough: the files the last compile left (.aux, .toc, .bbl) were already right, so another would print the same PDF." + scratch
+        : `Stopped after ${label}: the last one changed nothing another pass would read.` };
+    case "unresolved":
+      return { label, why: `Stopped after ${label}: what is still undefined (a \ref to a label that does not exist, a key the .bib lacks) no further pass can resolve.` };
+    case "error":
+      return { label, why: `Stopped after ${label} at the errors: another pass would print them again.` };
+    case "ceiling":
+      return { label, why: `Stopped at the most passes a compile runs (${n}); compile again if references still look out of date.` };
+    default:
+      return { label, why: "" };
+  }
+}
 
 /** The TeX tree's package databases: an install moves them, and what a compile finds. */
 const DIGEST_TREE = [TL_LOCAL_DB, "/usr/share/texmf-dist/ls-R"];

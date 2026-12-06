@@ -29,7 +29,7 @@ import { publish, escapeHtml } from "../src/core/publish.js";
 import { PROFILE, ROOTFS_URL, ROOTFS_NAME, IMAGE, baseGeometry, bootState, COMPILERS, DEFAULT_COMPILER, checkJob } from "../src/tex/profile.js";
 import * as texFiles from "../src/tex/files.js";
 import * as projectModule from "../src/tex/project.js";
-import { compile, upToDate, DIGEST_AFTER_MS } from "../src/tex/compile.js";
+import { compile, upToDate, passSummary, DIGEST_AFTER_MS } from "../src/tex/compile.js";
 import * as preambleModule from "../src/tex/preamble.js";
 import { EditJournal, idbJournalStore } from "../src/tex/journal.js";
 import { busytexCompiler, driverFor, ASSETS as BUSYTEX_ASSETS } from "../src/tex/busytex.js";
@@ -53,7 +53,7 @@ import { labelsFromAux, plan as xrefPlan } from "../src/tex/xref.js";
 import { ContainerCache, idbContainerStore, indexDigest } from "../src/tex/container-cache.js";
 import { ENGINES, COMPILERS as PROJECT_COMPILERS, mainName, updateMeta, setSettings } from "../src/tex/meta.js";
 import { shellEscapeNotes, machineReason, engineMismatch, parse as parseTexLog } from "../src/tex/log.js";
-import { ActionsBuilder, BuildError, supportsActions, WORKFLOW_PATH, LEGACY_WORKFLOW_PATH, pdfRefProblem } from "../src/tex/actions.js";
+import { ActionsBuilder, BuildError, supportsActions, WORKFLOW_PATH, LEGACY_WORKFLOW_PATH, pdfRefProblem, latexmkRuns } from "../src/tex/actions.js";
 import { chktexCommand, parseChktex, REPORT_ON_DISK } from "../src/tex/lint.js";
 import { SyncPlanner } from "../src/tex/syncplan.js";
 import {
@@ -5415,7 +5415,7 @@ async function runCompile({ onlyIfCurrent = false } = {}) {
         compiler: "github",
         backend: "github",
         engine: compiler,
-        passes: [{ pass: 1, ms: runner.compile ?? ms, code }],
+        passes: [{ pass: 1, ms: runner.compile ?? ms, code, runs: latexmkRuns(out.latexmk) }],
         // latexmk's account of its passes and tools, then TeX's own log.
         rawLog: `${out.latexmk}\n${out.log}`,
         log: parsed,
@@ -6351,10 +6351,19 @@ function showPasses(result) {
     row.innerHTML = `<span>up to date</span><b>${(result.totalMs / 1000).toFixed(1)} s</b><span>no pass</span>`;
     el.appendChild(row);
   }
+  // How many times TeX ran and why that many (passSummary()): the status
+  // bar's count and its tooltip, and this list's on the classic page. The
+  // tab's and GitHub's compiles are one row each, named for where they ran
+  // and counting their own TeX runs; it said "pass 1" whatever they ran.
+  const summary = passSummary(result);
+  el.dataset.summary = summary.label;
+  el.dataset.why = summary.why;
+  el.title = summary.why;
+  const whole = result.backend === "busytex" ? "in the tab" : result.backend === "github" ? "on GitHub" : null;
   for (const p of result.passes) {
     const row = document.createElement("div");
     row.className = "p";
-    row.innerHTML = `<span>pass ${p.pass}</span><b>${(p.ms / 1000).toFixed(1)} s</b>` +
+    row.innerHTML = `<span>${whole ? `${whole}, ${summary.label}` : `pass ${p.pass}`}</span><b>${(p.ms / 1000).toFixed(1)} s</b>` +
                     `<span>exit ${p.code}</span>`;
     el.appendChild(row);
   }
@@ -6980,9 +6989,24 @@ $("pdfSearch").addEventListener("keydown", (event) => {
   event.preventDefault();
   searchFromBox(event.shiftKey ? -1 : 1);
 });
+// Searched as it is typed, once typing pauses (SEARCH_TYPING_MS), as a
+// browser's find bar does; it waited for Enter. From two characters: one
+// letter matches most of a page, which is a scroll to nowhere and a page
+// of boxes. Enter and the arrows still step through the matches.
+const SEARCH_TYPING_MS = 250;
+const SEARCH_MIN_CHARS = 2;
+let searchTimer = null;
 $("pdfSearch").addEventListener("input", () => {
-  // Cleared: the highlights go with it.
-  if (!$("pdfSearch").value) { viewer.query = ""; viewer.matches = []; viewer.matchIndex = -1; drawHits(); }
+  clearTimeout(searchTimer);
+  const query = $("pdfSearch").value;
+  if (query.trim().length < SEARCH_MIN_CHARS) {
+    // Cleared, or too short to search: the highlights go.
+    if (viewer.query) { viewer.query = ""; viewer.matches = []; viewer.matchIndex = -1; drawHits(); }
+    return;
+  }
+  searchTimer = setTimeout(() => {
+    if ($("pdfSearch").value === query && query !== viewer.query) runSearch(query).catch(report);
+  }, SEARCH_TYPING_MS);
 });
 $("searchNext").addEventListener("click", () => searchFromBox(1));
 $("searchPrev").addEventListener("click", () => searchFromBox(-1));

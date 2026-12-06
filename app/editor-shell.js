@@ -1142,6 +1142,25 @@ const showBranch = () => {
 new MutationObserver(showBranch).observe($("projBranch"), { childList: true, characterData: true, subtree: true });
 showBranch();
 
+// A click on the branch opens its project folder on the host's website, in
+// a new tab (branchPage() in src/host/adapter.js): the branch's top level is
+// mostly the machine's chunk objects. Only once tex.js has said which host
+// the project is on ("rrd-session"); until then the name is plain text. A
+// private repository's page opens for whoever can already read it.
+document.addEventListener("rrd-session", (event) => {
+  const { host, branch: name } = event.detail || {};
+  const link = $("sbBranch");
+  let href = null;
+  try { href = host && typeof host.branchPage === "function" && name ? host.branchPage(name, "project") : null; } catch { href = null; }
+  if (!href) {
+    link.removeAttribute("href");
+    link.title = "The project's branch";
+    return;
+  }
+  link.href = href;
+  link.title = `Open the project's files on ${new URL(href).host}: branch ${name}, in a new tab`;
+});
+
 // Who can read the repository, beside the branch: tex.js sets it on the
 // root element from what the host answered when it connected.
 const VISIBILITY = {
@@ -1232,14 +1251,16 @@ $("sbCompile").addEventListener("click", (event) => {
   $("compileMenuBtn").click();
 });
 
-// The last compile's passes, summed up; each on its own line in the tooltip.
+// The last compile's passes, summed up as tex.js counts them
+// (passSummary(): passes on the machine, TeX runs in the tab and on GitHub),
+// and in the tooltip why that many, then each row on its own line.
 new MutationObserver(() => {
-  const rows = [...$("passes").querySelectorAll(".p")].map((row) => row.textContent.replace(/\s+/g, " ").trim());
-  const passes = rows.filter((row) => /^pass \d/.test(row)).length;
+  const list = $("passes");
+  const rows = [...list.querySelectorAll(".p")].map((row) => row.textContent.replace(/\s+/g, " ").trim());
   $("sbPasses").hidden = !rows.length;
-  $("sbPasses").textContent = passes ? `${passes} pass${passes === 1 ? "" : "es"}` : rows[0] || "";
-  $("sbPasses").title = rows.join("\n");
-}).observe($("passes"), { childList: true, subtree: true });
+  $("sbPasses").textContent = list.dataset.summary || rows[0] || "";
+  $("sbPasses").title = [list.dataset.why, rows.join("\n")].filter(Boolean).join("\n\n");
+}).observe($("passes"), { childList: true, subtree: true, attributes: true, attributeFilter: ["data-summary", "data-why"] });
 
 new MutationObserver(() => { if (booted()) opened(); })
   .observe($("switch"), { attributes: true, attributeFilter: ["disabled"] });

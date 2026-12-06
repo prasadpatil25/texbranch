@@ -262,6 +262,8 @@ export class ForgejoHost extends Host {
 
   accessPage() { return `${this.webBase()}/${this.owner}/${this.repo}/settings/collaboration`; }
 
+  webPath(branch) { return `src/branch/${branch}`; }
+
   async readTree(treeIsh) {
     // The recursive listing comes in pages, a server setting deep (1,000
     // entries by default), and says how many entries the whole tree has. A

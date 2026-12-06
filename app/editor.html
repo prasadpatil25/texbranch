@@ -717,8 +717,11 @@ button.link { border: 0; background: none; padding: 0; color: var(--accent); fon
   max-width: 320px; overflow: hidden; text-overflow: ellipsis;
 }
 .statusbar .sb-item[hidden], .statusbar .sb-item:empty { display: none; }
-.statusbar button.sb-item { cursor: pointer; }
-.statusbar button.sb-item:hover { background: var(--chrome-hover); }
+.statusbar button.sb-item, .statusbar a.sb-item[href] { cursor: pointer; }
+.statusbar button.sb-item:hover, .statusbar a.sb-item[href]:hover { background: var(--chrome-hover); }
+/* The branch opens on the host's website once tex.js has said which host. */
+.statusbar a.sb-item { text-decoration: none; }
+.statusbar a.sb-item[href]:hover span { text-decoration: underline; }
 .statusbar .sb-item .i { width: 13px; height: 13px; flex: none; }
 .statusbar .sb-err, .statusbar .sb-warn { display: inline-flex; align-items: center; gap: 3px; }
 .statusbar .sb-warn { margin-left: 6px; }
@@ -1260,7 +1263,7 @@ dialog form { text-align: right; margin-top: 8px; }
      sync, save and compile states keep the ids tex.js writes to; the rest
      the shell draws from what tex.js publishes. -->
 <footer class="statusbar" id="statusbar" aria-label="Status">
-  <span class="sb-item sb-branch" id="sbBranch" title="The project's branch" hidden><svg class="i" viewBox="0 0 24 24"><circle cx="6" cy="5" r="2"/><circle cx="6" cy="19" r="2"/><circle cx="18" cy="8" r="2"/><path d="M6 7v10M18 10c0 4-6 3-12 7"/></svg><span></span></span>
+  <a class="sb-item sb-branch" id="sbBranch" title="The project's branch" target="_blank" rel="noopener" hidden><svg class="i" viewBox="0 0 24 24"><circle cx="6" cy="5" r="2"/><circle cx="6" cy="19" r="2"/><circle cx="18" cy="8" r="2"/><path d="M6 7v10M18 10c0 4-6 3-12 7"/></svg><span></span></a>
   <button type="button" class="sb-item" id="sbSync" title="Sync: commit what this tab has not put on the branch yet"><svg class="i" viewBox="0 0 24 24"><path d="M4 12a8 8 0 0 1 14-5.3M20 12a8 8 0 0 1-14 5.3M18 3v4h-4M6 21v-4h4"/></svg><span id="syncstate" class="syncstate"></span></button>
   <button type="button" class="sb-item" id="sbMachine" hidden><span class="mdot"></span><span class="sb-text"></span></button>
   <span class="sb-item" id="sbActivity" hidden><svg class="i" viewBox="0 0 24 24"><circle cx="12" cy="8" r="3.5"/><path d="M5 20c.8-3.8 3.6-6 7-6s6.2 2.2 7 6"/></svg><span></span></span>

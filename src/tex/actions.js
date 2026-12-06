@@ -74,6 +74,23 @@ export const SOURCE = "cache";
 export function pdfRef(branch) { return `${branch}-pdf`; }
 
 /**
+ * How many times latexmk ran TeX on the compiled document, from its output
+ * (the build's latexmk.txt): null when it does not say. The file holds the
+ * label documents' runs first (the workflow's `xref`), so only the part
+ * after latexmk's last banner counts. latexmk prints "Run number N of rule
+ * 'pdflatex'" for each run of a rule, and "All targets ... are up-to-date"
+ * when it runs none; bibtex, biber and makeindex are rules of their own.
+ */
+export function latexmkRuns(text) {
+  if (typeof text !== "string" || !text) return null;
+  const banners = [...text.matchAll(/^Latexmk: This is Latexmk\b.*$/gm)];
+  const last = banners.length ? text.slice(banners[banners.length - 1].index) : text;
+  const runs = last.match(/^Run number \d+ of rule '\*?(?:pdf|xe|lua)?latex'/gm);
+  if (runs) return runs.length;
+  return /\bup-to-date\b/.test(last) ? 0 : null;
+}
+
+/**
  * Why a build of `branch` may not write `<branch>-pdf`, or null when it may:
  * the workflow force-pushes it, so a ref of that name that is not a build's
  * -- a project named "x-pdf" beside a project "x", made before the suffix

@@ -307,6 +307,8 @@ export class GitLabHost extends Host {
 
   accessPage() { return `${this.webBase()}/${this.owner}/${this.repo}/-/project_members`; }
 
+  webPath(branch) { return `-/tree/${branch}`; }
+
   async readTree(ref) {
     // The tree comes 100 entries a page, and a machine of a few hundred live
     // chunks already needs several. GitHub answers the whole tree in one call;

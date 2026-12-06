@@ -66,8 +66,9 @@ import {
 import {
   SaveGate, DirtyPaths, Buffers, FileCopies, PendingSaves, isBinary, projectFile, placeDiagnostics,
   listDiagnostics, previewKind, guestChanges, renames, filesUnder, checkNewPath, isCompiledPdf,
-  stopProblem, rememberKey, rememberedKey
+  stopProblem, rememberKey, rememberedKey, forgetKey
 } from "../src/tex/editing.js";
+import { bridgeFetch, LINK, RESOLVER } from "../src/net/bridge.js";
 import { candidates as mainCandidates, chooseMain, needsSources, isDocument, jobOf } from "../src/tex/maindoc.js";
 import { glance } from "../src/tex/glance.js";
 
@@ -906,6 +907,7 @@ function setMachineState(value) {
     (document.getElementById("startMachine") || $("termInput")).insertAdjacentElement("afterend", stop);
   }
   showStopMachine();
+  showInternet();
   if (off) hideMachineBar();
   const bootlog = $("bootlog");
   if (off && !bootlog.textContent) {
@@ -1228,7 +1230,7 @@ function stopMachine() {
         chrootReady: false, chrootChecked: false, provisioned: false, release: undefined,
         imagePackages: undefined, imageMeta: null, warmToken: null, dmesgOwed: false,
         // The formats lived in the machine's memory (a tmpfs), the answers were its.
-        preamble: null, engines: null, fontconfigReady: false, chktex: undefined, scan: null
+        preamble: null, engines: null, fontconfigReady: false, chktex: undefined, scan: null, resolverSet: false
       });
       state.baseFormats.clear();
       copies.clear();
@@ -1333,6 +1335,76 @@ function offerMachineStop() {
 function hideMachineBar() {
   const bar = document.getElementById("machinebar");
   if (bar) bar.style.display = "none";
+}
+
+// --- the machine's way out ---------------------------------------------------------
+
+/**
+ * The machine's internet (src/net/bridge.js): v86's fetch relay ends the
+ * guest's HTTP in the page and fetches it from the tab, through the gate
+ * here. Off by default and per project, in this browser: a shared project's
+ * scripts run in the machine of whoever opens it, so nothing leaves the tab
+ * until that person says so. The switch is read per request, so it takes
+ * effect at once, machine running or not.
+ */
+const INTERNET_ON = "tex.internet";
+function internetOn() {
+  const key = projectKey();
+  try { return !!key && rememberedKey(localStorage.getItem(INTERNET_ON), key); } catch { return false; }
+}
+
+/**
+ * Put the gate in v86's adapter. Called when the emulator is built and again
+ * when its shell is up: v86 makes the adapter in its own initialization,
+ * which can finish after the constructor returns. Until then the guest has
+ * sent nothing, since nothing has asked it to.
+ */
+function gateNetwork(emulator) {
+  const adapter = emulator && emulator.network_adapter;
+  if (!adapter || adapter.gated) return;
+  adapter.fetch = bridgeFetch({
+    enabled: internetOn,
+    pageHost: location.hostname,
+    onEvent: (event) => {
+      if (event.type === "fetched") log(`internet: ${event.url} (${event.status})`);
+      else if (event.type === "refused") log(`internet: refused ${event.href}: ${event.reason}`, "warn");
+      else if (event.type === "unreachable") log(`internet: ${event.url} could not be read from this browser (${event.error}); most sites do not allow it (CORS)`, "warn");
+      else if (event.type === "off") log(`internet: the machine asked for ${event.href}, and its internet is off`, "warn");
+    }
+  });
+  adapter.gated = true;
+}
+
+/** The switch beside the terminal's input, made here so both pages have it. */
+function showInternet() {
+  let label = document.getElementById("internetSwitch");
+  if (!label) {
+    label = document.createElement("label");
+    label.id = "internetSwitch";
+    label.title = "Let this project's machine fetch http:// addresses through this browser (as https). " +
+      "Only sites that allow it answer the browser for a page (CORS); this computer and private networks never do. " +
+      "Off: nothing leaves the tab. Kept for this project in this browser.";
+    label.style.cssText = "display:inline-flex;align-items:center;gap:4px;margin-left:8px;flex:none;font-size:12px;cursor:pointer";
+    const box = document.createElement("input");
+    box.type = "checkbox";
+    box.id = "internetOn";
+    box.addEventListener("change", () => {
+      const key = projectKey();
+      if (!key) { box.checked = false; return; }
+      try {
+        const stored = localStorage.getItem(INTERNET_ON);
+        localStorage.setItem(INTERNET_ON, box.checked ? rememberKey(stored, key) : forgetKey(stored, key));
+      } catch { /* ignore */ }
+      log(box.checked
+        ? `internet on for ${currentBranch()}: the machine's http:// requests are fetched by this tab, as https; ` +
+          "only sites that allow cross-origin reads answer"
+        : `internet off for ${currentBranch()}: nothing the machine asks for leaves this tab`);
+      status(box.checked ? "The machine's internet is on." : "The machine's internet is off.", "idle");
+    });
+    label.append(box, document.createTextNode("Internet"));
+    (document.getElementById("stopMachine") || document.getElementById("startMachine") || $("termInput")).insertAdjacentElement("afterend", label);
+  }
+  document.getElementById("internetOn").checked = internetOn();
 }
 
 // --- boot ----------------------------------------------------------------------
@@ -1525,7 +1597,17 @@ $("boot").addEventListener("click", async (event) => {
     // No speaker: a TeX machine makes no sound, and v86's closes its
     // AudioContext on destroy(), which a stopped machine then touched
     // ("AudioContext is closed", stopMachine()).
-    const options = { ...bootOptions({}), memory_size: PROFILE.ramMb * 1024 * 1024, hda, disable_speaker: true };
+    const options = { ...bootOptions({}), memory_size: PROFILE.ramMb * 1024 * 1024, hda, disable_speaker: true,
+      // The way out (src/net/bridge.js): v86's fetch relay on guest/init's
+      // addresses, its fetch gated per project (gateNetwork()). The card is
+      // the one the saved machine already has; only the page's side is new.
+      // A restore keeps the saved machine's MAC address: v86 otherwise gives
+      // the card a new one while the guest's driver goes on sending from the
+      // saved one, and the card dropped every answer the relay addressed to
+      // it (measured: ARP answered, nothing received). Each tab's link is its
+      // own, so every machine having that address costs nothing.
+      preserve_mac_from_state_image: true,
+      net_device: { type: "ne2k", relay_url: "fetch", router_ip: LINK.router, vm_ip: LINK.guest } };
     if (fromState) {
       // The bytes in hand: v86's loader hands a buffer to the same restore
       // as the download of a URL (raw zstd either way), and a buffer of the
@@ -1536,6 +1618,7 @@ $("boot").addEventListener("click", async (event) => {
     }
     await emulatorLoaded;
     state.emulator = new V86(options);
+    gateNetwork(state.emulator);
     wireSerial();
     // The restored shell printed its prompt before it was saved; a newline
     // asks it for a fresh one, which is what waitForPrompt watches for.
@@ -1700,6 +1783,7 @@ $("boot").addEventListener("click", async (event) => {
     await waitForPrompt(180000);
     steps.mark("prompt");
     log(fromState ? "shell is up, restored from the image's saved machine" : "shell is up");
+    gateNetwork(state.emulator);
     stopBootLog();
     // The kernel's ring buffer joins the Boot log when that tab is opened
     // (captureDmesgOnce()): it was two commands and a read of tens of
@@ -5263,19 +5347,20 @@ function showTabOffer(on) {
  * should still hear it.
  */
 const TAB_OFFER_DECLINED = "tex.tabOfferDeclined";
-function tabOfferKey() {
+/** This project, as a per-project choice in this browser is kept under (the offer, the Internet switch). */
+function projectKey() {
   const host = state.host;
   const branch = currentBranch();
   return host && branch ? `${host.endpoint}/${host.owner}/${host.repo}#${branch}` : null;
 }
 function tabOfferDeclined() {
-  const key = tabOfferKey();
+  const key = projectKey();
   try { return !!key && rememberedKey(localStorage.getItem(TAB_OFFER_DECLINED), key); } catch { return false; }
 }
 
 $("tryWasmNo").addEventListener("click", () => {
   showTabOffer(false);
-  const key = tabOfferKey();
+  const key = projectKey();
   try { if (key) localStorage.setItem(TAB_OFFER_DECLINED, rememberKey(localStorage.getItem(TAB_OFFER_DECLINED), key)); } catch { /* ignore */ }
   log("compiles stay on the machine; this project is not offered the tab's engine again in this browser " +
       "(the engine menu still has it)");
@@ -8299,6 +8384,16 @@ async function runTerminalCommand(line) {
     $("termInput").placeholder = "running… — Ctrl+C interrupts";
     // Sync unmounts the chroot's kernel mounts; put them back before using it.
     if (!state.chrootReady) await ensureChroot();
+    // The chroot's resolver is the router, where v86 answers DNS
+    // (src/net/bridge.js). Written whether or not the internet is on: off, a
+    // name that resolves reaches the gate and is told why, where one that
+    // does not was "bad address". Asked once a boot, written only if the
+    // disk's line differs: a disk change once per machine.
+    if (!state.resolverSet) {
+      const conf = `${fsModule.MOUNTPOINT}/etc/resolv.conf`;
+      await guestRun(`grep -qx '${RESOLVER}' ${conf} 2>/dev/null || echo '${RESOLVER}' > ${conf}`);
+      state.resolverSet = true;
+    }
     // Sent on the console rather than through alpine.inside(): a run the user
     // can interrupt has to end when the interrupt lands, and the `rc=` marker
     // never comes once Ctrl+C has killed the line that would have printed it.

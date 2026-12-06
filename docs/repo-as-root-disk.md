@@ -1,6 +1,6 @@
 # Repo as Root Disk
 
-The engine under [TeXBranch](../README.md), and the artifact for its paper.
+The engine under [TeXBranch](../README.md).
 This was the repository's README until the app took that place; every
 command below still runs from the repository's root. The engine's own
 names keep `rrd` (the `rrd-*` branches, the `rrd.*` storage keys, the guest's
@@ -11,9 +11,8 @@ guest's dirty block set becomes a commit, so a machine's state has a version
 history and can be rebuilt on any device from a reference alone. There is no
 server: a static page, the user's repository, and the user's browser.
 
-This is the artifact for a paper of the same name, which is under review. The
-manuscript is not distributed here; this repository is the code, the harnesses
-and the data behind its measurements.
+This repository is the code, the measurement harnesses and the data behind
+its measurements.
 
 The engine does not know what a browser is. The contract it needs from a device
 is five operations wide, and there are three implementations of it: in memory
@@ -94,16 +93,14 @@ repository is the Repository panel, and needs a token.
 ## Requirements
 
 Node 20 or newer (developed on 22). No build step, no bundler, no framework.
-Python 3 for the static server. A TeX installation only if you want to rebuild
-the paper. 
+Python 3 for the static server.
 
-## Reproducing the paper
+## Measurements
 
 Everything below runs from the repository root. The three that need no
-credentials are the ones to start with, and they cover the paper's central
-claims.
+credentials are the ones to start with, and they cover the central results.
 
-| Claim in the paper | Command | Needs a token |
+| Result | Command | Needs a token |
 |---|---|---|
 | Restore cost is the live set plus three requests, constant in history | `node src/analysis/restore-scaling.mjs` | no |
 | Write amplification and the chunk-size trade-off | `node src/analysis/report.mjs traces/mke2fs-256mb.json` | no |
@@ -115,7 +112,7 @@ claims.
 `restore-scaling.mjs` runs 120 sequential syncs against an in-process host that
 counts every request. The second half of its table is the result: the live set
 stops growing while the history and the repository keep growing, and the restore
-column stays flat. It emits LaTeX, which is what the paper's table is made of.
+column stays flat. It emits the table as LaTeX.
 
 `report.mjs` reads a captured write trace and reports what each chunk size would
 have cost. `traces/mke2fs-256mb.json` is a real capture of `mke2fs` on a 256 MB
@@ -304,8 +301,8 @@ then open `/app/`. Nothing else is needed: the emulator, its wasm, the BIOS and
 the ISO are all committed, and a blank disk is built in the tab rather than
 downloaded, so no disk image is fetched at all.
 
-`spike-b/` and `spike-c/` are earlier prototypes, kept because the paper refers
-to their measurements. Those two still load a blank image from disk, so if you
+`spike-b/` and `spike-c/` are earlier prototypes, kept for their
+measurements. Those two still load a blank image from disk, so if you
 want to run them, create the zeros they expect:
 
 ```
@@ -1072,7 +1069,7 @@ app/callback.html    where a sign-in comes back to: the client's address, on the
 tools/idp-login.mjs  the client half: a real login, in one command
 idp-test/       its JWKS and discovery document, served by the static host
 src/ui/         terminal renderer and keyboard mapping
-src/analysis/   the measurement harnesses behind the paper's tables
+src/analysis/   the measurement harnesses behind the tables above
 src/tex/        the LaTeX app's engine-side pieces: project lane, compile chain,
                 and the WASM engine lane (busytex.js over the TL2026 packs
                 beside the TeX image; a Tectonic lane before it, removed)

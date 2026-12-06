@@ -2,7 +2,7 @@
 
 Instructions for working in this repository. Read this before touching code.
 `README.md` explains the app (TeXBranch) to its users, and `docs/repo-as-root-disk.md` the
-engine and the paper's artifact and how to run them by hand; this file is
+engine and its measurements and how to run them by hand; this file is
 the operating manual: what the invariants are, how to verify a change, and the
 things that have already gone wrong once.
 
@@ -80,7 +80,7 @@ src/tex/           project.js (the project lane), merge.js (the three-way
                   containers when no machine unpacks them; container-worker
                   runs it off the page's thread)
 src/ui/           terminal renderer and keyboard mapping
-src/analysis/     measurement harnesses behind the paper's tables (some need tokens)
+src/analysis/     measurement harnesses behind the engine's tables (some need tokens)
 app/projects.html+projects.js  the starting page: GitHub sign-in through the
                   bridge or a token (each host's sign-up linked; the
                   token's way folded while GitHub's sign-in is offered,
@@ -130,7 +130,7 @@ spikes/tex/       TeX image pipeline: prepare.mjs, tlnet.mjs (the TeX Live 2026
                   Font Awesome 5 APKs (test-tex-busytex reads Lato's faces from it)
 texs/             sample documents baked into the TeX image's /project;
                   local only (ignored, not in the repository: some are
-                  personal or the paper's), so suites that read them skip
+                  personal), so suites that read them skip
                   without them and the smoke tests' --resume, --rrd and the
                   like need them in place
 tools/            bridge.mjs (loopback reach into a machine), fake-github.mjs;
@@ -146,7 +146,7 @@ traces/, spikes/*.csv   captured measurements; do not regenerate casually
 vendor/           redistributed third-party material; see NOTICE, keep licenses;
                   fonts/ the pages' fonts (Archivo, IBM Plex), served with the app
                   rather than from Google Fonts, fonts.css their rules
-paper/            the manuscript, gitignored, under review -- never publish or move it
+paper/            local only, gitignored -- never publish or move it
 ```
 
 ## Environment and commands

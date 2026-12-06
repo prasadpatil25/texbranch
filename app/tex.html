@@ -637,6 +637,7 @@ pre.term .cur { background: var(--accent); color: var(--bg); }
         <option value="lualatex">LuaLaTeX</option>
       </select>
       <button id="tryWasm" class="hint" hidden title="Compile this document with BusyTeX: TeX Live 2026's own pdfTeX and XeTeX as WebAssembly, in this tab, many times faster than the machine's emulated processor on a heavy document. Its first use downloads about 340 MB, which the browser keeps. It has no shell escape and no cross-document references; the engine menu goes back to the machine.">Compile in the tab</button>
+      <button id="tryWasmNo" class="hint" hidden title="Keep compiling on the machine: this project is not offered the tab's engine again in this browser (the engine menu still has it)" aria-label="Keep compiling on the machine">&times;</button>
       <label for="autoCompile" style="color:var(--ink-3);font-size:11px;display:flex;align-items:center;gap:3px" title="Compile by itself after each pause in typing, once the edit is saved. Off by default: a compile here takes tens of seconds and holds the machine while it runs.">
         <input type="checkbox" id="autoCompile" disabled style="margin:0">auto
       </label>

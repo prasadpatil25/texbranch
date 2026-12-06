@@ -65,7 +65,8 @@ import {
 } from "../src/tex/viewer.js";
 import {
   SaveGate, DirtyPaths, Buffers, FileCopies, PendingSaves, isBinary, projectFile, placeDiagnostics,
-  listDiagnostics, previewKind, guestChanges, renames, filesUnder, checkNewPath, isCompiledPdf
+  listDiagnostics, previewKind, guestChanges, renames, filesUnder, checkNewPath, isCompiledPdf,
+  stopProblem, rememberKey, rememberedKey
 } from "../src/tex/editing.js";
 import { candidates as mainCandidates, chooseMain, needsSources, isDocument, jobOf } from "../src/tex/maindoc.js";
 import { glance } from "../src/tex/glance.js";
@@ -450,11 +451,15 @@ function startBusytexPreload() {
 
 $("engineKind").addEventListener("change", () => {
   // The offer of the tab's engine is answered, whichever way (offerTab()).
-  $("tryWasm").hidden = true;
+  showTabOffer(false);
   try { localStorage.setItem("tex.engineKind", engineKind()); } catch { /* ignore */ }
   applyEngineKind();
   preloadBusytex();
   state.wantGithubEngine = engineKind() === "github";
+  // A running machine Compile no longer needs is offered a stop (stopMachine()).
+  showStopMachine();
+  if (engineKind() === "machine") hideMachineBar();
+  else offerMachineStop();
   // Another engine compiles on the machine or reads the project from its disk.
   if (branchMode() && engineKind() === "machine") needMachine("the machine's compiler").catch(report);
   if (engineKind() === "wasm") {
@@ -820,11 +825,13 @@ function currentBranch() {
   return state.branchSession ? state.branchSession.branch : null;
 }
 
-async function openBranchSession(seen) {
+async function openBranchSession(seen, { open = null, carry = {} } = {}) {
   const branch = seen.branch;
   const session = { branch, glance: seen, edits: new Map(), files: new Set(seen.files) };
   state.branchSession = session;
-  state.project = { index: new Map(seen.ids), dirty: new DirtyPaths(), note: null, known: true, recorded: null };
+  // `carry`: what a stopped machine had seen of the branch (stopMachine()),
+  // so the first check after it does not read the branch again for nothing.
+  state.project = { index: new Map(seen.ids), dirty: new DirtyPaths(), note: null, known: true, recorded: null, ...carry };
   state.syncable = false;
   state.files = seen.files.slice();
   state.mainDoc = seen.main;
@@ -848,8 +855,8 @@ async function openBranchSession(seen) {
   termPlaceholder();
   renderMainSelect();
   renderTree();
-  await openFile(seen.main ?? seen.files.find((f) => /\.tex$/i.test(f)) ?? seen.files[0]);
-  const compiles = engineKind() === "wasm" ? "this tab compiles them (BusyTeX)" : "GitHub compiles them";
+  await openFile((open && session.files.has(open) ? open : null) ?? seen.main ?? seen.files.find((f) => /\.tex$/i.test(f)) ?? seen.files[0]);
+  const compiles =engineKind() === "wasm" ? "this tab compiles them (BusyTeX)" : "GitHub compiles them";
   log(`opened ${branch} without its machine: the editor works on the branch's ${seen.files.length} project ` +
       "file" + (seen.files.length === 1 ? "" : "s") + `, ${compiles}, and the machine starts when something ` +
       "needs it (the terminal, the machine's own compiler)", "ok");
@@ -885,6 +892,21 @@ function setMachineState(value) {
     $("termInput").insertAdjacentElement("afterend", start);
   }
   if (start) start.hidden = !off;
+  if (!document.getElementById("stopMachine")) {
+    const stop = document.createElement("button");
+    stop.id = "stopMachine";
+    stop.type = "button";
+    stop.className = "btn";
+    stop.textContent = "Stop the machine";
+    stop.title = "Sync the machine's disk to the branch, then carry on without it: Compile runs where the engine says, " +
+      "this tab gets back about a gigabyte of memory, and the project's lease is free. A command here starts it again.";
+    stop.style.cssText = "margin-left:8px;flex:none";
+    stop.hidden = true;
+    stop.addEventListener("click", () => { stopMachine().catch(report); });
+    (document.getElementById("startMachine") || $("termInput")).insertAdjacentElement("afterend", stop);
+  }
+  showStopMachine();
+  if (off) hideMachineBar();
   const bootlog = $("bootlog");
   if (off && !bootlog.textContent) {
     bootlog.textContent = "The machine has not started in this session. It starts when something needs it: " +
@@ -1146,6 +1168,173 @@ function needMachine(reason) {
   return state.machineStarting;
 }
 
+/**
+ * Stop the machine and carry on without it: needMachine() the other way.
+ * A machine, once started, ran until the tab closed, though with the tab's
+ * engine or GitHub's nothing but the terminal needs it: a gigabyte of the
+ * tab's memory, its CPU at the prompt, and the lease, a commit on
+ * <branch>-lease every four minutes, keeping other tabs and devices to
+ * waiting or Take over.
+ *
+ * The disk is the only copy of what the branch does not hold, so the stop
+ * syncs first, both lanes, and refuses while anything is still owed after
+ * it (stopProblem() in src/tex/editing.js says why); the editor takes no
+ * edit meanwhile. Then the lease goes, the emulator is destroyed with what
+ * the boot learned of it, and the page is a branch session
+ * (openBranchSession()) on the project files as this tab last committed or
+ * took them: built here, not read back from the branch, whose ref reads lag
+ * its writes on GitHub (as createProjectBranch() does). The open file keeps
+ * its undo history (a branch session reopens it from the kept state), and the
+ * PDF stays. A command in the terminal starts the machine again.
+ */
+function stopMachine() {
+  if (state.machineStopping) return state.machineStopping;
+  const now = () => ({
+    engine: engineKind(), compiling: state.compiling, terminal: termBusy,
+    starting: !!state.machineStarting || !state.bootDone, leaseWait: state.leaseWait,
+    known: !!(state.project && state.project.known),
+    owed: state.project && state.project.known ? owedPaths().length : 0,
+    unsaved: state.dirty || queuedLeaveWrites.size > 0, pending: pendingSaves.size, machineOwed: planner.machineOwed
+  });
+  if (!state.booted) return Promise.resolve(false);
+  const before = stopProblem({ ...now(), owed: 0, unsaved: false, pending: 0, machineOwed: false });
+  if (before) return Promise.reject(new Error(`The machine was not stopped: ${before}.`));
+  state.machineStopping = (async () => {
+    hideMachineBar();
+    log("stopping the machine: its disk goes to the branch first, then this tab carries on without it");
+    status("Stopping the machine: syncing it first…", "idle");
+    stopWarmup();
+    if (await doSync({}) === null) throw new Error("The machine was not stopped: another writer moved the branch first.");
+    const release = await guestLock.acquire();
+    let seen, carry;
+    try {
+      const problem = stopProblem(now());
+      if (problem) throw new Error(`The machine was not stopped: ${problem}.`);
+      ({ seen, carry } = sessionFromMachine());
+      // From here the machine is gone: nothing below may refuse.
+      const lease = state.lease;
+      if (state.keeper) { state.keeper.stop(); state.keeper = null; }
+      state.lease = null;
+      clearLeaseWait();
+      planner.stop();
+      planner.machineOwed = false;
+      clearTimeout(state.saveTimer);
+      clearTimeout(state.syncTimer);
+      stopBootLog();
+      const emulator = state.emulator;
+      Object.assign(state, {
+        emulator: null, device: null, machine: null, terminal: null,
+        booted: false, bootDone: false, syncable: false,
+        chrootReady: false, chrootChecked: false, provisioned: false, release: undefined,
+        imagePackages: undefined, imageMeta: null, warmToken: null, dmesgOwed: false,
+        // The formats lived in the machine's memory (a tmpfs), the answers were its.
+        preamble: null, engines: null, fontconfigReady: false, chktex: undefined, scan: null
+      });
+      state.baseFormats.clear();
+      copies.clear();
+      try { await emulator?.destroy?.(); } catch { /* already gone */ }
+      enable(["lint", "provision"], false);
+      await lease?.release().then(
+        () => log("the machine's lease is released: another tab or device can start it now", "ok"),
+        (err) => log(`the machine's lease was not released (${err.message}); it lapses by itself within ten minutes`, "warn"));
+    } finally {
+      release();
+    }
+    try {
+      await openBranchSession(seen, { open: state.currentFile, carry });
+    } catch (err) {
+      throw new Error(`The machine is stopped, but the editor could not carry on without it (${err.message}); reload the page.`);
+    }
+    log("the machine is stopped; a command in the terminal starts it again", "ok");
+    return true;
+  })().finally(() => {
+    state.machineStopping = null;
+    showStopMachine();
+  });
+  showStopMachine();
+  return state.machineStopping;
+}
+
+/**
+ * What a branch session starts from when the machine stops: the branch's
+ * project files as this tab last committed or took them (the project
+ * index, which a sync with nothing owed leaves equal to the disk), read
+ * from the host by blob id when opened. Ids do not lag as ref reads do.
+ */
+function sessionFromMachine() {
+  const branch = currentBranch();
+  const project = state.project;
+  const ids = new Map([...project.index].filter(([path]) => projectModule.isTreePath(path) && !projectModule.isBuildOutput(path)));
+  if (!ids.size) throw new Error("The machine was not stopped: the branch has no project files yet.");
+  const files = [...ids.keys()].sort();
+  const reads = new Map();
+  const read = (path) => {
+    if (!ids.has(path)) return Promise.reject(new Error(`${path} is not in ${branch}'s project files`));
+    if (!reads.has(path)) {
+      const pending = state.host.readObject(ids.get(path));
+      pending.catch(() => reads.delete(path));
+      reads.set(path, pending);
+    }
+    return reads.get(path);
+  };
+  const main = state.mainDoc && ids.has(state.mainDoc) ? state.mainDoc : chooseMain({ files, saved: null, documents: null });
+  return {
+    seen: { branch, head: project.seenHead ?? null, machine: true, files, ids, main, read, pdf: async () => null },
+    carry: { seenHead: project.seenHead, seenTree: project.seenTree, behind: project.behind, waiting: project.waiting }
+  };
+}
+
+/** Stop is offered while the machine runs and Compile does not need it. */
+function showStopMachine() {
+  const button = document.getElementById("stopMachine");
+  if (!button) return;
+  button.hidden = !(state.booted && state.bootDone && engineKind() !== "machine");
+  button.disabled = !!state.machineStopping;
+  button.textContent = state.machineStopping ? "Stopping…" : "Stop the machine";
+}
+
+/**
+ * The engine turned away from the machine while it runs: the machine is
+ * offered a stop, once a session, above the editor. Nothing else would say
+ * it is still running for nothing.
+ */
+function offerMachineStop() {
+  if (state.stopOffered || !state.booted || !state.bootDone || engineKind() === "machine") return;
+  state.stopOffered = true;
+  let bar = document.getElementById("machinebar");
+  if (!bar) {
+    bar = document.createElement("div");
+    bar.id = "machinebar";
+    bar.setAttribute("role", "status");
+    bar.style.cssText = "display:flex;flex-wrap:wrap;align-items:center;gap:8px;padding:6px 10px;font-size:12.5px;" +
+      "background:var(--accent-soft, var(--surface-2));color:var(--ink);border-bottom:1px solid var(--rule-soft)";
+    const span = document.createElement("span");
+    span.style.cssText = "flex:1;min-width:12em";
+    span.textContent = "The machine is still running, though Compile no longer uses it. Stopping it syncs it to the " +
+      "branch and gives this tab back about a gigabyte of memory; a command in the terminal starts it again.";
+    const stop = document.createElement("button");
+    stop.id = "machineBarStop";
+    stop.type = "button";
+    stop.className = "btn";
+    stop.textContent = "Stop the machine";
+    stop.addEventListener("click", () => { stopMachine().catch(report); });
+    const keep = document.createElement("button");
+    keep.id = "machineBarKeep";
+    keep.type = "button";
+    keep.className = "btn";
+    keep.textContent = "Keep it running";
+    keep.addEventListener("click", hideMachineBar);
+    bar.append(span, stop, keep);
+    $("editorpane").insertBefore(bar, $("recoverbar"));
+  }
+  bar.style.display = "flex";
+}
+
+function hideMachineBar() {
+  const bar = document.getElementById("machinebar");
+  if (bar) bar.style.display = "none";
+}
+
 // --- boot ----------------------------------------------------------------------
 
 /**
@@ -1333,7 +1522,10 @@ $("boot").addEventListener("click", async (event) => {
     });
     if (!fromState) stateFetch.abort();
     steps.mark("state");
-    const options = { ...bootOptions({}), memory_size: PROFILE.ramMb * 1024 * 1024, hda };
+    // No speaker: a TeX machine makes no sound, and v86's closes its
+    // AudioContext on destroy(), which a stopped machine then touched
+    // ("AudioContext is closed", stopMachine()).
+    const options = { ...bootOptions({}), memory_size: PROFILE.ramMb * 1024 * 1024, hda, disable_speaker: true };
     if (fromState) {
       // The bytes in hand: v86's loader hands a buffer to the same restore
       // as the download of a URL (raw zstd either way), and a buffer of the
@@ -2261,7 +2453,9 @@ const guestRun = serialize(makeRunner({
     state.emulator.serial0_send(text);
   },
   tail: () => (state.terminal ? state.terminal.tail : ""),
-  reset: () => { if (state.terminal) state.terminal.resetTail(); }
+  reset: () => { if (state.terminal) state.terminal.resetTail(); },
+  // A command the stopped machine never answered fails, not the next machine's boot (stopMachine()).
+  guest: () => state.emulator
 }));
 
 // One operation at a time, over and above one command at a time: a compile,
@@ -2961,6 +3155,9 @@ const editorExtensions = [
   spellCompartment.of(spellExtension()),
   wrapCompartment.of(wrapExtension()),
   shellCompartment.of([]),
+  // No edit while the machine stops (stopMachine()): its disk has been
+  // synced, and a keystroke now would reach neither it nor the session.
+  EditorState.changeFilter.of(() => !state.machineStopping),
   placeholder("Connect, boot, and the project appears here."),
   EditorView.updateListener.of((update) => {
     // Another writer's version put into the open file (showIncoming()) is
@@ -5037,19 +5234,55 @@ function busytexServed() {
 }
 
 async function offerTab(result, compiler) {
-  if (tabOffer.made || engineKind() !== "machine" || !driverFor(compiler) || !(result.totalMs > SLOW_MACHINE_MS)) return;
+  // state.slowMachineMs: the smoke test's lower threshold, as state.digestAfterMs is.
+  if (tabOffer.made || engineKind() !== "machine" || !driverFor(compiler) ||
+      !(result.totalMs > (state.slowMachineMs ?? SLOW_MACHINE_MS))) return;
   const shelled = (result.log.shell || []).some((entry) => entry.status === "executed" || entry.status === "allowed");
   if (shelled || !await busytexServed()) return;
   tabOffer.made = true;
-  $("tryWasm").hidden = false;
+  // Declined for this project in this browser (the offer's ×): not again.
+  if (tabOfferDeclined()) return;
+  showTabOffer(true);
   log(`${result.job}.tex took ${Math.round(result.totalMs / 1000)} s on the machine, whose pdfTeX runs on an ` +
       "emulated x86 processor. \"Compile in the tab\" compiles it with BusyTeX, the same TeX Live as " +
       "WebAssembly in this tab, many times faster on a document like this (its first use downloads about " +
       "340 MB, which the browser keeps)", "warn");
 }
 
+/** The offer and its ×, shown and hidden together. */
+function showTabOffer(on) {
+  $("tryWasm").hidden = !on;
+  $("tryWasmNo").hidden = !on;
+}
+
+/**
+ * The offer declined, per project, in this browser. It had no way to say
+ * no: it stayed in the PDF's toolbar for the session unless taken. Kept per
+ * project, not per browser, since the answer is usually the document's (a
+ * font or a program only the machine has), and another heavy project
+ * should still hear it.
+ */
+const TAB_OFFER_DECLINED = "tex.tabOfferDeclined";
+function tabOfferKey() {
+  const host = state.host;
+  const branch = currentBranch();
+  return host && branch ? `${host.endpoint}/${host.owner}/${host.repo}#${branch}` : null;
+}
+function tabOfferDeclined() {
+  const key = tabOfferKey();
+  try { return !!key && rememberedKey(localStorage.getItem(TAB_OFFER_DECLINED), key); } catch { return false; }
+}
+
+$("tryWasmNo").addEventListener("click", () => {
+  showTabOffer(false);
+  const key = tabOfferKey();
+  try { if (key) localStorage.setItem(TAB_OFFER_DECLINED, rememberKey(localStorage.getItem(TAB_OFFER_DECLINED), key)); } catch { /* ignore */ }
+  log("compiles stay on the machine; this project is not offered the tab's engine again in this browser " +
+      "(the engine menu still has it)");
+});
+
 $("tryWasm").addEventListener("click", () => {
-  $("tryWasm").hidden = true;
+  showTabOffer(false);
   const compiler = $("compiler").value;
   $("engineKind").value = "wasm";
   $("engineKind").dispatchEvent(new Event("change"));

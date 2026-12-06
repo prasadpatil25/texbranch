@@ -426,3 +426,57 @@ export function checkNewPath(input, files) {
   }
   return path;
 }
+
+/**
+ * Why the machine cannot be stopped now (app/tex.js stopMachine()), or null.
+ * Asked twice: before the stop's sync, from what is running, and after it,
+ * from what is still owed. Stopping destroys the emulator, and its disk is
+ * the only copy of anything the branch does not hold yet, so every way to
+ * lose work is a refusal, said in words the page shows.
+ *
+ * @param {Object} now
+ * @param {string} now.engine the engine menu's value: the machine's, "wasm" or "github"
+ * @returns {string|null}
+ */
+export function stopProblem({
+  engine, compiling = false, terminal = false, starting = false, leaseWait = null, known = true,
+  owed = 0, unsaved = false, pending = 0, machineOwed = false
+} = {}) {
+  if (engine === "machine") return "Compile runs on the machine: choose the tab or GitHub as the engine first";
+  if (starting) return "the machine is still starting";
+  // A pull that failed at boot left the branch's files unknown, and the
+  // project lane off: without the machine there would be nothing to edit.
+  if (!known) return "the branch's project files were not read when the machine started; a reload reads them again";
+  if (compiling) return "a compile is running: stop it or let it finish first";
+  if (terminal) return "a terminal command is running: Ctrl+C interrupts it";
+  if (leaseWait) return `this tab does not hold ${leaseWait.branch} (${leaseWait.holder} does), so the machine's ` +
+    "changes cannot reach the branch, and stopping would lose them";
+  if (unsaved || pending) return "an edit has not reached the machine's disk yet";
+  if (owed) return `${owed} file${owed === 1 ? " has" : "s have"} not reached the branch`;
+  if (machineOwed) return "the machine changed after the last sync";
+  return null;
+}
+
+/**
+ * A choice kept per project in this browser (the "Compile in the tab"
+ * offer declined): the stored list, as JSON text, with `key` added last.
+ * The oldest go past `limit`; stored text that is not a list starts a new
+ * one rather than failing the page.
+ */
+export function rememberKey(stored, key, limit = 50) {
+  const list = keysOf(stored).filter((k) => k !== key);
+  list.push(key);
+  return JSON.stringify(list.slice(-limit));
+}
+
+/** Whether `key` is in the stored list (rememberKey()). */
+export function rememberedKey(stored, key) {
+  return keysOf(stored).includes(key);
+}
+
+function keysOf(stored) {
+  try {
+    const list = JSON.parse(stored || "[]");
+    return Array.isArray(list) ? list.filter((k) => typeof k === "string") : [];
+  } catch { return []; }
+}

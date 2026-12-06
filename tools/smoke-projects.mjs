@@ -765,10 +765,29 @@ async function run() {
   record("the file tab names the open file", await waitFor("tab", `document.getElementById("fileTabName").textContent === "main.tex"`, 10000));
   record("the title is the project's", (await page(`document.getElementById("projTitle").textContent`)) === article);
 
+  // Any machine compile is "slow" for this one, so the page offers the tab's engine (offerTab()).
+  await page(`window.__smoke.state.slowMachineMs = 0; true`);
   await click("#compile");
   record("Recompile shows a PDF", await waitFor("PDF", `document.getElementById("pdfpages").childElementCount > 0 && !document.getElementById("downloadPdf").disabled`, 300000));
   await sleep(1000);
   const state = await page(`document.getElementById("compilestate").textContent`);
+  // The offer had no way to say no: it stayed until taken. Its × hides it
+  // and keeps the answer for this project in this browser.
+  const tabOffered = await waitFor("the offer of the tab's engine",
+    `!document.getElementById("tryWasm").hidden && !document.getElementById("tryWasmNo").hidden`, 15000);
+  await page(`window.__smoke.state.slowMachineMs = undefined; true`);
+  if (tabOffered) {
+    await click("#tryWasmNo");
+    const declined = await page(`({ offer: document.getElementById("tryWasm").hidden && document.getElementById("tryWasmNo").hidden,
+      engine: document.getElementById("engineKind").value,
+      kept: JSON.parse(localStorage.getItem("tex.tabOfferDeclined") || "[]").some((k) => k.endsWith("#" + ${JSON.stringify(articleBranch)})) })`);
+    record("the tab's engine offered after a slow machine compile, its × hides the offer, keeps the machine and remembers the project",
+      declined.offer && declined.engine === "machine" && declined.kept, JSON.stringify(declined));
+  } else if (existsSync(join(ROOT, "spikes/tex/image/busytex/busytex.wasm"))) {
+    record("the tab's engine offered after a slow machine compile", false, "no offer");
+  } else {
+    console.log("  skip  the tab's engine is offered only where BusyTeX's assets are served (node spikes/tex/busytex.mjs)");
+  }
   record("its citation and references resolve", !/undefined|\?\?|error/i.test(state), state);
   // hyperref's links: the pages are canvases, and had none to follow.
   const linked = await waitFor("the PDF's links", `document.querySelectorAll("#pdfpages a.pdflink[data-internal]").length > 0`, 15000);
@@ -1816,6 +1835,48 @@ async function branchSessionSection(branch) {
     (await page(`document.getElementById("term").textContent`)).slice(-200));
   record("and the editor is the machine's, editable", (await page(`window.__smoke.view.state.readOnly`)) === false &&
     !/ERROR/.test(await consoleText()), (await consoleText()).match(/ERROR[^\n]*/)?.[0] || "");
+
+  // Stopping it (stopMachine()): it ran until the tab closed, though with
+  // GitHub compiling only the terminal needs it.
+  const setEngine = (value) => page(`(() => { const s = document.getElementById("engineKind"); s.value = ${JSON.stringify(value)}; s.dispatchEvent(new Event("change")); return true; })()`);
+  record("with GitHub compiling, the terminal offers to stop the machine", await page(`!document.getElementById("stopMachine").hidden`));
+  await setEngine("machine");
+  const stopOnMachine = await page(`document.getElementById("stopMachine").hidden`);
+  await setEngine("github");
+  record("not while Compile runs on the machine; turned away from it, the page offers the stop above the editor",
+    stopOnMachine && await page(`getComputedStyle(document.getElementById("machinebar")).display !== "none" && !document.getElementById("stopMachine").hidden`));
+  const stopFile = await page(`window.__smoke.state.currentFile`);
+  const beforeStop = `% typed on the machine before the stop ${RUN}`;
+  await page(`(() => { const v = window.__smoke.view; v.dispatch({ changes: { from: v.state.doc.length, insert: ${JSON.stringify(`${beforeStop}\n`)} } }); return true; })()`);
+  await click("#machineBarStop");
+  const stopped = await waitFor("the stop", `document.documentElement.dataset.machine === "off" && !window.__smoke.state.booted &&
+    !!window.__smoke.state.branchSession && /the machine is stopped/.test(document.getElementById("log").textContent)`, REAL ? 180000 : 60000);
+  record("Stop syncs, and the page carries on without the machine, the bar gone",
+    stopped && await page(`getComputedStyle(document.getElementById("machinebar")).display === "none" && document.getElementById("stopMachine").hidden &&
+      !document.getElementById("startMachine").hidden`), (await consoleText()).slice(-300));
+  record("what was typed on the machine is on the branch", await until(async () => ((await branchText(stopFile)) || "").includes(beforeStop), REAL ? 60000 : 10000));
+  const leaseNow = await new Lease({ host, branch, holder: "smoke-reader" }).read();
+  record("and the machine's lease is released", leaseNow?.state === "released", JSON.stringify(leaseNow && { state: leaseNow.state, holder: leaseNow.holder }));
+  record("the same file stays open, editable", (await page(`window.__smoke.state.currentFile`)) === stopFile &&
+    (await page(`window.__smoke.view.state.readOnly`)) === false && (await page(`window.__smoke.view.state.doc.toString()`)).includes(beforeStop));
+  // Its undo history too: Ctrl+Z takes back what was typed before the stop, Ctrl+Y puts it back.
+  const key = (k) => page(`(() => { window.__smoke.view.contentDOM.dispatchEvent(new KeyboardEvent("keydown", { key: ${JSON.stringify(k)}, ctrlKey: true, bubbles: true, cancelable: true })); return true; })()`);
+  await key("z");
+  const undone = !(await page(`window.__smoke.view.state.doc.toString()`)).includes(beforeStop);
+  await key("y");
+  record("with its undo history", undone && (await page(`window.__smoke.view.state.doc.toString()`)).includes(beforeStop));
+  const afterStop = `% typed after the stop ${RUN}`;
+  await page(`(() => { const v = window.__smoke.view; v.dispatch({ changes: { from: v.state.doc.length, insert: ${JSON.stringify(`${afterStop}\n`)} } }); return true; })()`);
+  await sleep(2500);
+  await click("#sync");
+  record("an edit after the stop reaches the branch through the project lane", await until(async () =>
+    ((await branchText(stopFile)) || "").includes(afterStop), REAL ? 60000 : 15000));
+  await page(`document.getElementById("termInput").value = ${JSON.stringify(`grep -q "${afterStop}" ${stopFile} && echo "restarted-$((60+3))"`)}; document.getElementById("termInput").dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true })); true`);
+  record("a command starts it again, and its disk has the edit made without it", await waitFor("the second start",
+    `window.__smoke.state.booted && document.getElementById("term").textContent.includes("restarted-63")`, 240000) &&
+    await waitFor("the lease", `window.__smoke.state.syncable === true && !window.__smoke.state.leaseWait`, 30000),
+    JSON.stringify({ booted: await page(`window.__smoke.state.booted`), machine: await page(`document.documentElement.dataset.machine`),
+      term: (await page(`document.getElementById("term").textContent`)).slice(-200), log: (await consoleText()).slice(-600) }));
 
   await page(`localStorage.setItem("tex.engineKind", "machine"); true`);
   await click("#home");

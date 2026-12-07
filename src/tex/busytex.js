@@ -1030,7 +1030,12 @@ export class BusytexCompiler {
       }
     }
 
-    const pdf = bytesOf(result.pdf);
+    // pdfTeX and LuaTeX remove their PDF at a fatal error ("no output PDF
+    // file produced"), and the pipeline still answers with the empty file:
+    // shown, the viewer said only pdf.js's "The PDF file is empty", over the
+    // compile's own errors. Empty is no PDF.
+    const written = bytesOf(result.pdf);
+    const pdf = written && written.length ? written : null;
     const synctexBytes = bytesOf(result.synctex);
     const rawLog = typeof result.log === "string" ? result.log : "";
     const logText = texLogOf(rawLog);

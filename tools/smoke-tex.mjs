@@ -960,6 +960,36 @@ async function run() {
       return true;
     })()`);
 
+    // An argument never closed: TeX reports it where the file ended, and
+    // pdfTeX writes no PDF at all. The page reads the file (not the open one,
+    // so from the disk) and places the error at the brace, saying why there
+    // is no PDF where XeLaTeX would have had pages (src/tex/hints.js).
+    console.log("\nan argument never closed, under BusyTeX pdfLaTeX");
+    const unclosedSource = "\\documentclass{article}\n\\usepackage{pgffor}\n\\begin{document}\n" +
+      "\\foreach \\k in {1,2}{%\n  Item \\k.\\par\n\n\\end{document}\n";
+    await page(`(async () => {
+      await __smoke.texFiles.write(__smoke.guestRun, __smoke.state.emulator, { path: "unclosed.tex", bytes: new TextEncoder().encode(${JSON.stringify(unclosedSource)}) });
+      await __smoke.refreshFiles();
+      __smoke.setMain("unclosed.tex", { remember: false });
+      return true;
+    })()`);
+    const unclosedDone = await timed("BusyTeX compile of an argument never closed: click to result", `__smoke.state.lastResult = null; document.getElementById("compile").click()`,
+      `!__smoke.state.compiling && __smoke.state.lastResult && __smoke.state.lastResult.backend === "busytex" && __smoke.state.lastResult.job === "unclosed"`, 20 * MIN);
+    const rows = `[...document.querySelectorAll("#diagnostics .d.error")].map((r) => r.textContent)`;
+    const placedAt = await waitFor("the error placed at its brace",
+      `${rows}.some((t) => /^line 4\\D/.test(t) && /The \\{ on line 4 is never closed/.test(t) && t.includes("\\\\foreach \\\\k in {1,2}{%"))`, 10000).catch((err) => err.message);
+    record("an argument never closed is placed at the brace TeX could not name",
+      unclosedDone === true && placedAt === true, JSON.stringify(await page(rows)));
+    record("and the page says why pdfLaTeX left no PDF",
+      await page(`!__smoke.state.lastResult.pdf && ${rows}.some((t) => /XeLaTeX keeps those pages/.test(t))`), JSON.stringify(await page(rows)));
+    await page(`(async () => {
+      await __smoke.texFiles.remove(__smoke.guestRun, { path: "unclosed.tex" });
+      for (const out of ["unclosed.pdf", "unclosed.log", "unclosed.aux", "unclosed.synctex.gz"]) await __smoke.texFiles.remove(__smoke.guestRun, { path: out }).catch(() => {});
+      __smoke.setMain("main.tex", { remember: false });
+      await __smoke.refreshFiles();
+      return true;
+    })()`);
+
     if (BIBER) {
       console.log("\nclassic BibTeX with a non-ASCII citation key under BusyTeX pdfLaTeX");
       await page(`(async () => {

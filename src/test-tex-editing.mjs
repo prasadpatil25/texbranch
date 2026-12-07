@@ -12,7 +12,7 @@
 
 import {
   SaveGate, DirtyPaths, Buffers, FileCopies, PendingSaves, isBinary, projectFile, placeDiagnostics,
-  listDiagnostics, diagnosticCounts, previewKind, guestChanges, renames, filesUnder, checkNewPath, isCompiledPdf,
+  listDiagnostics, diagnosticSources, diagnosticCounts, previewKind, guestChanges, renames, filesUnder, checkNewPath, isCompiledPdf,
   stopProblem, rememberKey, rememberedKey, forgetKey
 } from "./tex/editing.js";
 import { parse as parseLog } from "./tex/log.js";
@@ -448,6 +448,44 @@ console.log("\na choice kept per project");
   eq("a choice taken back leaves the others", JSON.parse(forgetKey(two, "a")), ["b"]);
   check("and is no longer remembered; forgetting what is absent or broken is harmless",
     !rememberedKey(forgetKey(two, "a"), "a") && forgetKey(two, "zz") === two && forgetKey("{oops", "a") === "[]");
+}
+
+console.log("an argument never closed is placed at its brace");
+{
+const runawayLog = [
+  "This is pdfTeX, Version 3.141592653-2.6-1.40.28 (TeX Live 2026) (preloaded format=pdflatex 2026.1.1)",
+  "(./main.tex",
+  "Runaway argument?",
+  "\\pgfmathtruncatemacro {\\az }{35+10*\\k }\\begin {figure}[H] \\centering \\ETC.",
+  "! File ended while scanning use of \\pgffor@collectargument.",
+  "<inserted text> ",
+  "                \\par ",
+  "<*> main.tex",
+  "            ",
+  "I suspect you have forgotten a `}', causing me",
+  "to read past where you wanted me to stop.",
+  "",
+  "! Emergency stop.",
+  "<*> main.tex",
+  "            ",
+  "*** (job aborted, no legal \\end found)",
+  "",
+  "!  ==> Fatal error occurred, no output PDF file produced!",
+  ""
+].join("\n");
+// The compile benchmark's shape: a \foreach whose body is never closed.
+const runawaySource = "\\documentclass{article}\n\\begin{document}\nText {with} \\{braces\\} % and a { in a comment\n" +
+  "\\verb|{| and \\verb*+}+\n\\begin{verbatim}\n{ open in verbatim\n\\end{verbatim}\n" +
+  "\\foreach \\k in {1,...,3}{%\n  \\begin{figure}\\caption{\\k}\\end{figure}\n\\fi\n\\end{document}\n";
+  const log = parseLog(runawayLog);
+  eq("the runaway's file is the one to read", diagnosticSources(log, "main.tex"), ["main.tex"]);
+  eq("nothing to read for a log without one", diagnosticSources(parseLog("! Undefined control sequence.\nl.3 \\foo\n"), "main.tex"), []);
+  const without = listDiagnostics(log, { main: "main.tex" });
+  check("without the text, where TeX stopped", without[0].line == null && /before the file ends/.test(without[0].hint), JSON.stringify(without[0]));
+  const placed = listDiagnostics(log, { main: "main.tex", sources: new Map([["main.tex", runawaySource]]) });
+  check("with it, at the brace's line, its hint naming it", placed[0].line === 8 && placed[0].file === "main.tex" &&
+    /line 8/.test(placed[0].hint) && placed[0].severity === "error", JSON.stringify(placed[0]));
+  eq("and the other errors as they were", placed.slice(1).map((d) => d.message), without.slice(1).map((d) => d.message));
 }
 
 console.log(`\n${passed} passed, ${failed} failed`);

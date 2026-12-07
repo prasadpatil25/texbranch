@@ -851,6 +851,20 @@ console.log("\na package's own TikZ library comes from the tree with it");
   compiler.stop();
 }
 
+console.log("\nthe empty PDF a fatal error leaves is no PDF");
+{
+  // pdfTeX removes its PDF at a fatal error and the pipeline answers with the
+  // empty file; shown, the viewer said only "The PDF file is empty".
+  FakeWorker.respond = () => ({ pdf: new Uint8Array(0), exit_code: 1,
+    log: "! File ended while scanning use of \\pgffor@collectargument.\n\n! Emergency stop.\n\n!  ==> Fatal error occurred, no output PDF file produced!\n" });
+  const disk = new Map([["/disk/project/main.tex", new TextEncoder().encode("\\documentclass{article}\n\\begin{document}\n\\foreach \\k in {1}{x\n\\end{document}\n")]]);
+  const emulator = fakeEmulator();
+  const compiler = new BusytexCompiler({ WorkerImpl: FakeWorker, assets: base, fetchImpl: packFetch(listed("article.cls")) });
+  const result = await compiler.compile(memoryGuest(disk, emulator), emulator, { job: "main" });
+  eq("no PDF, and the errors are the answer", [result.pdf, result.log.errors.length > 0], [null, true]);
+  compiler.stop();
+}
+
 console.log("\na file the log names missing is taken from the tree, and the compile runs again");
 {
   // What the sources do not say -- a .def a package reads -- the log does.

@@ -10,7 +10,7 @@
 // Run with: node src/test-tex-hints.mjs
 
 import { parse } from "./tex/log.js";
-import { hintFor, fontAlternative } from "./tex/hints.js";
+import { hintFor, fontAlternative, unclosedBrace } from "./tex/hints.js";
 
 let passed = 0, failed = 0;
 const failures = [];
@@ -135,6 +135,50 @@ console.log("what every hint says");
   ];
   check("no em dash in a hint", samples.every((h) => !/\u2014/.test(h.text)), samples.map((h) => h.text).join(" | "));
   check("every hint ends as a sentence", samples.every((h) => /[.)]$/.test(h.text)), samples.map((h) => h.text).join(" | "));
+}
+
+console.log("an argument never closed, and a PDF pdfTeX does not write");
+{
+const runawayLog = [
+  "This is pdfTeX, Version 3.141592653-2.6-1.40.28 (TeX Live 2026) (preloaded format=pdflatex 2026.1.1)",
+  "(./main.tex",
+  "Runaway argument?",
+  "\\pgfmathtruncatemacro {\\az }{35+10*\\k }\\begin {figure}[H] \\centering \\ETC.",
+  "! File ended while scanning use of \\pgffor@collectargument.",
+  "<inserted text> ",
+  "                \\par ",
+  "<*> main.tex",
+  "            ",
+  "I suspect you have forgotten a `}', causing me",
+  "to read past where you wanted me to stop.",
+  "",
+  "! Emergency stop.",
+  "<*> main.tex",
+  "            ",
+  "*** (job aborted, no legal \\end found)",
+  "",
+  "!  ==> Fatal error occurred, no output PDF file produced!",
+  ""
+].join("\n");
+// The compile benchmark's shape: a \foreach whose body is never closed.
+const runawaySource = "\\documentclass{article}\n\\begin{document}\nText {with} \\{braces\\} % and a { in a comment\n" +
+  "\\verb|{| and \\verb*+}+\n\\begin{verbatim}\n{ open in verbatim\n\\end{verbatim}\n" +
+  "\\foreach \\k in {1,...,3}{%\n  \\begin{figure}\\caption{\\k}\\end{figure}\n\\fi\n\\end{document}\n";
+  eq("the brace no } closes, past comments, escapes, \\verb and verbatim",
+     unclosedBrace(runawaySource), { line: 8, text: "\\foreach \\k in {1,...,3}{%", open: 1 });
+  eq("closed, there is none", unclosedBrace(runawaySource.replace("\\end{figure}\n", "\\end{figure}}\n")), null);
+  eq("with CRLF lines, the same line and no carriage return",
+     unclosedBrace(runawaySource.replace(/\n/g, "\r\n")), { line: 8, text: "\\foreach \\k in {1,...,3}{%", open: 1 });
+  eq("the outermost of two, and how many", unclosedBrace("a\n\\textbf{b \\emph{c\n"), { line: 2, text: "\\textbf{b \\emph{c", open: 2 });
+  eq("an extra } is not this error's", unclosedBrace("a}\nb{c}\n"), null);
+  const log = parse(runawayLog);
+  const [runaway, , fatal] = log.errors;
+  const placed = hintFor(runaway, log, { source: runawaySource });
+  check("with the file's text, the hint names the line TeX could not", !!placed && placed.line === 8 &&
+    /The \{ on line 8 is never closed/.test(placed.text) && placed.text.includes("\\foreach \\k in {1,...,3}{%"), JSON.stringify(placed));
+  check("without it, the general hint", /never closed before the file ends/.test(hintFor(runaway, log).text) && !hintFor(runaway, log).line);
+  check("a long line is cut", /…"/.test(hintFor(runaway, log, { source: `\\x{${"y".repeat(100)}\n` }).text));
+  check("no PDF from pdfTeX says why XeLaTeX had pages", /XeLaTeX keeps those pages/.test((hintFor(fatal, log) || {}).text || ""), JSON.stringify(fatal));
 }
 
 console.log(`\n${passed} passed, ${failed} failed`);

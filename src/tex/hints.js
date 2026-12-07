@@ -168,17 +168,114 @@ function fontOf(error) {
 }
 
 /**
+ * TeX's message for an argument still open when its file ended. TeX can only
+ * say where the file ended, so the error sits on the document's last line
+ * and the brace that was never closed is anywhere above it: a compile
+ * benchmark's `\foreach ... {%` left open eighteen lines before the end
+ * read as an error at `\end{document}`. The page reads the file and asks
+ * unclosedBrace() which brace it was.
+ */
+export const RUNAWAY = /^File ended while scanning use of/;
+
+/** Environments whose body is not TeX: braces in them are text. */
+const VERBATIM = new Set(["verbatim", "verbatim*", "Verbatim", "Verbatim*", "BVerbatim", "lstlisting",
+  "minted", "comment", "filecontents", "filecontents*"]);
+
+/**
+ * The first `{` in a source that no `}` closes: its line (from 1) and that
+ * line's text, or null when every brace is closed. A comment, an escaped
+ * brace (`\{`), a `\verb` and a verbatim environment's body are not TeX's
+ * braces and are passed over. The outermost unclosed brace is the one TeX
+ * was reading an argument for when the file ended: what follows it, braces
+ * and all, was that argument.
+ *
+ * @param {string} source
+ * @returns {{line: number, text: string, open: number}|null} `open`: how many are unclosed
+ */
+export function unclosedBrace(source) {
+  const text = String(source ?? "");
+  const open = [];
+  let line = 1;
+  let lineStart = 0;
+  const lineOf = (from) => {
+    for (; lineStart < from;) {
+      const nl = text.indexOf("\n", lineStart);
+      if (nl < 0 || nl >= from) break;
+      line++;
+      lineStart = nl + 1;
+    }
+    return line;
+  };
+  for (let i = 0; i < text.length; i++) {
+    const ch = text[i];
+    if (ch === "%") {
+      const nl = text.indexOf("\n", i);
+      if (nl < 0) break;
+      i = nl;
+    } else if (ch === "\\") {
+      const word = /^[A-Za-z@]+\*?/.exec(text.slice(i + 1, i + 40));
+      if (!word) { i++; continue; }
+      const name = word[0];
+      if (name === "verb" || name === "verb*") {
+        const delimiter = text[i + 1 + name.length];
+        const end = delimiter && delimiter !== "\n" ? text.indexOf(delimiter, i + 2 + name.length) : -1;
+        const nl = text.indexOf("\n", i);
+        i = end >= 0 && (nl < 0 || end < nl) ? end : i + name.length;
+        continue;
+      }
+      if (name === "begin") {
+        const env = /^\s*\{([^{}\n]+)\}/.exec(text.slice(i + 6, i + 80));
+        if (env && VERBATIM.has(env[1])) {
+          const close = text.indexOf(`\\end{${env[1]}}`, i + 6 + env[0].length);
+          if (close < 0) break;
+          i = close + `\\end{${env[1]}}`.length - 1;
+          continue;
+        }
+      }
+      i += name.length;
+    } else if (ch === "{") {
+      open.push(i);
+    } else if (ch === "}") {
+      open.pop();
+    }
+  }
+  if (!open.length) return null;
+  const at = open[0];
+  const from = text.lastIndexOf("\n", at - 1) + 1;
+  const to = text.indexOf("\n", at);
+  return { line: lineOf(at + 1), text: text.slice(from, to < 0 ? text.length : to).replace(/\r$/, "").trim(), open: open.length };
+}
+
+/** A line of source as a hint quotes it: at most 72 characters. */
+function quoted(line) {
+  return line.length > 72 ? `${line.slice(0, 71)}…` : line;
+}
+
+/**
  * A hint for one parsed error.
  *
  * @param {{message: string, more?: string, command?: string, file?: string|null}} error from log.js parse()
  * @param {{engine?: string}} [log] the parsed log, for the engine that ran
- * @returns {{text: string, add?: string}|null} `add` is a line the document can take
+ * @param {{source?: string|null}} [context] the text of the file the error is in, when the page has it
+ * @returns {{text: string, add?: string, line?: number}|null} `add` is a line the document can take;
+ *   `line`, where the error's cause is when that is not where TeX stopped
  */
-export function hintFor(error, log = {}) {
+export function hintFor(error, log = {}, { source = null } = {}) {
   const message = String(error.message || "");
   const text = `${message} ${error.more || ""}`;
   const engine = String(log.engine || "").toLowerCase();
   const unicodeEngine = /xetex|luatex|luahbtex/.test(engine);
+
+  if (RUNAWAY.test(message) && source != null) {
+    const brace = unclosedBrace(source);
+    if (brace) {
+      return {
+        text: `The { on line ${brace.line} is never closed, so everything after it was read as one argument until the file ended: ` +
+              `"${quoted(brace.text)}". Add the } that ends it.`,
+        line: brace.line
+      };
+    }
+  }
 
   if (/^Undefined control sequence/.test(message)) {
     const command = error.command;
@@ -248,6 +345,7 @@ export function hintFor(error, log = {}) {
     [/^Package natbib Error: Bibliography not compatible with author-year/, "The bibliography style gives numbers, natbib expects author and year. Load natbib with [numbers], or use an author-year style."],
     [/^Package xcolor Error: Undefined color/, "This colour name is not defined: define it with \\definecolor, or load xcolor with [dvipsnames] or [svgnames] for the named colours."],
     [/^Emergency stop/, "TeX stopped at the first error it could not continue from; the messages above say why."],
+    [/==> Fatal error occurred, no output PDF file produced/, "pdfLaTeX and LuaLaTeX write no PDF at all when TeX stops like this, even for the pages before the stop; XeLaTeX keeps those pages. Fix the error above and the whole document compiles."],
     [/^\\pdfendlink ended up in different nesting level|^pdfTeX error \(\\pdfendlink\)/, "A link (a \\href or \\cite) is split over a page break. Rewording the line, or [hidelinks] to draw no boxes, avoids it."]
   ];
   for (const [pattern, hint] of rules) {

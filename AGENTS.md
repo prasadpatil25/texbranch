@@ -208,7 +208,7 @@ Get-ChildItem src/test*.mjs | ForEach-Object { node $_.FullName }   # all of the
 Each prints `N passed, 0 failed` and exits non-zero on failure. There is no
 shared test library: each file defines its own `check(name, ok, detail)` /
 `eq` / `same` helpers and a header comment saying why the suite exists. Follow
-that shape when adding one. Current state: 64 suites, 4618 assertions, no
+that shape when adding one. Current state: 64 suites, 4633 assertions, no
 network, no tokens (`test-fake-github.mjs` self-skips with a reason when there
 is no POSIX shell; `test-tex-xz.mjs` compares with the system's `xz` -- Git
 Bash has one, PowerShell's PATH usually not -- and without it runs 5 of its
@@ -547,7 +547,19 @@ service worker's header comes back (`remoteAnswers()`), or every lookup of
 a compile would reach the network as a 404. The scan before a compile and
 the log's rounds stay as they were, for that case and for the machine's
 tree, which no service worker can read; what the service worker fetched is
-said in the log during a compile (`rrd-texlive-remote`). The decoder is checked against
+said in the log during a compile (`rrd-texlive-remote`). **The scan stays
+for the samples too**, measured with and without the endpoint
+(`smoke-tex --resume --rrd --etsii`, and `--no-remote`): every compile was
+the same number of compiles and engine runs either way, since the scan had
+handed over what each needed (1,834-1,842 files). The rrd paper and the
+ETSII template fetched nothing mid-run; the resume fetched simpleicons
+under pdfLaTeX (altacv loads it inside `\IfFileExists`, which the scan
+does not follow, so the tab now has it as the machine does), and under
+XeLaTeX Lato's four `.ttf` files, which the page had handed over already
+and which kpathsea does not look for in the project: unpacking Lato's
+container in the service worker cost that compile about 3 s. Wall-clock
+times moved by more than that between the two runs in both directions, so
+only the counts are evidence. The decoder is checked against
 `xz -d` byte for byte on every container of the mirror
 (`tools/xz-corpus.mjs`; the suite runs a sample). The machine starts when
 something needs it (`needMachine()`): the terminal, the machine's own
@@ -1337,7 +1349,23 @@ under XeLaTeX or LuaLaTeX (the AAAI template's `\pdfinfo`); a Microsoft
 font TeX Live does not carry and the family that takes its place,
 metric-compatible where one exists (Georgia is Gelasio; `font` on the
 parsed error, joined across the wrap); and TeX's common messages in plain
-words. The idea is Overleaf's; its rules are AGPL-3.0 and this app MIT, so
+words. **An argument never closed is placed at its brace**: TeX can only
+say where the file ended ("File ended while scanning use of ..."), so the
+error sat on the document's last line, and a compile benchmark's
+`\foreach ... {%` left open eighteen lines above `\end{document}` was
+nowhere to be seen. The page reads that file (the editor's text, a save or
+the page's copy, else the disk, `diagnosticSources()`), and
+`unclosedBrace()` in `src/tex/hints.js` finds the first `{` no `}` closes,
+past comments, escaped braces, `\verb` and verbatim environments; the
+entry, its jump and the gutter go to that line, and the hint quotes it.
+No `texs/` source but the benchmark has one. **And pdfTeX's "no output PDF
+file produced" says why**: pdfTeX and LuaTeX remove the PDF at a fatal
+error, pages before it included, where XeTeX's `.xdv` keeps them -- the
+benchmark gave XeLaTeX ten pages in TeXlyre's demo and in the tab, and
+pdfLaTeX none in either. BusyTeX still answers such a compile with an
+empty PDF, which the page showed as pdf.js's "The PDF file is empty" over
+the errors; empty is no PDF now (`compile()` in `src/tex/busytex.js`).
+The idea is Overleaf's; its rules are AGPL-3.0 and this app MIT, so
 none of them were copied. **The list is one function** (`listDiagnostics()`
 in `src/tex/editing.js`): errors with their hints, warnings, and **info**
 -- overfull and underfull boxes, apart as Overleaf has them, so a thesis's
@@ -1756,7 +1784,10 @@ packs, loaded in the tab); it needs `node spikes/tex/busytex.mjs` to have run,
 and without it the smoke compiles nothing in the tab. It also compiles a
 document whose `\IfFileExists{algorithm.sty}` only the engine's own lookup
 asks about, and checks the package arrived through the service worker while
-the engine ran, and that the page said so. With `--biber` its
+the engine ran, and that the page said so; `--no-remote` runs the tab's
+engine without the endpoint (the package is then quietly absent), and each
+BusyTeX compile's timing line says its compiles, engine runs, files handed
+over and files fetched while it ran. With `--biber` its
 pdfLaTeX lane also compiles the biblatex document through the page's biber,
 after removing the machine lane's .bbl. `--resume` implies
 `--busytex` and also uploads `texs/resume` and compiles it, BusyTeX taking

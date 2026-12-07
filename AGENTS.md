@@ -42,7 +42,7 @@ src/tex/           project.js (the project lane), merge.js (the three-way
                   viewer (PDF viewer layout, zoom, search), assist (completion,
                   outline, folding, word count, spellcheck exclusions), history (versions,
                   line diffs), lint (chktex), syncplan (which lane syncs when),
-                  busytex (BusyTeX: the WASM pdfLaTeX and XeLaTeX),
+                  busytex (BusyTeX: the WASM pdfLaTeX, XeLaTeX and LuaLaTeX),
                   busytex-worker (its single-file .bcf read, and its files
                   through busytex-cache: this browser's copy), busytex-runs
                   (the engine runs a BusyTeX compile leaves out), bibtex8 (pdfTeX's
@@ -1073,7 +1073,17 @@ about four minutes.
 The rest of this section is the machine and WASM.
 **WASM is BusyTeX** (`src/tex/busytex.js`), its driver picked by the compiler
 menu: pdfLaTeX runs its pdfTeX (`pdftex_bibtex8`), XeLaTeX its XeTeX
-(`xetex_bibtex8_dvipdfmx`). XeLaTeX ran on Tectonic until a side-by-side measurement in one headless Chrome:
+(`xetex_bibtex8_dvipdfmx`), LuaLaTeX its LuaHBTeX (`luahbtex_bibtex8`).
+**LuaLaTeX was GitHub's and the machine's alone until 2026-12**, though the
+release always had the engine: the pack the page loads carries
+`luahblatex.fmt` and luaotfload's font name database, built with the pack
+(neither is in `texlive-extra.txt`, which lists 7 of the pack's 23,883
+files short, none a file a compile looks up). Measured in headless Chrome:
+a plain document 1.7-2.0 s, a `fontspec` family by name (TeX Gyre Termes)
+2.1-2.8 s and 2.9 s as a new session's first compile, so no session scans
+the fonts; two engine runs a compile, `busytex-runs.js` leaving the third
+out; 4.2 s click to PDF in `smoke-tex --busytex`. A family from the project
+or the machine gets the same `.fontspec` file as under XeLaTeX. XeLaTeX ran on Tectonic until a side-by-side measurement in one headless Chrome:
 Tectonic was 10-20 times faster on small documents (0.15-0.6 s against
 2.7-3 s) and a 41 MB download, but its `\XeTeXglyphname` traps the engine
 (Known gaps), so fontawesome7 and the Inria poster crashed it, where
@@ -1264,6 +1274,11 @@ GitHub's runner compiles): `parse()` reads such a line as the `!` form it
 stands for, with TeX's own file and line. Read only in the `!` form, no
 error of any GitHub build was ever parsed -- the panel said "No problems
 reported." under every failed build -- and no missing file was named.
+**LuaTeX's errors in a document's Lua are errors too**: `[\directlua]:1:
+module 'x' not found:` has no `!` line, and the panel showed only the
+fatal line after it; it is read as `! LuaTeX error ...` with its `l.<n>`,
+and a missing module is its `x.lua`, fetched as any missing file (`LUA_ERROR`
+in `src/tex/log.js`; an error inside a `.lua` file is the file:line form).
 **Each error carries a hint** (`hintFor()` in `src/tex/hints.js`), shown
 under it in the panel and in the gutter's tooltip: the package a command or
 an environment needs (the command is the one TeX stopped at, `command` on
@@ -1332,8 +1347,9 @@ GitHub's latexmk with `-halt-on-error` and without `-f` (the workflow's
 `halt` input, sent only when on: an older workflow refuses it, and the
 error says so), and BusyTeX's XeTeX runs get the flag from the run hook
 (`halt` on `shapeRuns()`'s handle, set by the worker from the request's
-`halt_on_error`) -- its pdfTeX runs always halt already. Off, TeX goes on
-past errors. Measured on GitHub, a copy of the uis thesis template with its
+`halt_on_error`) -- its pdfTeX and LuaHBTeX runs always halt already (the
+pipeline's own arguments), so off, the tab's pdfLaTeX and LuaLaTeX still
+stop at the first error. Off, the others go on past errors. Measured on GitHub, a copy of the uis thesis template with its
 missing fonts: the compile 16 s off, 3 s on (35 s and 22 s from the
 dispatch).
 

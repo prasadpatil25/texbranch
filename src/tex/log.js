@@ -65,6 +65,22 @@ function errorEnd(lines, i) {
  */
 const FILE_LINE_ERROR = /^((?:\.{1,2}\/|\/|[A-Za-z]:[\\/])?[^\s:()][^:()]*?\.[A-Za-z][A-Za-z0-9]*):(\d+): (.+)$/;
 
+/**
+ * LuaTeX's error in Lua code a document runs, which has no `!` line:
+ *   [\directlua]:1: module 'x' not found:
+ *   	no field package.preload['x']
+ *   	[kpse lua searcher] file not found: 'x'
+ *   l.4 ...e.\directlua{require('x')}
+ *   !  ==> Fatal error occurred, no output PDF file produced!
+ * (LuaHBTeX 1.22, BusyTeX). Unread, the panel showed the fatal line alone.
+ * It is read as `! LuaTeX error ...`; the error a `.lua` file raises is
+ * already the file:line form above.
+ */
+const LUA_ERROR = /^(?:\[\\\w+\]|\[string "[^"]*"\]):\d+: .+$/;
+
+/** The module a Lua `require` could not find: a file the tree or the mirror may have. */
+const LUA_MODULE_MISSING = /^(?:\[\\\w+\]|\[string "[^"]*"\]):\d+: module '([^']+)' not found:/;
+
 /** `Output written on main.pdf (12 pages, 276357 bytes).` and its empty cousin. */
 // The name is quoted when it has a space -- `Output written on "Resume
 // v0.2.pdf" (1 page, ...)` -- and a bare \S+ missed the page count for it.
@@ -123,6 +139,7 @@ export function parse(text) {
   // form and all.
   const raw = (text || "").split(/\r?\n/);
   const lines = raw.map((line, i) => {
+    if (LUA_ERROR.test(line)) return `! LuaTeX error ${line}`;
     const fle = line.match(FILE_LINE_ERROR);
     if (!fle) return line;
     at.set(i, { file: fle[1].replace(/^\.\//, ""), line: Number(fle[2]) });
@@ -200,6 +217,11 @@ export function parse(text) {
     // in both rather than making a UI re-derive one from the other.
     const missing = line.match(/^! (?:LaTeX Error: )?File `([^']+)' not found\./);
     if (missing) result.missingFiles.push(missing[1]);
+
+    // A Lua module is its file: require('luaxml-mod-xml') looks for
+    // luaxml-mod-xml.lua through kpathsea, and the owner map names that.
+    const module = raw[i].match(LUA_MODULE_MISSING);
+    if (module) result.missingFiles.push(/\.lua$/.test(module[1]) ? module[1] : `${module[1]}.lua`);
 
     // fontenc's own wording names the encoding file, not `File ... not
     // found`: raleway's type1 branch asks for [OT1,LY1,T1]{fontenc}, and the

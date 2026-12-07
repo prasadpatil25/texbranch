@@ -24,41 +24,12 @@
 // That is why the base comes from a file in the repository and never from the
 // URL: a link carrying ?assets= would be a way to run someone's code here.
 
-const ROOT = new URL("../../", import.meta.url);
-/** The pages' folder: IMAGE and PROFILE paths are relative to it ("../spikes/..."). */
-const APP = new URL("app/", ROOT);
-const MOVABLE = "spikes/tex/";
+// The base's lookup is its own module (asset-paths.js) because the TeX
+// remote service worker needs it too, and a service worker may not load a
+// module with a top-level await, which ASSET_BASE below is.
+import { assetBaseFor, resolveAsset, loadAssetBase } from "./asset-paths.js";
 
-/**
- * The asset base for a page served from `hostname`, from the config's
- * "assets" map; null when the map has none for it (or is not a map), which
- * keeps every asset beside the app.
- */
-export function assetBaseFor(config, hostname) {
-  const map = config && typeof config === "object" ? config.assets : null;
-  if (!map || typeof map !== "object" || !hostname) return null;
-  const base = map[hostname];
-  if (typeof base !== "string" || !base) return null;
-  try {
-    const url = new URL(base);
-    if (url.protocol !== "https:" && url.protocol !== "http:") return null;
-    return url.href.endsWith("/") ? url.href : `${url.href}/`;
-  } catch {
-    return null;
-  }
-}
-
-/**
- * A path relative to the pages' folder, as fetched: under the asset base when
- * one is set and the path is under spikes/tex/, beside the app otherwise.
- * Always absolute.
- */
-export function resolveAsset(path, base = null) {
-  const local = new URL(path, APP);
-  const rel = local.href.startsWith(ROOT.href) ? local.href.slice(ROOT.href.length) : null;
-  if (base && rel !== null && rel.startsWith(MOVABLE)) return new URL(rel, base).href;
-  return local.href;
-}
+export { assetBaseFor, resolveAsset };
 
 /**
  * How v86 would name the parts of a part-file disk at `url`: it splits the
@@ -95,20 +66,8 @@ export function partsUrl(href, pageOrigin) {
   return null;
 }
 
-/** assets.json beside the app; nothing when there is none, or no window to ask from. */
-async function loadBase() {
-  if (typeof location === "undefined" || !location.hostname) return null;
-  try {
-    const response = await fetch(new URL("assets.json", ROOT), { cache: "no-cache" });
-    if (!response.ok) return null;
-    return assetBaseFor(await response.json(), location.hostname);
-  } catch {
-    return null;
-  }
-}
-
 /** The asset base this page uses, or null for beside the app. Read once, as the module loads. */
-export const ASSET_BASE = await loadBase();
+export const ASSET_BASE = await loadAssetBase();
 
 /** A path relative to the pages' folder ("../spikes/tex/..."), as this page fetches it. */
 export function asset(path) {

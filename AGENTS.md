@@ -70,7 +70,9 @@ src/tex/           project.js (the project lane), merge.js (the three-way
                   IndexedDB; tex.js writes them in place of the starter),
                   assets (where the large files under spikes/tex/ are fetched
                   from: beside the app, or an asset host assets.json names
-                  for the page's hostname; IMAGE.url stays the image's name),
+                  for the page's hostname; IMAGE.url stays the image's name;
+                  asset-paths its half without a top-level await, which a
+                  service worker may not load),
                   actions (the GitHub engine: a compile run on GitHub's
                   runner by tools/actions/tex-compile.yml, dispatched and
                   followed through the API, its outputs read back from
@@ -79,7 +81,9 @@ src/tex/           project.js (the project lane), merge.js (the three-way
                   build's PDF: what the editor shows first), xz (.xz
                   decompression in plain JavaScript, for TeX Live's
                   containers when no machine unpacks them; container-worker
-                  runs it off the page's thread)
+                  runs it off the page's thread), remote (the files the
+                  tab's engine asks for while it runs, answered by
+                  remote-sw, a service worker beside the compile worker)
 src/ui/           terminal renderer and keyboard mapping
 src/analysis/     measurement harnesses behind the engine's tables (some need tokens)
 app/projects.html+projects.js  the starting page: GitHub sign-in through the
@@ -204,7 +208,7 @@ Get-ChildItem src/test*.mjs | ForEach-Object { node $_.FullName }   # all of the
 Each prints `N passed, 0 failed` and exits non-zero on failure. There is no
 shared test library: each file defines its own `check(name, ok, detail)` /
 `eq` / `same` helpers and a header comment saying why the suite exists. Follow
-that shape when adding one. Current state: 63 suites, 4590 assertions, no
+that shape when adding one. Current state: 64 suites, 4618 assertions, no
 network, no tokens (`test-fake-github.mjs` self-skips with a reason when there
 is no POSIX shell; `test-tex-xz.mjs` compares with the system's `xz` -- Git
 Bash has one, PowerShell's PATH usually not -- and without it runs 5 of its
@@ -513,7 +517,37 @@ tlmgr checks the mirror's containers by it. The machine never installs
 one (`installSets()` in `src/tex/packages.js`: `installable` leaves them
 out, since Alpine put them there and tlmgr's database does not know it);
 the tab unpacks them (`unpackable`, `pageTree()` and `machineTree()`).
-Without BusyTeX's pack list beside the image, `tlnet.mjs` leaves them out. The decoder is checked against
+Without BusyTeX's pack list beside the image, `tlnet.mjs` leaves them out.
+**And the engine asks for what it lacks while it runs** (`src/tex/remote.js`,
+`src/tex/remote-sw.js`). TeXlyre's kpathsea can fetch a file in the middle
+of a run, a blocking `GET <endpoint>/<format>/<name>` from the compile
+worker, kept in the engine's memory for the session (a 404 too). Our
+endpoint is a service worker beside the compile worker, scoped to
+`src/tex/` (the root is `net-sw.js`'s, and a static host sends no header to
+widen a scope; a dedicated worker is controlled by the registration its own
+URL falls under, so the pages stay uncontrolled). It answers from the same
+mirror and index, and keeps what it unpacked in `rrd-containers` under the
+same digest, so the page's copies and its own serve each other; anything
+else is a 404. Never TeXlyre's server, which would learn every package a
+project loads. Without it, a file the source scan cannot predict (a package
+a package loads, a font's metrics, an encoding, a Lua module, a load inside
+`\IfFileExists`) cost a failed engine run a round, at most three, or was
+never asked for at all. Measured: in a spike, the compile benchmark with no
+file handed over compiled in one compile, 111 lookups and 34 ms in the
+service worker, and Lato's `.tfm`, `.vf`, `.enc` and `.pfb` arrived the same
+way (the pack's `pdftex.map` already names TeX Live's fonts); in the page,
+`\IfFileExists{algorithm.sty}` loads the package (smoke-tex `--busytex`,
+2.0 s). kpathsea asks some formats by bare name (metrics as
+`3/Lato-Regular-T1-TLF`), so the lookup tries the format's suffixes
+(`FORMAT_SUFFIXES`, the numbers this build uses). A worker's controller is
+fixed when it is made, and one made before the service worker was active,
+or from a page loaded with Shift+Reload, has none: the worker wrapper asks
+the endpoint's `ping` once and hands the engine the endpoint only when the
+service worker's header comes back (`remoteAnswers()`), or every lookup of
+a compile would reach the network as a 404. The scan before a compile and
+the log's rounds stay as they were, for that case and for the machine's
+tree, which no service worker can read; what the service worker fetched is
+said in the log during a compile (`rrd-texlive-remote`). The decoder is checked against
 `xz -d` byte for byte on every container of the mirror
 (`tools/xz-corpus.mjs`; the suite runs a sample). The machine starts when
 something needs it (`needMachine()`): the terminal, the machine's own
@@ -1719,7 +1753,10 @@ pass -- a session's usual first click. The fourth finds the third's edit
 newer on the disk and commits it.
 `--busytex` adds BusyTeX compiles, XeLaTeX and pdfLaTeX (about 340 MB of
 packs, loaded in the tab); it needs `node spikes/tex/busytex.mjs` to have run,
-and without it the smoke compiles nothing in the tab. With `--biber` its
+and without it the smoke compiles nothing in the tab. It also compiles a
+document whose `\IfFileExists{algorithm.sty}` only the engine's own lookup
+asks about, and checks the package arrived through the service worker while
+the engine ran, and that the page said so. With `--biber` its
 pdfLaTeX lane also compiles the biblatex document through the page's biber,
 after removing the machine lane's .bbl. `--resume` implies
 `--busytex` and also uploads `texs/resume` and compiles it, BusyTeX taking

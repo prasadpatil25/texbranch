@@ -39,8 +39,8 @@ const packs = packUrls(base);
 
 eq("pdfLaTeX selects BusyTeX's pdftex+bibtex8 driver", driverFor("pdflatex"), "pdftex_bibtex8");
 eq("XeLaTeX is BusyTeX's XeTeX", driverFor("xelatex"), "xetex_bibtex8_dvipdfmx");
-eq("and LuaLaTeX is not a driver of this lane yet", driverFor("lualatex"), null);
-eq("LuaLaTeX is not exposed here", driverFor("lualatex"), null);
+eq("and LuaLaTeX its LuaHBTeX", driverFor("lualatex"), "luahbtex_bibtex8");
+eq("LaTeX's DVI route is not a driver of this lane", driverFor("latex"), null);
 eq("one pack, texlive-extra, is preloaded and catalogued", packs.map((url) => url.split("/").pop()), ["texlive-extra.js"]);
 
 console.log("\nBibTeX8 reads pdfTeX's .aux escapes");
@@ -281,11 +281,12 @@ check("and a stopped compiler has started nothing", compiler.started === false);
 const unsupported = new BusytexCompiler({ WorkerImpl: null });
 let refused = "";
 try {
-  await unsupported.compile(null, null, { job: "main", compiler: "lualatex" });
+  await unsupported.compile(null, null, { job: "main", compiler: "latex" });
 } catch (err) {
   refused = err.message;
 }
-check("an unsupported compiler is refused before loading anything", /BusyTeX does not run "lualatex"/.test(refused), refused);
+check("an unsupported compiler is refused before loading anything, naming those it runs",
+  /BusyTeX does not run "latex"; it runs pdflatex, xelatex, lualatex/.test(refused), refused);
 
 console.log("\ncompiling through the guest share");
 {
@@ -742,6 +743,17 @@ console.log("\nXeLaTeX on BusyTeX's XeTeX, and its families by their files");
   const fromProject = await run(shipped, { tree });
   eq("a family whose files the project ships is mapped to them, the machine not asked",
      [asked, fromProject.result.fonts.length], [[], 1]);
+
+  // LuaLaTeX: luaotfload's database is the pack's, and knows a project's
+  // or the machine's family no better than fontconfig does.
+  asked.length = 0;
+  const lua = await run(doc("\\setmainfont{Lato}"), { tree, compiler: "lualatex" });
+  eq("LuaLaTeX runs BusyTeX's LuaHBTeX driver and maps a family as XeLaTeX does",
+     [lua.request.driver, asked, String(lua.sent.get("Lato.fontspec")).includes("UprightFont=Lato-Regular")],
+     ["luahbtex_bibtex8", ["Lato"], true]);
+  asked.length = 0;
+  const luaTermes = await run(doc("\\setmainfont{TeX Gyre Termes}"), { tree, compiler: "lualatex" });
+  eq("and leaves a family its packs carry to the pack's database", [asked, luaTermes.sent.has("TeXGyreTermes.fontspec")], [[], false]);
 
   asked.length = 0;
   const pdf = await run(doc("\\setmainfont{Lato}"), { tree, compiler: "pdflatex" });

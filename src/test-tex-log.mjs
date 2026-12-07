@@ -699,6 +699,29 @@ console.log("\neach entry's lines of the log (the log view's opened card)");
   check("every entry has one", [...log.errors, ...log.warnings].every((e) => typeof e.excerpt === "string" && e.excerpt.length > 0));
 }
 
+// LuaTeX's error in a document's Lua has no `!` line: the panel showed the
+// fatal line alone, and a module a package requires was named nowhere. The
+// log as LuaHBTeX 1.22 wrote it under BusyTeX.
+{
+  const lua = parse([
+    "This is LuaHBTeX, Version 1.22.0 (TeX Live 2026)",
+    "(./main.tex",
+    "[\\directlua]:1: module 'luaxml-mod-xml' not found:",
+    "\tno field package.preload['luaxml-mod-xml']",
+    "\t[kpse lua searcher] file not found: 'luaxml-mod-xml'",
+    "l.4 ...e.\\directlua{require('luaxml-mod-xml')}",
+    "",
+    "!  ==> Fatal error occurred, no output PDF file produced!"
+  ].join("\n"));
+  eq("a Lua error is an error, with the file and line TeX gives",
+     { message: lua.errors[0].message, file: lua.errors[0].file, line: lua.errors[0].line },
+     { message: "LuaTeX error [\\directlua]:1: module 'luaxml-mod-xml' not found:", file: "main.tex", line: 4 });
+  eq("and the module a require could not find is its .lua file, for the fetch", lua.missingFiles, ["luaxml-mod-xml.lua"]);
+  const other = parse("(./main.tex\n[\\directlua]:1: attempt to call a nil value (global 'nosuch')\nl.3 \\directlua{nosuch()}\n");
+  eq("any Lua error is read, and names no file", [other.errors[0].message, other.missingFiles],
+     ["LuaTeX error [\\directlua]:1: attempt to call a nil value (global 'nosuch')", []]);
+}
+
 console.log(`\n${passed} passed, ${failed} failed`);
 if (failed) {
   console.log("failing: " + failures.join(", "));

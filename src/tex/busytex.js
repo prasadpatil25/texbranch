@@ -1,4 +1,4 @@
-// Compiling in the tab with pdfLaTeX and XeLaTeX, through BusyTeX.
+// Compiling in the tab with pdfLaTeX, XeLaTeX and LuaLaTeX, through BusyTeX.
 //
 // Tectonic and the machine's pdfLaTeX disagreed on fqdoa's page 13 because
 // microtype's automatic font expansion is a pdfTeX feature: Tectonic is XeTeX,
@@ -24,6 +24,18 @@
 // come from the project or the machine it does not see, and that family gets
 // fontspec's per-family defaults file naming them (src/tex/opentype.js), as
 // the Tectonic lane wrote them.
+//
+// LuaLaTeX runs here too: the release's engine has LuaHBTeX, and the pack
+// the page loads carries its format (luahblatex.fmt) and luaotfload's font
+// name database, built when the pack was (texmf-var/luatex-cache; neither is
+// in texlive-extra.txt, which lists 7 of the pack's 23,883 files short).
+// Measured in headless Chrome on the release: a plain document 1.7-2.0 s, a
+// fontspec family found by name (TeX Gyre Termes) 2.1-2.8 s, and 2.9 s as a
+// new session's first compile, so a session does not scan the fonts; two
+// engine runs a compile, busytex-runs.js leaving the third out. A family
+// from the project or the machine gets the same defaults file as under
+// XeLaTeX: luaotfload's database does not know it either. The pipeline runs
+// LuaHBTeX with --halt-on-error always, as it runs pdfTeX.
 //
 // The engine is not in this repository. The data packs are 636 MB unpacked
 // (498 MB as the release tarball) and the wasm is another 32 MB; they live
@@ -101,7 +113,7 @@ export const ASSETS = new URL(asset("../spikes/tex/image/busytex/"));
 export const PACKS = ["texlive-extra.js"];
 
 /** Compiler names this lane runs, and the BusyTeX driver each selects. */
-export const DRIVERS = { pdflatex: "pdftex_bibtex8", xelatex: "xetex_bibtex8_dvipdfmx" };
+export const DRIVERS = { pdflatex: "pdftex_bibtex8", xelatex: "xetex_bibtex8_dvipdfmx", lualatex: "luahbtex_bibtex8" };
 
 /** Files whose tables say which face of which family they are. */
 const FACE_FILE = /\.(?:otf|ttf)$/i;
@@ -652,8 +664,9 @@ export class BusytexCompiler {
   // (`{ read({ skip }) -> { paths, files }, write(writes) }`, app/tex.js).
   //
   // `haltOnError`: stop each engine run at its first error. BusyTeX's
-  // pipeline already runs pdfTeX with --halt-on-error and XeTeX without; this
-  // asks the worker to add it to XeTeX's (busytex-runs.js shapeRuns()).
+  // pipeline already runs pdfTeX and LuaHBTeX with --halt-on-error and XeTeX
+  // without; this asks the worker to add it to XeTeX's (busytex-runs.js
+  // shapeRuns()).
   async compile(run, emulator, { job, compiler = "pdflatex", onStep = () => {}, tree = null, biber = null, source = null, xref = [], haltOnError = false } = {}) {
     if (!job) throw new Error("a job name is required");
     const driver = driverFor(compiler);
@@ -789,8 +802,8 @@ export class BusytexCompiler {
     }
     cancelled();
 
-    // XeLaTeX: a family BusyTeX's fontconfig cannot see -- its files the
-    // project's, or the machine's -- gets fontspec's defaults file naming
+    // XeLaTeX and LuaLaTeX: a family BusyTeX's fontconfig (or luaotfload's
+    // database) cannot see -- its files the project's, or the machine's -- gets fontspec's defaults file naming
     // them (header). One the packs carry, by its files' names, is left to
     // fontconfig; one neither has is asked of the machine (`tree.fonts`), once
     // a compile. A project's own file of the name wins.
@@ -798,7 +811,7 @@ export class BusytexCompiler {
     const askedFamilies = new Set();
     const packHas = (family) => packs && familyFiles(new Map([...packs].map((name) => [name, null])), family).length > 0;
     const families = async (names) => {
-      if (compiler !== "xelatex") return [];
+      if (compiler !== "xelatex" && compiler !== "lualatex") return [];
       const added = [];
       for (const family of new Set(names)) {
         if (FONT_FILE.test(family) || /[*/\\]/.test(family) || mapped.some((entry) => entry.family === family)) continue;
@@ -1069,7 +1082,7 @@ export class BusytexCompiler {
       // included, for the page's view of the log; `log` is the engine's.
       rawLog,
       // The files this compile took from the machine's tree, by name, and
-      // the families mapped to their files (XeLaTeX).
+      // the families mapped to their files (XeLaTeX, LuaLaTeX).
       fromTree,
       fonts: mapped,
       bibtex: null,

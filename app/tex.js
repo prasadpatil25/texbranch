@@ -259,8 +259,9 @@ function stepTimes() {
   };
 }
 
-// The compiler menu has two shapes: the machine's four Overleaf names, and the
-// two engines the tab can run for WASM (BusyTeX's pdfLaTeX and XeLaTeX).
+// The compiler menu has three shapes: the machine's four Overleaf names, the
+// three engines the tab can run for WASM (BusyTeX's pdfLaTeX, XeLaTeX and
+// LuaLaTeX), and GitHub's three.
 // They are separate settings, so switching engines does not overwrite the
 // other lane's choice.
 const MACHINE_COMPILERS = Object.keys(COMPILERS).map((value) => ({
@@ -269,7 +270,8 @@ const MACHINE_COMPILERS = Object.keys(COMPILERS).map((value) => ({
 }));
 const WASM_COMPILERS = [
   { value: "pdflatex", label: "pdfLaTeX (BusyTeX)" },
-  { value: "xelatex", label: "XeLaTeX (BusyTeX)" }
+  { value: "xelatex", label: "XeLaTeX (BusyTeX)" },
+  { value: "lualatex", label: "LuaLaTeX (BusyTeX)" }
 ];
 // GitHub's runner has the whole of TeX Live 2026 natively (src/tex/actions.js).
 const GITHUB_COMPILERS = [
@@ -5286,7 +5288,7 @@ $("tryWasm").addEventListener("click", () => {
   const compiler = $("compiler").value;
   $("engineKind").value = "wasm";
   $("engineKind").dispatchEvent(new Event("change"));
-  // The same engine, where the tab has it (pdfLaTeX, XeLaTeX).
+  // The same engine, where the tab has it (pdfLaTeX, XeLaTeX, LuaLaTeX).
   if (WASM_COMPILERS.some((choice) => choice.value === compiler) && $("compiler").value !== compiler) {
     $("compiler").value = compiler;
     $("compiler").dispatchEvent(new Event("change"));

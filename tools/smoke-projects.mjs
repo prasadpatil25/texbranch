@@ -1839,6 +1839,10 @@ async function branchSessionSection(branch) {
   // Stopping it (stopMachine()): it ran until the tab closed, though with
   // GitHub compiling only the terminal needs it.
   const setEngine = (value) => page(`(() => { const s = document.getElementById("engineKind"); s.value = ${JSON.stringify(value)}; s.dispatchEvent(new Event("change")); return true; })()`);
+  // The grep's output is on the screen before its command has returned the
+  // guest (the prompt after it), and a stop asked meanwhile is refused for a
+  // command still running: wait for the terminal to be idle.
+  await waitFor("the terminal to be idle", `!/^(running|waiting)/.test(document.getElementById("termInput").placeholder)`, 60000);
   record("with GitHub compiling, the terminal offers to stop the machine", await page(`!document.getElementById("stopMachine").hidden`));
   await setEngine("machine");
   const stopOnMachine = await page(`document.getElementById("stopMachine").hidden`);

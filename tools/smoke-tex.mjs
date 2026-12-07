@@ -862,6 +862,40 @@ async function run() {
     record("writes a PDF with no errors", busy.pdf && busy.errors === 0, JSON.stringify(busy));
     record("and the viewer shows its pages", busy.shown >= 1 && busy.shown === busy.pages, JSON.stringify(busy));
 
+    // LuaLaTeX: BusyTeX's LuaHBTeX, a family found by name in luaotfload's
+    // database (the pack's), and Lua run by the document. Its own file,
+    // removed after, so the steps below see the project they always did.
+    console.log("\ncompile with the WASM engine (BusyTeX LuaLaTeX)");
+    const luaSource = "\\documentclass{article}\n\\usepackage{fontspec}\n\\setmainfont{TeX Gyre Termes}\n" +
+      "\\begin{document}\nSix times seven is \\directlua{tex.sprint(6*7)}.\n" +
+      "\\typeout{RRD-LUA:\\directlua{tex.sprint(6*7)}}\\typeout{RRD-FONT:\\fontname\\font}\n\\end{document}\n";
+    await page(`(async () => {
+      await __smoke.texFiles.write(__smoke.guestRun, __smoke.state.emulator, { path: "luatex.tex", bytes: new TextEncoder().encode(${JSON.stringify(luaSource)}) });
+      await __smoke.refreshFiles();
+      __smoke.setMain("luatex.tex", { remember: false });
+      const c = document.getElementById("compiler");
+      c.value = "lualatex"; c.dispatchEvent(new Event("change"));
+      return [...c.options].map((o) => o.value).join(",");
+    })()`);
+    const luaDone = await timed("BusyTeX LuaLaTeX compile: click to result", `__smoke.state.lastResult = null; document.getElementById("compile").click()`,
+      `!__smoke.state.compiling && __smoke.state.lastResult && __smoke.state.lastResult.backend === "busytex" && __smoke.state.lastResult.job === "luatex"`, 20 * MIN);
+    record("the tab offers LuaLaTeX and compiles with it", luaDone === true, String(luaDone));
+    const luaResult = await page(`(() => { const r = __smoke.state.lastResult;
+      return { engine: r.engine, pdf: !!r.pdf, pages: r.log.pages, banner: r.log.banner, errors: r.log.errors.map((e) => e.message).slice(0, 3),
+        lua: ((r.rawLog || "").match(/RRD-LUA:[^\\n]*/) || [""])[0], font: ((r.rawLog || "").match(/RRD-FONT:[^\\n]*/) || [""])[0] }; })()`);
+    record("LuaHBTeX writes a PDF with no errors", luaResult.pdf && luaResult.errors.length === 0 && /LuaHBTeX/.test(luaResult.banner), JSON.stringify(luaResult));
+    record("the document's Lua ran, and the family came from the pack by its name",
+      luaResult.lua === "RRD-LUA:42" && /TeX Gyre Termes/.test(luaResult.font), JSON.stringify(luaResult));
+    await page(`(async () => {
+      await __smoke.texFiles.remove(__smoke.guestRun, { path: "luatex.tex" });
+      for (const out of ["luatex.pdf", "luatex.log", "luatex.aux", "luatex.synctex.gz"]) await __smoke.texFiles.remove(__smoke.guestRun, { path: out }).catch(() => {});
+      __smoke.setMain("main.tex", { remember: false });
+      await __smoke.refreshFiles();
+      const c = document.getElementById("compiler");
+      c.value = "pdflatex"; c.dispatchEvent(new Event("change"));
+      return true;
+    })()`);
+
     if (BIBER) {
       console.log("\nclassic BibTeX with a non-ASCII citation key under BusyTeX pdfLaTeX");
       await page(`(async () => {

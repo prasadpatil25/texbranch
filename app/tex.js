@@ -66,7 +66,7 @@ import {
 } from "../src/tex/viewer.js";
 import {
   SaveGate, DirtyPaths, Buffers, FileCopies, PendingSaves, isBinary, projectFile, placeDiagnostics,
-  listDiagnostics, previewKind, guestChanges, renames, filesUnder, checkNewPath, isCompiledPdf,
+  listDiagnostics, diagnosticSources, previewKind, guestChanges, renames, filesUnder, checkNewPath, isCompiledPdf,
   stopProblem, rememberKey, rememberedKey, forgetKey
 } from "../src/tex/editing.js";
 import { bridgeFetch, LINK, RESOLVER } from "../src/net/bridge.js";
@@ -6755,7 +6755,7 @@ function showPasses(result) {
 // --- diagnostics --------------------------------------------------------------------
 
 /** The last compile's messages, kept so each file can be shown its own. */
-const diagnosticsState = { items: [], main: null };
+const diagnosticsState = { items: [], main: null, log: null };
 
 /**
  * Put the open file's share of the last compile's messages in its gutter.
@@ -6823,9 +6823,39 @@ document.addEventListener("rrd-goto", (event) => { gotoDiagnostic(event.detail |
  * whether it is a compile's own answer (`fresh`) rather than a document's
  * earlier result shown again, so the view opens by itself only for a
  * compile that failed with no PDF.
+ *
+ * An error whose cause is elsewhere in its file (an argument never closed,
+ * which TeX reports where the file ended) is placed at the cause, from the
+ * file's text: the editor's, a save's or the page's copy at once, else read
+ * from the disk, and the list drawn again unless a later compile has
+ * replaced it meanwhile.
  */
-function showDiagnostics(logResult, job, { pdf = true, fresh = false } = {}) {
-  const shown = listDiagnostics(logResult);
+function showDiagnostics(logResult, job, { pdf = true, fresh = false, sources = null } = {}) {
+  const main = `${job}.tex`;
+  const known = sources || new Map();
+  const unread = [];
+  if (!sources) {
+    for (const path of diagnosticSources(logResult, main)) {
+      if (!state.files.includes(path)) continue;
+      if (path === state.currentFile && !state.previewing) {
+        known.set(path, view.state.doc.toString());
+        continue;
+      }
+      const bytes = pendingSaves.get(path) ?? copies.get(path);
+      if (bytes) known.set(path, new TextDecoder().decode(bytes));
+      else unread.push(path);
+    }
+  }
+  const shown = listDiagnostics(logResult, { main, sources: known });
+  diagnosticsState.log = logResult;
+  if (unread.length) {
+    guestLock.run(() => diskReadMany(unread)).then((read) => {
+      if (diagnosticsState.log !== logResult) return;
+      const decoder = new TextDecoder();
+      for (const [path, bytes] of read) known.set(path, decoder.decode(bytes));
+      showDiagnostics(logResult, job, { pdf, fresh: false, sources: known });
+    }, () => { /* the list stays as TeX placed it */ });
+  }
   diagnosticsState.items = shown;
   diagnosticsState.main = `${job}.tex`;
   applyDiagnostics();

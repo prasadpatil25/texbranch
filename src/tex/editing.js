@@ -21,7 +21,7 @@
 import { safePath } from "./files.js";
 import { isBuildOutput, isTreePath } from "./project.js";
 import { collapseRepeats } from "./log.js";
-import { hintFor } from "./hints.js";
+import { hintFor, RUNAWAY } from "./hints.js";
 
 /**
  * Whether a save left the buffer clean. Every edit bumps a revision; a save
@@ -256,11 +256,18 @@ export function projectFile(name, files) {
  * each reference, so neither is listed. A cascade -- an error a character at
  * a time -- is one entry with a count (collapseRepeats()).
  *
+ * An error whose cause is elsewhere in its file -- an argument never closed,
+ * which TeX reports where the file ended -- is placed at the cause when the
+ * file's text is at hand (`sources`, diagnosticSources()): the jump and the
+ * gutter go to the brace, not to `\end{document}`.
+ *
  * @param {{errors: Array<Object>, warnings: Array<Object>}} log from log.js parse()
+ * @param {{main?: string|null, sources?: Map<string, string>}} [context] the compiled
+ *   document, and the text of the files diagnosticSources() named
  * @returns {Array<{severity: "error"|"warning"|"info", message: string, file: string|null,
  *   line: number|null, count: number, hint?: string, add?: string, excerpt?: string}>}
  */
-export function listDiagnostics(log) {
+export function listDiagnostics(log, { main = null, sources = new Map() } = {}) {
   const items = [];
   for (const error of log.errors || []) {
     // A package error whose first line ends at its colon (fontspec's) says
@@ -268,7 +275,13 @@ export function listDiagnostics(log) {
     const message = /:\s*$/.test(error.message) && error.more
       ? `${error.message.trim()} ${error.more.split(/(?<=[.;])\s/)[0].replace(/;$/, ".")}`
       : error.message;
-    const hint = hintFor(error, log);
+    const where = sourceFileOf(error, main);
+    const hint = hintFor(error, log, { source: where != null ? sources.get(where) ?? null : null });
+    if (hint && hint.line && where != null) {
+      items.push({ severity: "error", line: hint.line, file: error.file, message,
+                   hint: hint.text, ...(error.excerpt ? { excerpt: error.excerpt } : {}) });
+      continue;
+    }
     items.push({ severity: "error", line: error.line, file: error.file, message,
                  ...(hint ? { hint: hint.text, ...(hint.add ? { add: hint.add } : {}) } : {}),
                  ...(error.excerpt ? { excerpt: error.excerpt } : {}) });
@@ -281,6 +294,27 @@ export function listDiagnostics(log) {
   }
   // A collapsed entry keeps its first one's excerpt: the repeats say the same.
   return collapseRepeats(items);
+}
+
+/** The file an error that needs its source is in: its own, else the compiled document. */
+function sourceFileOf(error, main) {
+  if (!RUNAWAY.test(String(error.message || ""))) return null;
+  const own = error.file ? String(error.file).replace(/\\/g, "/").replace(/^(\.\/)+/, "").replace(/^\/project\//, "") : null;
+  return own || main || null;
+}
+
+/**
+ * The files listDiagnostics() wants the text of for this log: only those of
+ * errors whose cause is elsewhere in the file (an argument never closed).
+ * Usually none, so a compile that went well reads nothing more.
+ */
+export function diagnosticSources(log, main = null) {
+  const wanted = new Set();
+  for (const error of log.errors || []) {
+    const path = sourceFileOf(error, main);
+    if (path) wanted.add(path);
+  }
+  return [...wanted];
 }
 
 /**

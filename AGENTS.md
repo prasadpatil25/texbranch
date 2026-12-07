@@ -208,7 +208,7 @@ Get-ChildItem src/test*.mjs | ForEach-Object { node $_.FullName }   # all of the
 Each prints `N passed, 0 failed` and exits non-zero on failure. There is no
 shared test library: each file defines its own `check(name, ok, detail)` /
 `eq` / `same` helpers and a header comment saying why the suite exists. Follow
-that shape when adding one. Current state: 64 suites, 4618 assertions, no
+that shape when adding one. Current state: 64 suites, 4633 assertions, no
 network, no tokens (`test-fake-github.mjs` self-skips with a reason when there
 is no POSIX shell; `test-tex-xz.mjs` compares with the system's `xz` -- Git
 Bash has one, PowerShell's PATH usually not -- and without it runs 5 of its
@@ -1349,7 +1349,23 @@ under XeLaTeX or LuaLaTeX (the AAAI template's `\pdfinfo`); a Microsoft
 font TeX Live does not carry and the family that takes its place,
 metric-compatible where one exists (Georgia is Gelasio; `font` on the
 parsed error, joined across the wrap); and TeX's common messages in plain
-words. The idea is Overleaf's; its rules are AGPL-3.0 and this app MIT, so
+words. **An argument never closed is placed at its brace**: TeX can only
+say where the file ended ("File ended while scanning use of ..."), so the
+error sat on the document's last line, and a compile benchmark's
+`\foreach ... {%` left open eighteen lines above `\end{document}` was
+nowhere to be seen. The page reads that file (the editor's text, a save or
+the page's copy, else the disk, `diagnosticSources()`), and
+`unclosedBrace()` in `src/tex/hints.js` finds the first `{` no `}` closes,
+past comments, escaped braces, `\verb` and verbatim environments; the
+entry, its jump and the gutter go to that line, and the hint quotes it.
+No `texs/` source but the benchmark has one. **And pdfTeX's "no output PDF
+file produced" says why**: pdfTeX and LuaTeX remove the PDF at a fatal
+error, pages before it included, where XeTeX's `.xdv` keeps them -- the
+benchmark gave XeLaTeX ten pages in TeXlyre's demo and in the tab, and
+pdfLaTeX none in either. BusyTeX still answers such a compile with an
+empty PDF, which the page showed as pdf.js's "The PDF file is empty" over
+the errors; empty is no PDF now (`compile()` in `src/tex/busytex.js`).
+The idea is Overleaf's; its rules are AGPL-3.0 and this app MIT, so
 none of them were copied. **The list is one function** (`listDiagnostics()`
 in `src/tex/editing.js`): errors with their hints, warnings, and **info**
 -- overfull and underfull boxes, apart as Overleaf has them, so a thesis's

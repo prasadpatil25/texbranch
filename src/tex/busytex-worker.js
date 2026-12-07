@@ -46,12 +46,21 @@ self.onmessage = (event) => {
 };
 
 (async () => {
-  const [{ decodeCaretEscapes }, { shapeRuns }, { AssetCache }] = await Promise.all([
+  const [{ decodeCaretEscapes }, { shapeRuns }, { AssetCache }, { remoteAnswers }] = await Promise.all([
     import(new URL("bibtex8.js", self.location.href).href),
     import(new URL("busytex-runs.js", self.location.href).href),
-    import(new URL("busytex-cache.js", self.location.href).href)
+    import(new URL("busytex-cache.js", self.location.href).href),
+    import(new URL("remote.js", self.location.href).href)
   ]);
   const plainFetch = self.fetch.bind(self);
+  // Whether the service worker answers the engine's mid-run requests for
+  // this worker (remote.js): asked once an endpoint, and a compile is handed
+  // the endpoint only when it does. This worker's controller never changes.
+  const answers = new Map();
+  const remoteFor = (endpoint) => {
+    if (!answers.has(endpoint)) answers.set(endpoint, remoteAnswers(endpoint, plainFetch));
+    return answers.get(endpoint);
+  };
   const cache = await AssetCache.open({ base: base.href, caches: self.caches, fetch: plainFetch });
   // The upstream code calls fetch and importScripts as globals; these own
   // properties of the worker's global answer for them.
@@ -119,6 +128,9 @@ self.onmessage = (event) => {
     turn = turn.then(async () => {
       if (data && data.busytex_js) {
         await ahead([data.busytex_js, ...(data.preload_data_packages_js || []), ...(data.data_packages_js || [])]);
+      }
+      if (data && data.files && data.remote_endpoint && !(await remoteFor(data.remote_endpoint))) {
+        delete data.remote_endpoint;
       }
       handle(event);
     }).catch((err) => self.postMessage({ exception: `BusyTeX could not handle a message: ${err && err.message ? err.message : err}` }));

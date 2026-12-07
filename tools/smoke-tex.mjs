@@ -896,6 +896,37 @@ async function run() {
       return true;
     })()`);
 
+    // A file only the engine's own lookup asks for, while it runs: the scan
+    // before a compile leaves an \IfFileExists line alone, so algorithm.sty
+    // (in the image's tree, not in BusyTeX's pack) reaches the tab only
+    // through the service worker beside the compile worker (src/tex/remote.js).
+    // Without it the test is false and the package is quietly not loaded.
+    console.log("\na file the engine asks for while it runs (the remote service worker)");
+    const remoteSource = "\\documentclass{article}\n\\IfFileExists{algorithm.sty}{\\usepackage{algorithm}}{}\n" +
+      "\\begin{document}\nText.\\typeout{RRD-REMOTE:\\ifdefined\\listofalgorithms loaded\\else absent\\fi}\n\\end{document}\n";
+    const logBefore = (await logLines()).length;
+    await page(`(async () => {
+      await __smoke.texFiles.write(__smoke.guestRun, __smoke.state.emulator, { path: "remote.tex", bytes: new TextEncoder().encode(${JSON.stringify(remoteSource)}) });
+      await __smoke.refreshFiles();
+      __smoke.setMain("remote.tex", { remember: false });
+      return true;
+    })()`);
+    const remoteDone = await timed("BusyTeX compile with a mid-run fetch: click to result", `__smoke.state.lastResult = null; document.getElementById("compile").click()`,
+      `!__smoke.state.compiling && __smoke.state.lastResult && __smoke.state.lastResult.backend === "busytex" && __smoke.state.lastResult.job === "remote"`, 20 * MIN);
+    const remoteResult = await page(`(() => { const r = __smoke.state.lastResult;
+      return { pdf: !!r.pdf, errors: r.log.errors.length, mark: ((r.rawLog || "").match(/RRD-REMOTE:[^\\n]*/) || [""])[0] }; })()`);
+    const fetchedLines = (await logLines()).slice(logBefore).filter((l) => /the tab's engine fetched algorithm\.sty while compiling/.test(l));
+    record("the package an \\IfFileExists asks for is fetched while the engine runs",
+      remoteDone === true && remoteResult.pdf && remoteResult.errors === 0 && remoteResult.mark === "RRD-REMOTE:loaded", JSON.stringify(remoteResult));
+    record("and the page says what was fetched", fetchedLines.length >= 1, JSON.stringify(fetchedLines));
+    await page(`(async () => {
+      await __smoke.texFiles.remove(__smoke.guestRun, { path: "remote.tex" });
+      for (const out of ["remote.pdf", "remote.log", "remote.aux", "remote.synctex.gz"]) await __smoke.texFiles.remove(__smoke.guestRun, { path: out }).catch(() => {});
+      __smoke.setMain("main.tex", { remember: false });
+      await __smoke.refreshFiles();
+      return true;
+    })()`);
+
     if (BIBER) {
       console.log("\nclassic BibTeX with a non-ASCII citation key under BusyTeX pdfLaTeX");
       await page(`(async () => {

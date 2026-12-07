@@ -13,7 +13,7 @@
 import {
   SaveGate, DirtyPaths, Buffers, FileCopies, PendingSaves, isBinary, projectFile, placeDiagnostics,
   listDiagnostics, diagnosticCounts, previewKind, guestChanges, renames, filesUnder, checkNewPath, isCompiledPdf,
-  stopProblem, rememberKey, rememberedKey
+  stopProblem, rememberKey, rememberedKey, forgetKey
 } from "./tex/editing.js";
 import { parse as parseLog } from "./tex/log.js";
 import { candidates as mainCandidates, chooseMain, needsSources, isDocument, jobOf } from "./tex/maindoc.js";
@@ -444,6 +444,10 @@ console.log("\na choice kept per project");
   eq("past the limit the oldest go", JSON.parse(rememberKey(JSON.stringify(["a", "b", "c"]), "d", 3)), ["b", "c", "d"]);
   eq("stored text that is not a list starts again", [JSON.parse(rememberKey("{oops", "k")), JSON.parse(rememberKey('{"a":1}', "k"))], [["k"], ["k"]]);
   check("and reads as nothing remembered", !rememberedKey("{oops", "k") && !rememberedKey(null, "k") && !rememberedKey('[1,"j"]', "k"));
+  const two = rememberKey(rememberKey(null, "a"), "b");
+  eq("a choice taken back leaves the others", JSON.parse(forgetKey(two, "a")), ["b"]);
+  check("and is no longer remembered; forgetting what is absent or broken is harmless",
+    !rememberedKey(forgetKey(two, "a"), "a") && forgetKey(two, "zz") === two && forgetKey("{oops", "a") === "[]");
 }
 
 console.log(`\n${passed} passed, ${failed} failed`);

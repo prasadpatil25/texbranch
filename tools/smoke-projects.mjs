@@ -1882,6 +1882,33 @@ async function branchSessionSection(branch) {
     JSON.stringify({ booted: await page(`window.__smoke.state.booted`), machine: await page(`document.documentElement.dataset.machine`),
       term: (await page(`document.getElementById("term").textContent`)).slice(-200), log: (await consoleText()).slice(-600) }));
 
+  // The machine's internet (src/net/bridge.js): v86's fetch relay, gated
+  // per project. This page is on this computer, so the guest may reach the
+  // smoke's own server, as http://<port>.external.
+  const term = (command) => page(`document.getElementById("termInput").value = ${JSON.stringify(command)}; document.getElementById("termInput").dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true })); true`);
+  const said = (marker, ms = 60000) => waitFor(marker, `document.getElementById("term").textContent.includes(${JSON.stringify(marker)})`, ms);
+  const served = `http://${PORT}.external/AGENTS.md`;
+  record("the Internet switch is beside the terminal, off for a project by default",
+    await page(`!!document.getElementById("internetOn") && document.getElementById("internetOn").checked === false`));
+  await term(`wget -q -O /dev/null ${served} && echo "net-leaked-$((1+1))" || echo "net-off-$((3+4))"`);
+  // The first command after the restart waits out the guest's background work (the probe, the warm-up's formats).
+  record("off, a request of the machine's is refused in the tab", await said("net-off-7", 180000) &&
+    /internet: the machine asked for .* and its internet is off/.test(await consoleText()) && !(await page(`document.getElementById("term").textContent.includes("net-leaked-2")`)),
+    JSON.stringify({ term: (await page(`document.getElementById("term").textContent`)).slice(-300),
+      input: await page(`document.getElementById("termInput").value + " | " + document.getElementById("termInput").placeholder`),
+      status: await page(`document.getElementById("status").textContent`), log: (await consoleText()).slice(-800) }));
+  await click("#internetOn");
+  await term(`wget -q -O - ${served} | head -1 | grep -q '^# AGENTS.md' && echo "net-fetched-$((4+5))"`);
+  record("on, the machine fetches through the tab, its name answered by the bridge's DNS", await said("net-fetched-9"),
+    (await page(`document.getElementById("term").textContent`)).slice(-300));
+  await term(`wget -q -O /dev/null http://192.168.1.1/ && echo "net-leaked-$((2+2))" || echo "net-private-$((2+3))"`);
+  record("a private network is refused even with it on", await said("net-private-5") &&
+    /internet: refused http:\/\/192\.168\.1\.1\/.*private network/.test(await consoleText()));
+  record("the switch is kept for this project in this browser",
+    await page(`JSON.parse(localStorage.getItem("tex.internet") || "[]").some((k) => k.endsWith("#" + ${JSON.stringify(branch)}))`));
+  await click("#internetOn");
+  record("and turned off, forgotten", await page(`!JSON.parse(localStorage.getItem("tex.internet") || "[]").some((k) => k.endsWith("#" + ${JSON.stringify(branch)}))`));
+
   await page(`localStorage.setItem("tex.engineKind", "machine"); true`);
   await click("#home");
   await waitFor("projects page", `location.pathname.endsWith("/projects.html")`, 120000);

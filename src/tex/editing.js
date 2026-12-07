@@ -469,6 +469,11 @@ export function rememberKey(stored, key, limit = 50) {
   return JSON.stringify(list.slice(-limit));
 }
 
+/** The stored list without `key` (a choice taken back), as JSON text. */
+export function forgetKey(stored, key) {
+  return JSON.stringify(keysOf(stored).filter((k) => k !== key));
+}
+
 /** Whether `key` is in the stored list (rememberKey()). */
 export function rememberedKey(stored, key) {
   return keysOf(stored).includes(key);

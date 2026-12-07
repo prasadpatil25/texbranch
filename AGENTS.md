@@ -28,6 +28,7 @@ src/device/       the five-operation device contract + memory.js and nbd.js;
                   prefetch.js (fetching the image's first reads ahead)
 src/guest/        driving a guest shell: runner, control (client), fs, alpine, net
 src/net/          the tab's TCP/IP stack and the allowlisted outbound gateway
+                  (the older app's); bridge.js, the TeX machine's internet
 src/tex/           project.js (the project lane), merge.js (the three-way
                   line merge a save of a file both sides changed tries),
                   review.js (comments and suggested changes: the record
@@ -203,7 +204,7 @@ Get-ChildItem src/test*.mjs | ForEach-Object { node $_.FullName }   # all of the
 Each prints `N passed, 0 failed` and exits non-zero on failure. There is no
 shared test library: each file defines its own `check(name, ok, detail)` /
 `eq` / `same` helpers and a header comment saying why the suite exists. Follow
-that shape when adding one. Current state: 62 suites, 4556 assertions, no
+that shape when adding one. Current state: 63 suites, 4576 assertions, no
 network, no tokens (`test-fake-github.mjs` self-skips with a reason when there
 is no POSIX shell; `test-tex-xz.mjs` compares with the system's `xz` -- Git
 Bash has one, PowerShell's PATH usually not -- and without it runs 5 of its
@@ -530,7 +531,32 @@ the page's emulator): a command left to the stopped machine held
 `serialize()`'s queue for its five-minute timeout. Which command it was was
 not caught. The page also builds the emulator with `disable_speaker`: v86's
 `destroy()` closes the speaker's AudioContext, and a stopped machine's page
-then reported "AudioContext is closed". **A new
+then reported "AudioContext is closed". **The machine has an internet,
+off by default** (`src/net/bridge.js`, the Internet switch beside the
+terminal's input, kept per project in this browser, `tex.internet`). A
+page cannot open a socket, so it is v86's own "fetch" relay: the adapter
+answers the guest's ARP and DNS in the page (every name one address),
+takes its port-80 connections, and makes each HTTP request a `fetch()`
+from the tab, through the gate the page puts in it (`gateNetwork()`,
+`bridgeFetch()`). On guest/init's own addresses (`LINK`), so the guest
+needs no DHCP; the chroot's resolver line is written before the first
+terminal command of a boot, switch on or off (off, a name that resolves
+reaches the gate and is told why). A restore keeps the saved machine's
+MAC address (`preserve_mac_from_state_image`): v86 gave the card a new
+one while the guest's driver kept sending from the saved one, and the
+card dropped every answer (measured: a cold boot fetched, a restore
+could not ping the router). The gate is read per request, so the switch
+needs no restart, and off it refuses in the tab.
+It fetches `http://` as `https://` (the guest has no TLS of its own; the
+browser makes the secure connection), refuses this computer from a
+deployed page (a shared project's script must not reach the services of
+whoever opened it; a page on this computer, development and the smoke
+test, may, by its own host name: v86 maps `http://<port>.external` to
+localhost) and private networks always, also after a redirect, and says
+each refusal to the guest as an HTTP answer its wget prints. What it
+reaches is what CORS lets a page read: GitHub's API and raw files, not
+package mirrors, CTAN or github.com's git; a browser extension fetching
+for the page is the planned way past that. **A new
 project opens without its machine too** (`createProjectBranch()`): with
 GitHub or the tab's engine, its branch is made by one project commit of
 its first files (the projects page's seed, or the starter) and nothing

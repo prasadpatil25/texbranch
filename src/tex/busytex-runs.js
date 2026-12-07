@@ -130,10 +130,18 @@ export function shapeRuns(pipeline, { decodeCaretEscapes = null } = {}) {
 
   pipeline._run_cmd = function (Module, FS, cmd, errorMessages, verbose, logPath, blgPath, auxPath, ...rest) {
     const program = cmd[0];
-    // Stop on first error (`halt`, set by the worker per compile): the
-    // pipeline runs pdfTeX with --halt-on-error already, XeTeX without.
-    if (handle.halt && TEX_PROGRAMS.has(program) && !cmd.some((arg) => /^--?halt-on-error$/.test(arg))) {
+    // Stop on first error (`halt`, set by the worker per compile). The
+    // pipeline runs pdfTeX and LuaHBTeX with --halt-on-error and XeTeX
+    // without; each is given the page's choice instead. Off, TeX goes on past
+    // an error as the machine and GitHub do, and a PDF still comes of it:
+    // with the pipeline's flag, the first error of any kind (one undefined
+    // command, measured) ended a pdfLaTeX or LuaLaTeX compile with no PDF
+    // where XeLaTeX gave its pages.
+    const halts = cmd.some((arg) => /^--?halt-on-error$/.test(arg));
+    if (handle.halt && TEX_PROGRAMS.has(program) && !halts) {
       cmd = [program, "--halt-on-error", ...cmd.slice(1)];
+    } else if (!handle.halt && TEX_PROGRAMS.has(program) && halts) {
+      cmd = cmd.filter((arg) => !/^--?halt-on-error$/.test(arg));
     }
     if (program === "bibtex8" && decodeCaretEscapes) decodeAux(FS, auxPath, decodeCaretEscapes);
     if (!TEX_PROGRAMS.has(program)) return runCmd.call(this, Module, FS, cmd, errorMessages, verbose, logPath, blgPath, auxPath, ...rest);
@@ -159,7 +167,15 @@ export function shapeRuns(pipeline, { decodeCaretEscapes = null } = {}) {
     }
 
     handle.runs++;
-    const result = runCmd.call(this, Module, FS, cmd, errorMessages, verbose, logPath, blgPath, auxPath, ...rest);
+    let result = runCmd.call(this, Module, FS, cmd, errorMessages, verbose, logPath, blgPath, auxPath, ...rest);
+    // Not stopping on errors, a run that wrote its pages is not a failure,
+    // as on the machine: the pipeline ends the compile at a run whose
+    // terminal output names an error, and LuaHBTeX runs in nonstopmode on
+    // every pass, so one undefined command lost a PDF its log says was
+    // written (2 pages, measured). A run that wrote nothing still fails.
+    if (!handle.halt && result && result.exit_code !== 0 && wrotePages(result.log)) {
+      result = { ...result, exit_code: 0 };
+    }
     handle.last = {
       key: runKey(cmd), before, after: filesState(FS, root, before),
       log: String((result && result.log) ?? ""), aux: readText(FS, auxPath),
@@ -188,6 +204,11 @@ export function shapeRuns(pipeline, { decodeCaretEscapes = null } = {}) {
   }
   pipeline.__rrdRuns = handle;
   return handle;
+}
+
+/** Whether a TeX log says the run wrote pages: `Output written on main.pdf (2 pages, ...)`. */
+export function wrotePages(log) {
+  return /^Output written on .+\((?:[1-9]\d*) pages?\b/m.test(String(log ?? ""));
 }
 
 /**

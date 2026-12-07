@@ -204,7 +204,7 @@ Get-ChildItem src/test*.mjs | ForEach-Object { node $_.FullName }   # all of the
 Each prints `N passed, 0 failed` and exits non-zero on failure. There is no
 shared test library: each file defines its own `check(name, ok, detail)` /
 `eq` / `same` helpers and a header comment saying why the suite exists. Follow
-that shape when adding one. Current state: 63 suites, 4576 assertions, no
+that shape when adding one. Current state: 63 suites, 4590 assertions, no
 network, no tokens (`test-fake-github.mjs` self-skips with a reason when there
 is no POSIX shell; `test-tex-xz.mjs` compares with the system's `xz` -- Git
 Bash has one, PowerShell's PATH usually not -- and without it runs 5 of its
@@ -497,7 +497,23 @@ back instead of fetching and decoding it again (Lato for the resume in
 the smoke test: 26.8 s unpacked, 0.1 s from the copy; the compile 29.7 s
 then 1.3 s). A new mirror is a new index digest, so nothing stale is read. There is no machine's TeX tree to ask first, so every such file
 is a container, and an engine crash has no machine compile to fall back
-on: it says to choose the machine's compiler. The decoder is checked against
+on: it says to choose the machine's compiler. **The mirror carries the
+image's own packages for this** (`image: true` in repo.json,
+`spikes/tex/tlnet.mjs`): it held only what the image lacks, so a package
+the image installed and the packs do not carry had no container, and a
+session without the machine could not have it -- 602 packages, among them
+`algorithms`, `algorithmicx`, `algorithm2e`, `acmart`, `elsarticle`,
+`llncs`, `revtex` and `ieeetran`, 27 MB of containers. A compile benchmark
+that loads `algorithm` and `algpseudocode` stopped at its first line in
+the tab. They are described by `tlpkg/image.tlpdb`, the mirror's tlpdb as
+it was when they were first fetched: tlnet replaces a container when its
+package changes, 33 of them no longer matched the pinned tlpdb (acmart
+among them), and the pinned one cannot move without the image, whose
+tlmgr checks the mirror's containers by it. The machine never installs
+one (`installSets()` in `src/tex/packages.js`: `installable` leaves them
+out, since Alpine put them there and tlmgr's database does not know it);
+the tab unpacks them (`unpackable`, `pageTree()` and `machineTree()`).
+Without BusyTeX's pack list beside the image, `tlnet.mjs` leaves them out. The decoder is checked against
 `xz -d` byte for byte on every container of the mirror
 (`tools/xz-corpus.mjs`; the suite runs a sample). The machine starts when
 something needs it (`needMachine()`): the terminal, the machine's own
@@ -1345,11 +1361,25 @@ at the first error, with no PDF: the machine's passes run with
 `-halt-on-error` (`haltOnError` in `compile()`, the nested compile too),
 GitHub's latexmk with `-halt-on-error` and without `-f` (the workflow's
 `halt` input, sent only when on: an older workflow refuses it, and the
-error says so), and BusyTeX's XeTeX runs get the flag from the run hook
-(`halt` on `shapeRuns()`'s handle, set by the worker from the request's
-`halt_on_error`) -- its pdfTeX and LuaHBTeX runs always halt already (the
-pipeline's own arguments), so off, the tab's pdfLaTeX and LuaLaTeX still
-stop at the first error. Off, the others go on past errors. Measured on GitHub, a copy of the uis thesis template with its
+error says so), and BusyTeX's runs get it from the run hook (`halt` on
+`shapeRuns()`'s handle, set by the worker from the request's
+`halt_on_error`), which adds the flag to XeTeX's runs and, off, takes the
+pipeline's own `--halt-on-error` off pdfTeX's and LuaHBTeX's: with it, one
+error lost the tab's pdfLaTeX and LuaLaTeX PDF where XeLaTeX, the machine
+and GitHub kept theirs. Off, the hook also takes a run whose log says it
+wrote pages for one that worked (`wrotePages()`): the pipeline ends a
+compile at a run whose terminal output names an error, and LuaHBTeX runs
+in nonstopmode on every pass, so an undefined command lost a two-page PDF
+that its log said was written. A run that wrote nothing still fails.
+An emergency stop still leaves pdfTeX and LuaTeX with no PDF (both drop
+the PDF at a fatal error, here a file that ends inside an argument), where XeTeX's .xdv keeps the
+pages shipped before it; the compile benchmark's unclosed `\foreach` gave
+ten pages under XeLaTeX and none under the other two in the tab: the
+runaway argument swallowed its last three pages, which TeXlyre's demo
+reported as a successful XeLaTeX compile of ten. Closed, pdfLaTeX and
+LuaLaTeX give all 13 pages in the tab (71 s and 74 s), and XeLaTeX stops
+at the stress figures with `TeX capacity exceeded, sorry [main memory
+size=5000000]`: the pack's XeTeX has the memory its format was made with. Measured on GitHub, a copy of the uis thesis template with its
 missing fonts: the compile 16 s off, 3 s on (35 s and 22 s from the
 dispatch).
 

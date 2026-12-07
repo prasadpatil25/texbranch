@@ -174,7 +174,9 @@ export function texNeeds(text) {
         `tikzlibrary${library}.tex`]);
     }
   }
-  return needs;
+  // A name made by a macro (\bibliography{\jobname}, the benchmark's
+  // filecontents database) is no file a lookup can find.
+  return needs.filter((files) => !files.some((file) => file.includes("\\")));
 }
 
 /** Build artifacts from this job never travel back into the engine. */

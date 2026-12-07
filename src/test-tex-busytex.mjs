@@ -18,7 +18,7 @@ import {
   driverFor, packUrls, workerUrl, isTextPath, isJobOutput,
   BusytexCompiler, ASSETS, texNeeds, packListUrl, texLogOf
 } from "./tex/busytex.js";
-import { shapeRuns, filesState, sameFiles, runKey } from "./tex/busytex-runs.js";
+import { shapeRuns, filesState, sameFiles, runKey, wrotePages } from "./tex/busytex-runs.js";
 import { parse as parseLog } from "./tex/log.js";
 import { tar, untar } from "./tex/archive.js";
 import { decodeCaretEscapes } from "./tex/bibtex8.js";
@@ -76,6 +76,7 @@ eq("the bibliography is an input", isJobOutput("main.bib", "main"), false);
 console.log("\nwhat a source asks TeX to load (texNeeds)");
 eq("a package is its .sty, or a .cls of the name", texNeeds("\\usepackage{algorithm}"), [["algorithm.sty", "algorithm.cls"]]);
 eq("a class the same way, whatever its options", texNeeds("\\documentclass[journal,10pt]{IEEEtran}"), [["IEEEtran.sty", "IEEEtran.cls"]]);
+eq("a name a macro makes is not asked for", texNeeds("\\bibliography{\\jobname,refs}"), [["refs.bib"]]);
 eq("a list of packages is each of them", texNeeds("\\usepackage{url,cite}").map((choices) => choices[0]), ["url.sty", "cite.sty"]);
 eq("a bibliography style is its .bst", texNeeds("\\bibliographystyle{IEEEtran}"), [["IEEEtran.bst"]]);
 eq("a bibliography is each database, named with or without .bib",
@@ -1335,6 +1336,43 @@ console.log("\nstop on first error in the tab");
   ]);
   runs.reset();
   check("a compile's reset leaves the setting to the worker", runs.halt === true);
+
+  // Off, pdfTeX and LuaHBTeX lose the pipeline's flag: with it, one error in
+  // a pdfLaTeX document gave no PDF in the tab where XeLaTeX gave its pages.
+  seen.length = 0;
+  runs.halt = false;
+  run(["pdflatex", "-synctex=1", "--interaction=batchmode", "--halt-on-error", "main.tex"]);
+  run(["luahblatex", "-synctex=1", "--interaction=nonstopmode", "--halt-on-error", "--fmt", "x.fmt", "--nosocket", "main.tex"]);
+  eq("off, pdfTeX and LuaHBTeX go on past an error as the machine's passes do", seen, [
+    "pdflatex -synctex=1 --interaction=batchmode main.tex",
+    "luahblatex -synctex=1 --interaction=nonstopmode --fmt x.fmt --nosocket main.tex"
+  ]);
+}
+
+{
+  // And a run that wrote its pages is not the compile's end. The pipeline
+  // takes an error named on the terminal for a failure, and LuaHBTeX runs in
+  // nonstopmode on every pass: one undefined command lost a PDF its log said
+  // was written (measured in Chrome, 2 pages).
+  const fs = {
+    readdir: () => [".", ".."], stat: () => { throw new Error("none"); },
+    isDir: () => false, isFile: () => false, readFile: () => { throw new Error("none"); }
+  };
+  const wrote = "! Undefined control sequence.\nl.4 \\nosuch\n\nOutput written on main.pdf (2 pages, 4927 bytes).\n";
+  const fatal = "! Emergency stop.\n!  ==> Fatal error occurred, no output PDF file produced!\n";
+  const answers = [wrote, fatal, wrote];
+  const pipeline = { project_dir: "/p", _run_cmd: () => ({ exit_code: 1, log: answers.shift() }) };
+  const runs = shapeRuns(pipeline);
+  // Each run its own job, or the second would read what the first wrote
+  // back and be left out as a repeat.
+  let job = 0;
+  const run = () => pipeline._run_cmd(null, fs, ["luahblatex", `--jobname=j${job++}`, "main.tex"], [], "silent", "/p/main.log", "", "/p/main.aux", "", null, []).exit_code;
+  const off = [run(), run()];
+  runs.halt = true;
+  eq("off, a run that wrote pages goes on and one that wrote none fails; on, the error ends it",
+     [...off, run()], [0, 1, 1]);
+  check("pages are what a log says it wrote", wrotePages("Output written on \"my doc.pdf\" (1 page, 12 bytes).") &&
+    !wrotePages("No pages of output.") && !wrotePages(""));
 }
 
 {

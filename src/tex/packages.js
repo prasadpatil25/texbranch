@@ -391,6 +391,28 @@ export function mergeInstallIndex(disk, served) {
 }
 
 /**
+ * Which index entries each lane may take. `installable` is the machine's:
+ * a package the image already installed (`image: true`, spikes/tex/tlnet.mjs)
+ * is left out, since Alpine put it there and tlmgr's own database does not
+ * know it, so tlmgr would install it a second time onto the user's disk.
+ * `unpackable` is the tab's: every TeX Live container, the image's packages
+ * included, because a session without the machine has no tree to read them
+ * from (algorithm.sty, IEEEtran.cls and acmart.cls among them).
+ *
+ * @param {Map<string, {tl?: boolean, file?: string, image?: boolean}>} repo
+ * @returns {{installable: Set<string>, unpackable: Set<string>}}
+ */
+export function installSets(repo) {
+  const installable = new Set();
+  const unpackable = new Set();
+  for (const [name, entry] of repo || []) {
+    if (!entry || !entry.image) installable.add(name);
+    if (entry && entry.tl && entry.file) unpackable.add(name);
+  }
+  return { installable, unpackable };
+}
+
+/**
  * Which repository packages an install must fetch first: the names asked for,
  * closed over their in-repository dependencies the same way installFromRepo
  * closes them, minus whatever the machine already carries. Dependencies come

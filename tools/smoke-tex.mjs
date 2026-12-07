@@ -55,6 +55,12 @@
 //                                            the next pass typesets its .bbl;
 //                                            with --busytex, its pdfLaTeX
 //                                            lane does the same from its .bcf
+//   node tools/smoke-tex.mjs --no-remote    with any of the BusyTeX runs, the
+//                                            tab's engine without mid-run
+//                                            requests (src/tex/remote.js), to
+//                                            compare: each BusyTeX compile's
+//                                            timing says its compiles, engine
+//                                            runs and fetches
 //
 // Needs spikes/tex/image/tex-disk.img (the page boots from it) and Chrome
 // (CHROME, or the default install path). The token is typed into the page
@@ -84,6 +90,10 @@ const SHELL = process.argv.includes("--shell");
 const ETSII_MACHINE = process.argv.includes("--etsii-machine");
 const ETSII = ETSII_MACHINE || process.argv.includes("--etsii");
 const BIBER = process.argv.includes("--biber");
+// The tab's engine without its mid-run requests (src/tex/remote.js), for
+// comparing a run with them: the scan before a compile and the log's rounds
+// alone, as before the service worker.
+const NO_REMOTE = process.argv.includes("--no-remote");
 const BUSYTEX = RESUME || RRD || INRIA || ETSII || process.argv.includes("--busytex");
 const PORT = Number(process.env.SMOKE_PORT || 8017);
 const CDP_PORT = Number(process.env.SMOKE_CDP_PORT || 9337);
@@ -273,15 +283,26 @@ async function waitFor(label, expression, timeoutMs, pollMs = 1000) {
 // the end beside the compile chain's own account of the engine's share.
 const timings = [];
 async function timed(label, click, expression, timeoutMs) {
+  const logAt = (await logLines()).length;
   const started = Date.now();
   await page(click);
   const value = await waitFor(label, expression, timeoutMs, 100);
-  timings.push({ label, ms: Date.now() - started });
+  timings.push({ label, ms: Date.now() - started, logAt });
   return value;
 }
 async function noteEngine() {
   timings[timings.length - 1].engine = await page(`(() => { const r = __smoke.state.lastResult;
     return r ? { totalMs: r.totalMs, passes: (r.passes || []).map((p) => p.ms) } : null; })()`);
+}
+// A BusyTeX compile's own account: its compiles (the first, and one more for
+// each round of files its log named missing), its engine runs, and the files
+// the service worker answered while they ran.
+async function noteBusy() {
+  const entry = timings[timings.length - 1];
+  const r = await page(`(() => { const r = __smoke.state.lastResult; const p = r && r.passes && r.passes[0];
+    return p ? { attempts: p.attempts, runs: p.runs, skipped: p.skipped, fromTree: (r.fromTree || []).length } : null; })()`);
+  const fetched = (await logLines()).slice(entry.logAt).filter((l) => /the tab's engine fetched /.test(l)).length;
+  entry.busy = r ? { ...r, fetched } : null;
 }
 
 /** The branch as the host has it: paths, commit messages, and a file reader. */
@@ -833,6 +854,10 @@ async function run() {
   // BusyTeX's XeTeX and then its pdfTeX, driven through the page's own engine
   // switch. Both need BusyTeX's packs beside the image.
   if (BUSYTEX) {
+    if (NO_REMOTE) {
+      await page(`Object.defineProperty(__smoke.busytexCompiler, "remoteEndpoint", { get: () => null, set() {}, configurable: true })`);
+      console.log("  (--no-remote: the tab's engine gets no endpoint for mid-run requests)");
+    }
     console.log("\ncompile with the WASM engine (BusyTeX XeLaTeX)");
     await page(`(() => {
       const s = document.getElementById("engineKind");
@@ -842,6 +867,7 @@ async function run() {
     })()`);
     const wasmDone = await timed("BusyTeX XeLaTeX compile: click to result", `document.getElementById("compile").click()`,
       `!__smoke.state.compiling && __smoke.state.lastResult && __smoke.state.lastResult.backend === "busytex" && __smoke.state.lastResult.engine === "xelatex"`, 20 * MIN);
+    await noteBusy();
     record("BusyTeX's XeTeX compiles the project", wasmDone === true, String(wasmDone));
     const wasm = await page(`(() => { const r = __smoke.state.lastResult;
       return { compiler: r.compiler, backend: r.backend, engine: r.engine, pdf: !!r.pdf, pages: r.log.pages, errors: r.log.errors.length, shown: __smoke.viewer.pages.length }; })()`);
@@ -879,6 +905,7 @@ async function run() {
     })()`);
     const luaDone = await timed("BusyTeX LuaLaTeX compile: click to result", `__smoke.state.lastResult = null; document.getElementById("compile").click()`,
       `!__smoke.state.compiling && __smoke.state.lastResult && __smoke.state.lastResult.backend === "busytex" && __smoke.state.lastResult.job === "luatex"`, 20 * MIN);
+    await noteBusy();
     record("the tab offers LuaLaTeX and compiles with it", luaDone === true, String(luaDone));
     const luaResult = await page(`(() => { const r = __smoke.state.lastResult;
       return { engine: r.engine, pdf: !!r.pdf, pages: r.log.pages, banner: r.log.banner, errors: r.log.errors.map((e) => e.message).slice(0, 3),
@@ -913,12 +940,18 @@ async function run() {
     })()`);
     const remoteDone = await timed("BusyTeX compile with a mid-run fetch: click to result", `__smoke.state.lastResult = null; document.getElementById("compile").click()`,
       `!__smoke.state.compiling && __smoke.state.lastResult && __smoke.state.lastResult.backend === "busytex" && __smoke.state.lastResult.job === "remote"`, 20 * MIN);
+    await noteBusy();
     const remoteResult = await page(`(() => { const r = __smoke.state.lastResult;
       return { pdf: !!r.pdf, errors: r.log.errors.length, mark: ((r.rawLog || "").match(/RRD-REMOTE:[^\\n]*/) || [""])[0] }; })()`);
     const fetchedLines = (await logLines()).slice(logBefore).filter((l) => /the tab's engine fetched algorithm\.sty while compiling/.test(l));
-    record("the package an \\IfFileExists asks for is fetched while the engine runs",
-      remoteDone === true && remoteResult.pdf && remoteResult.errors === 0 && remoteResult.mark === "RRD-REMOTE:loaded", JSON.stringify(remoteResult));
-    record("and the page says what was fetched", fetchedLines.length >= 1, JSON.stringify(fetchedLines));
+    if (NO_REMOTE) {
+      record("without the endpoint, the \\IfFileExists package is quietly not loaded",
+        remoteDone === true && remoteResult.pdf && remoteResult.mark === "RRD-REMOTE:absent" && fetchedLines.length === 0, JSON.stringify(remoteResult));
+    } else {
+      record("the package an \\IfFileExists asks for is fetched while the engine runs",
+        remoteDone === true && remoteResult.pdf && remoteResult.errors === 0 && remoteResult.mark === "RRD-REMOTE:loaded", JSON.stringify(remoteResult));
+      record("and the page says what was fetched", fetchedLines.length >= 1, JSON.stringify(fetchedLines));
+    }
     await page(`(async () => {
       await __smoke.texFiles.remove(__smoke.guestRun, { path: "remote.tex" });
       for (const out of ["remote.pdf", "remote.log", "remote.aux", "remote.synctex.gz"]) await __smoke.texFiles.remove(__smoke.guestRun, { path: out }).catch(() => {});
@@ -1044,13 +1077,13 @@ async function run() {
     })()`);
     record("the resume and its class are on the project", seeded === true, String(seeded));
 
-    await page(`__smoke.state.lastResult = null; document.getElementById("compile").click()`);
-    await waitFor("the resume compile to start", `__smoke.state.compiling`, MIN).catch(() => {});
-    const resumeDone = await waitFor("the resume compile to finish",
+    const resumeDone = await timed("BusyTeX pdfLaTeX compile of the resume: click to result",
+      `__smoke.state.lastResult = null; document.getElementById("compile").click()`,
       `!__smoke.state.compiling && __smoke.state.lastResult &&
        __smoke.state.lastResult.backend === "busytex" &&
        __smoke.state.lastResult.job === "Prasad_Patil_Resume_altacv"`,
       20 * MIN);
+    await noteBusy();
     record("BusyTeX compiles the resume", resumeDone === true, String(resumeDone));
     const resume = await page(`(() => { const r = __smoke.state.lastResult;
       return { job: r.job, backend: r.backend, pdf: !!r.pdf, pages: r.log.pages,
@@ -1080,13 +1113,13 @@ async function run() {
       const c = document.getElementById("compiler");
       c.value = "xelatex"; c.dispatchEvent(new Event("change"));
     })()`);
-    await page(`__smoke.state.lastResult = null; document.getElementById("compile").click()`);
-    await waitFor("the XeLaTeX resume compile to start", `__smoke.state.compiling`, MIN).catch(() => {});
-    const xetexDone = await waitFor("the XeLaTeX resume compile to finish",
+    const xetexDone = await timed("BusyTeX XeLaTeX compile of the resume: click to result",
+      `__smoke.state.lastResult = null; document.getElementById("compile").click()`,
       `!__smoke.state.compiling && __smoke.state.lastResult &&
        __smoke.state.lastResult.backend === "busytex" && __smoke.state.lastResult.engine === "xelatex" &&
        __smoke.state.lastResult.job === "Prasad_Patil_Resume_altacv"`,
       20 * MIN);
+    await noteBusy();
     record("BusyTeX's XeTeX compiles the resume", xetexDone === true, String(xetexDone));
     const xetex = await page(`(() => { const r = __smoke.state.lastResult;
       return { compiler: r.compiler, backend: r.backend, engine: r.engine, pdf: !!r.pdf, pages: r.log.pages,
@@ -1140,12 +1173,12 @@ async function run() {
       const c = document.getElementById("compiler");
       c.value = "pdflatex"; c.dispatchEvent(new Event("change"));
     })()`);
-    await page(`__smoke.state.lastResult = null; document.getElementById("compile").click()`);
-    await waitFor("the rrd compile to start", `__smoke.state.compiling`, MIN).catch(() => {});
-    const rrdDone = await waitFor("the rrd compile to finish",
+    const rrdDone = await timed("BusyTeX pdfLaTeX compile of the rrd paper: click to result",
+      `__smoke.state.lastResult = null; document.getElementById("compile").click()`,
       `!__smoke.state.compiling && __smoke.state.lastResult &&
        __smoke.state.lastResult.backend === "busytex" && __smoke.state.lastResult.job === "repo-as-root-disk"`,
       20 * MIN);
+    await noteBusy();
     record("BusyTeX compiles the rrd paper", rrdDone === true, String(rrdDone));
     const rrd = await page(`(() => { const r = __smoke.state.lastResult;
       return { pdf: !!r.pdf, pages: r.log.pages, errors: r.log.errors.map((e) => e.message),
@@ -1196,6 +1229,7 @@ async function run() {
       `__smoke.state.lastResult = null; document.getElementById("compile").click()`,
       `!__smoke.state.compiling && !!__smoke.state.lastResult && __smoke.state.lastResult.job === "etsii"`, 20 * MIN);
     await noteEngine();
+    await noteBusy();
     record("BusyTeX compiles the template", etsiiDone === true, String(etsiiDone));
     const etsii = await page(`(() => { const r = __smoke.state.lastResult;
       return { backend: r.backend, pdf: !!r.pdf, pages: r.log.pages,
@@ -1791,7 +1825,10 @@ if (timings.length) {
       ? `passes ${engine.passes.map((m) => (m / 1000).toFixed(1)).join(" + ")} s`
       : "no pass";
     const share = engine ? `   (chain ${(engine.totalMs / 1000).toFixed(1)} s, ${passes})` : "";
-    console.log(`  ${(ms / 1000).toFixed(1).padStart(6)} s  ${label}${share}`);
+    const b = timings.find((t) => t.label === label).busy;
+    const busy = b ? `   (${b.attempts} compile${b.attempts === 1 ? "" : "s"}, ${b.runs} engine runs, ` +
+      `${b.skipped} left out, ${b.fromTree} files handed over, ${b.fetched} fetched while running)` : "";
+    console.log(`  ${(ms / 1000).toFixed(1).padStart(6)} s  ${label}${share}${busy}`);
   }
 }
 

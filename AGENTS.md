@@ -547,7 +547,19 @@ service worker's header comes back (`remoteAnswers()`), or every lookup of
 a compile would reach the network as a 404. The scan before a compile and
 the log's rounds stay as they were, for that case and for the machine's
 tree, which no service worker can read; what the service worker fetched is
-said in the log during a compile (`rrd-texlive-remote`). The decoder is checked against
+said in the log during a compile (`rrd-texlive-remote`). **The scan stays
+for the samples too**, measured with and without the endpoint
+(`smoke-tex --resume --rrd --etsii`, and `--no-remote`): every compile was
+the same number of compiles and engine runs either way, since the scan had
+handed over what each needed (1,834-1,842 files). The rrd paper and the
+ETSII template fetched nothing mid-run; the resume fetched simpleicons
+under pdfLaTeX (altacv loads it inside `\IfFileExists`, which the scan
+does not follow, so the tab now has it as the machine does), and under
+XeLaTeX Lato's four `.ttf` files, which the page had handed over already
+and which kpathsea does not look for in the project: unpacking Lato's
+container in the service worker cost that compile about 3 s. Wall-clock
+times moved by more than that between the two runs in both directions, so
+only the counts are evidence. The decoder is checked against
 `xz -d` byte for byte on every container of the mirror
 (`tools/xz-corpus.mjs`; the suite runs a sample). The machine starts when
 something needs it (`needMachine()`): the terminal, the machine's own
@@ -1756,7 +1768,10 @@ packs, loaded in the tab); it needs `node spikes/tex/busytex.mjs` to have run,
 and without it the smoke compiles nothing in the tab. It also compiles a
 document whose `\IfFileExists{algorithm.sty}` only the engine's own lookup
 asks about, and checks the package arrived through the service worker while
-the engine ran, and that the page said so. With `--biber` its
+the engine ran, and that the page said so; `--no-remote` runs the tab's
+engine without the endpoint (the package is then quietly absent), and each
+BusyTeX compile's timing line says its compiles, engine runs, files handed
+over and files fetched while it ran. With `--biber` its
 pdfLaTeX lane also compiles the biblatex document through the page's biber,
 after removing the machine lane's .bbl. `--resume` implies
 `--busytex` and also uploads `texs/resume` and compiles it, BusyTeX taking

@@ -316,6 +316,9 @@ export class BusytexCompiler {
     // Each document compiled for another's pointers: the signature of the
     // sources it was compiled from, and its labels (compile()'s `xref`).
     this._xref = new Map();
+    // The service worker's endpoint for mid-run requests (remote.js), set by
+    // the page once registerRemote() answers; null sends none.
+    this.remoteEndpoint = null;
   }
 
   /** Forget what a job's last compiles left to carry (Clean: from scratch). */
@@ -890,6 +893,10 @@ export class BusytexCompiler {
       driver,
       // Read by the page's worker wrapper (busytex-worker.js), not BusyTeX.
       halt_on_error: !!haltOnError,
+      // Where the engine asks for a file it lacks while it runs (remote.js):
+      // the page's service worker, when it registered one. The wrapper hands
+      // it on only when that worker answers for it.
+      ...(this.remoteEndpoint ? { remote_endpoint: this.remoteEndpoint } : {}),
       ...overrides,
       data_packages_js: packUrls(this.assets)
     });

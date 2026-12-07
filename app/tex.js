@@ -33,6 +33,7 @@ import { compile, upToDate, passSummary, DIGEST_AFTER_MS } from "../src/tex/comp
 import * as preambleModule from "../src/tex/preamble.js";
 import { EditJournal, idbJournalStore } from "../src/tex/journal.js";
 import { busytexCompiler, driverFor, ASSETS as BUSYTEX_ASSETS } from "../src/tex/busytex.js";
+import { registerRemote, REMOTE_CHANNEL } from "../src/tex/remote.js";
 import { BiberRunner } from "../src/tex/biber.js";
 import { parseOwnerMap, mergeInstallIndex, installSets, planInstall, fontPackageFiles, familyFiles } from "../src/tex/packages.js";
 import * as manifestModule from "../src/core/manifest.js";
@@ -451,6 +452,22 @@ function startBusytexPreload() {
     }
   );
 }
+
+// Files the tab's engine fetches while it runs (src/tex/remote.js): the
+// service worker beside the compile worker answers from the TeX Live mirror.
+// Registered as the page loads, so it is active before a compile makes the
+// worker -- a worker made earlier is never its, and the worker's wrapper
+// then leaves the endpoint out. What it fetched is said during a compile in
+// the tab (another tab's fetches reach this channel too).
+registerRemote().then((endpoint) => { busytexCompiler.remoteEndpoint = endpoint; });
+try {
+  new BroadcastChannel(REMOTE_CHANNEL).onmessage = ({ data }) => {
+    if (!state.compiling || !data || !data.file) return;
+    if (data.error) log(`the tab's engine could not fetch ${data.file} while compiling: ${data.error}`, "warn");
+    else log(`the tab's engine fetched ${data.file} while compiling (${data.pkg}, ` +
+      `${data.how === "copy" ? "from this browser's copy" : "unpacked"}, ${data.ms} ms)`);
+  };
+} catch { /* no BroadcastChannel: nothing is said */ }
 
 $("engineKind").addEventListener("change", () => {
   // The offer of the tab's engine is answered, whichever way (offerTab()).

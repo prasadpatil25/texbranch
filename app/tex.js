@@ -34,7 +34,7 @@ import * as preambleModule from "../src/tex/preamble.js";
 import { EditJournal, idbJournalStore } from "../src/tex/journal.js";
 import { busytexCompiler, driverFor, ASSETS as BUSYTEX_ASSETS } from "../src/tex/busytex.js";
 import { BiberRunner } from "../src/tex/biber.js";
-import { parseOwnerMap, mergeInstallIndex, planInstall, fontPackageFiles, familyFiles } from "../src/tex/packages.js";
+import { parseOwnerMap, mergeInstallIndex, installSets, planInstall, fontPackageFiles, familyFiles } from "../src/tex/packages.js";
 import * as manifestModule from "../src/core/manifest.js";
 import { toPdfPoint, fromPdfPoint, toPoints, SP_PER_POINT, tagForFile, parseBytes as parseSynctex } from "../src/tex/synctex.js";
 import {
@@ -6155,7 +6155,7 @@ function pageTree({ engine = "BusyTeX" } = {}) {
     try {
       const installer = await autoInstaller();
       if (!installer) return found;
-      const plan = planInstall({ map: installer.map, missingFiles: names, installable: installer.installable });
+      const plan = planInstall({ map: installer.map, missingFiles: names, installable: installer.unpackable });
       for (const pkg of plan.packages) {
         const entry = installer.entry(pkg);
         if (!entry || !entry.tl || !entry.file) continue;
@@ -6270,7 +6270,7 @@ function machineTree(token, { progname = "pdflatex", engine = "BusyTeX" } = {}) 
       if (companions.length) for (const [name, bytes] of await read(companions)) found.set(name, bytes);
       const absent = names.filter((name) => !found.has(name));
       const plan = absent.length
-        ? planInstall({ map: installer.map, missingFiles: absent, installable: installer.installable })
+        ? planInstall({ map: installer.map, missingFiles: absent, installable: installer.unpackable })
         : { packages: [], reasons: new Map() };
       for (const pkg of plan.packages) {
         // An APK entry is on the disk by definition; only a TeX Live
@@ -6498,8 +6498,10 @@ async function loadInstaller() {
     const served = same ? null : parse(servedText);
     const { map, repo, staged } = mergeInstallIndex(disk, served);
     if (map.size && repo.size) {
-      log(`the machine carries ${repo.size} installable packages and ${map.size} package-file mappings`);
-      const beyond = [...repo.keys()].filter((name) => !staged.has(name));
+      const { installable, unpackable } = installSets(repo);
+      log(`the machine carries ${installable.size} installable packages and ${map.size} package-file mappings`);
+      // The image's own packages are the tab's to unpack, never news.
+      const beyond = [...installable].filter((name) => !staged.has(name));
       if (beyond.length) {
         log(`the served TeX Live index adds ${beyond.length === 1 ? "a package" : "packages"} ` +
             `the machine does not carry yet: ${beyond.join(", ")}`);
@@ -6515,7 +6517,10 @@ async function loadInstaller() {
         map,
         indexId,
         maxRounds: 3,
-        installable: new Set(repo.keys()),
+        // What the machine may install, and what the tab may unpack: the
+        // image's own packages only the latter (installSets()).
+        installable,
+        unpackable,
         // A TeX Live package that brings map files: its fonts travel with it
         // when BusyTeX takes it from the machine (packages.js fontPackageFiles()).
         fontPackage: (name) => { const entry = repo.get(name); return !!(entry && entry.tl && entry.maps); },

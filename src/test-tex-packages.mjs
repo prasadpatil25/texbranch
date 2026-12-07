@@ -8,7 +8,7 @@
 //
 // Run with: node src/test-tex-packages.mjs
 
-import { parseOwnerMap, texImports, texFonts, planInstall, mergeInstallIndex, packagesToFetch, fontPackageFiles, familyFiles, texBiblatexStyles, texBabelLanguages } from "./tex/packages.js";
+import { parseOwnerMap, texImports, texFonts, planInstall, mergeInstallIndex, installSets, packagesToFetch, fontPackageFiles, familyFiles, texBiblatexStyles, texBabelLanguages } from "./tex/packages.js";
 import { baseGeometry, bootState, IMAGE, PROFILE } from "./tex/profile.js";
 
 let passed = 0, failed = 0;
@@ -428,6 +428,28 @@ console.log("\na font package's other files, from the owner map");
   check("a file two packages share is the font package's too, not the other's whole",
         !fontPackageFiles(map, font, ["shared.enc"]).includes("other.sty"));
   eq("no map, nothing", fontPackageFiles(null, font, ["lato.sty"]), []);
+}
+
+{
+  // The index also names packages the image installed (`image: true`): the
+  // tab unpacks them in a session without the machine, where algorithm.sty
+  // was out of reach; the machine must never install them again, since
+  // tlmgr's database does not know Alpine put them there.
+  const repo = new Map([
+    ["lato", { file: "lato.tar.xz", tl: true }],
+    ["algorithms", { file: "algorithms.tar.xz", tl: true, image: true }],
+    ["fontconfig", { file: "fontconfig.apk" }]
+  ]);
+  const { installable, unpackable } = installSets(repo);
+  eq("the machine installs the mirror's packages and its APKs, not the image's", [...installable], ["lato", "fontconfig"]);
+  eq("the tab unpacks every TeX Live container, the image's included", [...unpackable], ["lato", "algorithms"]);
+  const map = new Map([["algorithm.sty", ["algorithms"]], ["lato.sty", ["lato"]]]);
+  eq("so a machine compile plans nothing for algorithm.sty",
+     planInstall({ map, imports: ["algorithm", "lato"], installable }).packages, ["lato"]);
+  eq("and the tab finds its container",
+     planInstall({ map, missingFiles: ["algorithm.sty"], installable: unpackable }).packages, ["algorithms"]);
+  const none = installSets(null);
+  check("no index, nothing either way", none.installable.size === 0 && none.unpackable.size === 0);
 }
 
 console.log(`\n${passed} passed, ${failed} failed`);

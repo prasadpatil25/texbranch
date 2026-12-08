@@ -96,7 +96,9 @@ a workflow file in your repository after asking you.
 - A projects page with titles, tags, archive, trash, copy and download.
 - A terminal into the machine, which you can stop again when you are done,
   and an Internet switch for it (off by default) that reaches the web
-  through the page.
+  through the page. HTTP requests go through the browser's own fetch relay;
+  HTTPS connections are tunneled through a WebSocket relay (src/net/tunnel.js)
+  so the guest's TLS runs end to end with the real server.
 
 ## How your projects are stored
 
@@ -149,8 +151,10 @@ editor** when you work offline on one computer with TeX already installed.
 - The tab cannot draw a font that exists only as Metafont, with no Type 1
   version (the `yinit` initials, for one), and its mirror lacks a few
   packages that hold only fonts. Such a document compiles on GitHub.
-- The machine's Internet reaches what a web page may read (GitHub's API and
-  raw files, for example), not package mirrors or `git` over SSH.
+- The machine's Internet reaches what a web page may read over HTTP (GitHub's
+  API and raw files, for example), not package mirrors or `git` over SSH. HTTPS
+  goes through a relay (see Privacy and security below), so a site that refuses
+  to connect to the relay is out of reach too.
 - The machine is an emulated 32-bit PC: fine for small documents, slow for a
   long one (a 38-page thesis takes minutes a pass).
 - The GitHub engine needs a GitHub repository, and a private one spends your
@@ -175,6 +179,15 @@ you ask the browser to remember it. Signing out removes the sign-in, that
 key and this browser's copies of your projects. A public repository shows
 every project, its PDFs and its comments to anyone, and the editor says when
 yours is public. `SECURITY.md` has the threat model and what was tested.
+
+The machine's Internet is off per project until you turn it on. HTTP leaves
+through your browser's own fetch, so a site answers only if it allows a page
+to read it. HTTPS goes through a relay (its address is in `tunnel.json` for the
+page's hostname: our dev relay beside the app, or a small Cloudflare Worker on
+the deployed site): the guest's TLS runs end to end with the real server, so
+the relay carries only ciphertext and cannot read or change a request, and the
+page checks the small plaintext part -- the server name -- against the same
+rule as HTTP (never this computer, never a private network).
 
 ## Running it yourself
 

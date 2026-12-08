@@ -71,6 +71,7 @@ import {
   stopProblem, rememberKey, rememberedKey, forgetKey
 } from "../src/tex/editing.js";
 import { bridgeFetch, LINK, RESOLVER } from "../src/net/bridge.js";
+import { acceptTunnel, tunnelRelay } from "../src/net/tunnel.js";
 import { candidates as mainCandidates, chooseMain, needsSources, isDocument, jobOf } from "../src/tex/maindoc.js";
 import { glance } from "../src/tex/glance.js";
 
@@ -1380,6 +1381,7 @@ function internetOn() {
  * sent nothing, since nothing has asked it to.
  */
 function gateNetwork(emulator) {
+  gateTunnel(emulator);
   const adapter = emulator && emulator.network_adapter;
   if (!adapter || adapter.gated) return;
   adapter.fetch = bridgeFetch({
@@ -1395,14 +1397,48 @@ function gateNetwork(emulator) {
   adapter.gated = true;
 }
 
+/**
+ * The machine's https://, on the emulator's bus rather than in v86's adapter.
+ * The adapter ends an HTTP request in the page, so it accepts port 80 and not
+ * 443; a port it does not accept is reset, which is why `wget https://…` failed
+ * with nothing to say. Here the guest's port-443 connection is taken before
+ * that reset, its ClientHello's server_name read, and its bytes carried
+ * through a WebSocket relay (src/net/tunnel.js), where TLS runs end to end
+ * with the server. v86 names a connection's `sport` from its own side, so 443
+ * is the guest asking for TLS.
+ *
+ * Registered on the bus as soon as the emulator has one -- the adapter is made
+ * later, during v86's initialization -- and only once per emulator: this is
+ * called when the emulator is built and again when its shell is up.
+ */
+function gateTunnel(emulator) {
+  const bus = emulator && emulator.bus;
+  if (!bus || typeof bus.register !== "function" || emulator.tunnelGated) return;
+  emulator.tunnelGated = true;
+  bus.register("tcp-connection", (connection) => {
+    if (!connection || connection.sport !== 443) return;
+    acceptTunnel(connection, {
+      enabled: internetOn,
+      pageHost: location.hostname,
+      relay: () => tunnelRelay(location),
+      onEvent: (event) => {
+        if (event.type === "opened") log(`internet: ${event.host}:443 through the relay`);
+        else if (event.type === "refused") log(`internet: refused https://${event.host || "?"}: ${event.reason}`, "warn");
+        else if (event.type === "off") log("internet: the machine asked for https://, and its internet is off", "warn");
+      }
+    });
+  });
+}
+
 /** The switch beside the terminal's input, made here so both pages have it. */
 function showInternet() {
   let label = document.getElementById("internetSwitch");
   if (!label) {
     label = document.createElement("label");
     label.id = "internetSwitch";
-    label.title = "Let this project's machine fetch http:// addresses through this browser (as https). " +
-      "Only sites that allow it answer the browser for a page (CORS); this computer and private networks never do. " +
+    label.title = "Let this project's machine reach the web: http:// addresses are fetched by this browser, " +
+      "and https:// ones go through the relay tunnel.json names for this page. Sites that do not allow " +
+      "cross-origin reads do not answer; this computer and private networks never do. " +
       "Off: nothing leaves the tab. Kept for this project in this browser.";
     label.style.cssText = "display:inline-flex;align-items:center;gap:4px;margin-left:8px;flex:none;font-size:12px;cursor:pointer";
     const box = document.createElement("input");
@@ -1416,8 +1452,8 @@ function showInternet() {
         localStorage.setItem(INTERNET_ON, box.checked ? rememberKey(stored, key) : forgetKey(stored, key));
       } catch { /* ignore */ }
       log(box.checked
-        ? `internet on for ${currentBranch()}: the machine's http:// requests are fetched by this tab, as https; ` +
-          "only sites that allow cross-origin reads answer"
+        ? `internet on for ${currentBranch()}: the machine's http:// requests are fetched by this tab, ` +
+          "and its https:// connections go through the relay tunnel.json names for this page"
         : `internet off for ${currentBranch()}: nothing the machine asks for leaves this tab`);
       status(box.checked ? "The machine's internet is on." : "The machine's internet is off.", "idle");
     });

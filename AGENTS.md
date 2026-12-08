@@ -208,7 +208,7 @@ Get-ChildItem src/test*.mjs | ForEach-Object { node $_.FullName }   # all of the
 Each prints `N passed, 0 failed` and exits non-zero on failure. There is no
 shared test library: each file defines its own `check(name, ok, detail)` /
 `eq` / `same` helpers and a header comment saying why the suite exists. Follow
-that shape when adding one. Current state: 64 suites, 4637 assertions, no
+that shape when adding one. Current state: 65 suites, 4728 assertions, no
 network, no tokens (`test-fake-github.mjs` self-skips with a reason when there
 is no POSIX shell; `test-tex-xz.mjs` compares with the system's `xz` -- Git
 Bash has one, PowerShell's PATH usually not -- and without it runs 5 of its
@@ -600,7 +600,25 @@ page cannot open a socket, so it is v86's own "fetch" relay: the adapter
 answers the guest's ARP and DNS in the page (every name one address),
 takes its port-80 connections, and makes each HTTP request a `fetch()`
 from the tab, through the gate the page puts in it (`gateNetwork()`,
-`bridgeFetch()`). On guest/init's own addresses (`LINK`), so the guest
+`bridgeFetch()`). HTTPS does not go through the adapter -- there is no request
+to read, and the adapter accepts only port 80 -- so a second listener on the
+emulator's bus takes the guest's port-443 connection before v86 resets it,
+reads the ClientHello's server_name, and carries the bytes through a WebSocket
+relay whose address `tunnel.json` names for the page's hostname
+(`src/net/tunnel.js`; the dev relay is `tools/tunnel.mjs`, a Cloudflare Worker
+under `tools/tunnel-worker/`). TLS runs end to end between the guest and the
+real server: the page sees the ClientHello and ciphertext after it, the relay
+sees ciphertext only. The guest has TLS: Alpine's base system carries
+busybox `wget`, `ssl_client` (which checks the certificate) and the CA
+bundle. Both relays refuse this computer and private networks, and a name
+that resolves to either: the dev relay asks its resolver, the Worker asks
+DNS-over-HTTPS (`resolveOverHttps()`, it has no resolver), and each
+connects to the address it checked, not to the name again. Each relay
+also says what it refused: the page sees only a failed WebSocket, and an
+Origin left out of the dev relay's `--origin` (the page as `127.0.0.1`
+where `localhost` was allowed) looked like a relay that was not running.
+Measured in `smoke-projects --https`: `wget https://api.github.com/zen` in
+the machine, through the dev relay, exit 0 with GitHub's answer. On guest/init's own addresses (`LINK`), so the guest
 needs no DHCP; the chroot's resolver line is written before the first
 terminal command of a boot, switch on or off (off, a name that resolves
 reaches the gate and is told why). A restore keeps the saved machine's
@@ -609,7 +627,7 @@ one while the guest's driver kept sending from the saved one, and the
 card dropped every answer (measured: a cold boot fetched, a restore
 could not ping the router). The gate is read per request, so the switch
 needs no restart, and off it refuses in the tab.
-It fetches `http://` as `https://` (the guest has no TLS of its own; the
+It fetches `http://` as `https://` (the request ends in the page, so the
 browser makes the secure connection), refuses this computer from a
 deployed page (a shared project's script must not reach the services of
 whoever opened it; a page on this computer, development and the smoke
@@ -1596,6 +1614,7 @@ node tools/smoke-projects.mjs           # projects.html + editor.html, in-memory
 node tools/smoke-projects.mjs --real    # the same on github.com: GITHUB_TOKEN + RRD_REPO, a repository kept for tests
 node tools/smoke-projects.mjs --busytex # plus BusyTeX loaded twice in one profile, the second from this browser's copy
 node tools/smoke-projects.mjs --remote-assets  # the large files from another origin, as a static deployment fetches them
+node tools/smoke-projects.mjs --https          # plus the machine's https:// through the dev relay to api.github.com (needs the internet)
 node tools/stage-assets.mjs [--out dir]  # the asset host's tree (parts as .img.zst); lists it without --out
 node tools/actions-spike.mjs [--source cache] [--rounds 3] [--only etsii,inria] [--clean]  # GitHub builds of texs/ samples on RRD_REPO, timed; later rounds edit and rebuild one branch (spends Actions minutes)
 node tools/xz-corpus.mjs [--limit N]  # every mirror container through src/tex/xz.js against xz -d, byte for byte

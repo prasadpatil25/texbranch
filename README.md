@@ -187,7 +187,12 @@ page's hostname: our dev relay beside the app, or a small Cloudflare Worker on
 the deployed site): the guest's TLS runs end to end with the real server, so
 the relay carries only ciphertext and cannot read or change a request, and the
 page checks the small plaintext part -- the server name -- against the same
-rule as HTTP (never this computer, never a private network).
+rule as HTTP (never this computer, never a private network). The site's relay
+serves only people signed in with GitHub: the page shows it your GitHub token
+first, the relay asks GitHub once who it belongs to and keeps only the answer
+(by a hash of the token, for ten minutes), and each account and each address
+may open 60 connections a minute. Signed in with GitLab or Forgejo, the
+machine has HTTP but not HTTPS on the site.
 
 ## Running it yourself
 

@@ -22,7 +22,7 @@ import http from "node:http";
 import net from "node:net";
 import { spawn } from "node:child_process";
 import { sniOf, tunnelTarget, acceptTunnel, tunnelRelayFor, loadTunnelRelay } from "./net/tunnel.js";
-import { tunnel as workerTunnel, resolveOverHttps } from "../tools/tunnel-worker/relay.js";
+import { tunnel as workerTunnel, resolveOverHttps, githubUser, signins } from "../tools/tunnel-worker/relay.js";
 
 let passed = 0, failed = 0;
 const failures = [];
@@ -438,6 +438,55 @@ console.log("\nthe development relay (loopback, no network)");
   await stopped;
 }
 
+console.log("\nthe page shows the relay its sign-in first");
+{
+  const hello = clientHello("example.org");
+  {
+    const connection = fakeConnection();
+    const Socket = fakeWebSockets();
+    acceptTunnel(connection, { enabled: () => true, relay: "wss://relay.example/", auth: () => "ghu_0123456789abcdefghij", WebSocket: Socket });
+    connection.emit("data", hello);
+    const socket = Socket.made[0];
+    socket.onopen();
+    check("the sign-in goes first, then the hello",
+      socket.sent.length === 2 && socket.sent[0] === JSON.stringify({ type: "auth", token: "ghu_0123456789abcdefghij" }) && sameBytes(socket.sent[1], hello),
+      JSON.stringify(socket.sent.map((s) => typeof s === "string" ? s : `bytes ${s.length}`)));
+    check("and never in the relay's address", !/ghu_/.test(socket.href));
+  }
+  {
+    const connection = fakeConnection();
+    const Socket = fakeWebSockets();
+    acceptTunnel(connection, { enabled: () => true, relay: "wss://relay.example/", auth: () => null, WebSocket: Socket });
+    connection.emit("data", hello);
+    Socket.made[0].onopen();
+    check("no sign-in sends none", Socket.made[0].sent.length === 1 && sameBytes(Socket.made[0].sent[0], hello));
+  }
+  {
+    // The page renews its token before handing it over: a promise.
+    const connection = fakeConnection();
+    const Socket = fakeWebSockets();
+    let give;
+    acceptTunnel(connection, { enabled: () => true, relay: "wss://relay.example/", auth: () => new Promise((r) => { give = r; }), WebSocket: Socket });
+    connection.emit("data", hello);
+    check("a sign-in still coming holds the relay back", Socket.made.length === 0);
+    give("ghu_renewed0123456789abcd");
+    await Promise.resolve();
+    await Promise.resolve();
+    Socket.made[0].onopen();
+    check("and is sent when it comes", Socket.made[0].sent[0] === JSON.stringify({ type: "auth", token: "ghu_renewed0123456789abcd" }));
+  }
+  {
+    const connection = fakeConnection();
+    const Socket = fakeWebSockets();
+    acceptTunnel(connection, { enabled: () => true, relay: "wss://relay.example/", auth: () => Promise.reject(new Error("renewal failed")), WebSocket: Socket });
+    connection.emit("data", hello);
+    await new Promise((r) => setTimeout(r, 0));
+    Socket.made[0].onopen();
+    check("a sign-in that fails sends none, and the relay says what it wants",
+      Socket.made[0].sent.length === 1 && sameBytes(Socket.made[0].sent[0], hello));
+  }
+}
+
 console.log("\nthe Worker's request handling");
 {
   const origin = "https://site.example";
@@ -446,7 +495,10 @@ console.log("\nthe Worker's request handling");
     const map = new Map(Object.entries(headers).map(([key, value]) => [key.toLowerCase(), value]));
     return { url, headers: { get: (name) => map.get(String(name).toLowerCase()) ?? null } };
   };
-  const upgrade = { Upgrade: "websocket", Origin: origin };
+  const upgrade = { Upgrade: "websocket", Origin: origin, "CF-Connecting-IP": "203.0.113.7" };
+  const TOKEN = "ghu_0123456789abcdefghij";
+  const AUTH = JSON.stringify({ type: "auth", token: TOKEN });
+  const tick = () => new Promise((r) => setTimeout(r, 0));
 
   eq("no Origin is refused", (await workerTunnel(request("https://relay.example/?host=example.org", { Upgrade: "websocket" }), env)).status, 403);
   eq("another Origin is refused",
@@ -485,82 +537,183 @@ console.log("\nthe Worker's request handling");
     };
     return { connect: (options) => { socket.options = options; return socket; }, socket };
   };
-  // A name's lookup, played: the suite never asks the network.
+  // A name's lookup and a token's account, played: the suite never asks the network.
   const answers = (table) => async (host) => {
     if (!(host in table)) throw new Error("no such name");
     return table[host];
   };
   const PUBLIC = answers({ "example.org": ["2606:2800:21f:cb07:6820:80da:af6b:8b2c", "93.184.215.14"] });
+  const SIGNED = async (token) => (token === TOKEN ? { id: 42, login: "ana" } : null);
+  const errorOf = (server) => {
+    const said = server.sent.find((m) => typeof m === "string" && /"error"/.test(m));
+    return said ? JSON.parse(said).error : null;
+  };
+  // One upgraded session: its pair, its socket, and how many connects.
+  const session = async (host, { resolve = PUBLIC, signin = SIGNED, connect, env: e = env, authMs } = {}) => {
+    const [client, server] = fakePair();
+    const fake = fakeConnect();
+    let connects = 0;
+    const response = await workerTunnel(request(`https://relay.example/?host=${host}`, upgrade), e, {
+      pair: () => [client, server], upgradeResponse: (ws) => ({ status: 101, webSocket: ws }),
+      connect: connect || ((options) => { connects++; return fake.connect(options); }), resolve, signin, authMs
+    });
+    return { response, client, server, socket: fake.socket, connects: () => connects };
+  };
 
   {
-    const [client, server] = fakePair();
-    const { connect, socket } = fakeConnect();
-    const response = await workerTunnel(request("https://relay.example/?host=example.org", upgrade), env, {
-      pair: () => [client, server], connect, upgradeResponse: (ws) => ({ status: 101, webSocket: ws }), resolve: PUBLIC
-    });
-    check("a public name upgrades and is accepted", response.status === 101 && response.webSocket === client && server.accepted);
-    eq("and is connected at the address that was checked, IPv4 first, on 443", socket.options, { hostname: "93.184.215.14", port: 443 });
+    const s = await session("example.org");
+    check("a public name upgrades and is accepted", s.response.status === 101 && s.response.webSocket === s.client && s.server.accepted);
+    s.server.say("message", { data: new Uint8Array([1, 1]).buffer });
+    await tick();
+    eq("nothing is connected before the sign-in", s.connects(), 0);
+    s.server.say("message", { data: AUTH });
+    await tick();
+    eq("signed in, it is connected at the address that was checked, IPv4 first, on 443", s.socket.options, { hostname: "93.184.215.14", port: 443 });
+    check("and the bytes that waited go first", s.socket.written.length === 1 && sameBytes(s.socket.written[0], [1, 1]));
 
-    socket.push(new Uint8Array([9, 9]));
-    await new Promise((r) => setTimeout(r, 0));
-    check("the server's bytes go to the page", server.sent.length === 1 && sameBytes(server.sent[0], [9, 9]));
+    s.socket.push(new Uint8Array([9, 9]));
+    await tick();
+    check("the server's bytes go to the page", s.server.sent.length === 1 && sameBytes(s.server.sent[0], [9, 9]));
 
-    server.say("message", { data: new Uint8Array([1, 1]).buffer });
-    await new Promise((r) => setTimeout(r, 0));
-    check("the page's bytes go to the server", socket.written.length === 1 && sameBytes(socket.written[0], [1, 1]));
+    s.server.say("message", { data: new Uint8Array([2, 2]).buffer });
+    await tick();
+    check("the page's bytes go to the server", s.socket.written.length === 2 && sameBytes(s.socket.written[1], [2, 2]));
 
-    server.say("message", { data: JSON.stringify({ type: "end" }) });
-    await new Promise((r) => setTimeout(r, 0));
-    check("the page's half-close closes the connection's writing side", socket.written.includes("closed"));
+    s.server.say("message", { data: JSON.stringify({ type: "end" }) });
+    await tick();
+    check("the page's half-close closes the connection's writing side", s.socket.written.includes("closed"));
 
-    socket.end();
-    await new Promise((r) => setTimeout(r, 0));
+    s.socket.end();
+    await tick();
     check("the server's end is a word and a close",
-      server.sent[server.sent.length - 1] === JSON.stringify({ type: "end" }) && server.closed && server.closed.code === 1000,
-      JSON.stringify({ sent: server.sent, closed: server.closed }));
-    check("the socket is closed with it", socket.closed);
+      s.server.sent[s.server.sent.length - 1] === JSON.stringify({ type: "end" }) && s.server.closed && s.server.closed.code === 1000,
+      JSON.stringify({ sent: s.server.sent, closed: s.server.closed }));
+    check("the socket is closed with it", s.socket.closed);
+    eq("binary messages are asked for as ArrayBuffers", s.server.binaryType, "arraybuffer");
+  }
+
+  // A runtime that hands binary messages over as Blobs anyway (the deployed
+  // relay did, until binaryType was set): read, and kept in order.
+  {
+    const s = await session("example.org");
+    s.server.say("message", { data: AUTH });
+    await tick();
+    s.server.say("message", { data: new Blob([new Uint8Array([1, 2])]) });
+    s.server.say("message", { data: new Uint8Array([3]).buffer });
+    s.server.say("message", { data: new Blob([new Uint8Array([4, 5])]) });
+    for (let i = 0; i < 5; i++) await tick();
+    check("Blobs reach the connection as bytes, in the order they came",
+      s.socket.written.length === 3 && sameBytes(s.socket.written[0], [1, 2]) && sameBytes(s.socket.written[1], [3]) && sameBytes(s.socket.written[2], [4, 5]),
+      JSON.stringify(s.socket.written.map((w) => Array.from(w))));
+    check("each written as an ArrayBuffer view, never a Blob", s.socket.written.every((w) => ArrayBuffer.isView(w)));
   }
 
   {
-    const [client, server] = fakePair();
-    const response = await workerTunnel(request("https://relay.example/?host=example.org", upgrade), env, {
-      pair: () => [client, server],
-      connect: () => { throw new Error("no route"); },
-      upgradeResponse: (ws) => ({ status: 101, webSocket: ws }),
-      resolve: PUBLIC
-    });
-    check("a connection that cannot open closes the page's side", response.status === 101 && server.closed && server.closed.code === 1011);
+    const s = await session("example.org", { connect: () => { throw new Error("no route"); } });
+    s.server.say("message", { data: AUTH });
+    await tick();
+    check("a connection that cannot open is said and closed",
+      /could not be reached \(no route\)/.test(errorOf(s.server) || "") && s.server.closed && s.server.closed.code === 1008,
+      JSON.stringify({ sent: s.server.sent, closed: s.server.closed }));
+  }
+
+  // Who may use it: a GitHub sign-in, and a limit per address and account.
+  {
+    const s = await session("example.org");
+    s.server.say("message", { data: JSON.stringify({ type: "auth", token: "ghu_notarealtoken0000000" }) });
+    await tick();
+    check("a token GitHub refuses is refused, and nothing connects",
+      /takes a GitHub sign-in/.test(errorOf(s.server) || "") && s.connects() === 0 && s.server.closed);
+
+    let asked = 0;
+    const odd = await session("example.org", { signin: async (token) => { asked++; return SIGNED(token); } });
+    odd.server.say("message", { data: JSON.stringify({ type: "auth", token: "not a token" }) });
+    await tick();
+    check("a token of the wrong shape is refused without asking GitHub", /takes a GitHub sign-in/.test(errorOf(odd.server) || "") && asked === 0);
+
+    const failing = await session("example.org", { signin: async () => { throw new Error("GitHub answered 503"); } });
+    failing.server.say("message", { data: AUTH });
+    await tick();
+    check("GitHub not answering is said, and nothing connects",
+      /could not say who is signed in \(GitHub answered 503\)/.test(errorOf(failing.server) || "") && failing.connects() === 0);
+
+    const silent = await session("example.org", { authMs: 5 });
+    await new Promise((r) => setTimeout(r, 20));
+    check("no sign-in at all is closed after a while", /no sign-in arrived/.test(errorOf(silent.server) || "") && silent.server.closed && silent.connects() === 0);
+
+    const flood = await session("example.org");
+    for (let i = 0; i < 40; i++) flood.server.say("message", { data: new Uint8Array(4096).buffer });
+    check("more than a handshake before the sign-in is refused", /more data than a TLS handshake/.test(errorOf(flood.server) || ""));
+  }
+  {
+    const keys = [];
+    const limiter = (allow) => ({ limit: async ({ key }) => { keys.push(key); return { success: allow(key) }; } });
+    const byIp = await workerTunnel(request("https://relay.example/?host=example.org", upgrade),
+      { ...env, PER_IP: limiter(() => false) }, { pair: fakePair, connect: () => { throw new Error("no"); } });
+    eq("an address over its limit is refused before the upgrade", byIp.status, 429);
+    eq("keyed by the address Cloudflare saw", keys.pop(), "ip:203.0.113.7");
+
+    const s = await session("example.org", { env: { ...env, PER_IP: limiter(() => true), PER_USER: limiter((k) => k !== "user:42") } });
+    s.server.say("message", { data: AUTH });
+    await tick();
+    check("an account over its limit is refused, and nothing connects",
+      /too many https:\/\/ connections for this account/.test(errorOf(s.server) || "") && s.connects() === 0);
+    check("keyed by the GitHub account, not the token", keys.includes("user:42") && !keys.some((k) => k.includes(TOKEN)));
   }
 
   // A public name that resolves to this computer or a private network is
-  // refused before anything opens; the dev relay has always done this, and
-  // the Worker's header said it did while it connected to the name.
+  // refused before anything opens; the dev relay has always done this.
   {
-    let connected = 0;
-    const deps = (resolve) => ({
-      pair: fakePair, connect: () => { connected++; return fakeConnect().connect(); },
-      upgradeResponse: (ws) => ({ status: 101, webSocket: ws }), resolve
-    });
-    const ask = (host, resolve) => workerTunnel(request(`https://relay.example/?host=${host}`, upgrade), env, deps(resolve));
-    const rebinding = await ask("internal.example", answers({ "internal.example": ["93.184.215.14", "10.0.0.5"] }));
-    eq("a name with a private address among its answers is refused", rebinding.status, 403);
-    check("and says which address", /10\.0\.0\.5/.test(await rebinding.text()));
-    eq("a name that resolves to this computer is refused",
-      (await ask("loop.example", answers({ "loop.example": ["127.0.0.1"] }))).status, 403);
-    eq("also through an IPv6 form of it",
-      (await ask("mapped.example", answers({ "mapped.example": ["::ffff:7f00:1"] }))).status, 403);
-    eq("a name with no address is refused", (await ask("empty.example", answers({ "empty.example": [] }))).status, 502);
-    eq("and one whose lookup fails", (await ask("gone.example", answers({}))).status, 502);
-    eq("nothing was connected for any of them", connected, 0);
+    const refusedFor = async (host, resolve) => {
+      const s = await session(host, { resolve });
+      s.server.say("message", { data: AUTH });
+      await tick();
+      return { error: errorOf(s.server) || "", connects: s.connects() };
+    };
+    const rebinding = await refusedFor("internal.example", answers({ "internal.example": ["93.184.215.14", "10.0.0.5"] }));
+    check("a name with a private address among its answers is refused, and says which", /resolves to 10\.0\.0\.5/.test(rebinding.error) && rebinding.connects === 0);
+    check("a name that resolves to this computer is refused",
+      /not the internet/.test((await refusedFor("loop.example", answers({ "loop.example": ["127.0.0.1"] }))).error));
+    check("also through an IPv6 form of it",
+      /not the internet/.test((await refusedFor("mapped.example", answers({ "mapped.example": ["::ffff:7f00:1"] }))).error));
+    check("a name with no address is refused", /no address/.test((await refusedFor("empty.example", answers({ "empty.example": [] }))).error));
+    check("and one whose lookup fails", /could not be looked up/.test((await refusedFor("gone.example", answers({}))).error));
 
     let looked = 0;
-    const { connect, socket } = fakeConnect();
-    const literal = await workerTunnel(request("https://relay.example/?host=93.184.215.14", upgrade), env, {
-      pair: fakePair, connect, upgradeResponse: (ws) => ({ status: 101, webSocket: ws }),
-      resolve: async () => { looked++; return []; }
-    });
-    check("a public address is connected as it is, with no lookup",
-      literal.status === 101 && looked === 0 && socket.options && socket.options.hostname === "93.184.215.14");
+    const s = await session("93.184.215.14", { resolve: async () => { looked++; return []; } });
+    s.server.say("message", { data: AUTH });
+    await tick();
+    check("a public address is connected as it is, with no lookup", looked === 0 && s.socket.options && s.socket.options.hostname === "93.184.215.14");
+  }
+
+  // Who a token is: asked of GitHub, kept by digest for a while.
+  {
+    const asked = [];
+    const gh = async (url, init) => {
+      asked.push([url, init.headers.Authorization]);
+      const token = init.headers.Authorization.replace(/^Bearer /, "");
+      if (token === TOKEN) return { ok: true, status: 200, json: async () => ({ id: 42, login: "ana" }) };
+      if (token === "ghu_down000000000000000") return { ok: false, status: 502, json: async () => ({}) };
+      return { ok: false, status: 401, json: async () => ({}) };
+    };
+    eq("a token GitHub knows is its account", await githubUser(TOKEN, gh), { id: 42, login: "ana" });
+    check("asked of GitHub's /user with the token as a bearer", asked[0][0] === "https://api.github.com/user" && asked[0][1] === `Bearer ${TOKEN}`);
+    eq("a token GitHub refuses is no one", await githubUser("ghu_refused00000000000000", gh), null);
+    check("anything else GitHub answers is an error", await githubUser("ghu_down000000000000000", gh).then(() => false, (e) => /502/.test(e.message)));
+
+    let now = 0;
+    let calls = 0;
+    const who = signins({ ask: async (t) => { calls++; return t === TOKEN ? { id: 42, login: "ana" } : null; }, now: () => now });
+    await who(TOKEN); await who(TOKEN);
+    eq("an account is asked once and kept", calls, 1);
+    now += 11 * 60 * 1000;
+    await who(TOKEN);
+    eq("and asked again after ten minutes", calls, 2);
+    await who("ghu_refused00000000000000"); await who("ghu_refused00000000000000");
+    eq("a refusal is kept too", calls, 3);
+    now += 61 * 1000;
+    await who("ghu_refused00000000000000");
+    eq("for a minute", calls, 4);
   }
 
   // The lookup itself: DNS-over-HTTPS's JSON answers, A and AAAA.

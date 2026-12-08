@@ -8,3 +8,17 @@ compatibility_date = "2026-11-01"
 
 [vars]
 ALLOWED_ORIGINS = "https://prasadpatil25.github.io"
+
+# Connections a minute: every address before anything is accepted, every
+# GitHub account once its sign-in is known (relay.js). A page opens one per
+# https:// connection of the machine's, so 60 is a busy minute of wget, not
+# a download manager.
+[[ratelimits]]
+name = "PER_IP"
+namespace_id = "7101"
+simple = { limit = 60, period = 60 }
+
+[[ratelimits]]
+name = "PER_USER"
+namespace_id = "7102"
+simple = { limit = 60, period = 60 }

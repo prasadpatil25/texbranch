@@ -1421,6 +1421,7 @@ function gateTunnel(emulator) {
       enabled: internetOn,
       pageHost: location.hostname,
       relay: () => tunnelRelay(location),
+      auth: tunnelSignin,
       onEvent: (event) => {
         if (event.type === "opened") log(`internet: ${event.host}:443 through the relay`);
         else if (event.type === "refused") log(`internet: refused https://${event.host || "?"}: ${event.reason}`, "warn");
@@ -1428,6 +1429,20 @@ function gateTunnel(emulator) {
       }
     });
   });
+}
+
+/**
+ * The sign-in the deployed relay asks for: this page's GitHub token, renewed
+ * first when it is about to expire. Only a github.com sign-in is sent (the
+ * relay asks GitHub who it is); a GitLab or Forgejo one, or the smoke test's
+ * in-memory host, sends none, and the deployed relay then says it takes a
+ * GitHub sign-in.
+ */
+async function tunnelSignin() {
+  const host = state.host;
+  if (!host || host.endpoint !== "https://api.github.com" || !host.token) return null;
+  try { await host.renewToken?.(); } catch { /* the token as it is */ }
+  return host.token || null;
 }
 
 /** The switch beside the terminal's input, made here so both pages have it. */

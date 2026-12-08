@@ -163,13 +163,17 @@ export function tunnelTarget(name, { pageHost = "" } = {}) {
  * @param {string} [options.pageHost]
  * @param {string|(() => string|Promise<string|null>|null)} [options.relay] the
  *   WebSocket base, or a function returning it (tunnel.json's answer)
+ * @param {() => string|null|Promise<string|null>} [options.auth] the sign-in
+ *   the relay is shown first, as {type: "auth", token}: the deployed relay
+ *   takes a GitHub sign-in (tools/tunnel-worker/relay.js) and the dev relay
+ *   ignores it. Null sends none.
  * @param {typeof WebSocket} [options.WebSocket]
  * @param {(event: Object) => void} [options.onEvent]
  * @param {number} [options.maxBuffer]
  * @returns {boolean} whether the connection was taken
  */
 export function acceptTunnel(connection, {
-  enabled, pageHost = "", relay = null, WebSocket: Socket = globalThis.WebSocket,
+  enabled, pageHost = "", relay = null, auth = null, WebSocket: Socket = globalThis.WebSocket,
   onEvent = () => {}, maxBuffer = 131072
 } = {}) {
   if (!connection || typeof connection.accept !== "function") return false;
@@ -199,7 +203,7 @@ export function acceptTunnel(connection, {
     return true;
   }
 
-  const open = (base) => {
+  const open = (base, token) => {
     if (closed) return;
     if (!base) { stop(`no relay is named for ${pageHost || "this page"} in tunnel.json, so https:// has nowhere to go`); return; }
     let href;
@@ -219,6 +223,8 @@ export function acceptTunnel(connection, {
       if (closed) return;
       opened = true;
       say({ type: "opened", host });
+      // The sign-in first: the relay connects nothing before it.
+      if (token) { try { socket.send(JSON.stringify({ type: "auth", token })); } catch { stop("the relay closed"); return; } }
       if (buffered.length) { try { socket.send(buffered); } catch { stop("the relay closed"); } }
       buffered = new Uint8Array(0);
       if (ended) { try { socket.send(JSON.stringify({ type: "end" })); } catch { /* closing */ } }
@@ -262,11 +268,19 @@ export function acceptTunnel(connection, {
     if (target.refused) { host = answer.host; stop(target.refused); return; }
     host = target.host;
     let base;
+    let token;
     try { base = typeof relay === "function" ? relay() : relay; } catch (err) { stop(`the relay's name could not be read (${err.message})`); return; }
+    try { token = typeof auth === "function" ? auth() : auth; } catch { token = null; }
+    // A sign-in that is a promise (the page renews its token first) waits;
+    // one that is not costs the relay's address no extra turn.
+    const go = (value) => {
+      if (token && typeof token.then === "function") token.then((signin) => open(value, signin), () => open(value, null));
+      else open(value, token);
+    };
     if (base && typeof base.then === "function") {
-      base.then((value) => open(value)).catch((err) => stop(`the relay's name could not be read (${err.message})`));
+      base.then(go).catch((err) => stop(`the relay's name could not be read (${err.message})`));
     } else {
-      open(base);
+      go(base);
     }
   };
 

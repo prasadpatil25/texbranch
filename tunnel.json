@@ -1,6 +1,7 @@
 {
   "tunnels": {
     "localhost": "ws://127.0.0.1:8010/",
-    "127.0.0.1": "ws://127.0.0.1:8010/"
+    "127.0.0.1": "ws://127.0.0.1:8010/",
+    "prasadpatil25.github.io": "wss://rrd-tunnel.githubpage.workers.dev/"
   }
 }

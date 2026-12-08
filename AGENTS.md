@@ -208,7 +208,7 @@ Get-ChildItem src/test*.mjs | ForEach-Object { node $_.FullName }   # all of the
 Each prints `N passed, 0 failed` and exits non-zero on failure. There is no
 shared test library: each file defines its own `check(name, ok, detail)` /
 `eq` / `same` helpers and a header comment saying why the suite exists. Follow
-that shape when adding one. Current state: 65 suites, 4728 assertions, no
+that shape when adding one. Current state: 65 suites, 4754 assertions, no
 network, no tokens (`test-fake-github.mjs` self-skips with a reason when there
 is no POSIX shell; `test-tex-xz.mjs` compares with the system's `xz` -- Git
 Bash has one, PowerShell's PATH usually not -- and without it runs 5 of its
@@ -618,7 +618,24 @@ also says what it refused: the page sees only a failed WebSocket, and an
 Origin left out of the dev relay's `--origin` (the page as `127.0.0.1`
 where `localhost` was allowed) looked like a relay that was not running.
 Measured in `smoke-projects --https`: `wget https://api.github.com/zen` in
-the machine, through the dev relay, exit 0 with GitHub's answer. On guest/init's own addresses (`LINK`), so the guest
+the machine, through the dev relay, exit 0 with GitHub's answer.
+**The deployed relay takes a GitHub sign-in** (`wss://rrd-tunnel.githubpage.workers.dev/`,
+named in tunnel.json for the site): Origin is a browser's rule, and with it
+alone the Worker was a port-443 proxy for any client that sent the site's.
+Every address is held to `PER_IP` and every account to `PER_USER` (Workers
+rate limits, 60 a minute, wrangler.toml); the page's first message is
+`{type: "auth", token}` (`tunnelSignin()` in `app/tex.js`, a github.com
+sign-in only, renewed first), which the Worker asks GitHub's `/user` about
+and keeps by its SHA-256 (`signins()`: ten minutes, a refusal one); only then
+is a name looked up or a connection opened, the ClientHello waiting for it.
+Refusals after the upgrade travel as `{type: "error"}`, which the page logs.
+The dev relay ignores the sign-in. **The Worker asks for its binary messages as
+ArrayBuffers** (`server.binaryType`): under its 2026 compatibility date they
+came as Blobs, the socket's writer refused them, and every connection died at
+the ClientHello -- the tests' fakes never sent a Blob, so only the deployed
+relay showed it. Measured from Node against the deployed relay: TLS 1.3 to
+api.github.com through it, GitHub's certificate verified, `/zen` in about a
+second with the sign-in. On guest/init's own addresses (`LINK`), so the guest
 needs no DHCP; the chroot's resolver line is written before the first
 terminal command of a boot, switch on or off (off, a name that resolves
 reaches the gate and is told why). A restore keeps the saved machine's

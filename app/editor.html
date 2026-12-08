@@ -442,24 +442,36 @@ main.only-editor #editorGrip, main.only-pdf #editorGrip { display: none; }
 #editor .cm-editor { height: 100%; font-size: 13.5px; }
 #editor .cm-scroller { font-family: "IBM Plex Mono", ui-monospace, Consolas, monospace; line-height: 1.55; }
 #editor .cm-foldGutter .cm-gutterElement { color: var(--ink-3); cursor: pointer; padding: 0 2px; }
-/* Find and replace (CodeMirror's search panel) in the page's controls: its
-   own theme sets fields and buttons at 70% and labels at 80% of the
-   editor's 13.5px, about 9.5px beside every other control's 12.5px, with
-   grey gradient buttons of its own. */
+/* Find and replace (CodeMirror's search panel) and its dialogs (Go to
+   line) in the page's controls: its own theme sets fields and buttons at
+   70% and labels at 80% of the editor's 13.5px, about 9.5px beside every
+   other control's 12.5px, with grey gradient buttons of its own. Go to line
+   kept that theme after the search panel had ours, and looked a size
+   smaller than everything around it. */
 #editor .cm-panel.cm-search { padding: 6px 30px 6px 8px; font-size: 12.5px; }
-#editor .cm-panel.cm-search .cm-textfield {
+#editor .cm-dialog { padding: 6px 30px 6px 8px; font-size: 12.5px; }
+#editor .cm-dialog form { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+#editor .cm-panel.cm-search .cm-textfield,
+#editor .cm-dialog .cm-textfield {
   font: inherit; font-size: 12.5px; color: var(--ink); background: var(--bg);
   border: 1px solid var(--rule); border-radius: 5px; padding: 3px 8px;
 }
-#editor .cm-panel.cm-search .cm-textfield:focus { outline: none; border-color: var(--accent); }
-#editor .cm-panel.cm-search .cm-button {
+#editor .cm-dialog .cm-textfield { width: 9em; margin-left: 4px; }
+#editor .cm-panel.cm-search .cm-textfield:focus,
+#editor .cm-dialog .cm-textfield:focus { outline: none; border-color: var(--accent); }
+#editor .cm-panel.cm-search .cm-button,
+#editor .cm-dialog .cm-button {
   font: inherit; font-size: 12.5px; color: var(--ink); background: var(--surface); background-image: none;
   border: 1px solid var(--rule); border-radius: 5px; padding: 3px 10px;
 }
-#editor .cm-panel.cm-search .cm-button:hover { border-color: var(--ink-3); }
-#editor .cm-panel.cm-search label { font-size: 12.5px; color: var(--ink-2); display: inline-flex; align-items: center; gap: 4px; }
-#editor .cm-panel.cm-search button[name=close] { font-size: 18px; line-height: 1; color: var(--ink-2); top: 6px; right: 8px; }
-#editor .cm-panel.cm-search button[name=close]:hover { color: var(--ink); }
+#editor .cm-panel.cm-search .cm-button:hover,
+#editor .cm-dialog .cm-button:hover { border-color: var(--ink-3); }
+#editor .cm-panel.cm-search label,
+#editor .cm-dialog label { font-size: 12.5px; color: var(--ink-2); display: inline-flex; align-items: center; gap: 4px; }
+#editor .cm-panel.cm-search button[name=close],
+#editor .cm-dialog .cm-dialog-close { font-size: 18px; line-height: 1; color: var(--ink-2); top: 6px; right: 8px; }
+#editor .cm-panel.cm-search button[name=close]:hover,
+#editor .cm-dialog .cm-dialog-close:hover { color: var(--ink); }
 #editor .cm-foldGutter .cm-gutterElement:hover { color: var(--accent); }
 #editor .cm-foldPlaceholder { background: var(--accent-soft); border: 1px solid var(--rule); color: var(--accent); padding: 0 4px; }
 #editor .cm-matchingBracket { background: var(--accent-soft); outline: 1px solid var(--rule); }

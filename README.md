@@ -45,11 +45,11 @@ on any device.
 | | **GitHub (Actions)** | **This tab (WASM)** | **This machine** |
 |---|---|---|---|
 | What runs | Native TeX Live 2026 on GitHub's runner, with latexmk | BusyTeX (TeX Live 2026 compiled to WebAssembly) in your browser | A 32-bit Linux VM in the tab, with TeX Live 2026 |
-| Compilers | pdfLaTeX, XeLaTeX, LuaLaTeX; BibTeX and biber | pdfLaTeX, XeLaTeX; BibTeX and biber | pdfLaTeX, LaTeX (DVI), and XeLaTeX and LuaLaTeX when installed; BibTeX |
-| Packages | All of TeX Live | Most of TeX Live; missing packages are fetched from a TeX Live mirror and unpacked in the page | All of TeX Live; missing packages installed with `tlmgr` |
-| Speed (measured) | First build in a repository about 4 min; then 15-25 s from click to PDF | A small document in about 1 s; a 38-page thesis in 45 s, then 15 s | Seconds for a small document; minutes a pass for a large one |
+| Compilers | pdfLaTeX, XeLaTeX, LuaLaTeX; BibTeX and biber | pdfLaTeX, XeLaTeX, LuaLaTeX; BibTeX and biber | pdfLaTeX, LaTeX (DVI), and XeLaTeX and LuaLaTeX when installed; BibTeX |
+| Packages | All of TeX Live | Most of TeX Live; what is missing is fetched from a TeX Live mirror and unpacked in the page, before the compile or while TeX runs | Most of TeX Live; missing packages installed with `tlmgr` from the same mirror |
+| Speed (measured) | First build in a repository about 4 min; then 15-25 s from click to PDF | A small document in 1-2 s; a 38-page thesis in 45 s, then 15 s | Seconds for a small document; minutes a pass for a large one |
 | Needs | A GitHub repository; Actions minutes for a private one | About 340 MB downloaded once, then kept by the browser | Nothing beyond the page; it starts when needed |
-| Best for | Big documents, everything in TeX Live, LuaLaTeX | Fast edit-compile loops, working from a weak connection | A terminal, installing packages, tools the others lack |
+| Best for | Big documents, everything in TeX Live | Fast edit-compile loops, working from a weak connection | A terminal, installing packages, tools the others lack |
 
 Projects open without starting the machine; it boots only when something
 needs it (the terminal, its own compiler). On GitHub the first build installs
@@ -63,15 +63,40 @@ a workflow file in your repository after asking you.
 - Syntax highlighting, bracket matching, folding, an outline of sections,
   word wrap, bold and italic shortcuts, and an Insert menu for figures, tables,
   lists, maths and references.
-- SyncTeX both ways between the source and the PDF, and a log panel that
-  groups errors and warnings.
+- A Visual mode that shows the source as a document while you edit it:
+  headings, emphasis, lists, references and figures drawn in place, the
+  markup shown again where the cursor is. The file itself stays plain LaTeX.
+- Format document, which re-indents the file or the selection by its
+  environments and braces.
+- SyncTeX both ways between the source and the PDF.
+- A log view with errors, warnings and box warnings apart, each with the
+  lines TeX wrote for it and a hint in plain words: the package a command
+  needs, a font TeX Live does not have and what to use instead, or the `{`
+  that was never closed.
+- *Suggest fix*: an error sent to a language model you choose (Chrome's
+  built-in model, Anthropic, OpenAI or another OpenAI-compatible provider,
+  or one on your own computer) with your own key. It answers with an
+  explanation and an edit you can look at and apply.
+- Comments and suggested changes (*Review*): threads anchored to the text
+  they quote, replies, and suggestions you accept or reject.
+- Sharing: add people to the repository from the editor or the projects
+  page, and see whether the repository is private or public.
+- A status bar with the branch, sync state, error counts, cursor position,
+  where the compile runs and how many times TeX ran and why.
+- On a phone-sized screen, one pane at a time (files, editor or PDF), chosen
+  from a bar along the bottom.
 - History: every version on the branch, with line-by-line differences, and
   restoring an earlier version.
 - Cross-document references (`\Sref`, `\Mref`) between documents in one
   project, on every engine.
-- Saving that survives a crashed tab, and edits from two devices merged file by
-  file, asking you only when the same file changed on both.
+- Saving that survives a crashed tab. Edits from another tab, device or
+  person arrive by themselves within 30 seconds; when both sides changed one
+  file, the changes are merged line by line, and you are asked only when the
+  same lines changed.
 - A projects page with titles, tags, archive, trash, copy and download.
+- A terminal into the machine, which you can stop again when you are done,
+  and an Internet switch for it (off by default) that reaches the web
+  through the page.
 
 ## How your projects are stored
 
@@ -81,6 +106,7 @@ Everything is ordinary git in your repository:
 |---|---|
 | `<project>` | The project. `project/` holds your source files as plain files; `manifest.json` and `objects/` hold the machine's disk, when the project has used one. |
 | `<project>-pdf` | The last GitHub build: the PDF, the log and what the next build reuses. Replaced on each build. |
+| `<project>-review` | `review.json`: the project's comments and suggested changes. Never part of the project's files, a `.zip` or a build. |
 | `<project>-lease` | Which tab is running the project's machine, so two cannot write it at once. |
 | `rrd-projects` | `projects.json`: titles, tags, archive and trash, and each project's engine, compiler and main document. |
 | `.github/workflows/tex-compile.yml` | The GitHub build, on your default branch, added once after you agree. |
@@ -96,27 +122,35 @@ is lost if TeXBranch goes away.
 | Where projects live | Your git repository | Overleaf's servers | Your computer | Your browser or a local folder |
 | History | Git: every save a commit | Overleaf's history; git sync on paid plans | Whatever you set up | Varies |
 | Compiling | GitHub runner, browser (WASM) or in-tab Linux VM | Overleaf's servers; 10 s limit on the free plan | Your local TeX installation | Browser (WASM) |
-| Full TeX Live | Yes (GitHub and the machine) | Yes | If you install it | Rarely |
+| Full TeX Live | Yes on GitHub; most of it in the tab and the machine | Yes | If you install it | Rarely |
 | Install needed | No | No | Yes, on every computer | No |
-| Real-time co-editing | No | Yes | No | No |
-| Comments and track changes | No | Yes (some on paid plans) | Through plugins | No |
-| Rich-text (visual) editor | No | Yes | Some | No |
+| Help with errors | Hints, and *Suggest fix* with a model and key you choose | Hints, and AI help on paid plans | Varies | Varies |
+| Real-time co-editing | No; others' edits arrive within 30 s and merge line by line | Yes | No | No |
+| Comments and track changes | Comments and suggested changes; no keystroke-level tracking | Yes (some on paid plans) | Through plugins | No |
+| Rich-text (visual) editor | Visual mode over the source | Yes | Some | No |
 | Account | Your GitHub, GitLab or Forgejo | An Overleaf account | None | None |
 | Cost | Free; GitHub Actions minutes for private repositories | Free with limits; paid plans | Free | Free |
 
 **Choose TeXBranch** when you want your LaTeX in git without leaving the
 browser, need TeX Live without installing it, or want compiles that are not
 cut off after 10 seconds. **Choose Overleaf** when several people edit the same document at
-once, or reviewers need comments and track changes. **Choose a desktop
+once, or reviewers need every keystroke tracked. **Choose a desktop
 editor** when you work offline on one computer with TeX already installed.
 
 ## Limits worth knowing
 
-- Two people can work on one project, but not in real time: edits merge file
-  by file, and a file changed on both sides is offered back to you to choose.
-- No engine runs `minted` or other shell-escape tools that need Python: the
-  tab's engine has no shell escape, and the machine's is restricted and has no
-  Python. The tab's first download is about 340 MB.
+- Several people can work on one project, but not in real time: others'
+  edits arrive within 30 seconds, changes to different lines merge, and the
+  same lines changed on both sides are offered back to you to choose.
+- No engine runs with full shell escape: the tab's engine has none, GitHub's
+  and the machine's allow only TeX Live's restricted list, and the machine
+  has no Python, so `minted` does not run on it. The tab's first download is
+  about 340 MB.
+- The tab cannot draw a font that exists only as Metafont, with no Type 1
+  version (the `yinit` initials, for one), and its mirror lacks a few
+  packages that hold only fonts. Such a document compiles on GitHub.
+- The machine's Internet reaches what a web page may read (GitHub's API and
+  raw files, for example), not package mirrors or `git` over SSH.
 - The machine is an emulated 32-bit PC: fine for small documents, slow for a
   long one (a 38-page thesis takes minutes a pass).
 - The GitHub engine needs a GitHub repository, and a private one spends your
@@ -132,8 +166,15 @@ app's client secret, so the page never does. *Sign in with GitHub* reaches all
 your repositories. For less, the link under it signs in with the TeXBranch
 GitHub App instead: it reaches only the repositories you install it on,
 with permission to read and write their contents, run their builds and
-write the one build file, and its token renews itself every 8 hours. `SECURITY.md` has the threat model and what
-was tested.
+write the one build file, and its token renews itself every 8 hours.
+
+*Suggest fix* sends the error, the lines around it and the project's file
+names (no other contents) only to the provider you choose, with your key;
+TeXBranch runs no model and sees none of it. The key stays in this tab unless
+you ask the browser to remember it. Signing out removes the sign-in, that
+key and this browser's copies of your projects. A public repository shows
+every project, its PDFs and its comments to anyone, and the editor says when
+yours is public. `SECURITY.md` has the threat model and what was tested.
 
 ## Running it yourself
 

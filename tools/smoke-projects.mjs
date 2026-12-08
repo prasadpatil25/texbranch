@@ -15,6 +15,9 @@
 //   node tools/smoke-projects.mjs --remote-assets
 //                                              the large assets from another origin, as on a
 //                                              static host (assets.json; tools/stage-assets.mjs)
+//   node tools/smoke-projects.mjs --https      also: the machine's https:// through the dev
+//                                              relay (tools/tunnel.mjs) to api.github.com,
+//                                              so it needs this computer's internet
 //   ... --keep                                 leave the branches it made (--real)
 //
 // --real writes to RRD_REPO: projects named with this run's id, the
@@ -51,6 +54,7 @@ const REAL = process.argv.includes("--real");
 const KEEP = process.argv.includes("--keep");
 const BUSYTEX = process.argv.includes("--busytex");
 const REMOTE_ASSETS = process.argv.includes("--remote-assets");
+const HTTPS = process.argv.includes("--https");
 const PORT = Number(process.env.SMOKE_PORT || 8019);
 const CDP_PORT = Number(process.env.SMOKE_CDP_PORT || 9339);
 const CHROME = process.env.CHROME ||
@@ -1885,7 +1889,17 @@ async function branchSessionSection(branch) {
   // The machine's internet (src/net/bridge.js): v86's fetch relay, gated
   // per project. This page is on this computer, so the guest may reach the
   // smoke's own server, as http://<port>.external.
-  const term = (command) => page(`document.getElementById("termInput").value = ${JSON.stringify(command)}; document.getElementById("termInput").dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true })); true`);
+  // A command's marker is on the screen before the terminal is free (it
+  // still rescans the project), and an Enter in between leaves the line in
+  // the box, unrun ("A command is still running"). The page clears the box
+  // when it takes a line, so Enter is pressed again until it does.
+  const term = async (command) => {
+    for (let tries = 0; tries < 120; tries++) {
+      await page(`document.getElementById("termInput").value = ${JSON.stringify(command)}; document.getElementById("termInput").dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true })); true`);
+      if (await until(() => page(`document.getElementById("termInput").value === ""`), 1500)) return true;
+    }
+    return false;
+  };
   const said = (marker, ms = 60000) => waitFor(marker, `document.getElementById("term").textContent.includes(${JSON.stringify(marker)})`, ms);
   const served = `http://${PORT}.external/AGENTS.md`;
   record("the Internet switch is beside the terminal, off for a project by default",
@@ -1904,10 +1918,39 @@ async function branchSessionSection(branch) {
   await term(`wget -q -O /dev/null http://192.168.1.1/ && echo "net-leaked-$((2+2))" || echo "net-private-$((2+3))"`);
   record("a private network is refused even with it on", await said("net-private-5") &&
     /internet: refused http:\/\/192\.168\.1\.1\/.*private network/.test(await consoleText()));
+  // https:// (src/net/tunnel.js): the guest's TLS passes through the tab to a
+  // relay. A private address is refused in the tab, before any relay is asked.
+  await term(`wget -q -O /dev/null https://10.0.0.1/ && echo "https-leaked-$((2+2))" || echo "https-private-$((3+3))"`);
+  record("an https:// private address is refused in the tab", await said("https-private-6", 120000) &&
+    /internet: refused https:\/\//.test(await consoleText()) && !(await page(`document.getElementById("term").textContent.includes("https-leaked-4")`)),
+    (await consoleText()).slice(-500));
+  if (HTTPS) {
+    // The dev relay, as tunnel.json names it for this computer. The page is
+    // reached as 127.0.0.1 and as localhost, so both are its origins.
+    const relayProc = spawn(process.execPath, [join(ROOT, "tools/tunnel.mjs"), "--origin", `http://localhost:${PORT},http://127.0.0.1:${PORT}`],
+      { stdio: ["ignore", "pipe", "pipe"] });
+    let relayOut = "";
+    relayProc.stdout.on("data", (d) => { relayOut += d; });
+    relayProc.stderr.on("data", (d) => { relayOut += d; });
+    await until(() => /listening/.test(relayOut), 10000);
+    await term(`wget -q -O /tmp/zen.txt https://api.github.com/zen; echo "https-rc-$?"; test -s /tmp/zen.txt && echo "https-answer-$((5+5))"; echo "https-done-$((6+6))"`);
+    const done = await said("https-done-12", 180000);
+    const text = await page(`document.getElementById("term").textContent`);
+    const tail = text.slice(text.lastIndexOf("https-rc-"));
+    record("https:// reaches GitHub through the relay, the guest's own TLS checking its certificate",
+      done && /^https-rc-0/.test(tail) && tail.includes("https-answer-10"), JSON.stringify({ tail: tail.slice(0, 300), relay: relayOut.slice(-400) }));
+    record("and the page says where it went", /internet: api\.github\.com:443 through the relay/.test(await consoleText()));
+    relayProc.kill();
+  }
   record("the switch is kept for this project in this browser",
     await page(`JSON.parse(localStorage.getItem("tex.internet") || "[]").some((k) => k.endsWith("#" + ${JSON.stringify(branch)}))`));
   await click("#internetOn");
   record("and turned off, forgotten", await page(`!JSON.parse(localStorage.getItem("tex.internet") || "[]").some((k) => k.endsWith("#" + ${JSON.stringify(branch)}))`));
+  await term(`wget -q -O /dev/null https://api.github.com/zen && echo "https-leaked-$((3+4))" || echo "https-off-$((4+4))"`);
+  record("off, https:// is refused in the tab too", await said("https-off-8", 120000) &&
+    /internet: the machine asked for https:\/\/, and its internet is off/.test(await consoleText()) &&
+    !(await page(`document.getElementById("term").textContent.includes("https-leaked-7")`)),
+    JSON.stringify({ term: (await page(`document.getElementById("term").textContent`)).slice(-400), log: (await consoleText()).slice(-500) }));
 
   await page(`localStorage.setItem("tex.engineKind", "machine"); true`);
   await click("#home");

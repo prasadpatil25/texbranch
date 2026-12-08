@@ -44,12 +44,76 @@ function ipv4(host) {
   return parts.every((n) => n <= 255) ? parts : null;
 }
 
+/**
+ * The sixteen bytes of an IPv6 address, or null. Every form an address can be
+ * written in is read here, because a URL rewrites one into another: a link in
+ * `[::ffff:127.0.0.1]` form reaches bridgeTarget() as `[::ffff:7f00:1]`, and
+ * the old dotted-text test let that through to the private address it names.
+ * A `%zone` is the interface, not the address, and is dropped.
+ *
+ * @param {string} host
+ * @returns {Uint8Array|null}
+ */
+export function ipv6Bytes(host) {
+  let h = String(host || "").toLowerCase().replace(/^\[|\]$/g, "");
+  const zone = h.indexOf("%");
+  if (zone >= 0) h = h.slice(0, zone);
+  if (!h.includes(":")) return null;
+  const halves = h.split("::");
+  if (halves.length > 2) return null;
+  const groups = (part) => {
+    if (part === "") return [];
+    const out = [];
+    for (const token of part.split(":")) {
+      if (token.includes(".")) {
+        const v4 = ipv4(token);
+        if (!v4) return null;
+        out.push((v4[0] << 8) | v4[1], (v4[2] << 8) | v4[3]);
+      } else {
+        if (!/^[0-9a-f]{1,4}$/.test(token)) return null;
+        out.push(parseInt(token, 16));
+      }
+    }
+    return out;
+  };
+  const head = groups(halves[0]);
+  const tail = halves.length === 2 ? groups(halves[1]) : [];
+  if (!head || !tail) return null;
+  const missing = 8 - head.length - tail.length;
+  if (halves.length === 2 ? missing < 1 : missing !== 0) return null;
+  const all = [...head, ...new Array(halves.length === 2 ? missing : 0).fill(0), ...tail];
+  const bytes = new Uint8Array(16);
+  all.forEach((g, i) => { bytes[i * 2] = g >> 8; bytes[i * 2 + 1] = g & 255; });
+  return bytes;
+}
+
+/**
+ * The IPv4 address an IPv6 address carries, or null: `::ffff:a.b.c.d` (the
+ * mapped form a dual-stack socket writes) and `::a.b.c.d` (the compatible
+ * form, deprecated but still a way to name the same host).
+ */
+function carriedIPv4(bytes) {
+  const zero = (from, to) => bytes.subarray(from, to).every((b) => b === 0);
+  if (zero(0, 10) && bytes[10] === 0xff && bytes[11] === 0xff) {
+    return [bytes[12], bytes[13], bytes[14], bytes[15]];
+  }
+  if (zero(0, 12) && bytes.subarray(12).some((b) => b !== 0)) {
+    return [bytes[12], bytes[13], bytes[14], bytes[15]];
+  }
+  return null;
+}
+
 /** This computer, by name or address. */
 export function isLoopback(host) {
   const h = String(host || "").toLowerCase().replace(/^\[|\]$/g, "");
-  if (h === "localhost" || h.endsWith(".localhost") || h === "::1" || h === "0.0.0.0" || h === "::") return true;
+  if (h === "localhost" || h.endsWith(".localhost")) return true;
   const v4 = ipv4(h);
-  return !!v4 && v4[0] === 127;
+  if (v4) return v4[0] === 127 || v4.every((n) => n === 0);
+  const v6 = ipv6Bytes(h);
+  if (!v6) return false;
+  if (v6.every((b, i) => (i === 15 ? b <= 1 : b === 0))) return true; // :: and ::1
+  const mapped = carriedIPv4(v6);
+  return !!mapped && (mapped[0] === 127 || mapped.every((n) => n === 0));
 }
 
 /** A private, link-local or shared address, or a name only a local network has. */
@@ -62,11 +126,15 @@ export function isPrivate(host) {
     return a === 10 || a === 0 || (a === 172 && b >= 16 && b <= 31) || (a === 192 && b === 168) ||
       (a === 169 && b === 254) || (a === 100 && b >= 64 && b <= 127);
   }
-  // IPv6: unique local (fc00::/7), link-local (fe80::/10), and IPv4-mapped forms.
-  if (h.includes(":")) {
-    if (/^f[cd]/.test(h) || /^fe[89ab]/.test(h)) return true;
-    const mapped = /^::ffff:(\d+\.\d+\.\d+\.\d+)$/.exec(h);
-    if (mapped) return isPrivate(mapped[1]) || isLoopback(mapped[1]);
+  const v6 = ipv6Bytes(h);
+  if (v6) {
+    // Unique local (fc00::/7), link-local (fe80::/10), multicast (ff00::/8:
+    // no host to fetch), and an address that carries an IPv4 one.
+    if ((v6[0] & 0xfe) === 0xfc) return true;
+    if (v6[0] === 0xfe && (v6[1] & 0xc0) === 0x80) return true;
+    if (v6[0] === 0xff) return true;
+    const carried = carriedIPv4(v6);
+    if (carried) return isPrivate(carried.join(".")) || isLoopback(carried.join("."));
   }
   return false;
 }

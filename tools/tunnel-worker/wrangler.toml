@@ -1,0 +1,10 @@
+# The machine's https relay (relay.js). `wrangler deploy` from this folder.
+# ALLOWED_ORIGINS is the static site's origin, comma-separated, no path: a
+# browser sends it with the WebSocket and the relay serves no other. The
+# Worker's wss:// address is what tunnel.json names for that hostname.
+name = "rrd-tunnel"
+main = "worker.js"
+compatibility_date = "2026-11-01"
+
+[vars]
+ALLOWED_ORIGINS = "https://prasadpatil25.github.io"

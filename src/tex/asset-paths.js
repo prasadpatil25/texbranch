@@ -39,6 +39,18 @@ export function resolveAsset(path, base = null) {
 }
 
 /**
+ * A fetch of the TeX Live mirror (its index, a container): the browser's copy
+ * is asked about again every time, with its ETag, and an unchanged file is a
+ * 304 with no body. The asset host sends no Cache-Control, so a browser kept
+ * a copy as long as it chose -- about a tenth of its age -- and after the
+ * mirror was replaced on the live site the page went on reading the index of
+ * eleven days before, which named no container for algorithm.sty, for a day.
+ */
+export function mirrorFetch(url, fetchImpl = globalThis.fetch) {
+  return fetchImpl(url, { cache: "no-cache" });
+}
+
+/**
  * assets.json beside the app, read for the hostname a page or a worker is
  * served from; null when there is none, or no location to ask from.
  */

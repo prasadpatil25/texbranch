@@ -21,7 +21,7 @@
 import { parseOwnerMap, installSets } from "./packages.js";
 import { containerFilesInPage } from "./archive.js";
 import { ContainerCache, idbContainerStore, indexDigest } from "./container-cache.js";
-import { loadAssetBase, resolveAsset } from "./asset-paths.js";
+import { loadAssetBase, resolveAsset, mirrorFetch } from "./asset-paths.js";
 import { PROFILE } from "./profile.js";
 import { REMOTE_PREFIX, REMOTE_CHANNEL, REMOTE_HEADER, REMOTE_PING, parseRemotePath, remoteFile, remoteOwner } from "./remote.js";
 
@@ -44,7 +44,7 @@ function loadIndex() {
     const base = await loadAssetBase(self.location);
     const at = (name) => resolveAsset(PROFILE.tlnetIndexUrl + name, base);
     const [ownerText, repoText] = await Promise.all(["owner.map", "repo.json"].map(async (name) => {
-      const response = await fetch(at(name));
+      const response = await mirrorFetch(at(name));
       if (!response.ok) throw new Error(`${name}: ${response.status}`);
       return response.text();
     }));
@@ -67,7 +67,7 @@ function containerFiles(idx, pkg) {
     const pending = (async () => {
       const kept = store() ? await store().get(idx.id, entry.file).catch(() => null) : null;
       if (kept) return { files: kept, how: "copy" };
-      const response = await fetch(resolveAsset(PROFILE.tlnetPackagesUrl + entry.file, idx.base));
+      const response = await mirrorFetch(resolveAsset(PROFILE.tlnetPackagesUrl + entry.file, idx.base));
       if (!response.ok) throw new Error(`${entry.file}: ${response.status}`);
       const files = containerFilesInPage(new Uint8Array(await response.arrayBuffer()));
       if (store()) store().put(idx.id, entry.file, files).catch(() => {});

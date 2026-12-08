@@ -17,6 +17,8 @@ import { tmpdir } from "node:os";
 import { assetBaseFor, resolveAsset, v86PartNaming, partsUrl, asset, ASSET_BASE } from "./tex/assets.js";
 import { IMAGE, PROFILE } from "./tex/profile.js";
 import { stagedFiles, corsRule } from "../tools/stage-assets.mjs";
+import { mirrorFetch } from "./tex/asset-paths.js";
+import { readFileSync } from "node:fs";
 
 let passed = 0, failed = 0;
 const failures = [];
@@ -126,6 +128,22 @@ console.log("stagedFiles");
   const rule = corsRule(["https://you.github.io"])[0];
   check("the CORS rule allows GET and HEAD from the app and exposes the lengths",
     rule.AllowedOrigins[0] === "https://you.github.io" && rule.AllowedMethods.join() === "GET,HEAD" && rule.ExposeHeaders.includes("Content-Length"));
+}
+
+console.log("\nthe mirror is asked again, not taken from the browser's copy");
+{
+  // The asset host sends no Cache-Control: a browser kept the old index for
+  // a day after the mirror was replaced, and algorithm.sty had no container.
+  const asked = [];
+  await mirrorFetch("https://assets.example/spikes/tex/tlnet/repo.json", async (url, init) => { asked.push([url, init]); return {}; });
+  eq("with cache: no-cache (an ETag's 304 when unchanged)", asked, [["https://assets.example/spikes/tex/tlnet/repo.json", { cache: "no-cache" }]]);
+  // Every fetch of the mirror goes through it: the page's and the service worker's.
+  const plainFetches = (path) => readFileSync(new URL(path, import.meta.url), "utf8").split(/\r?\n/)
+    .filter((line) => /tlnet(?:Index|Packages)Url/.test(line) && /\bfetch(?:ArrayBuffer)?\(/.test(line) && !/mirrorFetch\(|mirror: true/.test(line));
+  eq("no mirror fetch in the page bypasses it", plainFetches("../app/tex.js"), []);
+  eq("nor in the service worker", plainFetches("./tex/remote-sw.js"), []);
+  check("and the service worker's index and containers both use it",
+    (readFileSync(new URL("./tex/remote-sw.js", import.meta.url), "utf8").match(/await mirrorFetch\(/g) || []).length === 2);
 }
 
 console.log(`\n${passed} passed, ${failed} failed`);

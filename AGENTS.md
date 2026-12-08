@@ -208,7 +208,7 @@ Get-ChildItem src/test*.mjs | ForEach-Object { node $_.FullName }   # all of the
 Each prints `N passed, 0 failed` and exits non-zero on failure. There is no
 shared test library: each file defines its own `check(name, ok, detail)` /
 `eq` / `same` helpers and a header comment saying why the suite exists. Follow
-that shape when adding one. Current state: 64 suites, 4633 assertions, no
+that shape when adding one. Current state: 64 suites, 4637 assertions, no
 network, no tokens (`test-fake-github.mjs` self-skips with a reason when there
 is no POSIX shell; `test-tex-xz.mjs` compares with the system's `xz` -- Git
 Bash has one, PowerShell's PATH usually not -- and without it runs 5 of its
@@ -1736,7 +1736,14 @@ instead of hanging; a new image build gets a new base. The asset host runs
 code in the app's origin (BusyTeX's scripts, the disk), so its base comes
 from the committed file and never from the URL. `--remote-assets` serves
 the staged tree from 127.0.0.1 to an app on localhost and checks the app's
-own server is asked for nothing under spikes/tex/.
+own server is asked for nothing under spikes/tex/. **The mirror is asked
+again on every fetch** (`mirrorFetch()` in `src/tex/asset-paths.js`,
+`cache: "no-cache"`: an unchanged file is a 304 by its ETag), and the asset
+host keeps its `owner.map` and `repo.json` as `Cache-Control: no-cache`. R2
+sends no Cache-Control of its own, so a browser kept a file as long as it
+chose (a tenth of its age): after the live mirror was replaced, a page went
+on reading the index of eleven days before, which named no container for
+`algorithm.sty`, and compiled without it for a day.
 
 It serves the repo with Range support, boots the page in headless Chrome from
 the local TeX image, edits, waits for the autosave lanes, compiles through the

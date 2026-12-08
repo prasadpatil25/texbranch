@@ -49,6 +49,7 @@ import { merge3, mergeableText, replacement } from "../src/tex/merge.js";
 import { githubAppRenewer, signinPeers } from "../src/host/session.js";
 import { loadSignin } from "../src/host/signin.js";
 import { asset, partsUrl } from "../src/tex/assets.js";
+import { mirrorFetch } from "../src/tex/asset-paths.js";
 import { idbSeedStore, takeSeed, dropSeed } from "../src/tex/seed.js";
 import { labelsFromAux, plan as xrefPlan } from "../src/tex/xref.js";
 import { ContainerCache, idbContainerStore, indexDigest } from "../src/tex/container-cache.js";
@@ -3032,8 +3033,8 @@ $("provision").addEventListener("click", async () => {
   });
 });
 
-async function fetchArrayBuffer(url) {
-  const response = await fetch(url);
+async function fetchArrayBuffer(url, { mirror = false } = {}) {
+  const response = await (mirror ? mirrorFetch(url) : fetch(url));
   if (!response.ok) {
     const hint =
       /spikes\/tex\/tlnet\/archive\//.test(url)
@@ -6238,7 +6239,7 @@ function containerInPage(file, index = null) {
 
 /** A container fetched from the mirror and unpacked in the container worker: name -> bytes. */
 async function unpackContainer(file) {
-  const bytes = await fetchArrayBuffer(asset(PROFILE.tlnetPackagesUrl) + file);
+  const bytes = await fetchArrayBuffer(asset(PROFILE.tlnetPackagesUrl) + file, { mirror: true });
   containerWorker ??= new Worker(new URL("../src/tex/container-worker.js", import.meta.url), { type: "module" });
   const id = ++containerSeq;
   return new Promise((resolve, reject) => {
@@ -6297,7 +6298,7 @@ function machineTree(token, { progname = "pdflatex", engine = "BusyTeX" } = {}) 
         try {
           if (!await preambleModule.ensureFormatDir(run)) throw new Error("no tmpfs over the chroot's /run");
           const onDisk = (await alpineModule.archivesPresent(run, [entry.file])).has(entry.file);
-          const bytes = onDisk ? null : new Uint8Array(await fetchArrayBuffer(asset(PROFILE.tlnetPackagesUrl) + entry.file));
+          const bytes = onDisk ? null : new Uint8Array(await fetchArrayBuffer(asset(PROFILE.tlnetPackagesUrl) + entry.file, { mirror: true }));
           const started = performance.now();
           const unpacked = await texFiles.containerFiles(run, state.emulator, { file: entry.file, bytes });
           for (const [name, data] of unpacked) if (!found.has(name) && (whole || names.includes(name))) found.set(name, data);
@@ -6559,7 +6560,7 @@ async function loadInstaller() {
             for (const name of wanted) {
               const entry = repo.get(name);
               if (present.has(entry.file)) { onDisk.add(name); continue; }
-              const bytes = await fetchArrayBuffer(asset(PROFILE.tlnetPackagesUrl) + entry.file);
+              const bytes = await fetchArrayBuffer(asset(PROFILE.tlnetPackagesUrl) + entry.file, { mirror: true });
               await state.emulator.create_file(entry.file, new Uint8Array(bytes));
               await alpineModule.stage(guestRun, { name: entry.file, dir: alpineModule.TL_ARCHIVE });
               onDisk.add(name);
@@ -6643,7 +6644,7 @@ async function verifiedText(url, sha256) {
 async function servedIndex() {
   try {
     const get = async (name) => {
-      const response = await fetch(asset(PROFILE.tlnetIndexUrl) + name);
+      const response = await mirrorFetch(asset(PROFILE.tlnetIndexUrl) + name);
       if (!response.ok) return null;
       return await response.text();
     };

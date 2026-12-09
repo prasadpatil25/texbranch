@@ -286,7 +286,8 @@ export class ShellView {
   }
 
   _key(event) {
-    if (event.isComposing) return;
+    // A keydown with no key (Chrome's autofill sends some) is no keystroke.
+    if (event.isComposing || typeof event.key !== "string" || !event.key) return;
     const key = event.key;
     const ctrl = event.ctrlKey && !event.altKey && !event.metaKey;
     // Copy: Ctrl+Shift+C always, Ctrl+C when there is a selection.

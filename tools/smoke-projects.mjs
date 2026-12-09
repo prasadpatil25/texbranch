@@ -1840,6 +1840,46 @@ async function branchSessionSection(branch) {
   record("and the editor is the machine's, editable", (await page(`window.__smoke.view.state.readOnly`)) === false &&
     !/ERROR/.test(await consoleText()), (await consoleText()).match(/ERROR[^\n]*/)?.[0] || "");
 
+  // The terminal's Shell (src/ui/shell.js): a login shell on the machine's
+  // second serial port, typed into key by key, as a person does. A machine
+  // restored from a state saved without the port has the Console only.
+  if (await page(`!document.getElementById("termModeShell").disabled`)) {
+    // In view, so the grid takes the pane's size.
+    await page(`(() => { const p = document.getElementById("panel"); if (p.classList.contains("collapsed") ||
+      document.querySelector("#panel .tab.active").dataset.pane !== "term") document.querySelector('[data-rail="term"]').click(); return true; })()`);
+    await click("#termModeShell");
+    const grid = `document.getElementById("shellView").querySelector(".sh-grid").innerText`;
+    const opened = await waitFor("the shell's prompt", `(() => { const v = document.getElementById("shellView");
+      return !!v && v.querySelector(".sh-note").hidden && /\\/project/.test(${grid}); })()`, 60000);
+    record("the Shell opens a shell at /project on the machine's second port", opened,
+      (await page(`(document.getElementById("shellView")?.textContent || "none").slice(-200)`)));
+    const key = (k, mods = {}) => page(`document.getElementById("shellView").dispatchEvent(new KeyboardEvent("keydown",
+      { key: ${JSON.stringify(k)}, bubbles: true, cancelable: true, ...${JSON.stringify(mods)} })); true`);
+    const type = async (text) => { for (const ch of text) await key(ch); await key("Enter"); };
+    await type("echo shell-$((6*7)) > shell-made.txt; cat shell-made.txt");
+    record("what is typed runs, and its output is drawn", await waitFor("shell-42", `${grid}.includes("shell-42")`, 30000),
+      (await page(grid)).slice(-200));
+    record("and a file it made reaches the tree", await waitFor("shell-made.txt in the tree",
+      `!!document.querySelector('.tree-file[data-path="shell-made.txt"]')`, 30000));
+    await type("sleep 30");
+    await new Promise((resolve) => setTimeout(resolve, 1500));
+    await key("c", { ctrlKey: true });
+    await type("echo interrupted-$?");
+    record("Ctrl+C interrupts the foreground program", await waitFor("interrupted-130", `${grid}.includes("interrupted-130")`, 20000),
+      (await page(grid)).slice(-200));
+    // The grid's size, as the view measured it, is the port's.
+    const rows = await page(`document.querySelectorAll("#shellView .sh-grid .sh-row").length`);
+    await type("stty size");
+    const told = await until(() => page(`/stty size\\s*${rows} [1-9]/.test(${grid})`), 10000);
+    record("the port has the grid's size, which fits the pane", told && rows >= 4 && rows < 24,
+      `${(await page(grid)).slice(-80)} (grid rows ${rows})`);
+    await click("#termModeConsole");
+    record("the Console is the line box again", await page(`getComputedStyle(document.getElementById("termInput")).display !== "none" &&
+      getComputedStyle(document.getElementById("shellView")).display === "none"`));
+  } else {
+    console.log("  (the machine has no second serial port: a state saved before it; the Shell is not offered)");
+  }
+
   // Stopping it (stopMachine()): it ran until the tab closed, though with
   // GitHub compiling only the terminal needs it.
   const setEngine = (value) => page(`(() => { const s = document.getElementById("engineKind"); s.value = ${JSON.stringify(value)}; s.dispatchEvent(new Event("change")); return true; })()`);

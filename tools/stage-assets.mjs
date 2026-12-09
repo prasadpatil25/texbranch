@@ -54,6 +54,11 @@ export function stagedFiles({ root = ROOT, raw = false, tlnet = true } = {}) {
     files.push({ path, source: full, bytes: statSync(full).size });
   };
   for (const name of ["image.json", "boot-state.zst", "owner.map", "repo.json"]) add(`${IMAGE}/${name}`);
+  // The saved machine under the name its record gives it (stateUrl() in src/tex/profile.js).
+  const meta = join(root, IMAGE, "image.json");
+  let record = null;
+  try { record = JSON.parse(readFileSync(meta, "utf8")).state; } catch { /* no record, or not one: the fixed name alone */ }
+  if (record && /^boot-state[A-Za-z0-9_-]+\.zst$/.test(record.file || "")) add(`${IMAGE}/${record.file}`);
   if (raw) add(`${IMAGE}/tex-disk.img`);
   const partsDir = join(root, IMAGE, "parts");
   if (existsSync(partsDir)) {

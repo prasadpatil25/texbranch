@@ -74,7 +74,11 @@ function machine({ bytes, initialState = null }) {
     bzimage: { url: join(ROOT, "guest", "bzimage-linux4.bin") },
     initrd: { url: join(ROOT, "guest", "initramfs.cpio.gz") },
     memory_size: PROFILE.ramMb * 1024 * 1024,
-    hda: { url: IMAGE_PATH, size: bytes, async: true, fixed_chunk_size: PROFILE.chunkSize }
+    hda: { url: IMAGE_PATH, size: bytes, async: true, fixed_chunk_size: PROFILE.chunkSize },
+    // The terminal panel's shell has the second port (app/tex.js): the
+    // kernel finds it at boot, and the saved machine carries it, so a
+    // restore must have it too (the record's `uart1`).
+    uart1: true
   };
   if (initialState) {
     options.initial_state = { buffer: initialState };
@@ -125,6 +129,7 @@ export async function recordBootState({ bytes, log = () => {} }) {
     await cold.emulator.destroy();
   }
   const state = zstdCompressSync(raw);
+  const sha256 = createHash("sha256").update(state).digest("hex");
 
   // A restore of its own, the way the page does it, before anything is kept.
   const restoring = Date.now();
@@ -142,7 +147,10 @@ export async function recordBootState({ bytes, log = () => {} }) {
     }
     const share = await guestFs.rc(warm.run, "mount | grep -q ' /mnt type 9p ' && test -d /disk");
     if (!share.ok) throw new Error("the restored guest has no 9p share at /mnt");
-    log(`    restored to a working prompt in ${(answered / 1000).toFixed(1)} s; clock set, share mounted`);
+    // The shell's port: a 16550 the kernel found, which a shell can be put on.
+    const port = await guestFs.rc(warm.run, "grep -q '^1: uart:16550' /proc/tty/driver/serial && stty -F /dev/ttyS1 rows 24 cols 80");
+    if (!port.ok) throw new Error(`the restored guest has no second serial port: ${String(port.output).trim()}`);
+    log(`    restored to a working prompt in ${(answered / 1000).toFixed(1)} s; clock set, share mounted, second port there`);
   } finally {
     await warm.emulator.destroy();
   }
@@ -150,12 +158,13 @@ export async function recordBootState({ bytes, log = () => {} }) {
   return {
     state,
     record: {
-      file: "boot-state.zst",
+      file: `boot-state-${sha256.slice(0, 16)}.zst`,
       bytes: state.length,
-      sha256: createHash("sha256").update(state).digest("hex"),
+      sha256,
       v86: v86Version(),
       memoryMb: PROFILE.ramMb,
       diskBytes: bytes,
+      uart1: true,
       savedAt: new Date().toISOString()
     }
   };
@@ -165,7 +174,12 @@ export async function recordBootState({ bytes, log = () => {} }) {
 export async function writeBootState({ log = () => {} } = {}) {
   const meta = JSON.parse(readFileSync(META_PATH, "utf8"));
   const { state, record } = await recordBootState({ bytes: meta.bytes, log });
+  // Under its content's name too, the one the record names (stateUrl() in
+  // src/tex/profile.js): the asset host serves it as immutable, so each
+  // state needs an address of its own. boot-state.zst stays for the tools
+  // that read it by name, and for pages older than the record's name.
   writeFileSync(STATE_PATH, state);
+  writeFileSync(join(HERE, "image", record.file), state);
   meta.state = record;
   writeFileSync(META_PATH, JSON.stringify(meta, null, 2) + "\n");
   return record;
@@ -174,6 +188,6 @@ export async function writeBootState({ log = () => {} } = {}) {
 if (process.argv[1] && fileURLToPath(import.meta.url) === process.argv[1]) {
   console.log("saving a machine at its prompt for the page to restore");
   const record = await writeBootState({ log: (line) => console.log(line) });
-  console.log(`wrote spikes/tex/image/boot-state.zst (${(record.bytes / 1048576).toFixed(1)} MB) and image.json's state`);
+  console.log(`wrote spikes/tex/image/${record.file} and boot-state.zst (${(record.bytes / 1048576).toFixed(1)} MB), and image.json's state`);
   process.exit(0);
 }

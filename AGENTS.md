@@ -84,7 +84,10 @@ src/tex/           project.js (the project lane), merge.js (the three-way
                   runs it off the page's thread), remote (the files the
                   tab's engine asks for while it runs, answered by
                   remote-sw, a service worker beside the compile worker)
-src/ui/           terminal renderer and keyboard mapping
+src/ui/           terminal renderer (terminal.js, the console) and keyboard
+                  mapping; screen.js, the full-screen grid the terminal
+                  panel's Shell draws on (xterm's sequences a Linux
+                  machine's programs send), and shell.js, its view
 src/analysis/     measurement harnesses behind the engine's tables (some need tokens)
 app/projects.html+projects.js  the starting page: GitHub sign-in through the
                   bridge or a token (each host's sign-up linked; the
@@ -208,7 +211,7 @@ Get-ChildItem src/test*.mjs | ForEach-Object { node $_.FullName }   # all of the
 Each prints `N passed, 0 failed` and exits non-zero on failure. There is no
 shared test library: each file defines its own `check(name, ok, detail)` /
 `eq` / `same` helpers and a header comment saying why the suite exists. Follow
-that shape when adding one. Current state: 65 suites, 4754 assertions, no
+that shape when adding one. Current state: 66 suites, 4875 assertions, no
 network, no tokens (`test-fake-github.mjs` self-skips with a reason when there
 is no POSIX shell; `test-tex-xz.mjs` compares with the system's `xz` -- Git
 Bash has one, PowerShell's PATH usually not -- and without it runs 5 of its
@@ -635,7 +638,37 @@ came as Blobs, the socket's writer refused them, and every connection died at
 the ClientHello -- the tests' fakes never sent a Blob, so only the deployed
 relay showed it. Measured from Node against the deployed relay: TLS 1.3 to
 api.github.com through it, GitHub's certificate verified, `/zen` in about a
-second with the sign-in. On guest/init's own addresses (`LINK`), so the guest
+second with the sign-in.
+**The terminal panel is a shell** (`src/ui/screen.js`, `src/ui/shell.js`,
+the shell section of `app/tex.js`): the line box sent each command down the
+page's console with no input (`</dev/null`), so vi, less, top, a y/n
+question or Ctrl+C at a prompt could not work, and a program left reading
+the console would have held every compile behind it. The shell has a serial
+port of its own, the machine's second (`ttyS1`, v86's `uart1`), with a
+login shell on it inside the TeX chroot at /project, started by one console
+command (`shellSpawn()`) in a loop that starts another when one exits. Keys
+go to it as a terminal sends them (`keyToBytes()`, application cursor keys
+when a program asks); its output is drawn on a grid that knows cursor
+addressing, scrolling regions, the second screen and the questions programs
+ask it (where the cursor is: busybox asks after every prompt). Measured on
+the guest, each one the hard way: started with `&` from a subshell, the
+shell inherited SIGINT ignored and Ctrl+C reached nothing, so `setsid` runs
+in the foreground (its job's group leader, it forks and returns); a serial
+port's size lives only while someone holds it open, so `stty rows cols`
+runs inside the loop once it has the port, and a resize is `stty` from the
+console plus SIGWINCH to the shell's session (`pkill -WINCH -s`); and the
+guest has no hostname, so the loop names it `machine` for the prompt. A
+sync holds the shell's programs still while it reads the disk (`pkill
+-STOP -s`, `-CONT` at the capture: they write without the guest's lock),
+and after an Enter, once the shell has been quiet 1.5 s, the project is
+scanned for what it changed, as after a line-box command. The line box is
+kept as the Console (the switch at the start of the input row, this
+browser's `tex.terminal`), and taken by itself for a machine restored from
+a state saved without the port: v86 restores a port by reading its record
+in the state and fails on one the state lacks, so the page asks for `uart1`
+only on a cold boot or when image.json's `state.uart1` says the state has
+it (`boot-state.mjs` now saves with it, and checks the restore finds it).
+On guest/init's own addresses (`LINK`), so the guest
 needs no DHCP; the chroot's resolver line is written before the first
 terminal command of a boot, switch on or off (off, a name that resolves
 reaches the gate and is told why). A restore keeps the saved machine's
@@ -1632,6 +1665,7 @@ node tools/smoke-projects.mjs --real    # the same on github.com: GITHUB_TOKEN +
 node tools/smoke-projects.mjs --busytex # plus BusyTeX loaded twice in one profile, the second from this browser's copy
 node tools/smoke-projects.mjs --remote-assets  # the large files from another origin, as a static deployment fetches them
 node tools/smoke-projects.mjs --https          # plus the machine's https:// through the dev relay to api.github.com (needs the internet)
+                                               # (every run types into the terminal's Shell: a command, a file reaching the tree, Ctrl+C, the port's size)
 node tools/stage-assets.mjs [--out dir]  # the asset host's tree (parts as .img.zst); lists it without --out
 node tools/actions-spike.mjs [--source cache] [--rounds 3] [--only etsii,inria] [--clean]  # GitHub builds of texs/ samples on RRD_REPO, timed; later rounds edit and rebuild one branch (spends Actions minutes)
 node tools/xz-corpus.mjs [--limit N]  # every mirror container through src/tex/xz.js against xz -d, byte for byte
@@ -2325,6 +2359,11 @@ Measured, so do not undo these without measuring again:
   1 GiB machine at its prompt is ~50 MB of state, 24 MB as zstd, and restores
   to a working prompt in 0.7 s (cold boot on the same host: 7.8 s). Rules:
   restored only when image.json's `state` names this page's v86 build
+  (and with the shell's serial port only when it says `uart1`), fetched
+  under the name the record gives it (`boot-state-<sha256>.zst`,
+  `stateUrl()`; `boot-state.zst` is kept beside it for older pages):
+  the asset host serves it as immutable for a year, so a new state under
+  the old name went unseen, and image.json is asked again on every load
   (`vendor/v86/VERSION`; a dump-format mismatch is fatal inside v86's init),
   memory and disk size, on the served image, and the file is served at its
   recorded size (v86 retries a missing file forever); the page then sets the

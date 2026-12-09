@@ -105,6 +105,22 @@ export const IMAGE = {
  * @param {{version: string|null, ramMb: number, diskBytes: number, onImage: boolean, servedBytes: number|null}} here
  * @returns {boolean}
  */
+/**
+ * Where the saved machine a record names is fetched from: the file the record
+ * names, beside image.json, when it is a plain name of the state's form, else
+ * the fixed name. The asset host serves the state as immutable for a year, so
+ * a new state under the old name stayed unseen by every browser that had the
+ * old; named by its content, each state is a new address.
+ *
+ * @param {{file?: string}|null} record image.json's `state`
+ * @returns {string} relative to the page, as IMAGE.state
+ */
+export function stateUrl(record) {
+  const file = record && typeof record.file === "string" ? record.file : "";
+  if (!/^boot-state[A-Za-z0-9_-]*\.zst$/.test(file)) return IMAGE.state;
+  return IMAGE.state.slice(0, IMAGE.state.lastIndexOf("/") + 1) + file;
+}
+
 export function bootState(record, { version, ramMb, diskBytes, onImage, servedBytes }) {
   if (!record || typeof record !== "object" || !onImage) return false;
   if (!version || record.v86 !== version) return false;

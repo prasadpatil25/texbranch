@@ -197,9 +197,27 @@ export function acceptTunnel(connection, {
   connection.accept();
 
   if (!enabled()) {
-    closed = true;
-    say({ type: "off", host: "" });
-    try { connection.close(); } catch { /* already gone */ }
+    // Off: nothing leaves the tab, but the hello is read for the name it
+    // asks for, so the page can say which site the machine wanted (and
+    // offer the switch for it). A guest that ends first, or a hello that is
+    // not one, is told as off with no name.
+    const off = (name) => {
+      if (closed) return;
+      closed = true;
+      say({ type: "off", host: name });
+      try { connection.close(); } catch { /* already gone */ }
+    };
+    connection.on("data", (chunk) => {
+      if (closed) return;
+      const bytes = chunk instanceof Uint8Array ? chunk : new Uint8Array(chunk);
+      if (buffered.length + bytes.length > maxBuffer) { off(""); return; }
+      buffered = concat(buffered, bytes);
+      const answer = sniOf(buffered);
+      if (answer.incomplete) return;
+      off(answer.error ? "" : answer.host);
+    });
+    connection.on("shutdown", () => off(""));
+    connection.on("close", () => off(""));
     return true;
   }
 

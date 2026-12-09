@@ -1873,6 +1873,58 @@ async function branchSessionSection(branch) {
     const told = await until(() => page(`/stty size\\s*${rows} [1-9]/.test(${grid})`), 10000);
     record("the port has the grid's size, which fits the pane", told && rows >= 4 && rows < 24,
       `${(await page(grid)).slice(-80)} (grid rows ${rows})`);
+
+    // Colours a program prints, in the page's theme: each scheme (light and
+    // dark, src/ui/shell.js PALETTES) measured as drawn.
+    await type("clear; printf '\\033[31mred \\033[32mgreen \\033[33myellow \\033[34mblue \\033[35mmagenta \\033[36mcyan " +
+      "\\033[37mwhite \\033[1;33mbold \\033[0;44;37m status \\033[0;47m grey \\033[0;7m reverse \\033[0m\\n'");
+    await waitFor("the colours", `${grid}.includes("reverse")`, 10000);
+    await contrastIn("the Shell's colours", { root: "#shellView" });
+    const themed = await page(`(() => { const v = document.getElementById("shellView"); const root = document.documentElement;
+      const was = root.dataset.theme; const bg = (t) => { root.dataset.theme = t; return getComputedStyle(v).backgroundColor; };
+      const out = [bg("light"), bg("dark")]; if (was) root.dataset.theme = was; else delete root.dataset.theme; return out; })()`);
+    record("the Shell follows the page's theme", themed[0] !== themed[1] && /rgb\(247, 249, 248\)/.test(themed[0]),
+      themed.join(" / "));
+
+    // The internet is off by default; a site asked for offers the switch
+    // where the command was typed, naming it.
+    await page(`(() => { const b = document.getElementById("internetOn"); if (b && b.checked) b.click(); return true; })()`);
+    await type("wget -q -O /dev/null http://example.com/; echo wget-$?");
+    const offered = await waitFor("the internet bar", `(() => { const b = document.getElementById("internetbar");
+      return !!b && b.style.display !== "none" && /example\\.com/.test(b.textContent); })()`, 20000);
+    record("a site asked for with the internet off offers to turn it on, naming the site", offered,
+      await page(`document.getElementById("internetbar")?.textContent || "no bar"`));
+    if (offered) await contrastIn("the internet bar", { root: "#internetbar" });
+    await click("#internetBarOn");
+    record("Turn on the internet turns the project's switch on, and the bar goes",
+      await page(`document.getElementById("internetOn").checked && document.getElementById("internetbar").style.display === "none"`));
+    await click("#internetOn");
+    record("and the switch turns it off again", await page(`!document.getElementById("internetOn").checked`));
+    await type("wget -q -O /dev/null https://api.github.com/zen; echo wget-$?");
+    record("an https:// site is named too, from the machine's hello (nothing leaves the tab)",
+      await waitFor("the https bar", `/api\\.github\\.com/.test(document.getElementById("internetbar").textContent) &&
+        document.getElementById("internetbar").style.display !== "none"`, 30000),
+      await page(`document.getElementById("internetbar").textContent`));
+    await click("#internetBarLater");
+    await type("wget -q -O /dev/null http://example.org/; echo wget-again-$?");
+    await waitFor("the second refusal", `${grid}.includes("wget-again-")`, 20000);
+    record("Not now keeps it off and asks no more this session",
+      await page(`document.getElementById("internetbar").style.display === "none" && !document.getElementById("internetOn").checked`));
+
+    // The game the page puts on the shell's PATH (src/guest/latex-rain.sh).
+    await type("clear; latex-rain");
+    const playing = await waitFor("latex-rain", `/misses \\d\\/3|needs a terminal/.test(${grid})`, 20000);
+    if (/needs a terminal/.test(await page(grid))) {
+      record("latex-rain is on the shell's PATH (the pane is too small to play)", playing);
+    } else {
+      record("latex-rain plays on the second screen", playing, (await page(grid)).slice(0, 120));
+      await key("Escape");
+      record("Esc ends the game with the score", await waitFor("game over", `${grid}.includes("game over")`, 10000));
+      await key("x");
+      record("and a key gives the shell back, as it was", await waitFor("the score line",
+        `/latex-rain: score \\d+, best \\d+/.test(${grid}) && /machine:\\/project# *$/m.test(${grid})`, 10000),
+        (await page(grid)).slice(-160));
+    }
     await click("#termModeConsole");
     record("the Console is the line box again", await page(`getComputedStyle(document.getElementById("termInput")).display !== "none" &&
       getComputedStyle(document.getElementById("shellView")).display === "none"`));
@@ -1988,7 +2040,7 @@ async function branchSessionSection(branch) {
   record("and turned off, forgotten", await page(`!JSON.parse(localStorage.getItem("tex.internet") || "[]").some((k) => k.endsWith("#" + ${JSON.stringify(branch)}))`));
   await term(`wget -q -O /dev/null https://api.github.com/zen && echo "https-leaked-$((3+4))" || echo "https-off-$((4+4))"`);
   record("off, https:// is refused in the tab too", await said("https-off-8", 120000) &&
-    /internet: the machine asked for https:\/\/, and its internet is off/.test(await consoleText()) &&
+    /internet: the machine asked for https:\/\/api\.github\.com, and its internet is off/.test(await consoleText()) &&
     !(await page(`document.getElementById("term").textContent.includes("https-leaked-7")`)),
     JSON.stringify({ term: (await page(`document.getElementById("term").textContent`)).slice(-400), log: (await consoleText()).slice(-500) }));
 

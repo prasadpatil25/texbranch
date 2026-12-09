@@ -10,6 +10,7 @@
 //
 // Run with: node src/test-ui-screen.mjs
 
+import { PALETTES } from "./ui/shell.js";
 import { Screen, rowHtml, cellWidth, nearestColour, attrStyle, fgOf, bgOf, flagsOf, BOLD, REVERSE, DEFAULT } from "./ui/screen.js";
 
 let passed = 0, failed = 0;
@@ -336,6 +337,28 @@ console.log("\na session in miniature: top's header");
   eq("a frame drawn over the last leaves only itself", s.screenText(), "Mem: 64K used\n  PID USER     COMMAND\n    1 root     init");
   check("the header is in reverse video", flagsOf(s.lines[1].at[2]) & REVERSE);
   eq("nothing reached the scrollback", s.scrollback.length, 0);
+}
+
+// --- the shell's colours, in each page theme ---------------------------------
+{
+  const lum = (hex) => {
+    const [r, g, b] = [1, 3, 5].map((i) => parseInt(hex.slice(i, i + 2), 16) / 255)
+      .map((c) => (c <= 0.03928 ? c / 12.92 : ((c + 0.055) / 1.055) ** 2.4));
+    return 0.2126 * r + 0.7152 * g + 0.0722 * b;
+  };
+  const ratio = (a, b) => { const [x, y] = [lum(a), lum(b)].sort((p, q) => q - p); return (x + 0.05) / (y + 0.05); };
+  const short = (list, at) => list.map((c, i) => [i, at(c, i)]).filter(([, r]) => r < 4.5).map(([i, r]) => `${i}: ${r.toFixed(2)}`);
+  for (const [name, p] of Object.entries(PALETTES)) {
+    eq(`${name}: sixteen colours and sixteen backgrounds`, [p.f.length, p.b.length], [16, 16]);
+    eq(`${name}: every colour reads on the ground (4.5:1)`, short(p.f, (c) => ratio(c, p.bg)), []);
+    eq(`${name}: the text reads on every background`, short(p.b, (c, i) => ratio(p.on[i] || p.fg, c)), []);
+    check(`${name}: the scrollback, the notice and the cursor read too`,
+      ratio(p.back, p.bg) >= 4.5 && ratio(p.fg, p.note) >= 4.5 && ratio(p.bg, p.fg) >= 4.5 && ratio(p.ring, p.bg) >= 3);
+  }
+  check("the light scheme is light and the dark one dark", lum(PALETTES.light.bg) > 0.8 && lum(PALETTES.dark.bg) < 0.05);
+  // "White" and "yellow" text, which programs print expecting a dark ground,
+  // are dark on the light one.
+  check("light: white and yellow text are dark", [3, 7, 11, 15].every((i) => lum(PALETTES.light.f[i]) < 0.15));
 }
 
 console.log(`\n${passed} passed, ${failed} failed`);

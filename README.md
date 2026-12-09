@@ -95,9 +95,11 @@ a workflow file in your repository after asking you.
   same lines changed.
 - A projects page with titles, tags, archive, trash, copy and download.
 - A terminal into the machine (a real shell at `/project` where vi, less,
-  top, prompts and Ctrl+C work; the line-at-a-time Console is a click
-  away), which you can stop again when you are done,
-  and an Internet switch for it (off by default) that reaches the web
+  top, prompts and Ctrl+C work, in the page's light or dark theme; the
+  line-at-a-time Console is a click away, and `latex-rain` is a small typing
+  game), which you can stop again when you are done,
+  and an Internet switch for it (off by default, and offered the moment a
+  command asks for a site) that reaches the web
   through the page. HTTP requests go through the browser's own fetch relay;
   HTTPS connections are tunneled through a WebSocket relay (src/net/tunnel.js)
   so the guest's TLS runs end to end with the real server.

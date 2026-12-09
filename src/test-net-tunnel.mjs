@@ -183,18 +183,41 @@ console.log("\nthe page's pipe");
 {
   const hello = clientHello("example.org");
 
-  // Off: accepted and closed synchronously, nothing else happens.
+  // Off: the hello is read for its name and the connection closed; nothing
+  // leaves the tab, no relay is asked, no sign-in read.
   {
     const connection = fakeConnection();
     const events = [];
     const Socket = fakeWebSockets();
+    let asked = 0;
     const taken = acceptTunnel(connection, {
-      enabled: () => false, pageHost: "user.github.io", relay: "wss://relay.example/",
-      WebSocket: Socket, onEvent: (e) => events.push(e)
+      enabled: () => false, pageHost: "user.github.io", relay: () => { asked++; return "wss://relay.example/"; },
+      auth: () => { asked++; return "token"; }, WebSocket: Socket, onEvent: (e) => events.push(e)
     });
-    check("off: the connection is taken and closed before the hello",
-      taken && connection.accepted === 1 && connection.closed === 1 && Socket.made.length === 0);
-    eq("off is told", events, [{ type: "off", host: "" }]);
+    check("off: the connection is taken and nothing is said before the hello",
+      taken && connection.accepted === 1 && connection.closed === 0 && events.length === 0);
+    const hello = clientHello("api.github.com");
+    connection.emit("data", hello.slice(0, 20));
+    check("off: a part of the hello waits for the rest", connection.closed === 0 && events.length === 0);
+    connection.emit("data", hello.slice(20));
+    check("off: then closed, with no relay, socket or sign-in",
+      connection.closed === 1 && Socket.made.length === 0 && asked === 0 && connection.written.length === 0);
+    eq("off is told with the name the machine asked for", events, [{ type: "off", host: "api.github.com" }]);
+    connection.emit("data", hello);
+    eq("and told once", events.length, 1);
+  }
+  {
+    const connection = fakeConnection();
+    const events = [];
+    acceptTunnel(connection, { enabled: () => false, onEvent: (e) => events.push(e) });
+    connection.emit("shutdown");
+    eq("off, a guest that ends before its hello is told with no name", events, [{ type: "off", host: "" }]);
+    check("and closed", connection.closed === 1);
+    const other = fakeConnection();
+    const said = [];
+    acceptTunnel(other, { enabled: () => false, onEvent: (e) => said.push(e) });
+    other.emit("data", new Uint8Array([0x47, 0x45, 0x54, 0x20, 0x2f, 0x20, 0x48, 0x54, 0x54, 0x50]));
+    eq("off, bytes that are not a hello are told with no name", said, [{ type: "off", host: "" }]);
   }
 
   // No relay named: accepted, then closed with the reason.

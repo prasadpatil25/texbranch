@@ -26,7 +26,9 @@ src/host/         adapter.js (the Host contract + capabilities), github.js,
                   invite(), removeAccess(), invitationsToMe() (GitHub's)
 src/device/       the five-operation device contract + memory.js and nbd.js;
                   prefetch.js (fetching the image's first reads ahead)
-src/guest/        driving a guest shell: runner, control (client), fs, alpine, net
+src/guest/        driving a guest shell: runner, control (client), fs, alpine, net;
+                  latex-rain.sh, the terminal's game (busybox ash, put on the
+                  shell's PATH in memory by the page)
 src/net/          the tab's TCP/IP stack and the allowlisted outbound gateway
                   (the older app's); bridge.js, the TeX machine's internet
 src/tex/           project.js (the project lane), merge.js (the three-way
@@ -211,7 +213,7 @@ Get-ChildItem src/test*.mjs | ForEach-Object { node $_.FullName }   # all of the
 Each prints `N passed, 0 failed` and exits non-zero on failure. There is no
 shared test library: each file defines its own `check(name, ok, detail)` /
 `eq` / `same` helpers and a header comment saying why the suite exists. Follow
-that shape when adding one. Current state: 66 suites, 4875 assertions, no
+that shape when adding one. Current state: 66 suites, 4891 assertions, no
 network, no tokens (`test-fake-github.mjs` self-skips with a reason when there
 is no POSIX shell; `test-tex-xz.mjs` compares with the system's `xz` -- Git
 Bash has one, PowerShell's PATH usually not -- and without it runs 5 of its
@@ -668,6 +670,21 @@ a state saved without the port: v86 restores a port by reading its record
 in the state and fails on one the state lacks, so the page asks for `uart1`
 only on a cold boot or when image.json's `state.uart1` says the state has
 it (`boot-state.mjs` now saves with it, and checks the restore finds it).
+**Its colours follow the page's theme** (`PALETTES` in `src/ui/shell.js`,
+as CSS variables under the pages' own theme rules): a light scheme is not
+the dark one inverted, since programs print "white" and "yellow" expecting a
+dark ground, so those are dark grey and dark amber there, and every
+background a light tint; each colour is checked on its ground, and the
+text on each background, in `src/test-ui-screen.mjs` and by the contrast
+audit in the page. **The page puts commands of its own on the shell's
+PATH** (`installShellTools()`): `latex-rain` (`src/guest/latex-rain.sh`, LaTeX
+commands falling to be typed), written once a boot into the tmpfs over the
+chroot's /run, the preamble formats' (memory only, which a sync leaves
+mounted), and reached through `ENV`, which the interactive shell reads
+after Alpine's profile has set PATH afresh. Inside a function ash's `$1`
+is the function's, so the script keeps its words in numbered variables;
+it plays from 8 rows (the editor's panel gives about 9), its fall timed by
+the height.
 On guest/init's own addresses (`LINK`), so the guest
 needs no DHCP; the chroot's resolver line is written before the first
 terminal command of a boot, switch on or off (off, a name that resolves
@@ -676,7 +693,14 @@ MAC address (`preserve_mac_from_state_image`): v86 gave the card a new
 one while the guest's driver kept sending from the saved one, and the
 card dropped every answer (measured: a cold boot fetched, a restore
 could not ping the router). The gate is read per request, so the switch
-needs no restart, and off it refuses in the tab.
+needs no restart, and off it refuses in the tab. **Off, a site asked for
+offers the switch** in a bar above the terminal's input (`offerInternet()`):
+"The machine tried to reach <site>", with Turn on the internet and Not now
+(no more asks that session). An `https://` site is named from the
+ClientHello, which the tunnel now reads before closing an off connection
+(`acceptTunnel()`; still no relay, socket or sign-in). Off stays the
+default: a shared project's script runs in the machine of whoever opens it,
+and with the internet on it could send the project anywhere over https.
 It fetches `http://` as `https://` (the request ends in the page, so the
 browser makes the secure connection), refuses this computer from a
 deployed page (a shared project's script must not reach the services of
@@ -1665,7 +1689,8 @@ node tools/smoke-projects.mjs --real    # the same on github.com: GITHUB_TOKEN +
 node tools/smoke-projects.mjs --busytex # plus BusyTeX loaded twice in one profile, the second from this browser's copy
 node tools/smoke-projects.mjs --remote-assets  # the large files from another origin, as a static deployment fetches them
 node tools/smoke-projects.mjs --https          # plus the machine's https:// through the dev relay to api.github.com (needs the internet)
-                                               # (every run types into the terminal's Shell: a command, a file reaching the tree, Ctrl+C, the port's size)
+                                               # (every run types into the terminal's Shell: a command, a file reaching the tree, Ctrl+C, the port's size,
+                                               #  its colours in both themes, the internet bar, a game of latex-rain)
 node tools/stage-assets.mjs [--out dir]  # the asset host's tree (parts as .img.zst); lists it without --out
 node tools/actions-spike.mjs [--source cache] [--rounds 3] [--only etsii,inria] [--clean]  # GitHub builds of texs/ samples on RRD_REPO, timed; later rounds edit and rebuild one branch (spends Actions minutes)
 node tools/xz-corpus.mjs [--limit N]  # every mirror container through src/tex/xz.js against xz -d, byte for byte

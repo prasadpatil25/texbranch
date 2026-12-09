@@ -1394,10 +1394,17 @@ function gateNetwork(emulator) {
       if (event.type === "fetched") log(`internet: ${event.url} (${event.status})`);
       else if (event.type === "refused") log(`internet: refused ${event.href}: ${event.reason}`, "warn");
       else if (event.type === "unreachable") log(`internet: ${event.url} could not be read from this browser (${event.error}); most sites do not allow it (CORS)`, "warn");
-      else if (event.type === "off") log(`internet: the machine asked for ${event.href}, and its internet is off`, "warn");
+      else if (event.type === "off") {
+        log(`internet: the machine asked for ${event.href}, and its internet is off`, "warn");
+        offerInternet(hostOf(event.href));
+      }
     }
   });
   adapter.gated = true;
+}
+
+function hostOf(href) {
+  try { return new URL(href).hostname; } catch { return ""; }
 }
 
 /**
@@ -1428,7 +1435,10 @@ function gateTunnel(emulator) {
       onEvent: (event) => {
         if (event.type === "opened") log(`internet: ${event.host}:443 through the relay`);
         else if (event.type === "refused") log(`internet: refused https://${event.host || "?"}: ${event.reason}`, "warn");
-        else if (event.type === "off") log("internet: the machine asked for https://, and its internet is off", "warn");
+        else if (event.type === "off") {
+          log(`internet: the machine asked for https://${event.host || ""}, and its internet is off`, "warn");
+          offerInternet(event.host);
+        }
       }
     });
   });
@@ -1462,23 +1472,83 @@ function showInternet() {
     const box = document.createElement("input");
     box.type = "checkbox";
     box.id = "internetOn";
-    box.addEventListener("change", () => {
-      const key = projectKey();
-      if (!key) { box.checked = false; return; }
-      try {
-        const stored = localStorage.getItem(INTERNET_ON);
-        localStorage.setItem(INTERNET_ON, box.checked ? rememberKey(stored, key) : forgetKey(stored, key));
-      } catch { /* ignore */ }
-      log(box.checked
-        ? `internet on for ${currentBranch()}: the machine's http:// requests are fetched by this tab, ` +
-          "and its https:// connections go through the relay tunnel.json names for this page"
-        : `internet off for ${currentBranch()}: nothing the machine asks for leaves this tab`);
-      status(box.checked ? "The machine's internet is on." : "The machine's internet is off.", "idle");
-    });
+    box.addEventListener("change", () => setInternet(box.checked));
     label.append(box, document.createTextNode("Internet"));
     (document.getElementById("stopMachine") || document.getElementById("startMachine") || $("termInput")).insertAdjacentElement("afterend", label);
   }
   document.getElementById("internetOn").checked = internetOn();
+}
+
+/** The switch's one way to turn: the box beside the input and the bar below. */
+function setInternet(on) {
+  const key = projectKey();
+  const box = document.getElementById("internetOn");
+  if (!key) { if (box) box.checked = false; return false; }
+  try {
+    const stored = localStorage.getItem(INTERNET_ON);
+    localStorage.setItem(INTERNET_ON, on ? rememberKey(stored, key) : forgetKey(stored, key));
+  } catch { /* ignore */ }
+  if (box) box.checked = on;
+  if (on) hideInternetBar();
+  log(on
+    ? `internet on for ${currentBranch()}: the machine's http:// requests are fetched by this tab, ` +
+      "and its https:// connections go through the relay tunnel.json names for this page"
+    : `internet off for ${currentBranch()}: nothing the machine asks for leaves this tab`);
+  status(on ? "The machine's internet is on." : "The machine's internet is off.", "idle");
+  return true;
+}
+
+/**
+ * The machine asked for a site while its internet is off: the switch is
+ * offered where the command was typed, naming the site, rather than left
+ * for the reader to find beside the input. Off stays the default -- a shared
+ * project's script runs in the machine of whoever opens it, and with the
+ * internet on it could send the project anywhere over https:// -- but it is
+ * the reader's choice made at the moment it matters. "Not now" keeps it off
+ * and asks no more this session; the guest's own command was already told
+ * (wget prints the page's refusal).
+ */
+function offerInternet(host) {
+  if (state.internetDeclined || internetOn() || !projectKey()) return;
+  const row = document.getElementById("termrow");
+  if (!row) return;
+  let bar = document.getElementById("internetbar");
+  if (!bar) {
+    bar = document.createElement("div");
+    bar.id = "internetbar";
+    bar.setAttribute("role", "status");
+    bar.style.cssText = "display:flex;flex-wrap:wrap;align-items:center;gap:8px;padding:6px 10px;font-size:12.5px;" +
+      "background:var(--warn-soft);color:var(--warn);border-top:1px solid var(--rule-soft)";
+    const span = document.createElement("span");
+    span.id = "internetText";
+    span.style.cssText = "flex:1;min-width:12em";
+    const on = document.createElement("button");
+    on.id = "internetBarOn";
+    on.type = "button";
+    on.className = "btn";
+    on.textContent = "Turn on the internet";
+    on.title = "For this project in this browser; the switch beside the terminal's input turns it off again";
+    on.addEventListener("click", () => {
+      if (setInternet(true)) status("The machine's internet is on: run the command again.", "ok");
+    });
+    const later = document.createElement("button");
+    later.id = "internetBarLater";
+    later.type = "button";
+    later.className = "btn";
+    later.textContent = "Not now";
+    later.addEventListener("click", () => { state.internetDeclined = true; hideInternetBar(); });
+    bar.append(span, on, later);
+    row.parentNode.insertBefore(bar, row);
+  }
+  document.getElementById("internetText").textContent =
+    `The machine tried to reach ${host || "a site on the internet"}, and its internet is off for this project. ` +
+    "Turned on, it reaches the web through this browser; only do so for commands you trust.";
+  bar.style.display = "flex";
+}
+
+function hideInternetBar() {
+  const bar = document.getElementById("internetbar");
+  if (bar) bar.style.display = "none";
 }
 
 // --- boot ----------------------------------------------------------------------
@@ -8641,6 +8711,40 @@ $("termrow").addEventListener("click", (event) => {
 
 const TERMINAL_KEY = "tex.terminal";
 const SHELL_SID = "/tmp/rrd-shell.sid";
+/**
+ * The page's own commands for the shell, in the tmpfs over the chroot's /run
+ * (the preamble formats' tmpfs, which a sync leaves mounted): memory only, so
+ * they never reach the disk or a sync, and every boot writes them again. On
+ * the shell's PATH through ENV (shellSpawn()).
+ */
+const SHELL_BIN = "/run/rrd-bin";
+const SHELL_TOOLS = { "latex-rain": "../src/guest/latex-rain.sh" };
+let shellToolBytes = null;
+
+/** Write the shell's commands for this machine, once a boot. Never fatal: the shell is the point. */
+async function installShellTools() {
+  if (shell.toolsFor === state.emulator) return;
+  try {
+    shellToolBytes ??= Promise.all(Object.entries(SHELL_TOOLS).map(async ([name, path]) => {
+      const response = await fetch(new URL(path, import.meta.url));
+      if (!response.ok) throw new Error(`${path}: ${response.status}`);
+      return [name, new Uint8Array(await response.arrayBuffer())];
+    }));
+    const tools = await shellToolBytes.catch((err) => { shellToolBytes = null; throw err; });
+    if (!await preambleModule.ensureFormatDir(guestRun)) throw new Error("no tmpfs over the chroot's /run");
+    const dir = SHELL_BIN.slice(1);
+    const env = new TextEncoder().encode(`case ":$PATH:" in *:${SHELL_BIN}:*) ;; *) PATH="$PATH:${SHELL_BIN}" ;; esac\n`);
+    for (const [name, bytes] of [...tools, ["env", env]]) {
+      await texFiles.writeDiskFile(guestRun, state.emulator, { path: `${dir}/${name}`, bytes });
+    }
+    const names = Object.keys(SHELL_TOOLS).map((name) => `${fsModule.MOUNTPOINT}${SHELL_BIN}/${name}`).join(" ");
+    const made = await fsModule.rc(guestRun, `chmod 755 ${names}`);
+    if (!made.ok) throw new Error(String(made.output).trim());
+    shell.toolsFor = state.emulator;
+  } catch (err) {
+    log(`terminal: the shell's own commands (latex-rain) were not written: ${err.message}`, "warn");
+  }
+}
 const shell = {
   view: null, started: false, starting: null, paused: false,
   bytes: [], flush: 0, refreshTimer: 0, watchUntil: 0, sizeTimer: 0
@@ -8666,7 +8770,7 @@ function terminalSwitch() {
   group.setAttribute("aria-label", "Terminal");
   group.style.cssText = "display:inline-flex;flex:none;gap:0;margin-right:6px";
   for (const [id, label, title] of [
-    ["termModeShell", "Shell", "An interactive shell in the machine: vi, less, top, prompts and Ctrl+C work as in any terminal"],
+    ["termModeShell", "Shell", "An interactive shell in the machine: vi, less, top, prompts and Ctrl+C work as in any terminal (and latex-rain is a game)"],
     ["termModeConsole", "Console", "The machine's console and a command line: one command at a time, run with no input"]
   ]) {
     const button = document.createElement("button");
@@ -8703,7 +8807,7 @@ function applyTerminalMode() {
   shellButton.disabled = state.shellPort === false;
   shellButton.title = state.shellPort === false
     ? "This machine was restored from a saved state made without the shell's serial port; the console is its terminal"
-    : "An interactive shell in the machine: vi, less, top, prompts and Ctrl+C work as in any terminal";
+    : "An interactive shell in the machine: vi, less, top, prompts and Ctrl+C work as in any terminal (and latex-rain is a game)";
   if (shellOn) { shellNotice(); requestAnimationFrame(() => shell.view && shell.view.fit()); }
 }
 
@@ -8777,7 +8881,9 @@ function wireShell(emulator) {
 
 /** The console command that puts a login shell on the second port, in a loop. */
 function shellSpawn(rows, cols) {
-  const inner = "cd /project 2>/dev/null; export HOME=/root TERM=xterm-256color; exec /bin/sh -l";
+  // ENV is read by the interactive shell after Alpine's profile, which sets
+  // PATH afresh: it adds the page's own commands (latex-rain, SHELL_BIN).
+  const inner = `cd /project 2>/dev/null; export HOME=/root TERM=xterm-256color ENV=${SHELL_BIN}/env; exec /bin/sh -l`;
   // The size is set once the loop holds the port open: a serial port's size
   // lives only while someone has it open, and one set before was gone when
   // the shell opened it (measured: `stty size` had none).
@@ -8807,6 +8913,7 @@ function startShell() {
       shellNotice();
       if (!state.chrootReady) await ensureChroot();
       await ensureResolver();
+      await installShellTools();
       const { rows, cols } = ensureShellView().size;
       const { ok, output } = await fsModule.rc(guestRun, shellSpawn(rows, cols));
       if (!ok) throw new Error(String(output).trim() || "the shell would not start");

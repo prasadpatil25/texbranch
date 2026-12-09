@@ -25,35 +25,75 @@ import { Screen, rowHtml } from "./screen.js";
 import { keyToBytes, textToBytes, pasteNeedsConfirming } from "./keyboard.js";
 
 const STYLE_ID = "shellview-style";
-// One colour scheme for both page themes: a terminal's programs choose their
-// colours against a dark ground, and each of these passes 4.5:1 on it
-// (tools/contrast.mjs, through the smoke tests).
+
+/**
+ * The shell's colours in each page theme. A terminal's programs choose their
+ * colours expecting a dark ground, so the light scheme is not the dark one
+ * inverted: "white" text (7, 15) is a dark grey there and "yellow" (3, 11) a
+ * dark amber, as light terminal themes do, and every background is a light
+ * tint the default text reads on. Each foreground passes 4.5:1 on the ground,
+ * and the default text on each background (src/test-ui-screen.mjs checks
+ * both; tools/contrast.mjs measures the page). `on` is the text colour forced
+ * over the backgrounds that need it (the dark scheme's light ones).
+ */
+export const PALETTES = {
+  light: {
+    bg: "#F7F9F8", fg: "#1D2623", back: "#3D4946", ring: "#5F6B67", note: "#E3E9E7", focus: "#1F7A63",
+    f: ["#3A4542", "#B3261E", "#1E7234", "#755700", "#1F5BB8", "#8A3399", "#0F6A6C", "#4D5956",
+      "#5A6663", "#9E2A1E", "#18642C", "#664C00", "#1A4FA3", "#762B84", "#0B5D5F", "#2A3330"],
+    b: ["#D2D9D6", "#F7DAD6", "#D6EDDA", "#F1E6C2", "#D9E4F7", "#EFDDF3", "#D2ECEB", "#E1E6E4",
+      "#C9D1CE", "#F5CEC8", "#C8E7CE", "#EEDFAF", "#C9DAF5", "#E7CEEE", "#C3E8E7", "#FFFFFF"],
+    on: {}
+  },
+  dark: {
+    bg: "#0F1715", fg: "#DCE5E2", back: "#C3CEC9", ring: "#8FA39D", note: "#1D2A26", focus: "#55C4A6",
+    f: ["#8A9793", "#F08A7A", "#86D391", "#E3C26B", "#8DB2F2", "#D89BE3", "#74D1D2", "#C9D2CF",
+      "#A0ACA9", "#FFA697", "#A2E8AB", "#F5DA8A", "#AFC9FF", "#EBB8F4", "#9BE8E8", "#F2F6F5"],
+    b: ["#000000", "#8E3B2F", "#2C6537", "#6E5A1C", "#2D4E8C", "#6E3A7A", "#22615F", "#B8C2BF",
+      "#3A4542", "#9C4238", "#2E6B3A", "#6E5D18", "#3A5EA0", "#824790", "#23686A", "#E8EEEC"],
+    on: { 7: "#0F1715", 15: "#0F1715" }
+  }
+};
+
+function variables(p) {
+  const out = [`--sh-bg:${p.bg}`, `--sh-fg:${p.fg}`, `--sh-back:${p.back}`, `--sh-ring:${p.ring}`,
+    `--sh-note:${p.note}`, `--sh-focus:${p.focus}`];
+  p.f.forEach((c, i) => out.push(`--sh-f${i}:${c}`));
+  p.b.forEach((c, i) => out.push(`--sh-b${i}:${c}`));
+  return out.join(";");
+}
+
+// The dark scheme where the pages are dark: the same rules as their own
+// (editor.html, tex.html): data-theme="dark", or the system's dark with no
+// light chosen. Only variables change, so no rule's order or weight moves.
+function themed(selector, p) {
+  const on = Object.entries(p.on).map(([i, c]) => `${selector} .shellview .b${i} { color: ${c}; }`).join("\n");
+  return `${selector} .shellview { ${variables(p)}; }
+${on}`;
+}
+
 const CSS = `
+.shellview { ${variables(PALETTES.light)}; }
+${themed(":root[data-theme=\"dark\"]", PALETTES.dark)}
+@media (prefers-color-scheme: dark) {
+${themed(":root:not([data-theme=\"light\"])", PALETTES.dark)}
+}
 .shellview { flex: 1; min-height: 0; overflow-y: auto; overflow-x: hidden; position: relative;
-  padding: 6px 10px; background: #0F1715; color: #DCE5E2; outline: none; cursor: text;
+  padding: 6px 10px; background: var(--sh-bg); color: var(--sh-fg); outline: none; cursor: text;
   font: 12.5px/18px "IBM Plex Mono", ui-monospace, Consolas, monospace; white-space: pre; }
-.shellview:focus-visible { box-shadow: inset 0 0 0 2px #55C4A6; }
+.shellview:focus-visible { box-shadow: inset 0 0 0 2px var(--sh-focus); }
 .shellview .sh-row { height: 18px; overflow: hidden; }
-.shellview .sh-back .sh-row { color: #C3CEC9; }
+.shellview .sh-back .sh-row { color: var(--sh-back); }
 .shellview .sh-probe { position: absolute; visibility: hidden; left: 0; top: 0; }
-.shellview .cur { background: #DCE5E2; color: #0F1715; }
-.shellview:not(:focus) .cur { background: transparent; color: inherit; box-shadow: inset 0 0 0 1px #8FA39D; }
+.shellview .cur { background: var(--sh-fg); color: var(--sh-bg); }
+.shellview:not(:focus) .cur { background: transparent; color: inherit; box-shadow: inset 0 0 0 1px var(--sh-ring); }
 .shellview .sh-hidecur .cur { background: transparent; color: inherit; box-shadow: none; }
 .shellview .sh-note { position: sticky; bottom: 0; margin-top: 8px; padding: 6px 10px; border-radius: 4px;
-  background: #1D2A26; color: #DCE5E2; font-family: "IBM Plex Sans", system-ui, sans-serif; white-space: normal; }
+  background: var(--sh-note); color: var(--sh-fg); font-family: "IBM Plex Sans", system-ui, sans-serif; white-space: normal; }
 .shellview .sh-note[hidden] { display: none; }
-.shellview .f0 { color: #8A9793; } .shellview .f1 { color: #F08A7A; } .shellview .f2 { color: #86D391; }
-.shellview .f3 { color: #E3C26B; } .shellview .f4 { color: #8DB2F2; } .shellview .f5 { color: #D89BE3; }
-.shellview .f6 { color: #74D1D2; } .shellview .f7 { color: #C9D2CF; } .shellview .f8 { color: #A0ACA9; }
-.shellview .f9 { color: #FFA697; } .shellview .f10 { color: #A2E8AB; } .shellview .f11 { color: #F5DA8A; }
-.shellview .f12 { color: #AFC9FF; } .shellview .f13 { color: #EBB8F4; } .shellview .f14 { color: #9BE8E8; }
-.shellview .f15 { color: #F2F6F5; } .shellview .fi { color: #0F1715; } .shellview .bi { background: #DCE5E2; }
-.shellview .b0 { background: #000000; } .shellview .b1 { background: #8E3B2F; } .shellview .b2 { background: #2C6537; }
-.shellview .b3 { background: #6E5A1C; } .shellview .b4 { background: #2D4E8C; } .shellview .b5 { background: #6E3A7A; }
-.shellview .b6 { background: #22615F; } .shellview .b7 { background: #B8C2BF; color: #0F1715; } .shellview .b8 { background: #3A4542; }
-.shellview .b9 { background: #9C4238; } .shellview .b10 { background: #2E6B3A; } .shellview .b11 { background: #6E5D18; }
-.shellview .b12 { background: #3A5EA0; } .shellview .b13 { background: #824790; } .shellview .b14 { background: #23686A; }
-.shellview .b15 { background: #E8EEEC; color: #0F1715; }
+${Array.from({ length: 16 }, (_, i) => `.shellview .f${i} { color: var(--sh-f${i}); }`).join("\n")}
+.shellview .fi { color: var(--sh-bg); } .shellview .bi { background: var(--sh-fg); }
+${Array.from({ length: 16 }, (_, i) => `.shellview .b${i} { background: var(--sh-b${i}); }`).join("\n")}
 .shellview .sb { font-weight: 600; } .shellview .sd { opacity: .75; } .shellview .si { font-style: italic; }
 .shellview .su { text-decoration: underline; } .shellview .ss { text-decoration: line-through; }
 .shellview .su.ss { text-decoration: underline line-through; } .shellview .sh { visibility: hidden; }

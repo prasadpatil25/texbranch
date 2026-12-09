@@ -74,7 +74,11 @@ function machine({ bytes, initialState = null }) {
     bzimage: { url: join(ROOT, "guest", "bzimage-linux4.bin") },
     initrd: { url: join(ROOT, "guest", "initramfs.cpio.gz") },
     memory_size: PROFILE.ramMb * 1024 * 1024,
-    hda: { url: IMAGE_PATH, size: bytes, async: true, fixed_chunk_size: PROFILE.chunkSize }
+    hda: { url: IMAGE_PATH, size: bytes, async: true, fixed_chunk_size: PROFILE.chunkSize },
+    // The terminal panel's shell has the second port (app/tex.js): the
+    // kernel finds it at boot, and the saved machine carries it, so a
+    // restore must have it too (the record's `uart1`).
+    uart1: true
   };
   if (initialState) {
     options.initial_state = { buffer: initialState };
@@ -142,7 +146,10 @@ export async function recordBootState({ bytes, log = () => {} }) {
     }
     const share = await guestFs.rc(warm.run, "mount | grep -q ' /mnt type 9p ' && test -d /disk");
     if (!share.ok) throw new Error("the restored guest has no 9p share at /mnt");
-    log(`    restored to a working prompt in ${(answered / 1000).toFixed(1)} s; clock set, share mounted`);
+    // The shell's port: a 16550 the kernel found, which a shell can be put on.
+    const port = await guestFs.rc(warm.run, "grep -q '^1: uart:16550' /proc/tty/driver/serial && stty -F /dev/ttyS1 rows 24 cols 80");
+    if (!port.ok) throw new Error(`the restored guest has no second serial port: ${String(port.output).trim()}`);
+    log(`    restored to a working prompt in ${(answered / 1000).toFixed(1)} s; clock set, share mounted, second port there`);
   } finally {
     await warm.emulator.destroy();
   }
@@ -156,6 +163,7 @@ export async function recordBootState({ bytes, log = () => {} }) {
       v86: v86Version(),
       memoryMb: PROFILE.ramMb,
       diskBytes: bytes,
+      uart1: true,
       savedAt: new Date().toISOString()
     }
   };

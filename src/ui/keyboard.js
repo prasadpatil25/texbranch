@@ -69,10 +69,14 @@ const FUNCTION_NUMBERS = { F5: 15, F6: 17, F7: 18, F8: 19, F9: 20, F10: 21, F11:
  * should keep working as a browser shortcut.
  *
  * @param {Object} event a KeyboardEvent, or anything with the same fields
+ * @param {Object} [mode] what the far side asked of the keys
+ * @param {boolean} [mode.appCursor] application cursor keys (DECCKM): the
+ *   arrows, Home and End as ESC O x, not ESC [ x. A full-screen program (vi,
+ *   less) turns it on and reads the other form as Escape and a letter.
  * @returns {number[]|null}
  */
-export function keyToBytes(event) {
-  const { key, ctrlKey, altKey, metaKey } = event;
+export function keyToBytes(event, { appCursor = false } = {}) {
+  const { key, ctrlKey, altKey, metaKey, shiftKey } = event;
 
   // Leave the browser's own shortcuts alone. Copy and paste in particular must
   // not be swallowed: a terminal that eats ctrl-c has no way to copy text, which
@@ -96,12 +100,14 @@ export function keyToBytes(event) {
   if (altKey) {
     // Alt sends the key prefixed by escape, which is how meta has always been
     // carried over a byte stream.
-    const inner = keyToBytes({ ...event, altKey: false });
+    const inner = keyToBytes({ ...event, altKey: false }, { appCursor });
     return inner ? [ESC, ...inner] : null;
   }
 
+  // Shift+Tab is back-tab, which completion menus and forms step back with.
+  if (key === "Tab" && shiftKey) return [ESC, 0x5b, 0x5a];
   if (SIMPLE[key]) return [...SIMPLE[key]];
-  if (CSI[key]) return [ESC, 0x5b, CSI[key].charCodeAt(0)];
+  if (CSI[key]) return [ESC, appCursor ? 0x4f : 0x5b, CSI[key].charCodeAt(0)];
   if (TILDE[key]) return [ESC, 0x5b, TILDE[key].charCodeAt(0), 0x7e];
   if (key in FUNCTION) {
     if (FUNCTION[key]) return [...FUNCTION[key]];

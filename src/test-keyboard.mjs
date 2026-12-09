@@ -147,5 +147,17 @@ console.log("\nmultiline needs nothing from the terminal");
         !bytes.includes(0x1b), "the terminal is not interpreting the construct");
 }
 
+console.log("\nwhat a full-screen program asks of the keys");
+{
+  // vi and less turn on application cursor keys (ESC [ ? 1 h); the arrows
+  // then travel as ESC O x, which is what they read as an arrow.
+  eq("an arrow is ESC [ A by default", keyToBytes(key("ArrowUp")), [0x1b, 0x5b, 0x41]);
+  eq("and ESC O A in application mode", keyToBytes(key("ArrowUp"), { appCursor: true }), [0x1b, 0x4f, 0x41]);
+  eq("Home too", keyToBytes(key("Home"), { appCursor: true }), [0x1b, 0x4f, 0x48]);
+  eq("not the numbered keys", keyToBytes(key("PageDown"), { appCursor: true }), [0x1b, 0x5b, 0x36, 0x7e]);
+  eq("Alt keeps the mode", keyToBytes(key("ArrowLeft", { altKey: true }), { appCursor: true }), [0x1b, 0x1b, 0x4f, 0x44]);
+  eq("Shift+Tab is back-tab", keyToBytes(key("Tab", { shiftKey: true })), [0x1b, 0x5b, 0x5a]);
+}
+
 console.log(`\n${passed} passed, ${failed} failed`);
 if (failed) { console.log("failures: " + failures.join("; ")); process.exit(1); }

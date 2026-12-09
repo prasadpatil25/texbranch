@@ -94,7 +94,9 @@ a workflow file in your repository after asking you.
   file, the changes are merged line by line, and you are asked only when the
   same lines changed.
 - A projects page with titles, tags, archive, trash, copy and download.
-- A terminal into the machine, which you can stop again when you are done,
+- A terminal into the machine (a real shell at `/project` where vi, less,
+  top, prompts and Ctrl+C work; the line-at-a-time Console is a click
+  away), which you can stop again when you are done,
   and an Internet switch for it (off by default) that reaches the web
   through the page. HTTP requests go through the browser's own fetch relay;
   HTTPS connections are tunneled through a WebSocket relay (src/net/tunnel.js)

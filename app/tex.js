@@ -21,6 +21,7 @@ import { V86Device, runnerFlush } from "../src/device/v86.js";
 import { prefetchRanges, prefetch } from "../src/device/prefetch.js";
 import { Governor } from "../src/core/governor.js";
 import { Terminal } from "../src/ui/terminal.js";
+import { ShellView } from "../src/ui/shell.js";
 import * as fsModule from "../src/guest/fs.js";
 import * as alpineModule from "../src/guest/alpine.js";
 import { makeRunner, serialize, exclusive, cancellable, CancelledError, MAX_LINE_BYTES } from "../src/guest/runner.js";
@@ -929,6 +930,7 @@ function setMachineState(value) {
   }
   showStopMachine();
   showInternet();
+  shellNotice();
   if (off) hideMachineBar();
   const bootlog = $("bootlog");
   if (off && !bootlog.textContent) {
@@ -1256,6 +1258,7 @@ function stopMachine() {
       state.baseFormats.clear();
       copies.clear();
       try { await emulator?.destroy?.(); } catch { /* already gone */ }
+      shellGone("the machine stopped; a key here starts it again");
       enable(["lint", "provision"], false);
       await lease?.release().then(
         () => log("the machine's lease is released: another tab or device can start it now", "ok"),
@@ -1679,6 +1682,12 @@ $("boot").addEventListener("click", async (event) => {
       // own, so every machine having that address costs nothing.
       preserve_mac_from_state_image: true,
       net_device: { type: "ne2k", relay_url: "fetch", router_ip: LINK.router, vm_ip: LINK.guest } };
+    // The shell's own serial port (the terminal panel's Shell): a cold boot
+    // always has it; a restore only when the saved machine was saved with it,
+    // since v86 restores a port the state does not carry by reading its
+    // missing record, and fails. Without it the terminal is the console's.
+    state.shellPort = !fromState || imageMeta.state.uart1 === true;
+    if (state.shellPort) options.uart1 = true;
     if (fromState) {
       // The bytes in hand: v86's loader hands a buffer to the same restore
       // as the download of a URL (raw zstd either way), and a buffer of the
@@ -1691,6 +1700,7 @@ $("boot").addEventListener("click", async (event) => {
     state.emulator = new V86(options);
     gateNetwork(state.emulator);
     wireSerial();
+    wireShell(state.emulator);
     // The restored shell printed its prompt before it was saved; a newline
     // asks it for a fresh one, which is what waitForPrompt watches for.
     if (fromState) state.emulator.add_listener("emulator-loaded", () => state.emulator.serial0_send("\n"));
@@ -2045,6 +2055,7 @@ $("boot").addEventListener("click", async (event) => {
     // The WASM pdfLaTeX lane's packs, when that is what this tab compiles with.
     state.bootDone = true;
     setMachineState("on");
+    if (terminalShown()) startShell();
     // A branch session that asked for the machine carries on (needMachine()).
     state.onBooted?.resolve();
     state.onBooted = null;
@@ -2087,6 +2098,7 @@ $("boot").addEventListener("click", async (event) => {
     state.chrootReady = false;
     state.chrootChecked = false;
     state.provisioned = false;
+    shellGone("the machine did not start");
     await staleLease?.release().catch(() => {});
     enable(["boot", "connect", "branch"], true);
   }
@@ -8102,6 +8114,10 @@ async function syncHeld({ autosave, lane, release = () => {} }) {
     return { project: true };
   }
   let result;
+  // The shell's programs are held still while the disk is read: they write
+  // to it without the guest's lock, and a write between the flush and the
+  // capture would land half in this commit.
+  const paused = await pauseShell();
   try {
     await recordProjectBase();
     // The project's files are read with the guest still held, beside the
@@ -8115,7 +8131,7 @@ async function syncHeld({ autosave, lane, release = () => {} }) {
     let mark;
     result = await state.machine.sync({
       message: autosave ? "autosave" : undefined,
-      onCaptured: () => { mark = planner.captured(); release(); }
+      onCaptured: () => { mark = planner.captured(); if (paused) resumeShell(); release(); }
     });
     if (result.skipped) {
       if (!autosave) status("Nothing to sync.", "idle");
@@ -8143,6 +8159,9 @@ async function syncHeld({ autosave, lane, release = () => {} }) {
     } else {
       throw err;
     }
+  } finally {
+    // A sync that failed before its capture lets the shell go here.
+    if (paused) resumeShell();
   }
   return result;
 }
@@ -8259,7 +8278,10 @@ function showPanel(tab) {
   panel.tab = tab;
   panel.collapsed = false;
   applyPanel();
-  if (tab === "term" && (state.booted || state.branchSession)) $("termInput").focus();
+  if (tab === "term") {
+    if (terminalMode() === "shell") { shellViewFocus(); startShell(); }
+    else if (state.booted || state.branchSession) $("termInput").focus();
+  }
   if (tab === "boot") captureDmesgOnce();
   if (tab === "log") renderRawLog();
 }
@@ -8441,6 +8463,14 @@ function termPlaceholder() {
     `command — runs in the machine's TeX chroot at /project${open}; ↑ history`;
 }
 
+/** The chroot's resolver line, written once a boot when the disk's differs. */
+async function ensureResolver() {
+  if (state.resolverSet) return;
+  const conf = `${fsModule.MOUNTPOINT}/etc/resolv.conf`;
+  await guestRun(`grep -qx '${RESOLVER}' ${conf} 2>/dev/null || echo '${RESOLVER}' > ${conf}`);
+  state.resolverSet = true;
+}
+
 async function runTerminalCommand(line) {
   if (!line.trim()) return;
   if (termBusy) {
@@ -8495,11 +8525,7 @@ async function runTerminalCommand(line) {
     // name that resolves reaches the gate and is told why, where one that
     // does not was "bad address". Asked once a boot, written only if the
     // disk's line differs: a disk change once per machine.
-    if (!state.resolverSet) {
-      const conf = `${fsModule.MOUNTPOINT}/etc/resolv.conf`;
-      await guestRun(`grep -qx '${RESOLVER}' ${conf} 2>/dev/null || echo '${RESOLVER}' > ${conf}`);
-      state.resolverSet = true;
-    }
+    await ensureResolver();
     // Sent on the console rather than through alpine.inside(): a run the user
     // can interrupt has to end when the interrupt lands, and the `rc=` marker
     // never comes once Ctrl+C has killed the line that would have printed it.
@@ -8577,6 +8603,296 @@ $("termInput").addEventListener("keydown", (event) => {
 $("termrow").addEventListener("click", (event) => {
   if (event.target !== $("termInput")) $("termInput").focus();
 });
+
+// --- the shell: the terminal panel's interactive terminal ----------------------
+//
+// The console above is the page's: compiles, syncs and file reads go down it
+// one command at a time, each waited for by a marker, so a command typed into
+// the line box runs with no input (`</dev/null`) and a program that reads keys
+// -- vi, less, top, a y/n question, Python's prompt -- cannot work there. A
+// program left reading the console would also hold every compile behind it.
+//
+// So the shell has a serial port of its own: the machine's second (ttyS1,
+// v86's `uart1`), with a login shell on it inside the TeX chroot, in
+// /project. Keys go to it as a terminal sends them, and what comes back is
+// drawn on a full-screen grid (src/ui/screen.js, src/ui/shell.js); the
+// page's own commands stay on the first port and never meet it. The shell is
+// started on that port by one console command (`setsid`, so the port is its
+// controlling terminal and Ctrl+C and job control work), in a loop that
+// starts another when one exits. The window's size goes to the port with
+// `stty rows cols`, and the shell's session is sent SIGWINCH; busybox's
+// programs ask the terminal for its size where the port has none.
+//
+// The line box is kept, as the Console: chosen in the switch at the start of
+// the input row (this browser's `tex.terminal`), and taken by itself when the
+// machine has no second port -- a machine restored from a saved state made
+// before it (image.json's `state.uart1`), which v86 cannot give one.
+//
+// Two things the line box did after each command are done here after the
+// shell has been quiet a moment following an Enter: the project's files are
+// scanned for what the shell changed (the tree, the open file, the project
+// lane). And a sync holds the shell's programs still (SIGSTOP to its session,
+// then SIGCONT) while it reads the disk, since they write without the guest's
+// lock.
+
+const TERMINAL_KEY = "tex.terminal";
+const SHELL_SID = "/tmp/rrd-shell.sid";
+const shell = {
+  view: null, started: false, starting: null, paused: false,
+  bytes: [], flush: 0, refreshTimer: 0, watchUntil: 0, sizeTimer: 0
+};
+
+/** The terminal this browser chose: the shell unless the Console was. */
+function terminalMode() {
+  try { if (localStorage.getItem(TERMINAL_KEY) === "console") return "console"; } catch { /* no storage */ }
+  return state.shellPort === false ? "console" : "shell";
+}
+
+/** Whether the terminal panel is in front, where the shell is seen. */
+function terminalShown() {
+  return panel.tab === "term" && !panel.collapsed && terminalMode() === "shell";
+}
+
+/** The Shell/Console switch at the start of the input row, made here so both pages have it. */
+function terminalSwitch() {
+  if (document.getElementById("termMode")) return;
+  const group = document.createElement("span");
+  group.id = "termMode";
+  group.setAttribute("role", "group");
+  group.setAttribute("aria-label", "Terminal");
+  group.style.cssText = "display:inline-flex;flex:none;gap:0;margin-right:6px";
+  for (const [id, label, title] of [
+    ["termModeShell", "Shell", "An interactive shell in the machine: vi, less, top, prompts and Ctrl+C work as in any terminal"],
+    ["termModeConsole", "Console", "The machine's console and a command line: one command at a time, run with no input"]
+  ]) {
+    const button = document.createElement("button");
+    button.id = id;
+    button.type = "button";
+    button.className = "btn";
+    button.textContent = label;
+    button.title = title;
+    button.style.cssText = "flex:none;padding:2px 9px;font-size:12px";
+    button.addEventListener("click", () => {
+      const mode = id === "termModeShell" ? "shell" : "console";
+      try { localStorage.setItem(TERMINAL_KEY, mode); } catch { /* the choice lasts the page */ }
+      applyTerminalMode();
+      if (terminalMode() === "shell") { shellViewFocus(); startShell(); }
+      else $("termInput").focus();
+    });
+    group.appendChild(button);
+  }
+  $("termrow").insertBefore(group, $("termrow").firstChild);
+}
+
+/** Show the chosen terminal: the shell's grid, or the console and its line box. */
+function applyTerminalMode() {
+  terminalSwitch();
+  const shellOn = terminalMode() === "shell";
+  if (shellOn) ensureShellView();
+  $("term").style.display = shellOn ? "none" : "";
+  $("termprompt").style.display = shellOn ? "none" : "";
+  $("termInput").style.display = shellOn ? "none" : "";
+  if (shell.view) shell.view.el.style.display = shellOn ? "" : "none";
+  const shellButton = $("termModeShell");
+  shellButton.setAttribute("aria-pressed", String(shellOn));
+  $("termModeConsole").setAttribute("aria-pressed", String(!shellOn));
+  shellButton.disabled = state.shellPort === false;
+  shellButton.title = state.shellPort === false
+    ? "This machine was restored from a saved state made without the shell's serial port; the console is its terminal"
+    : "An interactive shell in the machine: vi, less, top, prompts and Ctrl+C work as in any terminal";
+  if (shellOn) { shellNotice(); requestAnimationFrame(() => shell.view && shell.view.fit()); }
+}
+
+function ensureShellView() {
+  if (shell.view) return shell.view;
+  const pane = $("term").parentNode;
+  shell.view = new ShellView(pane, {
+    send: (bytes) => {
+      if (state.emulator && shell.started) state.emulator.serial_send_bytes(1, bytes);
+    },
+    onResize: () => sizeShell(),
+    onKey: (event) => {
+      if (!state.booted) {
+        // The machine is off: Enter starts it, as a command in the line box does.
+        if (event.key === "Enter" && !state.machineStarting) needMachine("the terminal").catch(report);
+        return true;
+      }
+      if (!shell.started) { startShell(); return true; }
+      if (event.key === "Enter") shell.watchUntil = Date.now() + 60000;
+      return false;
+    }
+  });
+  pane.insertBefore(shell.view.el, $("termrow"));
+  return shell.view;
+}
+
+function shellViewFocus() {
+  if (terminalMode() === "shell") ensureShellView().focus();
+}
+
+/** What the grid says while there is no shell to type into. */
+function shellNotice() {
+  if (!shell.view) return;
+  if (!state.booted) {
+    shell.view.notice(state.machineStarting || document.documentElement.dataset.machine === "starting"
+      ? "The machine is starting…"
+      : "The machine is off. Press Enter here, or Start the machine, to start it (about 10 to 20 s); the shell opens at /project.");
+  } else if (!shell.started) {
+    shell.view.notice(shell.starting ? (guestLock.busy ? "Waiting for the machine…" : "Starting the shell…") : "Press a key to start the shell.");
+  } else {
+    shell.view.notice("");
+  }
+}
+
+/** The machine's second port, wired to the view: its bytes drawn a batch at a time. */
+function wireShell(emulator) {
+  shell.started = false;
+  shell.starting = null;
+  if (!state.shellPort) {
+    log("terminal: this machine was restored from a state saved without the shell's serial port, so the terminal is the Console", "warn");
+    applyTerminalMode();
+    return;
+  }
+  if (shell.view) shell.view.reset();
+  emulator.add_listener("serial1-output-byte", (byte) => {
+    // Before a shell is on it the port has only noise (a byte at boot).
+    if (state.emulator !== emulator || (!shell.started && !shell.starting)) return;
+    shell.bytes.push(byte);
+    if (!shell.flush) {
+      shell.flush = setTimeout(() => {
+        shell.flush = 0;
+        const bytes = Uint8Array.from(shell.bytes);
+        shell.bytes = [];
+        ensureShellView().write(bytes);
+        shellOutput();
+      }, 0);
+    }
+  });
+  applyTerminalMode();
+}
+
+/** The console command that puts a login shell on the second port, in a loop. */
+function shellSpawn(rows, cols) {
+  const inner = "cd /project 2>/dev/null; export HOME=/root TERM=xterm-256color; exec /bin/sh -l";
+  // The size is set once the loop holds the port open: a serial port's size
+  // lives only while someone has it open, and one set before was gone when
+  // the shell opened it (measured: `stty size` had none).
+  // The kernel's hostname is the \h of Alpine's prompt (`\h:\w\$ `), and
+  // the guest has none: the prompt read "(none):/project#". The console's
+  // prompt is guest/init's own `~% `, which no hostname changes.
+  const loop = `echo $$ >${SHELL_SID}; exec </dev/ttyS1 >/dev/ttyS1 2>&1; stty sane rows ${rows} cols ${cols} 2>/dev/null; ` +
+    "hostname machine 2>/dev/null; " +
+    `while :; do chroot ${fsModule.MOUNTPOINT} /bin/sh -c "${inner}"; ` +
+    `printf "\\r\\n[the shell ended; here is a new one]\\r\\n"; sleep 1; done`;
+  // In the foreground, not with `&`: as its job's group leader setsid forks
+  // and returns at once, and the shell starts with the signals a terminal's
+  // should have. Started with `&` from a subshell it inherited SIGINT and
+  // SIGQUIT ignored, which ash cannot undo, and Ctrl+C reached nothing
+  // (measured on the guest's kernel).
+  return `setsid sh -c '${loop}' >/dev/null 2>&1 </dev/null`;
+}
+
+/** Start the shell on the second port, once a boot; again after it is gone. */
+function startShell() {
+  if (shell.started || shell.starting || !state.booted || !state.shellPort || terminalMode() !== "shell") return shell.starting;
+  shell.starting = (async () => {
+    shellNotice();
+    // A warm-up is stoppable; a compile or a sync is waited for.
+    stopWarmup();
+    await guestLock.run(async () => {
+      shellNotice();
+      if (!state.chrootReady) await ensureChroot();
+      await ensureResolver();
+      const { rows, cols } = ensureShellView().size;
+      const { ok, output } = await fsModule.rc(guestRun, shellSpawn(rows, cols));
+      if (!ok) throw new Error(String(output).trim() || "the shell would not start");
+    });
+    shell.started = true;
+  })().catch((err) => {
+    log(`terminal: the shell did not start (${err.message}); the Console still runs commands`, "bad");
+  }).finally(() => {
+    shell.starting = null;
+    shellNotice();
+  });
+  return shell.starting;
+}
+
+/** The shell's port went with its machine. */
+function shellGone(reason) {
+  const had = shell.started;
+  shell.started = false;
+  shell.starting = null;
+  shell.paused = false;
+  shell.watchUntil = 0;
+  clearTimeout(shell.refreshTimer);
+  clearTimeout(shell.sizeTimer);
+  state.shellPort = undefined;
+  if (shell.view && had) shell.view.say(`[${reason}]`);
+  if (document.getElementById("termMode")) applyTerminalMode();
+  shellNotice();
+}
+
+/** The grid's new size, to the port (and so to the shell's programs). */
+function sizeShell() {
+  clearTimeout(shell.sizeTimer);
+  shell.sizeTimer = setTimeout(() => {
+    if (!shell.started || !state.booted || !shell.view) return;
+    const { rows, cols } = shell.view.size;
+    // One console command, between any others; it needs no lock. The port
+    // is open (the shell's loop holds it), so stty sets its size, and
+    // SIGWINCH has the shell's programs read it again.
+    fsModule.rc(guestRun, `stty -F /dev/ttyS1 rows ${rows} cols ${cols} 2>/dev/null; ` +
+      `s=$(cat ${SHELL_SID} 2>/dev/null) && [ -n "$s" ] && pkill -WINCH -s "$s"`).catch(() => {});
+  }, 250);
+}
+
+/** Output after an Enter: once it is quiet, the project is scanned for what changed. */
+function shellOutput() {
+  if (Date.now() > shell.watchUntil) return;
+  clearTimeout(shell.refreshTimer);
+  shell.refreshTimer = setTimeout(refreshFromShell, 1500);
+}
+
+async function refreshFromShell() {
+  if (!state.booted || !shell.started) return;
+  // A compile or a sync scans when it is done; try again after it.
+  if (guestLock.busy) { shell.refreshTimer = setTimeout(refreshFromShell, 3000); return; }
+  try {
+    await guestLock.run(async () => {
+      const changes = await refreshFiles();
+      const touched = changes.changed.length + changes.removed.length;
+      if (touched) {
+        log(`terminal: ${touched} project file${touched === 1 ? "" : "s"} changed`);
+        scheduleSync();
+      }
+      await reconcileOpenFile(changes);
+    });
+  } catch (err) {
+    log("terminal: " + err.message, "warn");
+  }
+}
+
+/** Hold the shell's programs still for a sync's read of the disk. */
+async function pauseShell() {
+  if (!shell.started || !state.booted) return false;
+  const { ok } = await fsModule.rc(guestRun,
+    `s=$(cat ${SHELL_SID} 2>/dev/null) && [ -n "$s" ] && pkill -STOP -s "$s"`).catch(() => ({ ok: false }));
+  shell.paused = ok;
+  return ok;
+}
+
+/** And let them go; the chroot's mounts, which the sync took down, go back up. */
+function resumeShell() {
+  if (!shell.paused) return;
+  shell.paused = false;
+  fsModule.rc(guestRun, `s=$(cat ${SHELL_SID} 2>/dev/null) && [ -n "$s" ] && pkill -CONT -s "$s"`).catch(() => {});
+  setTimeout(() => {
+    if (!shell.started || state.chrootReady || !state.booted) return;
+    guestLock.run(async () => { if (shell.started && !state.chrootReady) await ensureChroot(); }).catch(() => {});
+  }, 0);
+}
+
+applyTerminalMode();
 
 // Last, once every listener above is in place: a project named in the URL
 // opens by itself.

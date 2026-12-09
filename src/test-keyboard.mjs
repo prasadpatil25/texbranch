@@ -159,5 +159,17 @@ console.log("\nwhat a full-screen program asks of the keys");
   eq("Shift+Tab is back-tab", keyToBytes(key("Tab", { shiftKey: true })), [0x1b, 0x5b, 0x5a]);
 }
 
+// --- a keydown that names no key ---------------------------------------------
+// Chrome sends some keydowns with no `key` (its autofill among them), and the
+// shell's handler threw "key is not iterable" on one.
+{
+  for (const [name, event] of [["no key", {}], ["an undefined key", { key: undefined }], ["an empty key", { key: "" }],
+    ["no key, with Ctrl", { ctrlKey: true }], ["no key, with Alt", { altKey: true }]]) {
+    let bytes = "threw";
+    try { bytes = keyToBytes(event); } catch { /* counted below */ }
+    eq(`${name} sends nothing and does not throw`, bytes, null);
+  }
+}
+
 console.log(`\n${passed} passed, ${failed} failed`);
 if (failed) { console.log("failures: " + failures.join("; ")); process.exit(1); }

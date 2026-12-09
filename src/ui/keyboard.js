@@ -77,6 +77,10 @@ const FUNCTION_NUMBERS = { F5: 15, F6: 17, F7: 18, F8: 19, F9: 20, F10: 21, F11:
  */
 export function keyToBytes(event, { appCursor = false } = {}) {
   const { key, ctrlKey, altKey, metaKey, shiftKey } = event;
+  // Not every keydown names a key: Chrome sends some with none at all (its
+  // autofill, an input method), and reading one as text threw "key is not
+  // iterable" from the terminal's handler.
+  if (typeof key !== "string" || !key) return null;
 
   // Leave the browser's own shortcuts alone. Copy and paste in particular must
   // not be swallowed: a terminal that eats ctrl-c has no way to copy text, which

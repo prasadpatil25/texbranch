@@ -1925,6 +1925,16 @@ async function branchSessionSection(branch) {
         `/latex-rain: score \\d+, best \\d+/.test(${grid}) && /machine:\\/project# *$/m.test(${grid})`, 10000),
         (await page(grid)).slice(-160));
     }
+    // alpine-repos (src/guest/alpine-repos.sh): with the internet off, the list
+    // is written and apk update says where to turn it on; --off puts it back.
+    await type("clear; alpine-repos; echo repos-$?");
+    record("alpine-repos points apk at Alpine, and with the internet off says how to reach it",
+      await waitFor("alpine-repos", `${grid}.includes("repos-1") && /could not reach Alpine/.test(${grid})`, 120000),
+      (await page(grid)).slice(-240));
+    await type("alpine-repos --off; head -1 /etc/apk/repositories");
+    record("and --off gives the disk's own setting back",
+      await waitFor("alpine-repos --off", `/files only again[\\s\\S]*no repository is configured/.test(${grid})`, 20000),
+      (await page(grid)).slice(-200));
     await click("#termModeConsole");
     record("the Console is the line box again", await page(`getComputedStyle(document.getElementById("termInput")).display !== "none" &&
       getComputedStyle(document.getElementById("shellView")).display === "none"`));

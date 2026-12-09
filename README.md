@@ -98,6 +98,9 @@ a workflow file in your repository after asking you.
   top, prompts and Ctrl+C work, in the page's light or dark theme; the
   line-at-a-time Console is a click away, and `latex-rain` is a small typing
   game), which you can stop again when you are done,
+  with Linux programs from Alpine's repositories: run `alpine-repos` once,
+  with the machine's internet on, then `apk add <package>` (large ones take
+  minutes in the emulated machine, and are saved with the project),
   and an Internet switch for it (off by default, and offered the moment a
   command asks for a site) that reaches the web
   through the page. HTTP requests go through the browser's own fetch relay;

@@ -9,7 +9,7 @@
 // Run with: node src/test-tex-packages.mjs
 
 import { parseOwnerMap, texImports, texFonts, planInstall, mergeInstallIndex, installSets, packagesToFetch, fontPackageFiles, familyFiles, texBiblatexStyles, texBabelLanguages } from "./tex/packages.js";
-import { baseGeometry, bootState, IMAGE, PROFILE } from "./tex/profile.js";
+import { baseGeometry, bootState, stateUrl, IMAGE, PROFILE } from "./tex/profile.js";
 
 let passed = 0, failed = 0;
 const failures = [];
@@ -408,6 +408,15 @@ console.log("\nrestoring the image's saved machine instead of booting");
   check("not when the file is not served", !bootState(record, { ...here, servedBytes: null }));
   check("nor served at another size", !bootState(record, { ...here, servedBytes: 1000 }));
   check("and never without a record", !bootState(null, here) && !bootState(undefined, here));
+  // The asset host serves the state as immutable: each state is fetched at
+  // the content-named file its record gives, never a path of the record's choosing.
+  eq("the state is fetched under the name its record gives", stateUrl({ file: "boot-state-c18f4e81a3b77e93.zst" }),
+    "../spikes/tex/image/boot-state-c18f4e81a3b77e93.zst");
+  eq("a record with no name is the fixed one", stateUrl({}), IMAGE.state);
+  eq("so is an older record's", stateUrl({ file: "boot-state.zst" }), IMAGE.state.replace(/[^/]+$/, "boot-state.zst"));
+  check("a name that is a path or another file is not followed",
+    ["../x/boot-state-a.zst", "boot-state-a.zst/../../x", "image.json", "https://x/boot-state-a.zst", "boot-state a.zst"]
+      .every((file) => stateUrl({ file }) === IMAGE.state));
 }
 
 console.log("\na font package's other files, from the owner map");

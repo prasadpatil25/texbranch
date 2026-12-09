@@ -27,7 +27,7 @@ import * as alpineModule from "../src/guest/alpine.js";
 import { makeRunner, serialize, exclusive, cancellable, CancelledError, MAX_LINE_BYTES } from "../src/guest/runner.js";
 import { bootOptions } from "./guest-image.js";
 import { publish, escapeHtml } from "../src/core/publish.js";
-import { PROFILE, ROOTFS_URL, ROOTFS_NAME, IMAGE, baseGeometry, bootState, COMPILERS, DEFAULT_COMPILER, checkJob } from "../src/tex/profile.js";
+import { PROFILE, ROOTFS_URL, ROOTFS_NAME, IMAGE, baseGeometry, bootState, stateUrl, COMPILERS, DEFAULT_COMPILER, checkJob } from "../src/tex/profile.js";
 import * as texFiles from "../src/tex/files.js";
 import * as projectModule from "../src/tex/project.js";
 import { compile, upToDate, passSummary, DIGEST_AFTER_MS } from "../src/tex/compile.js";
@@ -1550,7 +1550,7 @@ $("boot").addEventListener("click", async (event) => {
     const emulatorLoaded = loadV86();
     emulatorLoaded.catch(() => { /* awaited before the emulator is built */ });
     const stateFetch = new AbortController();
-    const savedState = imageRecord.then((meta) => (meta && meta.state ? fetchSavedState(stateFetch.signal) : null));
+    const savedState = imageRecord.then((meta) => (meta && meta.state ? fetchSavedState(meta.state, stateFetch.signal) : null));
     const holderName = uniqueHolderName();
     const peeked = await peekManifest(branch);
     steps.mark("branch");
@@ -2534,9 +2534,10 @@ async function headLength(url) {
  * The image's saved machine (IMAGE.state) as bytes, or null when it cannot
  * be fetched -- which a boot takes as no saved machine, and boots the kernel.
  */
-async function fetchSavedState(signal) {
+async function fetchSavedState(record, signal) {
   try {
-    const response = await fetch(asset(IMAGE.state), { signal });
+    // The file the record names (stateUrl()): each state its own address.
+    const response = await fetch(asset(stateUrl(record)), { signal });
     return response.ok ? await response.arrayBuffer() : null;
   } catch { return null; }
 }
@@ -2573,7 +2574,10 @@ async function servedV86Version() {
 
 async function servedImageMeta() {
   try {
-    const response = await fetch(asset(IMAGE.meta));
+    // Asked again every time (a 304 when it has not changed): the asset host
+    // serves it as immutable for a year, and a browser holding the old record
+    // never learnt of a new saved machine.
+    const response = await fetch(asset(IMAGE.meta), { cache: "no-cache" });
     if (!response.ok) return null;
     const meta = await response.json();
     return typeof meta.sha256 === "string" && meta.sha256 ? meta : null;

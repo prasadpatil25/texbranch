@@ -120,6 +120,14 @@ console.log("stagedFiles");
     eq("sizes are the files'", files.find((f) => f.path.endsWith("boot-state.zst")).bytes, 20);
     check("--raw adds the raw image", stagedFiles({ root, raw: true }).files.some((f) => f.path.endsWith("tex-disk.img")));
     check("--no-tlnet leaves the mirror out", !stagedFiles({ root, tlnet: false }).files.some((f) => f.path.includes("tlnet")));
+    // The saved machine under the name its record gives it, beside the fixed one.
+    writeFileSync(join(root, "spikes/tex/image/image.json"), JSON.stringify({ state: { file: "boot-state-0123abcd.zst" } }));
+    put("spikes/tex/image/boot-state-0123abcd.zst", 20);
+    const named = stagedFiles({ root }).files.map((f) => f.path);
+    check("the state its record names is staged too", named.includes("spikes/tex/image/boot-state-0123abcd.zst") &&
+      named.includes("spikes/tex/image/boot-state.zst"));
+    writeFileSync(join(root, "spikes/tex/image/image.json"), JSON.stringify({ state: { file: "../../secret.zst" } }));
+    check("but never a path the record makes up", !stagedFiles({ root }).files.some((f) => f.path.includes("secret")));
     rmSync(join(root, "spikes/tex/image/busytex/biber.data"));
     eq("a file not built yet is named", stagedFiles({ root }).missing, ["spikes/tex/image/busytex/biber.data"]);
   } finally {

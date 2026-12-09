@@ -129,6 +129,7 @@ export async function recordBootState({ bytes, log = () => {} }) {
     await cold.emulator.destroy();
   }
   const state = zstdCompressSync(raw);
+  const sha256 = createHash("sha256").update(state).digest("hex");
 
   // A restore of its own, the way the page does it, before anything is kept.
   const restoring = Date.now();
@@ -157,9 +158,9 @@ export async function recordBootState({ bytes, log = () => {} }) {
   return {
     state,
     record: {
-      file: "boot-state.zst",
+      file: `boot-state-${sha256.slice(0, 16)}.zst`,
       bytes: state.length,
-      sha256: createHash("sha256").update(state).digest("hex"),
+      sha256,
       v86: v86Version(),
       memoryMb: PROFILE.ramMb,
       diskBytes: bytes,
@@ -173,7 +174,12 @@ export async function recordBootState({ bytes, log = () => {} }) {
 export async function writeBootState({ log = () => {} } = {}) {
   const meta = JSON.parse(readFileSync(META_PATH, "utf8"));
   const { state, record } = await recordBootState({ bytes: meta.bytes, log });
+  // Under its content's name too, the one the record names (stateUrl() in
+  // src/tex/profile.js): the asset host serves it as immutable, so each
+  // state needs an address of its own. boot-state.zst stays for the tools
+  // that read it by name, and for pages older than the record's name.
   writeFileSync(STATE_PATH, state);
+  writeFileSync(join(HERE, "image", record.file), state);
   meta.state = record;
   writeFileSync(META_PATH, JSON.stringify(meta, null, 2) + "\n");
   return record;
@@ -182,6 +188,6 @@ export async function writeBootState({ log = () => {} } = {}) {
 if (process.argv[1] && fileURLToPath(import.meta.url) === process.argv[1]) {
   console.log("saving a machine at its prompt for the page to restore");
   const record = await writeBootState({ log: (line) => console.log(line) });
-  console.log(`wrote spikes/tex/image/boot-state.zst (${(record.bytes / 1048576).toFixed(1)} MB) and image.json's state`);
+  console.log(`wrote spikes/tex/image/${record.file} and boot-state.zst (${(record.bytes / 1048576).toFixed(1)} MB), and image.json's state`);
   process.exit(0);
 }

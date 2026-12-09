@@ -211,7 +211,7 @@ Get-ChildItem src/test*.mjs | ForEach-Object { node $_.FullName }   # all of the
 Each prints `N passed, 0 failed` and exits non-zero on failure. There is no
 shared test library: each file defines its own `check(name, ok, detail)` /
 `eq` / `same` helpers and a header comment saying why the suite exists. Follow
-that shape when adding one. Current state: 66 suites, 4869 assertions, no
+that shape when adding one. Current state: 66 suites, 4875 assertions, no
 network, no tokens (`test-fake-github.mjs` self-skips with a reason when there
 is no POSIX shell; `test-tex-xz.mjs` compares with the system's `xz` -- Git
 Bash has one, PowerShell's PATH usually not -- and without it runs 5 of its
@@ -2359,7 +2359,11 @@ Measured, so do not undo these without measuring again:
   1 GiB machine at its prompt is ~50 MB of state, 24 MB as zstd, and restores
   to a working prompt in 0.7 s (cold boot on the same host: 7.8 s). Rules:
   restored only when image.json's `state` names this page's v86 build
-  (and with the shell's serial port only when it says `uart1`)
+  (and with the shell's serial port only when it says `uart1`), fetched
+  under the name the record gives it (`boot-state-<sha256>.zst`,
+  `stateUrl()`; `boot-state.zst` is kept beside it for older pages):
+  the asset host serves it as immutable for a year, so a new state under
+  the old name went unseen, and image.json is asked again on every load
   (`vendor/v86/VERSION`; a dump-format mismatch is fatal inside v86's init),
   memory and disk size, on the served image, and the file is served at its
   recorded size (v86 retries a missing file forever); the page then sets the

@@ -137,6 +137,27 @@ export class Screen {
     this._allDirty();
   }
 
+  /**
+   * The page's Clear, not the far side's: the scrollback goes and the
+   * cursor's line moves to the top, the rest blank, as a terminal's own
+   * "clear" button does (VS Code's). Nothing is sent, so the shell's prompt
+   * stays where its line now is and the next output follows it. On the
+   * second screen (vi, less) only the scrollback goes: the program owns
+   * what is drawn.
+   */
+  clear() {
+    this.scrollback = [];
+    this.scrolled = 0;
+    this.clearedScrollback = true;
+    if (this.alt) return;
+    const line = this.lines[this.row];
+    const rest = Array.from({ length: this.rows - 1 }, () => blankRow(this.cols));
+    this.main = [line, ...rest];
+    this.lines = this.main;
+    this.row = 0;
+    this._allDirty();
+  }
+
   _blank() {
     return Array.from({ length: this.rows }, () => blankRow(this.cols));
   }

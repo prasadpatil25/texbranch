@@ -8411,7 +8411,9 @@ $("panelToggle").addEventListener("click", () => {
 });
 $("panelClear").addEventListener("click", () => {
   if (panel.tab === "term") {
-    if (state.terminal) state.terminal.clear();
+    // The Shell's own screen when it is the one shown; the Console's otherwise.
+    if (terminalMode() === "shell" && shell.view) { shell.view.clear(); shell.view.focus(); }
+    else if (state.terminal) state.terminal.clear();
   } else if (panel.tab === "console") {
     $("log").innerHTML = "";
   } else if (panel.tab === "log") {
@@ -8769,6 +8771,15 @@ function terminalSwitch() {
   group.setAttribute("role", "group");
   group.setAttribute("aria-label", "Terminal");
   group.style.cssText = "display:inline-flex;flex:none;gap:0;margin-right:6px";
+  // The chosen one looks chosen: aria-pressed alone drew both alike. The
+  // accent's ink on the surface, as the panel's active tab (both pages).
+  if (!document.getElementById("termModeStyle")) {
+    const style = document.createElement("style");
+    style.id = "termModeStyle";
+    style.textContent = '#termMode button[aria-pressed="true"] { color: var(--accent); border-color: var(--accent); ' +
+      "box-shadow: inset 0 -2px 0 var(--accent); font-weight: 600; }";
+    document.head.appendChild(style);
+  }
   for (const [id, label, title] of [
     ["termModeShell", "Shell", "An interactive shell in the machine: vi, less, top, prompts and Ctrl+C work as in any terminal (alpine-repos lets apk install from Alpine; latex-rain is a game)"],
     ["termModeConsole", "Console", "The machine's console and a command line: one command at a time, run with no input"]

@@ -143,13 +143,19 @@ export class ShellView {
     this.back.className = "sh-back";
     this.grid = doc.createElement("div");
     this.grid.className = "sh-grid";
+    // The pane's height less the grid's whole rows. Below the grid, as a
+    // terminal leaves it: above, it showed the last few pixels of the line
+    // before the screen, which after `clear` was old output over the prompt.
+    this.spare = doc.createElement("div");
+    this.spare.className = "sh-spare";
+    this.spare.setAttribute("aria-hidden", "true");
     this.probe = doc.createElement("span");
     this.probe.className = "sh-probe";
     this.probe.textContent = "0123456789".repeat(4);
     this.note = doc.createElement("div");
     this.note.className = "sh-note";
     this.note.hidden = true;
-    this.el.append(this.probe, this.back, this.grid, this.note);
+    this.el.append(this.probe, this.back, this.grid, this.spare, this.note);
     container.appendChild(this.el);
 
     this.screen = new Screen({ rows: 24, cols: 80, scrollback, onReply: (text) => this.send(this.encoder.encode(text)) });
@@ -191,6 +197,14 @@ export class ShellView {
     this.note.hidden = !text;
   }
 
+  /** The panel's Clear: the scrollback goes, the cursor's line to the top (Screen.clear()). */
+  clear() {
+    this._render();
+    this.screen.clear();
+    this._render();
+    this.el.scrollTop = 0;
+  }
+
   /** A new machine: a blank screen, the scrollback kept. */
   reset() {
     this.pending = [];
@@ -218,6 +232,7 @@ export class ShellView {
     const line = parseFloat(style.lineHeight) || 18;
     const cols = Math.max(20, Math.floor((width - padX - 2) / cell));
     const rows = Math.max(4, Math.floor((height - padY) / line));
+    this.spare.style.height = `${Math.max(0, Math.floor(height - padY - rows * line))}px`;
     if (!this.screen.resize(rows, cols)) return false;
     this._rows();
     this._render();

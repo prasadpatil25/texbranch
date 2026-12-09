@@ -339,6 +339,36 @@ console.log("\na session in miniature: top's header");
   eq("nothing reached the scrollback", s.scrollback.length, 0);
 }
 
+// --- the panel's Clear ------------------------------------------------------
+{
+  const s = new Screen({ rows: 4, cols: 30 });
+  for (let i = 1; i <= 9; i++) s.write(`line ${i}\r\n`);
+  s.write("machine:/project# ls");
+  check("before: lines in the scrollback", s.scrollback.length > 0);
+  s.clear();
+  eq("Clear leaves the cursor's line alone, at the top", s.screenText(), "machine:/project# ls");
+  eq("and empties the scrollback", s.scrollback.length, 0);
+  check("which the view is told of", s.clearedScrollback === true);
+  eq("the cursor stays after the prompt, on the top row", [s.row, s.col], [0, "machine:/project# ls".length]);
+  s.write("\r\nnext");
+  eq("and what comes next follows it", s.screenText(), "machine:/project# ls\nnext");
+
+  const v = new Screen({ rows: 4, cols: 20 });
+  for (let i = 1; i <= 6; i++) v.write(`out ${i}\r\n`);
+  v.write("\x1b[?1049h\x1b[Hvi screen");
+  v.clear();
+  eq("on the second screen, Clear leaves the program's drawing", v.screenText(), "vi screen");
+  eq("and takes only the scrollback", v.scrollback.length, 0);
+  v.write("\x1b[?1049l");
+  check("the main screen is there when the program leaves", v.screenText().includes("out"));
+
+  // What `clear` sends (busybox: home, erase below, erase the scrollback).
+  const c = new Screen({ rows: 4, cols: 20 });
+  for (let i = 1; i <= 9; i++) c.write(`line ${i}\r\n`);
+  c.write("\x1b[H\x1b[J\x1b[3J$ ");
+  eq("clear empties the screen and the scrollback", [c.screenText(), c.scrollback.length], ["$", 0]);
+}
+
 // --- the shell's colours, in each page theme ---------------------------------
 {
   const lum = (hex) => {

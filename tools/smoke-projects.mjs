@@ -1886,6 +1886,31 @@ async function branchSessionSection(branch) {
     record("the Shell follows the page's theme", themed[0] !== themed[1] && /rgb\(247, 249, 248\)/.test(themed[0]),
       themed.join(" / "));
 
+    // After `clear`, nothing of the line before the screen shows over it: the
+    // pane's height less the grid's rows is blank space below the grid.
+    await type("seq 1 60; clear");
+    await waitFor("the cleared screen", `!${grid}.includes("60")`, 20000);
+    await new Promise((resolve) => setTimeout(resolve, 500));
+    const above = await page(`(() => { const v = document.getElementById("shellView"); const g = v.querySelector(".sh-grid");
+      const pad = parseFloat(getComputedStyle(v).paddingTop);
+      return { gap: g.getBoundingClientRect().top - (v.getBoundingClientRect().top + pad),
+        back: v.querySelector(".sh-back").childElementCount, spare: v.querySelector(".sh-spare").offsetHeight }; })()`);
+    record("after clear no old line shows above the prompt (the leftover height is below the grid)",
+      above.gap >= -0.5 && above.spare >= 0 && above.spare < 18, JSON.stringify(above));
+    await type("seq 1 60");
+    await waitFor("the numbers", `${grid}.includes("60")`, 20000);
+    await click("#panelClear");
+    const cleared = await page(`(() => { const v = document.getElementById("shellView");
+      return { back: v.querySelector(".sh-back").childElementCount, text: v.querySelector(".sh-grid").innerText.trim() }; })()`);
+    record("the panel's Clear clears the Shell, leaving the prompt's line at the top",
+      cleared.back === 0 && /^machine:\/project#\s*$/.test(cleared.text), JSON.stringify(cleared).slice(0, 200));
+    await type("echo after-clear");
+    record("and the shell carries on below it", await waitFor("after-clear", `/after-clear\\s*\\n\\s*machine:\\/project#/.test(${grid})`, 10000),
+      (await page(grid)).slice(0, 200));
+    const chosen = await page(`[...document.querySelectorAll("#termMode button")].map((b) => b.getAttribute("aria-pressed") + ":" + getComputedStyle(b).fontWeight)`);
+    record("the chosen of Shell and Console looks chosen", chosen[0] === "true:600" && /^false:(400|normal)$/.test(chosen[1]), chosen.join(" "));
+    await contrastIn("the terminal's row", { root: "#termrow" });
+
     // The internet is off by default; a site asked for offers the switch
     // where the command was typed, naming it.
     await page(`(() => { const b = document.getElementById("internetOn"); if (b && b.checked) b.click(); return true; })()`);

@@ -214,7 +214,7 @@ Get-ChildItem src/test*.mjs | ForEach-Object { node $_.FullName }   # all of the
 Each prints `N passed, 0 failed` and exits non-zero on failure. There is no
 shared test library: each file defines its own `check(name, ok, detail)` /
 `eq` / `same` helpers and a header comment saying why the suite exists. Follow
-that shape when adding one. Current state: 66 suites, 4896 assertions, no
+that shape when adding one. Current state: 66 suites, 4906 assertions, no
 network, no tokens (`test-fake-github.mjs` self-skips with a reason when there
 is no POSIX shell; `test-tex-xz.mjs` compares with the system's `xz` -- Git
 Bash has one, PowerShell's PATH usually not -- and without it runs 5 of its
@@ -671,7 +671,13 @@ a state saved without the port: v86 restores a port by reading its record
 in the state and fails on one the state lacks, so the page asks for `uart1`
 only on a cold boot or when image.json's `state.uart1` says the state has
 it (`boot-state.mjs` now saves with it, and checks the restore finds it).
-**Its colours follow the page's theme** (`PALETTES` in `src/ui/shell.js`,
+The pane's height less the grid's whole rows is a blank
+spacer below the grid (`.sh-spare`): left to the top, it showed the last
+pixels of the line before the screen, which after `clear` was old output
+over the prompt. The panel's Clear clears the Shell when it is shown
+(`Screen.clear()`: the scrollback goes, the cursor's line to the top,
+nothing sent; on the second screen only the scrollback), and the chosen of
+Shell and Console is drawn as chosen. **Its colours follow the page's theme** (`PALETTES` in `src/ui/shell.js`,
 as CSS variables under the pages' own theme rules): a light scheme is not
 the dark one inverted, since programs print "white" and "yellow" expecting a
 dark ground, so those are dark grey and dark amber there, and every

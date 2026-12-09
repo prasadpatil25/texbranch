@@ -8718,7 +8718,7 @@ const SHELL_SID = "/tmp/rrd-shell.sid";
  * the shell's PATH through ENV (shellSpawn()).
  */
 const SHELL_BIN = "/run/rrd-bin";
-const SHELL_TOOLS = { "latex-rain": "../src/guest/latex-rain.sh" };
+const SHELL_TOOLS = { "latex-rain": "../src/guest/latex-rain.sh", "alpine-repos": "../src/guest/alpine-repos.sh" };
 let shellToolBytes = null;
 
 /** Write the shell's commands for this machine, once a boot. Never fatal: the shell is the point. */
@@ -8742,7 +8742,7 @@ async function installShellTools() {
     if (!made.ok) throw new Error(String(made.output).trim());
     shell.toolsFor = state.emulator;
   } catch (err) {
-    log(`terminal: the shell's own commands (latex-rain) were not written: ${err.message}`, "warn");
+    log(`terminal: the shell's own commands (${Object.keys(SHELL_TOOLS).join(", ")}) were not written: ${err.message}`, "warn");
   }
 }
 const shell = {
@@ -8770,7 +8770,7 @@ function terminalSwitch() {
   group.setAttribute("aria-label", "Terminal");
   group.style.cssText = "display:inline-flex;flex:none;gap:0;margin-right:6px";
   for (const [id, label, title] of [
-    ["termModeShell", "Shell", "An interactive shell in the machine: vi, less, top, prompts and Ctrl+C work as in any terminal (and latex-rain is a game)"],
+    ["termModeShell", "Shell", "An interactive shell in the machine: vi, less, top, prompts and Ctrl+C work as in any terminal (alpine-repos lets apk install from Alpine; latex-rain is a game)"],
     ["termModeConsole", "Console", "The machine's console and a command line: one command at a time, run with no input"]
   ]) {
     const button = document.createElement("button");
@@ -8807,7 +8807,7 @@ function applyTerminalMode() {
   shellButton.disabled = state.shellPort === false;
   shellButton.title = state.shellPort === false
     ? "This machine was restored from a saved state made without the shell's serial port; the console is its terminal"
-    : "An interactive shell in the machine: vi, less, top, prompts and Ctrl+C work as in any terminal (and latex-rain is a game)";
+    : "An interactive shell in the machine: vi, less, top, prompts and Ctrl+C work as in any terminal (alpine-repos lets apk install from Alpine; latex-rain is a game)";
   if (shellOn) { shellNotice(); requestAnimationFrame(() => shell.view && shell.view.fit()); }
 }
 
@@ -8882,7 +8882,7 @@ function wireShell(emulator) {
 /** The console command that puts a login shell on the second port, in a loop. */
 function shellSpawn(rows, cols) {
   // ENV is read by the interactive shell after Alpine's profile, which sets
-  // PATH afresh: it adds the page's own commands (latex-rain, SHELL_BIN).
+  // PATH afresh: it adds the page's own commands (SHELL_TOOLS, in SHELL_BIN).
   const inner = `cd /project 2>/dev/null; export HOME=/root TERM=xterm-256color ENV=${SHELL_BIN}/env; exec /bin/sh -l`;
   // The size is set once the loop holds the port open: a serial port's size
   // lives only while someone has it open, and one set before was gone when

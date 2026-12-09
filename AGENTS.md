@@ -27,7 +27,8 @@ src/host/         adapter.js (the Host contract + capabilities), github.js,
 src/device/       the five-operation device contract + memory.js and nbd.js;
                   prefetch.js (fetching the image's first reads ahead)
 src/guest/        driving a guest shell: runner, control (client), fs, alpine, net;
-                  latex-rain.sh, the terminal's game (busybox ash, put on the
+                  latex-rain.sh, the terminal's game, and alpine-repos.sh, apk
+                  pointed at Alpine's repositories (busybox ash, put on the
                   shell's PATH in memory by the page)
 src/net/          the tab's TCP/IP stack and the allowlisted outbound gateway
                   (the older app's); bridge.js, the TeX machine's internet
@@ -684,7 +685,17 @@ mounted), and reached through `ENV`, which the interactive shell reads
 after Alpine's profile has set PATH afresh. Inside a function ash's `$1`
 is the function's, so the script keeps its words in numbered variables;
 it plays from 8 rows (the editor's panel gives about 9), its fall timed by
-the height.
+the height. And `alpine-repos` (`src/guest/alpine-repos.sh`): the image
+configures no apk repository (`/etc/apk/repositories` is a comment: it
+installs from the disk's files), so any package it lacks was "no such
+package"; the command writes Alpine's main and community for the disk's
+release, runs `apk update`, and with the internet off says where to turn it
+on (`--off` writes the comment back). The mirror sends no CORS, so only
+https:// reaches it, through the relay with TLS end to end. Measured on the
+machine through the dev relay: `apk update` 45-86 s, one or two relay
+connections a command; `apk add python3` (nine packages) 447 s, and Python
+ran; `apk add nano` seconds. What apk installs is on the disk, so the next
+sync uploads it to the branch.
 On guest/init's own addresses (`LINK`), so the guest
 needs no DHCP; the chroot's resolver line is written before the first
 terminal command of a boot, switch on or off (off, a name that resolves
@@ -1690,7 +1701,7 @@ node tools/smoke-projects.mjs --busytex # plus BusyTeX loaded twice in one profi
 node tools/smoke-projects.mjs --remote-assets  # the large files from another origin, as a static deployment fetches them
 node tools/smoke-projects.mjs --https          # plus the machine's https:// through the dev relay to api.github.com (needs the internet)
                                                # (every run types into the terminal's Shell: a command, a file reaching the tree, Ctrl+C, the port's size,
-                                               #  its colours in both themes, the internet bar, a game of latex-rain)
+                                               #  its colours in both themes, the internet bar, a game of latex-rain, alpine-repos with the internet off)
 node tools/stage-assets.mjs [--out dir]  # the asset host's tree (parts as .img.zst); lists it without --out
 node tools/actions-spike.mjs [--source cache] [--rounds 3] [--only etsii,inria] [--clean]  # GitHub builds of texs/ samples on RRD_REPO, timed; later rounds edit and rebuild one branch (spends Actions minutes)
 node tools/xz-corpus.mjs [--limit N]  # every mirror container through src/tex/xz.js against xz -d, byte for byte

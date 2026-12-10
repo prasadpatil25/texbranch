@@ -482,8 +482,20 @@ export class Machine {
    *   on is the next epoch's. The page held its guest through every upload
    *   and ref retry, and a compile clicked meanwhile sat at "waiting for the
    *   machine" for as long as the network took.
+   * @param {(progress: {done: number, total: number}) => void} [options.onUpload]
+   *   the chunks going up, as the host's commit() reports them: an install's
+   *   sync is a minute or more of uploads, and the page says how far it is.
    */
-  async sync({ message, retryOnConflict = true, onCaptured = () => {} } = {}) {
+  async sync({ message, retryOnConflict = true, onCaptured = () => {}, onUpload = null } = {}) {
+    this._onUpload = onUpload;
+    try {
+      return await this._sync({ message, retryOnConflict, onCaptured });
+    } finally {
+      this._onUpload = null;
+    }
+  }
+
+  async _sync({ message, retryOnConflict, onCaptured }) {
     const started = Date.now();
     const requestsBefore = this.host.requestCount;
 
@@ -804,7 +816,10 @@ export class Machine {
       // is the one thing that differs between hosts.
       const committed = await this.host.commit({
         branch: this.branch, message, files, removed,
-        parent, branchExists: parent !== null
+        parent, branchExists: parent !== null,
+        // The chunks going up, for a caller that shows a large sync's progress
+        // (sync()'s onUpload); a conflict's replay reports its own upload.
+        ...(this._onUpload ? { onUpload: this._onUpload } : {})
       });
 
       // P8 Prune.

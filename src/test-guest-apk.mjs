@@ -48,11 +48,15 @@ if (!shell) {
     const repos = `${root}/repositories`;
     const offline = "# packages install from files on this disk; no repository is configured\n";
     const write = (name, text) => { writeFileSync(join(bin, name), text.replace(/\r\n/g, "\n")); chmodSync(join(bin, name), 0o755); };
-    write("apk", SCRIPT.replace("REAL=/sbin/apk", `REAL=${root}/bin/realapk`).split("/etc/apk/repositories").join(repos));
-    write("realapk", '#!/bin/sh\necho "REAL: $*"\n');
+    const apk = SCRIPT.replace("REAL=/sbin/apk", `REAL=${root}/bin/realapk`).split("/etc/apk/repositories").join(repos);
+    // A package named "missing" fails, as apk does for one it cannot find.
+    write("realapk", '#!/bin/sh\necho "REAL: $*"\ncase "$*" in *missing*) exit 1 ;; esac\n');
     const reposWorks = `#!/bin/sh\necho ALPINE-REPOS\necho "https://mirror/main" > ${repos}\napk update\n`;
     const reposFails = "#!/bin/sh\necho \"apk could not reach Alpine's mirror.\"\nexit 1\n";
-    const run = (command, { configured = false, reachable = true } = {}) => {
+    // The test's output is a pipe; `tty` stands the script's terminal test in
+    // for the Shell's port.
+    const run = (command, { configured = false, reachable = true, tty = false } = {}) => {
+      write("apk", tty ? apk.replace("[ -t 1 ]", "true") : apk);
       writeFileSync(join(dir, "repositories"), configured ? "https://mirror/main\n" : offline);
       write("alpine-repos", reachable ? reposWorks : reposFails);
       const result = spawnSync(shell, ["-c", `PATH="${root}/bin:$PATH"; ${command}; echo "rc=$?"`], { encoding: "utf8" });
@@ -80,6 +84,28 @@ if (!shell) {
     out = run("apk add gnuplot", { reachable: false });
     check("a mirror it cannot reach stops there, with alpine-repos's status and words",
       /could not reach Alpine's mirror/.test(out) && !/REAL: add/.test(out) && /rc=1$/m.test(out), out);
+
+    // The page's own OSC after a change that worked, which starts the
+    // machine's sync at once (src/ui/screen.js, PAGE_OSC).
+    const SIGNAL = "\x1b]7701;installed\x07";
+    out = run("apk add nano", { configured: true, tty: true });
+    check("an install that worked tells the Shell's page, after apk's own output",
+      out === `REAL: add nano\n${SIGNAL}rc=0\n`, JSON.stringify(out));
+    for (const command of ["apk del nano", "apk upgrade", "apk fix"]) {
+      out = run(command, { configured: true, tty: true });
+      check(`so does ${command}, which changes the disk too`, out.includes(SIGNAL) && /rc=0$/m.test(out), JSON.stringify(out));
+    }
+    out = run("apk add missing", { configured: true, tty: true });
+    check("one that failed does not, and keeps apk's status", !out.includes(SIGNAL) && /rc=1$/m.test(out), JSON.stringify(out));
+    for (const command of ["apk info", "apk search nano", "apk update"]) {
+      out = run(command, { configured: true, tty: true });
+      check(`${command} changes nothing installed, and says nothing`, !out.includes(SIGNAL) && /rc=0$/m.test(out), JSON.stringify(out));
+    }
+    out = run("apk add nano", { configured: true });
+    check("nor into a pipe or the Console, which are not a terminal", !out.includes("\x1b"), JSON.stringify(out));
+    out = run("apk add python3", { tty: true });
+    check("the first install, through alpine-repos, tells it too",
+      /ALPINE-REPOS[\s\S]*REAL: add python3/.test(out) && out.includes(SIGNAL), JSON.stringify(out));
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }

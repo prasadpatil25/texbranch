@@ -451,6 +451,51 @@ function mockResponse(status, json, headers = {}) {
   check("commit messages are numbered", commits.every((r, i) => r.body.commit_message === `big (${i + 1}/2)`));
 }
 
+// An install's sync is a minute or more of uploads, and the page says how far
+// it is: each host tells commit()'s onUpload as the files' bytes go up, at no
+// cost in requests.
+console.log("\nupload progress");
+{
+  let blobs = 0;
+  const seen = mockFetch([
+    [/\/git\/blobs$/, () => ({ status: 201, json: { sha: "b" + (++blobs) } })],
+    [/\/git\/trees$/, () => ({ status: 201, json: { sha: "t" } })],
+    [/\/git\/commits$/, () => ({ status: 201, json: { sha: "c" } })],
+    [/\/git\/refs$/, () => ({ status: 201, json: {} })]
+  ]);
+  const host = createHost("github", { token: "t", owner: "o", repo: "r" });
+  const told = [];
+  const files = [1, 2, 3].map((i) => ({ path: `objects/0${i}`, bytes: enc.encode("x" + i) }));
+  files.push({ path: "project/main.tex", bytes: new Uint8Array(0), id: "kept", skipUpload: true });
+  const result = await host.commit({ branch: "m", message: "s", files, branchExists: false, onUpload: (p) => told.push(p) });
+  eq("github: from none of the blobs to all of them, a file carried by id not counted",
+     told, [{ done: 0, total: 3 }, { done: 1, total: 3 }, { done: 2, total: 3 }, { done: 3, total: 3 }]);
+  eq("and it costs no request", result.requests, seen.length);
+}
+{
+  const seen = mockFetch([[/\/repository\/commits$/, () => ({ status: 201, json: { id: "gl" + seen.length } })]]);
+  const host = createHost("gitlab", { token: "t", owner: "o", repo: "r", maxBodyBytes: 1024 * 1024 });
+  const chunk = () => ({ path: "objects/" + Math.random().toString(36).slice(2), bytes: new Uint8Array(300 * 1024) });
+  const told = [];
+  await host.commit({ branch: "m", message: "big", parent: "p", branchExists: true, removed: [{ path: "objects/old", id: "o" }],
+    files: [chunk(), chunk(), chunk(), chunk(), { path: "manifest.json", bytes: enc.encode("{}"), replaces: "old" }],
+    onUpload: (p) => told.push(p) });
+  eq("gitlab: a batch at a time, the deletion not counted", told, [{ done: 0, total: 5 }, { done: 2, total: 5 }, { done: 5, total: 5 }]);
+}
+{
+  const seen = mockFetch([
+    [/\/contents$/, () => ({ status: 201, json: { commit: { sha: "fj" + seen.length } } })],
+    [/\/repos\/o\/r$/, () => ({ json: { default_branch: "main", empty: false } })]
+  ]);
+  const host = createHost("forgejo", { token: "t", owner: "o", repo: "r", maxBodyBytes: 1024 * 1024 });
+  const chunk = (i) => ({ path: `objects/0${i}/x`, bytes: new Uint8Array(300 * 1024).fill(i), create: true });
+  const told = [];
+  await host.commit({ branch: "m", message: "big", parent: "p", branchExists: true, removed: [{ path: "objects/ee/a", id: "eea" }],
+    files: [chunk(1), chunk(2), chunk(3), chunk(4), { path: "manifest.json", bytes: enc.encode("{}"), replaces: "oldsha" }],
+    onUpload: (p) => told.push(p) });
+  eq("forgejo: the same", told, [{ done: 0, total: 5 }, { done: 2, total: 5 }, { done: 5, total: 5 }]);
+}
+
 // A user with no repository makes one from the projects page: private, with
 // a first commit, since a project's branch starts from an existing commit.
 console.log("\ncreating a repository");

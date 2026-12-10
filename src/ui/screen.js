@@ -78,6 +78,14 @@ function blankRow(cols, attr = PLAIN) {
   return { ch: new Array(cols).fill(" "), at: new Array(cols).fill(attr), wrapped: false };
 }
 
+/**
+ * The OSC number a program on the machine uses to tell the page something:
+ * ESC ] 7701 ; <words> BEL, drawn as nothing. A private number (xterm's run
+ * below 1000, and no terminal we know of uses it); any program may send it,
+ * so what it asks of the page must be harmless (a sync started early).
+ */
+export const PAGE_OSC = 7701;
+
 const GROUND = 0, ESCAPE = 1, CSI = 2, OSC = 3, STRING = 4, CHARSET = 5, HASH = 6;
 
 export class Screen {
@@ -89,12 +97,14 @@ export class Screen {
    * @param {(text: string) => void} [options.onReply] what the terminal
    *   answers a program's question with (where the cursor is, what it is):
    *   bytes to send back down the line
+   * @param {(words: string) => void} [options.onCommand] a PAGE_OSC sequence's words
    */
-  constructor({ rows = 24, cols = 80, scrollback = 1000, onReply = () => {} } = {}) {
+  constructor({ rows = 24, cols = 80, scrollback = 1000, onReply = () => {}, onCommand = () => {} } = {}) {
     this.rows = Math.max(1, rows);
     this.cols = Math.max(2, cols);
     this.maxScrollback = scrollback;
     this.onReply = onReply;
+    this.onCommand = onCommand;
     this.decoder = new TextDecoder("utf-8");
     /** Lines scrolled off the top of the main screen, oldest first. */
     this.scrollback = [];
@@ -235,6 +245,9 @@ export class Screen {
     if (this.state === OSC) {
       const match = /^(\d+);([\s\S]*)$/.exec(this.text);
       if (match && (match[1] === "0" || match[1] === "2")) this.title = match[2];
+      // The page's own: a program on the machine telling it something (the
+      // Shell's apk, that an install ended), drawn as nothing as every OSC is.
+      else if (match && match[1] === String(PAGE_OSC)) this.onCommand(match[2]);
     }
     this.text = "";
     this.state = GROUND;

@@ -302,7 +302,7 @@ export class ForgejoHost extends Host {
     return fromBase64(blob.content);
   }
 
-  async commit({ branch, message, files, removed = [], parent = null, orphan = false, branchExists }) {
+  async commit({ branch, message, files, removed = [], parent = null, orphan = false, branchExists, onUpload = null }) {
     const before = this.requestCount;
 
     if (orphan && !this.constructor.capabilities.orphanCommit) {
@@ -385,6 +385,11 @@ export class ForgejoHost extends Host {
       from = repo.defaultBranch;
     }
 
+    // Progress a batch at a time, in the files whose bytes it carries.
+    const carried = (batch) => batch.filter((o) => o.content !== undefined).length;
+    const total = operations.length;
+    let done = 0;
+    if (onUpload) onUpload({ done, total });
     let result = null;
     for (let i = 0; i < batches.length; i++) {
       const send = (files) => this.governed(() => this.request("POST", this.base("/contents"), { body: {
@@ -405,6 +410,7 @@ export class ForgejoHost extends Host {
         if (!left) throw err;
         if (left.length) result = await send(left);
       }
+      if (onUpload) onUpload({ done: done += carried(batches[i]), total });
       exists = true;
     }
     const sha = (result && result.commit && (result.commit.sha || result.commit.id)) || null;

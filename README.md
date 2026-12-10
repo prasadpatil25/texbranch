@@ -101,7 +101,9 @@ a workflow file in your repository after asking you.
   with Linux programs from Alpine's repositories: `apk add <package>` in
   the Shell, or File > Install a Linux command (the first install fetches
   Alpine's package lists; large packages take minutes in the emulated
-  machine, and are saved with the project), and an internet for it (on by
+  machine, and are saved with the project: uploading starts as soon as the
+  install ends, the status bar counts it, and the page asks before you leave
+  while it runs), and an internet for it (on by
   default, turned off per project in the settings) that reaches the web
   through the page. HTTP requests go through the browser's own fetch relay;
   HTTPS connections are tunneled through a WebSocket relay (src/net/tunnel.js)

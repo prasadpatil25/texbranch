@@ -246,5 +246,38 @@ console.log("\na project commit that did not land is tried again");
   eq("an edit meanwhile brings it forward to the short debounce", t.runs, [["project", 1000 + PROJECT_DELAY_MS]]);
 }
 
+// An install is tens of megabytes of disk: synced at once, not after two
+// idle minutes, when the tab was likelier to be closed first.
+console.log("\nan install syncs the machine at once");
+{
+  const t = planned();
+  t.planner.changed();
+  t.advance(1000);
+  t.planner.now();
+  eq("a full sync starts there and then, the pending project commit folded into it", t.runs, [["full", 1000]]);
+  check("the machine is owed until that sync lands", t.planner.machineOwed);
+  const mark = t.planner.captured();
+  t.planner.synced(mark);
+  eq("and once it has, nothing is left to run", [t.planner.machineOwed, t.pending()], [false, 0]);
+  t.advance(MACHINE_IDLE_MS * 2);
+  eq("no sync later for it", t.runs.length, 1);
+}
+{
+  // The page starts nothing without the lease, and a sync can fail: either
+  // way the idle timer is still armed, and tries again.
+  const t = planned();
+  t.planner.now();
+  t.advance(MACHINE_IDLE_MS);
+  eq("a sync that never landed is tried again after the idle stretch", t.runs, [["full", 0], ["full", MACHINE_IDLE_MS]]);
+}
+{
+  const t = planned();
+  t.planner.now();
+  const mark = t.planner.captured();
+  t.planner.changed();
+  t.planner.synced(mark);
+  check("a change after the sync read the disk is still owed", t.planner.machineOwed && t.pending() > 0);
+}
+
 console.log(`\n${passed} passed, ${failed} failed`);
 if (failed) { console.log("failures: " + failures.join("; ")); process.exit(1); }

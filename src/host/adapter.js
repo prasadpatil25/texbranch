@@ -194,6 +194,10 @@ export class Host {
    * @param {string|null} [options.expectedHead] for an orphan commit, the head the
    *   caller last saw; the forced move is refused (status 409, moved: true) if
    *   the branch no longer points there
+   * @param {(progress: {done: number, total: number}) => void} [options.onUpload]
+   *   told as the files whose bytes are sent go up (a blob a file on GitHub,
+   *   a batch at a time on the others), from done 0 to done = total; the page
+   *   shows a large machine sync's progress with it. It costs no request.
    * @returns {Promise<{commit: string, requests: number}>}
    */
   async commit() { throw new Error("not implemented"); }

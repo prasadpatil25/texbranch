@@ -537,9 +537,11 @@ export class GitHubHost extends Host {
     );
   }
 
-  async _commit({ branch, message, files, removed = [], parent = null, orphan = false, branchExists, expectedHead = null }) {
+  async _commit({ branch, message, files, removed = [], parent = null, orphan = false, branchExists, expectedHead = null, onUpload = null }) {
     const before = this.requestCount;
     const toUpload = files.filter((f) => !f.skipUpload);
+    let uploaded = 0;
+    if (onUpload) onUpload({ done: 0, total: toUpload.length });
 
     await this.governedAll(
       toUpload.map((file) => async () => {
@@ -552,6 +554,7 @@ export class GitHubHost extends Host {
           );
         }
         file.id = result.sha;
+        if (onUpload) onUpload({ done: ++uploaded, total: toUpload.length });
         return result.sha;
       })
     );

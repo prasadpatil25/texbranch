@@ -68,14 +68,34 @@ const FUNCTION_NUMBERS = { F5: 15, F6: 17, F7: 18, F8: 19, F9: 20, F10: 21, F11:
  * decide whether to prevent the browser's own handling. A key we do not send
  * should keep working as a browser shortcut.
  *
+ * Modifiers on a key that sends a sequence ride inside it, xterm's way:
+ * ESC [ 1 ; m x for the arrows, Home and End, ESC [ n ; m ~ for the numbered
+ * keys, where m is 1 + Shift + 2 Alt + 4 Ctrl. Ctrl+Left is ESC [ 1 ; 5 D,
+ * which the machine's line editor (busybox, libbb/read_key.c) reads as a
+ * word to the left, as vim and nano do; Ctrl with any key but a letter sent
+ * nothing, and Alt+arrow sent an escape before the plain sequence, which
+ * busybox does not read. A sequence busybox does not know it drops whole
+ * (read_key()'s "pretend there was no key pressed"), so a modified key no
+ * program asked for types nothing at the prompt.
+ *
+ * Two keys depend on where they land, since no sequence of their own is
+ * read at a shell prompt: Ctrl+Backspace and Ctrl+Delete are the line
+ * editor's word deletions there (ESC DEL and ESC d, Alt+Backspace and Alt+D
+ * in busybox and readline alike), and xterm's ^H and ESC [ 3 ; 5 ~ on the
+ * second screen, where a full-screen program reads keys its own way (ESC
+ * there would leave vim's insert mode). Ctrl+W, the word erase they stand
+ * in for, never arrives: the browser keeps it, as it keeps Ctrl+T and Ctrl+N.
+ *
  * @param {Object} event a KeyboardEvent, or anything with the same fields
  * @param {Object} [mode] what the far side asked of the keys
  * @param {boolean} [mode.appCursor] application cursor keys (DECCKM): the
  *   arrows, Home and End as ESC O x, not ESC [ x. A full-screen program (vi,
  *   less) turns it on and reads the other form as Escape and a letter.
+ * @param {boolean} [mode.fullScreen] the second screen is shown: a
+ *   full-screen program has the keys, not the shell's line editor
  * @returns {number[]|null}
  */
-export function keyToBytes(event, { appCursor = false } = {}) {
+export function keyToBytes(event, { appCursor = false, fullScreen = false } = {}) {
   const { key, ctrlKey, altKey, metaKey, shiftKey } = event;
   // Not every keydown names a key: Chrome sends some with none at all (its
   // autofill, an input method), and reading one as text threw "key is not
@@ -87,45 +107,73 @@ export function keyToBytes(event, { appCursor = false } = {}) {
   // is why real ones bind copy to ctrl-shift-c.
   if (metaKey) return null;
 
-  if (ctrlKey && !altKey) {
-    // Control characters are the letter with the top three bits cleared, which
-    // is what makes ctrl-c 0x03 and ctrl-d 0x04.
-    if (key.length === 1) {
-      const upper = key.toUpperCase();
-      const code = upper.charCodeAt(0);
-      if (code >= 0x40 && code <= 0x5f) return [code & 0x1f];
-      // ctrl-space sends NUL, which programs read as a null byte.
-      if (key === " ") return [0x00];
-    }
-    if (key === "[") return [ESC];
-    return null;
+  // AltGr, which types @ { [ ] } \ on many European keyboards, reaches the
+  // page as Ctrl+Alt on Windows; the key is the character it typed, and read
+  // as Ctrl+Alt+@ it sent ESC NUL.
+  const single = [...key].length === 1;
+  if (single && typeof event.getModifierState === "function" && event.getModifierState("AltGraph")) return utf8(key);
+
+  const mod = 1 + (shiftKey ? 1 : 0) + (altKey ? 2 : 0) + (ctrlKey ? 4 : 0);
+  const word = ctrlKey && !altKey && !shiftKey;
+  if (key === "Backspace") {
+    if (word) return fullScreen ? [0x08] : [ESC, 0x7f];
+    return altKey ? [ESC, 0x7f] : [0x7f];
+  }
+  if (key === "Delete" && word && !fullScreen) return [ESC, 0x64];
+  if (CSI[key]) {
+    const final = CSI[key].charCodeAt(0);
+    if (mod === 1) return [ESC, appCursor ? 0x4f : 0x5b, final];
+    return [ESC, 0x5b, 0x31, 0x3b, ...ascii(mod), final];
+  }
+  if (TILDE[key]) return [ESC, 0x5b, TILDE[key].charCodeAt(0), ...(mod > 1 ? [0x3b, ...ascii(mod)] : []), 0x7e];
+  if (key in FUNCTION) {
+    if (FUNCTION[key]) return mod === 1 ? [...FUNCTION[key]] : [ESC, 0x5b, 0x31, 0x3b, ...ascii(mod), FUNCTION[key][2]];
+    return [ESC, 0x5b, ...ascii(FUNCTION_NUMBERS[key]), ...(mod > 1 ? [0x3b, ...ascii(mod)] : []), 0x7e];
+  }
+
+  if (ctrlKey) {
+    const code = single ? control(key) : null;
+    if (code === null) return null;
+    return altKey ? [ESC, code] : [code];
   }
 
   if (altKey) {
     // Alt sends the key prefixed by escape, which is how meta has always been
     // carried over a byte stream.
-    const inner = keyToBytes({ ...event, altKey: false }, { appCursor });
+    const inner = keyToBytes({ key, shiftKey }, { appCursor, fullScreen });
     return inner ? [ESC, ...inner] : null;
   }
 
   // Shift+Tab is back-tab, which completion menus and forms step back with.
   if (key === "Tab" && shiftKey) return [ESC, 0x5b, 0x5a];
   if (SIMPLE[key]) return [...SIMPLE[key]];
-  if (CSI[key]) return [ESC, appCursor ? 0x4f : 0x5b, CSI[key].charCodeAt(0)];
-  if (TILDE[key]) return [ESC, 0x5b, TILDE[key].charCodeAt(0), 0x7e];
-  if (key in FUNCTION) {
-    if (FUNCTION[key]) return [...FUNCTION[key]];
-    const n = String(FUNCTION_NUMBERS[key]);
-    return [ESC, 0x5b, ...[...n].map((c) => c.charCodeAt(0)), 0x7e];
-  }
 
   // A single printable character, which for anything outside ASCII is several
   // bytes. Keys like "Shift" and "CapsLock" arrive with multi-character names
   // and are not text.
-  if ([...key].length === 1) return [...new TextEncoder().encode(key)];
+  if (single) return utf8(key);
 
   return null;
 }
+
+/**
+ * The control character Ctrl and a key send, or null for none. A control
+ * character is the key with its top three bits cleared, which is what makes
+ * ctrl-c 0x03 and ctrl-d 0x04, over @, the letters and [ \ ] ^ _. Ctrl-space
+ * is NUL as Ctrl-@ is, Ctrl-/ the 0x1f of Ctrl-_ (undo, where a program has
+ * it), and Ctrl-? DEL. Ctrl with a digit, - or = is the browser's (its tabs
+ * and its zoom), and is left to it.
+ */
+function control(key) {
+  if (key === " ") return 0x00;
+  if (key === "/") return 0x1f;
+  if (key === "?") return 0x7f;
+  const code = key.toUpperCase().charCodeAt(0);
+  return code >= 0x40 && code <= 0x5f ? code & 0x1f : null;
+}
+
+const utf8 = (text) => [...new TextEncoder().encode(text)];
+const ascii = (n) => [...String(n)].map((c) => c.charCodeAt(0));
 
 /**
  * Bytes for pasted or typed text.

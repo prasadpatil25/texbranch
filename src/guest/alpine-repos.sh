@@ -7,9 +7,10 @@
 #   alpine-repos        write the list and run apk update
 #   alpine-repos --off  back to the disk's files only
 #
-# Reaching the mirror needs the machine's internet (the switch beside the
-# terminal): apk fetches over https://, which goes through the page's relay
-# with TLS end to end. Measured on the machine: apk update 76-86 s, and
+# Reaching the mirror needs the machine's internet (on unless turned off in
+# the settings): apk fetches over https://, which goes through the page's
+# relay with TLS end to end. The Shell's apk (apk.sh) runs this by itself
+# the first time a package is asked for. Measured on the machine: apk update 76-86 s, and
 # `apk add python3` 7.5 minutes; what it installs is on the disk, so the
 # next sync carries it to the branch. Written by the page into the tmpfs
 # over the chroot's /run (app/tex.js, SHELL_TOOLS), as latex-rain is.
@@ -56,7 +57,7 @@ if apk update; then
   echo "A large package takes minutes here, and the next sync uploads it to the branch."
 else
   echo
-  echo "apk could not reach Alpine's mirror. Turn on the machine's internet (the Internet"
-  echo "switch beside the terminal, or the bar above it), then run: apk update"
+  echo "apk could not reach Alpine's mirror. Turn on the machine's internet (the settings,"
+  echo "or the bar above the terminal), then run: apk update"
   exit 1
 fi

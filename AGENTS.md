@@ -27,9 +27,10 @@ src/host/         adapter.js (the Host contract + capabilities), github.js,
 src/device/       the five-operation device contract + memory.js and nbd.js;
                   prefetch.js (fetching the image's first reads ahead)
 src/guest/        driving a guest shell: runner, control (client), fs, alpine, net;
-                  latex-rain.sh, the terminal's game, and alpine-repos.sh, apk
-                  pointed at Alpine's repositories (busybox ash, put on the
-                  shell's PATH in memory by the page)
+                  latex-rain.sh, the terminal's game, alpine-repos.sh, apk
+                  pointed at Alpine's repositories, and apk.sh, the Shell's
+                  apk, which runs alpine-repos the first time (busybox ash,
+                  put on the shell's PATH in memory by the page)
 src/net/          the tab's TCP/IP stack and the allowlisted outbound gateway
                   (the older app's); bridge.js, the TeX machine's internet
 src/tex/           project.js (the project lane), merge.js (the three-way
@@ -214,7 +215,7 @@ Get-ChildItem src/test*.mjs | ForEach-Object { node $_.FullName }   # all of the
 Each prints `N passed, 0 failed` and exits non-zero on failure. There is no
 shared test library: each file defines its own `check(name, ok, detail)` /
 `eq` / `same` helpers and a header comment saying why the suite exists. Follow
-that shape when adding one. Current state: 66 suites, 4933 assertions, no
+that shape when adding one. Current state: 67 suites, 4943 assertions, no
 network, no tokens (`test-fake-github.mjs` self-skips with a reason when there
 is no POSIX shell; `test-tex-xz.mjs` compares with the system's `xz` -- Git
 Bash has one, PowerShell's PATH usually not -- and without it runs 5 of its
@@ -222,6 +223,8 @@ Bash has one, PowerShell's PATH usually not -- and without it runs 5 of its
 `test-tex-biber.mjs` drives a fake worker, and runs the worker script once on
 BusyTeX's real biber when its assets are beside the image -- five of the
 count, skipped with a reason without them;
+`test-guest-apk.mjs` runs the Shell's apk through a POSIX shell, Git's
+`sh.exe` when none is on the PATH, skipping without one;
 `test-tex-busytex.mjs` plays BusyTeX's pass loop over a fake filesystem;
 `test-tex-zip.mjs` reads its archives back with a reader of its own, and with
 the host's tar where that reads zips -- Windows' does).
@@ -600,8 +603,12 @@ the page's emulator): a command left to the stopped machine held
 not caught. The page also builds the emulator with `disable_speaker`: v86's
 `destroy()` closes the speaker's AudioContext, and a stopped machine's page
 then reported "AudioContext is closed". **The machine has an internet,
-off by default** (`src/net/bridge.js`, the Internet switch beside the
-terminal's input, kept per project in this browser, `tex.internet`). A
+on by default** (`src/net/bridge.js`; the switch is in editor.html's
+settings, `#internetSlot`, and beside the classic page's terminal input;
+the projects turned off are kept in this browser, `tex.internetOff`). It
+was off by default, ticked per project (`tex.internet`, no longer read),
+and every `apk add` or `wget` failed until the box was found; the owner
+chose on, the projects opened being one's own and collaborators'. A
 page cannot open a socket, so it is v86's own "fetch" relay: the adapter
 answers the guest's ARP and DNS in the page (every name one address),
 takes its port-80 connections, and makes each HTTP request a `fetch()`
@@ -701,7 +708,20 @@ https:// reaches it, through the relay with TLS end to end. Measured on the
 machine through the dev relay: `apk update` 45-86 s, one or two relay
 connections a command; `apk add python3` (nine packages) 447 s, and Python
 ran; `apk add nano` seconds. What apk installs is on the disk, so the next
-sync uploads it to the branch.
+sync uploads it to the branch. **The Shell's `apk` is the page's**
+(`src/guest/apk.sh`, first on the PATH, `/sbin/apk` behind it): the
+first command that needs package lists (add, update, search, ...) with no
+repository configured runs alpine-repos itself, then the command, so
+`apk add python3` just works; a package given as a file, `del` and
+`info` go straight through. **editor.html's File menu types commands into
+the Shell** (`runInShell()`, "rrd-shell-run"): Install a Linux command…
+(a dialog of package names, `apk add` typed) and Play LaTeX rain. It starts
+the machine when it is off, waits for the prompt, and refuses to type into
+a program that is running (vi, an install), saying so; a machine without
+the Shell's port runs an install in the Console. **Install TeX on this
+machine is hidden while disabled**: every image carries TeX, so it was a
+greyed item that explained nothing; it shows on a machine without TeX,
+the one case where it runs.
 On guest/init's own addresses (`LINK`), so the guest
 needs no DHCP; the chroot's resolver line is written before the first
 terminal command of a boot, switch on or off (off, a name that resolves
@@ -715,9 +735,10 @@ offers the switch** in a bar above the terminal's input (`offerInternet()`):
 "The machine tried to reach <site>", with Turn on the internet and Not now
 (no more asks that session). An `https://` site is named from the
 ClientHello, which the tunnel now reads before closing an off connection
-(`acceptTunnel()`; still no relay, socket or sign-in). Off stays the
-default: a shared project's script runs in the machine of whoever opens it,
-and with the internet on it could send the project anywhere over https.
+(`acceptTunnel()`; still no relay, socket or sign-in). The risk on is
+real and accepted: a shared project's script runs in the machine of
+whoever opens it, and could send the project anywhere over https; the
+README says to turn it off for projects one does not trust.
 It fetches `http://` as `https://` (the request ends in the page, so the
 browser makes the secure connection), refuses this computer from a
 deployed page (a shared project's script must not reach the services of
@@ -786,7 +807,12 @@ markup, so tex.html is unchanged. **The rail is the way to the file tree
 and the bottom panel**: collapsed, each takes no room in editor.html (the
 tree's column is 0 by an `!important` rule over tex.js's inline
 `--sidebar-w`, the tree kept a hidden grid item; the folded panel is not
-displayed), where tex.html keeps both strips for their toggles. **Below
+displayed), where tex.html keeps both strips for their toggles. **The
+tree and the outline fold as VS Code's sections do** (`applyFolds()` in
+editor-shell.js, this browser's `editor.sidebarFolds`): a chevron on each
+header folds it to the header, the other takes the height, and with both
+open a grip between them sets the outline's height (a double click gives
+it back). The rail's collapse of the whole sidebar is apart from it. **Below
 820px one pane fills the window**, the file tree, the editor or the PDF,
 chosen from a bar along the bottom (`#paneBar`, `setPane()` in
 editor-shell.js, kept on `main` as `data-pane`, which wider windows
@@ -1707,7 +1733,8 @@ node tools/smoke-projects.mjs --busytex # plus BusyTeX loaded twice in one profi
 node tools/smoke-projects.mjs --remote-assets  # the large files from another origin, as a static deployment fetches them
 node tools/smoke-projects.mjs --https          # plus the machine's https:// through the dev relay to api.github.com (needs the internet)
                                                # (every run types into the terminal's Shell: a command, a file reaching the tree, Ctrl+C, the port's size,
-                                               #  its colours in both themes, the internet bar, a game of latex-rain, alpine-repos with the internet off)
+                                               #  its colours in both themes, the internet bar, a game of latex-rain, alpine-repos with the internet off,
+                                               #  File > Install a Linux command and Play LaTeX rain)
 node tools/stage-assets.mjs [--out dir]  # the asset host's tree (parts as .img.zst); lists it without --out
 node tools/actions-spike.mjs [--source cache] [--rounds 3] [--only etsii,inria] [--clean]  # GitHub builds of texs/ samples on RRD_REPO, timed; later rounds edit and rebuild one branch (spends Actions minutes)
 node tools/xz-corpus.mjs [--limit N]  # every mirror container through src/tex/xz.js against xz -d, byte for byte

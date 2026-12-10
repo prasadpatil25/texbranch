@@ -967,6 +967,43 @@ async function run() {
   await click('[data-rail="files"]');
   await sleep(300);
   record("and brings it back", await page(`!document.getElementById("sidebar").classList.contains("collapsed") && document.getElementById("sidebar").getBoundingClientRect().width > 100`));
+  // The tree and the outline fold as VS Code's sections do.
+  const sections = `(() => { const h = (id) => Math.round(document.getElementById(id).getBoundingClientRect().height);
+    return { tree: h("filetree"), outline: h("outline"), pane: h("outlinePane"), sidebar: h("sidebar"),
+      treeOpen: document.getElementById("treeFold").getAttribute("aria-expanded"), outlineOpen: document.getElementById("outlineFold").getAttribute("aria-expanded") }; })()`;
+  const unfolded = await page(sections);
+  await click("#outlineFold");
+  const outlineFolded = await page(sections);
+  record("the outline's chevron folds it to its header, and the tree takes the height",
+    outlineFolded.outline === 0 && outlineFolded.pane <= 40 && outlineFolded.tree > unfolded.tree && outlineFolded.outlineOpen === "false",
+    JSON.stringify({ unfolded, outlineFolded }));
+  await click("#treeFold");
+  const bothFolded = await page(sections);
+  record("the tree's folds it too: both headers alone", bothFolded.tree === 0 && bothFolded.outline === 0 && bothFolded.treeOpen === "false",
+    JSON.stringify(bothFolded));
+  await click("#outlineFold");
+  const outlineOnly = await page(sections);
+  record("the outline open alone takes the sidebar's height", outlineOnly.tree === 0 && outlineOnly.pane > outlineOnly.sidebar - 80,
+    JSON.stringify(outlineOnly));
+  await click("#treeFold");
+  record("both open again as they were", JSON.stringify(await page(sections)) === JSON.stringify(unfolded),
+    JSON.stringify({ unfolded, now: await page(sections) }));
+  // The grip between them shares the height, kept in this browser; a double click gives it back.
+  const grip = await page(`(() => { const r = document.getElementById("outlineGrip").getBoundingClientRect(); return { x: r.x + r.width / 2, y: r.y + r.height / 2 }; })()`);
+  await send("Input.dispatchMouseEvent", { type: "mousePressed", x: grip.x, y: grip.y, button: "left", clickCount: 1 });
+  for (let step = 1; step <= 5; step++) await send("Input.dispatchMouseEvent", { type: "mouseMoved", x: grip.x, y: grip.y - step * 20, button: "left", buttons: 1 });
+  await send("Input.dispatchMouseEvent", { type: "mouseReleased", x: grip.x, y: grip.y - 100, button: "left", clickCount: 1 });
+  await sleep(200);
+  const dragged = await page(sections);
+  const kept = await page(`(JSON.parse(localStorage.getItem("editor.sidebarFolds") || "{}") || {}).outlineHeight || 0`);
+  record("dragging the grip between them moves the share, and it is kept",
+    Math.abs(dragged.pane - (unfolded.pane + 100)) <= 3 && Math.abs(kept - dragged.pane) <= 1, JSON.stringify({ unfolded: unfolded.pane, dragged: dragged.pane, kept }));
+  await page(`document.getElementById("outlineGrip").dispatchEvent(new MouseEvent("dblclick", { bubbles: true })); true`);
+  record("and a double click on it gives the outline its own height back", (await page(sections)).pane === unfolded.pane,
+    JSON.stringify({ unfolded: unfolded.pane, now: (await page(sections)).pane }));
+  await contrastIn("the sidebar's sections", { root: "#sidebar" });
+  record("Install TeX on this machine is not in the File menu while it cannot run",
+    await page(`document.getElementById("provision").disabled === (getComputedStyle(document.getElementById("provision")).display === "none")`));
   // The bottom panel, likewise: folded, it takes no room; the rail opens it.
   await click('[data-rail="term"]');
   await sleep(300);
@@ -1937,8 +1974,12 @@ async function branchSessionSection(branch) {
     record("the chosen of Shell and Console looks chosen", chosen[0] === "true:600" && /^false:(400|normal)$/.test(chosen[1]), chosen.join(" "));
     await contrastIn("the terminal's row", { root: "#termrow" });
 
-    // The internet is off by default; a site asked for offers the switch
-    // where the command was typed, naming it.
+    // The internet is on by default, its switch in the settings; turned
+    // off, a site asked for offers the switch where the command was typed,
+    // naming it.
+    record("the machine's internet is on by default, its switch in the settings and not beside the terminal",
+      await page(`(() => { const b = document.getElementById("internetOn");
+        return !!b && b.checked && !!b.closest(".menu-pop") && !b.closest("#termrow"); })()`));
     await page(`(() => { const b = document.getElementById("internetOn"); if (b && b.checked) b.click(); return true; })()`);
     await type("wget -q -O /dev/null http://example.com/; echo wget-$?");
     const offered = await waitFor("the internet bar", `(() => { const b = document.getElementById("internetbar");
@@ -1986,6 +2027,39 @@ async function branchSessionSection(branch) {
     record("and --off gives the disk's own setting back",
       await waitFor("alpine-repos --off", `/files only again[\\s\\S]*no repository is configured/.test(${grid})`, 20000),
       (await page(grid)).slice(-200));
+    // File > Install a Linux command…: a dialog, then `apk add` typed into
+    // the Shell, whose apk (src/guest/apk.sh) sets up Alpine's repositories
+    // first; the internet is still off here, so that is where it stops.
+    await type("clear");
+    await click("#installCommand");
+    record("Install a Linux command opens its dialog, the package's field focused",
+      await page(`document.getElementById("apkDialog").open && document.activeElement === document.getElementById("apkName")`));
+    await contrastIn("the Install a Linux command dialog", { root: "#apkDialog" });
+    await page(`document.getElementById("apkName").value = "rm -rf /"; document.getElementById("apkInstall").click(); true`);
+    record("a name that is not a package's is refused there, with why",
+      await page(`document.getElementById("apkDialog").open && !document.getElementById("apkMsg").hidden`));
+    await click('#apkPicks [data-pkg="nano"]');
+    record("a pick fills the field", await page(`document.getElementById("apkName").value === "nano"`));
+    await click("#apkInstall");
+    // The panel is a few rows: what scrolled off is in the view's scrollback.
+    const shown = `(document.getElementById("shellView").querySelector(".sh-back").innerText + "\\n" + ${grid})`;
+    record("Install types apk add into the Shell, whose apk sets up Alpine's repositories first",
+      await waitFor("apk add nano", `/apk add nano[\\s\\S]*setting up Alpine's repositories first[\\s\\S]*could not reach Alpine/.test(${shown})`, 120000),
+      (await page(shown)).slice(-400));
+    await waitFor("the prompt again", `/could not reach[\\s\\S]*machine:\\/project# *$/m.test(${shown})`, 20000);
+    await type("alpine-repos --off");
+    await waitFor("alpine-repos --off", `/files only again/.test(${grid})`, 20000);
+    // File > Play LaTeX rain: the game, typed into the Shell.
+    await type("clear");
+    await click("#playRain");
+    const rained = await waitFor("latex-rain from the menu", `/misses \\d\\/3|needs a terminal/.test(${grid})`, 20000);
+    record("Play LaTeX rain starts the game in the Shell", rained, (await page(grid)).slice(0, 160));
+    if (/misses \d\/3/.test(await page(grid))) {
+      await key("Escape");
+      await waitFor("game over", `${grid}.includes("game over")`, 10000);
+      await key("x");
+      await waitFor("the prompt", `/machine:\\/project# *$/m.test(${grid})`, 10000);
+    }
     await click("#termModeConsole");
     record("the Console is the line box again", await page(`getComputedStyle(document.getElementById("termInput")).display !== "none" &&
       getComputedStyle(document.getElementById("shellView")).display === "none"`));
@@ -2055,8 +2129,12 @@ async function branchSessionSection(branch) {
   };
   const said = (marker, ms = 60000) => waitFor(marker, `document.getElementById("term").textContent.includes(${JSON.stringify(marker)})`, ms);
   const served = `http://${PORT}.external/AGENTS.md`;
-  record("the Internet switch is beside the terminal, off for a project by default",
-    await page(`!!document.getElementById("internetOn") && document.getElementById("internetOn").checked === false`));
+  // The Shell's checks above turned it off for this project, which this
+  // browser keeps; without them it is on, the default, and is turned off here.
+  const offList = `JSON.parse(localStorage.getItem("tex.internetOff") || "[]").some((k) => k.endsWith("#" + ${JSON.stringify(branch)}))`;
+  await page(`(() => { const b = document.getElementById("internetOn"); if (b && b.checked) b.click(); return true; })()`);
+  record("the Internet switch, turned off, is kept off for this project in this browser",
+    await page(`!!document.getElementById("internetOn") && document.getElementById("internetOn").checked === false && ${offList}`));
   await term(`wget -q -O /dev/null ${served} && echo "net-leaked-$((1+1))" || echo "net-off-$((3+4))"`);
   // The first command after the restart waits out the guest's background work (the probe, the warm-up's formats).
   record("off, a request of the machine's is refused in the tab", await said("net-off-7", 180000) &&
@@ -2095,10 +2173,9 @@ async function branchSessionSection(branch) {
     record("and the page says where it went", /internet: api\.github\.com:443 through the relay/.test(await consoleText()));
     relayProc.kill();
   }
-  record("the switch is kept for this project in this browser",
-    await page(`JSON.parse(localStorage.getItem("tex.internet") || "[]").some((k) => k.endsWith("#" + ${JSON.stringify(branch)}))`));
+  record("turned on again, the project is no longer among those kept off", await page(`!${offList}`));
   await click("#internetOn");
-  record("and turned off, forgotten", await page(`!JSON.parse(localStorage.getItem("tex.internet") || "[]").some((k) => k.endsWith("#" + ${JSON.stringify(branch)}))`));
+  record("and off once more, kept off", await page(offList));
   await term(`wget -q -O /dev/null https://api.github.com/zen && echo "https-leaked-$((3+4))" || echo "https-off-$((4+4))"`);
   record("off, https:// is refused in the tab too", await said("https-off-8", 120000) &&
     /internet: the machine asked for https:\/\/api\.github\.com, and its internet is off/.test(await consoleText()) &&

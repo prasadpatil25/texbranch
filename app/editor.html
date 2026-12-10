@@ -346,12 +346,38 @@ main.only-editor #editorGrip, main.only-pdf #editorGrip { display: none; }
 #sidebarGrip:hover { background: var(--accent-soft); }
 #sidebar.collapsed .head { padding: 0 4px; justify-content: center; }
 #sidebar.collapsed #sidebarTitle, #sidebar.collapsed .head .icon, #sidebar.collapsed .head .spacer,
-#sidebar.collapsed #filetree, #sidebar.collapsed #sidebarGrip, #sidebar.collapsed #outlinePane { display: none; }
-#outlinePane { border-top: 1px solid var(--rule); max-height: 40%; display: flex; flex-direction: column; min-height: 0; }
+#sidebar.collapsed #filetree, #sidebar.collapsed #sidebarGrip, #sidebar.collapsed #outlinePane, #sidebar.collapsed #treeFold { display: none; }
+#outlinePane { position: relative; border-top: 1px solid var(--rule); max-height: 40%; display: flex; flex-direction: column; min-height: 0; }
 #outlinePane .outline-head {
-  display: flex; align-items: center; gap: 6px; height: 32px; padding: 0 10px; flex: none;
-  font-weight: 600; color: var(--ink); font-size: 12.5px;
+  display: flex; align-items: center; gap: 6px; height: 32px; padding: 0 8px; flex: none;
+  font-weight: 600; color: var(--ink); font-size: 12.5px; width: 100%;
 }
+/* The tree and the outline fold as VS Code's sections do (editor-shell.js
+   applyFolds()): a chevron on each header, a folded section its header
+   alone, the open one taking the height, and a grip between them when both
+   are open. */
+.sec-fold {
+  display: inline-flex; align-items: center; gap: 4px; min-width: 0; border: 0; background: transparent;
+  padding: 2px 6px 2px 2px; border-radius: 4px; color: var(--ink); font: inherit; font-weight: 600; text-align: left; cursor: pointer;
+}
+.sec-fold:hover { background: var(--surface-2); }
+.sec-fold .chev { width: 14px; height: 14px; flex: none; fill: none; stroke: var(--ink-2); stroke-width: 2.2; stroke-linecap: round; stroke-linejoin: round; transform: rotate(90deg); transition: transform .12s; }
+.sec-fold[aria-expanded="false"] .chev { transform: none; }
+.sec-fold > span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+#sidebar.tree-folded #filetree, #sidebar.outline-folded #outline { display: none; }
+#sidebar.tree-folded #outlinePane { flex: 1; max-height: none; height: auto !important; }
+#sidebar.outline-folded #outlinePane { flex: none; max-height: none; height: auto !important; }
+#sidebar.tree-folded #filetree + #outlinePane { border-top: 1px solid var(--rule); }
+#outlineGrip { position: absolute; left: 0; right: 0; top: -3px; height: 6px; cursor: ns-resize; z-index: 3; }
+#outlineGrip:hover, #outlineGrip.dragging { background: var(--accent-soft); }
+#sidebar.tree-folded #outlineGrip, #sidebar.outline-folded #outlineGrip { display: none; }
+/* Install TeX does something only on a machine without TeX: hidden while it cannot. */
+.menu-pop > #provision:disabled { display: none; }
+#apkDialog { width: min(520px, calc(100vw - 32px)); }
+#apkDialog form { text-align: left; }
+.apk-picks { display: flex; flex-wrap: wrap; gap: 6px; margin: 8px 0; }
+.apk-picks button { font-size: 12px; padding: 3px 9px; }
+#apkDialog code { font-size: 12px; }
 #outline { overflow: auto; padding: 0 0 8px; min-height: 0; }
 #outline .empty { padding: 4px 12px; color: var(--ink-3); font-size: 12px; }
 #outline .outline-row { display: flex; align-items: center; padding-left: calc(6px + var(--depth, 0) * 12px); }
@@ -928,6 +954,8 @@ dialog form { text-align: right; margin-top: 8px; }
         <button data-proxy="history">History</button>
         <button id="wordCount" disabled title="Count the words of the main document and the files it includes, the way texcount reports them">Word count</button>
         <hr>
+        <button id="installCommand" type="button" title="Install a Linux program (Python, gnuplot, Git, ...) from Alpine's packages, in the terminal's Shell">Install a Linux command…</button>
+        <button id="playRain" type="button" title="latex-rain: LaTeX commands fall; type each before it lands. In the terminal's Shell; Esc ends it.">Play LaTeX rain</button>
         <button id="provision" disabled title="Puts Alpine and the TeX distribution on the disk. Once per machine; every later session restores it from the branch.">Install TeX on this machine</button>
         <hr>
         <button id="switch" disabled title="Sync, close this machine and go back to your projects.">Close project</button>
@@ -1043,6 +1071,9 @@ dialog form { text-align: right; margin-top: 8px; }
         <button id="busytexKeep" type="button" title="Ask the browser not to clear this site's storage when the disk runs low. Chrome decides by itself; Firefox asks you.">Keep it in this browser</button>
         <button id="busytexClear" type="button" title="Forget BusyTeX's copy (about 400 MB). The next compile in the tab downloads it again.">Clear BusyTeX's copy</button>
         <hr>
+        <div class="group">The machine</div>
+        <div id="internetSlot"></div>
+        <hr>
         <div class="group">Suggest fix</div>
         <div class="storeline" id="aiLine">Off: choose a model to ask about errors.</div>
         <button id="aiSettingsBtn" type="button" title="Choose the model that &quot;Suggest fix&quot; asks: Chrome's built-in one, or a provider with your own key.">Choose a model…</button>
@@ -1057,18 +1088,19 @@ dialog form { text-align: right; margin-top: 8px; }
       <main>
         <aside class="pane" id="sidebar">
           <div class="head">
-            <button class="rail-toggle" id="sidebarToggle" title="Collapse the file tree"></button>
-            <span id="sidebarTitle">File tree</span>
+            <button class="sec-fold" id="treeFold" type="button" aria-expanded="true" aria-controls="filetree" title="Fold the file tree"><svg class="chev" viewBox="0 0 24 24" aria-hidden="true"><path d="M9 6l6 6-6 6"/></svg><span id="sidebarTitle">File tree</span></button>
             <span class="spacer"></span>
             <button class="icon" id="newFile" disabled title="New file. A path with folders (chapters/intro.tex) creates them too."><svg class="i" viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></svg></button>
             <button class="icon" id="uploadFiles" disabled title="Upload files; a .zip (an Overleaf project, a template) can be unpacked. Files dropped on the tree land where they are dropped."><svg class="i" viewBox="0 0 24 24"><path d="M12 16V4M7 9l5-5 5 5M5 20h14"/></svg></button>
             <input type="file" id="uploadFilesInput" multiple hidden>
             <button class="icon" id="addFiles" disabled title="Upload a folder of sources; its tree is kept."><svg class="i" viewBox="0 0 24 24"><path d="M3 6h6l2 2h10v11H3z"/></svg></button>
             <input type="file" id="addFilesInput" webkitdirectory multiple hidden>
+            <button class="rail-toggle" id="sidebarToggle" title="Collapse the file tree"></button>
           </div>
           <div id="filetree"></div>
           <div id="outlinePane">
-            <div class="outline-head">File outline</div>
+            <div id="outlineGrip" title="Drag to share the height between the file tree and the outline"></div>
+            <button class="outline-head sec-fold" id="outlineFold" type="button" aria-expanded="true" aria-controls="outline" title="Fold the file outline"><svg class="chev" viewBox="0 0 24 24" aria-hidden="true"><path d="M9 6l6 6-6 6"/></svg><span>File outline</span></button>
             <div id="outline"><div class="empty">Sections of the open file appear here.</div></div>
           </div>
           <div id="sidebarGrip" title="Drag to resize the file tree"></div>
@@ -1349,6 +1381,31 @@ dialog form { text-align: right; margin-top: 8px; }
       <span class="spacer"></span>
       <button value="cancel" formnovalidate>Cancel</button>
       <button value="save" id="aiSave">Save</button>
+    </div>
+  </form>
+</dialog>
+<dialog id="apkDialog">
+  <h3>Install a Linux command</h3>
+  <p class="ai-note">Installs a package from Alpine Linux on this project's machine, in the terminal's Shell, where you can watch it. The first install fetches Alpine's package lists (about a minute). What is installed is on the machine's disk and syncs to the branch with it; large packages take minutes on the machine's emulated processor.</p>
+  <form id="apkForm" method="dialog">
+    <div class="ai-row"><label for="apkName">Packages</label><input id="apkName" type="text" spellcheck="false" autocomplete="off" placeholder="python3"></div>
+    <div class="apk-picks" id="apkPicks">
+      <button type="button" data-pkg="python3 py3-pip">Python 3</button>
+      <button type="button" data-pkg="py3-numpy py3-matplotlib">NumPy and Matplotlib</button>
+      <button type="button" data-pkg="gnuplot">gnuplot</button>
+      <button type="button" data-pkg="graphviz">Graphviz</button>
+      <button type="button" data-pkg="imagemagick">ImageMagick</button>
+      <button type="button" data-pkg="git">Git</button>
+      <button type="button" data-pkg="nano">nano</button>
+      <button type="button" data-pkg="vim">Vim</button>
+      <button type="button" data-pkg="R">R</button>
+    </div>
+    <p class="ai-note">Others: <a href="https://pkgs.alpinelinux.org/packages?branch=v3.24&amp;arch=x86" target="_blank" rel="noopener">Alpine's package list</a> (v3.24, x86, this machine's), or <code>apk search &lt;word&gt;</code> in the Shell. Only programs that run in a terminal: the machine has no display.</p>
+    <p class="ai-note warn" id="apkMsg" hidden></p>
+    <div class="ai-acts">
+      <span class="spacer"></span>
+      <button value="cancel" formnovalidate>Cancel</button>
+      <button value="install" id="apkInstall">Install</button>
     </div>
   </form>
 </dialog>

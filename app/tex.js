@@ -8801,7 +8801,7 @@ function terminalSwitch() {
     document.head.appendChild(style);
   }
   for (const [id, label, title] of [
-    ["termModeShell", "Shell", "An interactive shell in the machine: vi, less, top, prompts and Ctrl+C work as in any terminal (apk add installs from Alpine, setting up its repositories the first time; latex-rain is a game)"],
+    ["termModeShell", "Shell", "An interactive shell in the machine: vi, less, top, prompts and Ctrl+C work as in any terminal (Ctrl+arrows jump words, Ctrl+Backspace and Ctrl+Delete delete them, Shift+PageUp scrolls back; Ctrl+W, Ctrl+T and Ctrl+N are the browser's. apk add installs from Alpine, setting up its repositories the first time; latex-rain is a game)"],
     ["termModeConsole", "Console", "The machine's console and a command line: one command at a time, run with no input"]
   ]) {
     const button = document.createElement("button");
@@ -8838,7 +8838,7 @@ function applyTerminalMode() {
   shellButton.disabled = state.shellPort === false;
   shellButton.title = state.shellPort === false
     ? "This machine was restored from a saved state made without the shell's serial port; the console is its terminal"
-    : "An interactive shell in the machine: vi, less, top, prompts and Ctrl+C work as in any terminal (apk add installs from Alpine, setting up its repositories the first time; latex-rain is a game)";
+    : "An interactive shell in the machine: vi, less, top, prompts and Ctrl+C work as in any terminal (Ctrl+arrows jump words, Ctrl+Backspace and Ctrl+Delete delete them, Shift+PageUp scrolls back; Ctrl+W, Ctrl+T and Ctrl+N are the browser's. apk add installs from Alpine, setting up its repositories the first time; latex-rain is a game)";
   if (shellOn) { shellNotice(); requestAnimationFrame(() => shell.view && shell.view.fit()); }
 }
 
@@ -8915,13 +8915,16 @@ function shellSpawn(rows, cols) {
   // ENV is read by the interactive shell after Alpine's profile, which sets
   // PATH afresh: it adds the page's own commands (SHELL_TOOLS, in SHELL_BIN).
   const inner = `cd /project 2>/dev/null; export HOME=/root TERM=xterm-256color ENV=${SHELL_BIN}/env; exec /bin/sh -l`;
+  // -ixon: Ctrl+S froze the shell's output until a Ctrl+Q (XON/XOFF flow
+  // control, on in `stty sane`), the trap for anyone who presses it to save;
+  // off, it reaches the program (nano saves with it).
   // The size is set once the loop holds the port open: a serial port's size
   // lives only while someone has it open, and one set before was gone when
   // the shell opened it (measured: `stty size` had none).
   // The kernel's hostname is the \h of Alpine's prompt (`\h:\w\$ `), and
   // the guest has none: the prompt read "(none):/project#". The console's
   // prompt is guest/init's own `~% `, which no hostname changes.
-  const loop = `echo $$ >${SHELL_SID}; exec </dev/ttyS1 >/dev/ttyS1 2>&1; stty sane rows ${rows} cols ${cols} 2>/dev/null; ` +
+  const loop = `echo $$ >${SHELL_SID}; exec </dev/ttyS1 >/dev/ttyS1 2>&1; stty sane -ixon rows ${rows} cols ${cols} 2>/dev/null; ` +
     "hostname machine 2>/dev/null; " +
     `while :; do chroot ${fsModule.MOUNTPOINT} /bin/sh -c "${inner}"; ` +
     `printf "\\r\\n[the shell ended; here is a new one]\\r\\n"; sleep 1; done`;

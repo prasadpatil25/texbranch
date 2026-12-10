@@ -1930,6 +1930,39 @@ async function branchSessionSection(branch) {
     await type("echo interrupted-$?");
     record("Ctrl+C interrupts the foreground program", await waitFor("interrupted-130", `${grid}.includes("interrupted-130")`, 20000),
       (await page(grid)).slice(-200));
+    // The line editor's word keys (busybox's): Ctrl+Left to the start of
+    // "three", Ctrl+Backspace takes "two " before it.
+    const typeOnly = async (text) => { for (const ch of text) await key(ch); };
+    await typeOnly("echo one two three");
+    await key("ArrowLeft", { ctrlKey: true });
+    await key("Backspace", { ctrlKey: true });
+    await key("Enter");
+    record("Ctrl+Left jumps a word and Ctrl+Backspace deletes the one before it",
+      await waitFor("one three", `/^one three\\s*$/m.test(${grid})`, 20000), (await page(grid)).slice(-200));
+    // Home, Ctrl+Right past "echo", Ctrl+Delete takes " four".
+    await typeOnly("echo four five six");
+    await key("Home");
+    await key("ArrowRight", { ctrlKey: true });
+    await key("Delete", { ctrlKey: true });
+    await key("Enter");
+    record("Ctrl+Right jumps a word and Ctrl+Delete deletes the one after it",
+      await waitFor("five six", `/^five six\\s*$/m.test(${grid})`, 20000), (await page(grid)).slice(-200));
+    // Ctrl+S was XOFF: the shell's output stopped until a Ctrl+Q.
+    await key("s", { ctrlKey: true });
+    await type("echo after-ctrl-$((2*4))");
+    record("Ctrl+S does not freeze the Shell's output",
+      await waitFor("after-ctrl-8", `${grid}.includes("after-ctrl-8")`, 15000), (await page(grid)).slice(-200));
+    await type("seq 1 80");
+    await waitFor("seq's end", `/^80\\s*$/m.test(${grid})`, 15000);
+    const bottom = await page(`document.getElementById("shellView").scrollTop`);
+    await key("PageUp", { shiftKey: true });
+    const up = await page(`document.getElementById("shellView").scrollTop`);
+    record("Shift+PageUp scrolls back through the Shell's history", up < bottom, JSON.stringify({ bottom, up }));
+    await key("PageDown", { shiftKey: true });
+    await key("PageDown", { shiftKey: true });
+    await key("PageDown", { shiftKey: true });
+    record("and Shift+PageDown back down to the prompt",
+      await page(`(() => { const v = document.getElementById("shellView"); return v.scrollTop >= ${bottom} - 1; })()`));
     // The grid's size, as the view measured it, is the port's.
     const rows = await page(`document.querySelectorAll("#shellView .sh-grid .sh-row").length`);
     await type("stty size");

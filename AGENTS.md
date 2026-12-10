@@ -215,7 +215,7 @@ Get-ChildItem src/test*.mjs | ForEach-Object { node $_.FullName }   # all of the
 Each prints `N passed, 0 failed` and exits non-zero on failure. There is no
 shared test library: each file defines its own `check(name, ok, detail)` /
 `eq` / `same` helpers and a header comment saying why the suite exists. Follow
-that shape when adding one. Current state: 67 suites, 4943 assertions, no
+that shape when adding one. Current state: 67 suites, 4973 assertions, no
 network, no tokens (`test-fake-github.mjs` self-skips with a reason when there
 is no POSIX shell; `test-tex-xz.mjs` compares with the system's `xz` -- Git
 Bash has one, PowerShell's PATH usually not -- and without it runs 5 of its
@@ -658,7 +658,15 @@ port of its own, the machine's second (`ttyS1`, v86's `uart1`), with a
 login shell on it inside the TeX chroot at /project, started by one console
 command (`shellSpawn()`) in a loop that starts another when one exits. Keys
 go to it as a terminal sends them (`keyToBytes()`, application cursor keys
-when a program asks); its output is drawn on a grid that knows cursor
+when a program asks; a modifier inside the sequence, xterm's way, so
+Ctrl+Left is `ESC [ 1 ; 5 D`, which busybox's line editor reads as a word
+left -- Ctrl with anything but a letter sent nothing, and Ctrl+Backspace
+and Ctrl+Delete are the line editor's word deletions at the prompt, ESC DEL
+and ESC d, and xterm's on the second screen; busybox drops a sequence it
+does not know, so none types junk; AltGr, which Windows reports as
+Ctrl+Alt, types its character; Shift+PageUp/PageDown scroll the view;
+Ctrl+W, Ctrl+T and Ctrl+N never reach a page), and the port runs `-ixon`, so
+Ctrl+S no longer stops the output until a Ctrl+Q; its output is drawn on a grid that knows cursor
 addressing, scrolling regions, the second screen and the questions programs
 ask it (where the cursor is: busybox asks after every prompt). Measured on
 the guest, each one the hard way: started with `&` from a subshell, the

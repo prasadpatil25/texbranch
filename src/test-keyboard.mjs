@@ -70,8 +70,10 @@ console.log("\ncontrol keys");
   eq("case does not matter", keyToBytes(key("C", { ctrlKey: true })), [0x03]);
   eq("ctrl-space sends NUL", keyToBytes(key(" ", { ctrlKey: true })), [0x00]);
   eq("ctrl-bracket sends escape", keyToBytes(key("[", { ctrlKey: true })), [0x1b]);
-  check("ctrl with a non-letter sends nothing",
-        keyToBytes(key("F5", { ctrlKey: true })) === null);
+  check("ctrl with a digit is the browser's (its tabs), and sends nothing",
+        keyToBytes(key("1", { ctrlKey: true })) === null);
+  check("so is ctrl with - or = (its zoom)",
+        keyToBytes(key("-", { ctrlKey: true })) === null && keyToBytes(key("=", { ctrlKey: true })) === null);
 }
 {
   // The browser's own shortcuts have to keep working. A terminal that swallowed
@@ -103,8 +105,8 @@ console.log("\nkeys that send escape sequences");
 {
   // Meta has always been carried as an escape prefix over a byte stream.
   eq("alt prefixes with escape", keyToBytes(key("b", { altKey: true })), [0x1b, 0x62]);
-  eq("alt with an arrow prefixes the whole sequence",
-     keyToBytes(key("ArrowLeft", { altKey: true })), [0x1b, 0x1b, 0x5b, 0x44]);
+  eq("alt with an arrow carries the modifier inside the sequence, as xterm does",
+     keyToBytes(key("ArrowLeft", { altKey: true })), [...Buffer.from("\x1b[1;3D")]);
   check("alt with a key that sends nothing sends nothing",
         keyToBytes(key("Shift", { altKey: true })) === null);
 }
@@ -155,8 +157,64 @@ console.log("\nwhat a full-screen program asks of the keys");
   eq("and ESC O A in application mode", keyToBytes(key("ArrowUp"), { appCursor: true }), [0x1b, 0x4f, 0x41]);
   eq("Home too", keyToBytes(key("Home"), { appCursor: true }), [0x1b, 0x4f, 0x48]);
   eq("not the numbered keys", keyToBytes(key("PageDown"), { appCursor: true }), [0x1b, 0x5b, 0x36, 0x7e]);
-  eq("Alt keeps the mode", keyToBytes(key("ArrowLeft", { altKey: true }), { appCursor: true }), [0x1b, 0x1b, 0x4f, 0x44]);
+  eq("a modified arrow is the CSI form in either mode", keyToBytes(key("ArrowLeft", { altKey: true }), { appCursor: true }), [...Buffer.from("\x1b[1;3D")]);
   eq("Shift+Tab is back-tab", keyToBytes(key("Tab", { shiftKey: true })), [0x1b, 0x5b, 0x5a]);
+}
+
+// --- modifiers on keys that send sequences ------------------------------------
+// Ctrl+Backspace and Ctrl+arrows sent nothing: Ctrl with any key but a letter
+// was dropped. The machine's line editor is busybox's, whose key table
+// (libbb/read_key.c) reads ESC [ 1 ; 5 C as Ctrl+Right, ESC [ 1 ; 3 C as
+// Alt+Right, ESC DEL as Alt+Backspace and ESC d as Alt+D.
+console.log("\nmodifiers, as xterm sends them");
+{
+  const bytes = (text) => [...Buffer.from(text)];
+  eq("Ctrl+Left is ESC [ 1 ; 5 D, a word left in busybox, vim and nano",
+     keyToBytes(key("ArrowLeft", { ctrlKey: true })), bytes("\x1b[1;5D"));
+  eq("Ctrl+Right a word right", keyToBytes(key("ArrowRight", { ctrlKey: true })), bytes("\x1b[1;5C"));
+  eq("in application mode too: a modified key is always the CSI form",
+     keyToBytes(key("ArrowRight", { ctrlKey: true }), { appCursor: true }), bytes("\x1b[1;5C"));
+  eq("Shift+Up is ESC [ 1 ; 2 A", keyToBytes(key("ArrowUp", { shiftKey: true })), bytes("\x1b[1;2A"));
+  eq("Ctrl+Shift+Left adds both", keyToBytes(key("ArrowLeft", { ctrlKey: true, shiftKey: true })), bytes("\x1b[1;6D"));
+  eq("Ctrl+Home is ESC [ 1 ; 5 H", keyToBytes(key("Home", { ctrlKey: true })), bytes("\x1b[1;5H"));
+  eq("Shift+End is ESC [ 1 ; 2 F", keyToBytes(key("End", { shiftKey: true })), bytes("\x1b[1;2F"));
+  eq("a numbered key carries it before its ~: Shift+PageDown", keyToBytes(key("PageDown", { shiftKey: true })), bytes("\x1b[6;2~"));
+  eq("Alt+Insert", keyToBytes(key("Insert", { altKey: true })), bytes("\x1b[2;3~"));
+  eq("Ctrl+F5 is ESC [ 15 ; 5 ~", keyToBytes(key("F5", { ctrlKey: true })), bytes("\x1b[15;5~"));
+  eq("Shift+F1 is ESC [ 1 ; 2 P", keyToBytes(key("F1", { shiftKey: true })), bytes("\x1b[1;2P"));
+}
+{
+  const bytes = (text) => [...Buffer.from(text)];
+  // At the prompt there is no sequence of their own to read, so they are the
+  // line editor's word deletions; a full-screen program gets xterm's.
+  eq("Ctrl+Backspace at the prompt deletes the word before (ESC DEL, Alt+Backspace)",
+     keyToBytes(key("Backspace", { ctrlKey: true })), [0x1b, 0x7f]);
+  eq("Ctrl+Delete at the prompt deletes the word after (ESC d, Alt+D)",
+     keyToBytes(key("Delete", { ctrlKey: true })), [0x1b, 0x64]);
+  eq("Ctrl+Backspace in a full-screen program is ^H, with no escape to leave vim's insert mode",
+     keyToBytes(key("Backspace", { ctrlKey: true }), { fullScreen: true }), [0x08]);
+  eq("Ctrl+Delete there is ESC [ 3 ; 5 ~", keyToBytes(key("Delete", { ctrlKey: true }), { fullScreen: true }), bytes("\x1b[3;5~"));
+  eq("Alt+Backspace is ESC DEL wherever", keyToBytes(key("Backspace", { altKey: true }), { fullScreen: true }), [0x1b, 0x7f]);
+  eq("Shift+Backspace is Backspace", keyToBytes(key("Backspace", { shiftKey: true })), [0x7f]);
+  eq("plain Delete is unchanged", keyToBytes(key("Delete")), bytes("\x1b[3~"));
+}
+{
+  eq("Ctrl+/ is 0x1f, the undo of Ctrl+_", keyToBytes(key("/", { ctrlKey: true })), [0x1f]);
+  eq("Ctrl+_ (Ctrl+Shift+-) is 0x1f too", keyToBytes(key("_", { ctrlKey: true, shiftKey: true })), [0x1f]);
+  eq("Ctrl+? is DEL", keyToBytes(key("?", { ctrlKey: true, shiftKey: true })), [0x7f]);
+  eq("Ctrl+\\ is 0x1c, the quit", keyToBytes(key("\\", { ctrlKey: true })), [0x1c]);
+  eq("Ctrl+Alt+b is ESC then Ctrl+B", keyToBytes(key("b", { ctrlKey: true, altKey: true })), [0x1b, 0x02]);
+  eq("Alt+Shift+b keeps the capital", keyToBytes(key("B", { altKey: true, shiftKey: true })), [0x1b, 0x42]);
+  eq("Alt+Enter is ESC CR", keyToBytes(key("Enter", { altKey: true })), [0x1b, 0x0d]);
+}
+{
+  // Windows reports AltGr as Ctrl+Alt: read as that, an @ typed on a German
+  // keyboard (AltGr+Q) sent ESC NUL.
+  const altGr = (k) => ({ ...key(k, { ctrlKey: true, altKey: true }), getModifierState: (m) => m === "AltGraph" });
+  eq("AltGr+Q's @ is typed as @", keyToBytes(altGr("@")), [0x40]);
+  eq("AltGr's { too", keyToBytes(altGr("{")), [0x7b]);
+  eq("and AltGr's € as its UTF-8", keyToBytes(altGr("€")), [0xe2, 0x82, 0xac]);
+  eq("Ctrl+Alt+@ without AltGr is still ESC NUL", keyToBytes(key("@", { ctrlKey: true, altKey: true })), [0x1b, 0x00]);
 }
 
 // --- a keydown that names no key ---------------------------------------------

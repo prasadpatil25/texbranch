@@ -316,7 +316,16 @@ export class ShellView {
     // Paste: the browser's paste event follows, and _paste() sends it.
     if (ctrl && (key === "v" || key === "V")) return;
     if (this.onKey(event) === true) { event.preventDefault(); return; }
-    const bytes = keyToBytes(event, { appCursor: this.screen.appCursor });
+    // Shift+PageUp and Shift+PageDown scroll the view's own history, as a
+    // terminal's do; on the second screen there is none, and the program has them.
+    if (event.shiftKey && !event.ctrlKey && !event.altKey && !event.metaKey &&
+        (key === "PageUp" || key === "PageDown") && !this.screen.alt) {
+      event.preventDefault();
+      const page = Math.max(18, this.el.clientHeight - 18);   // a screen less a row, the rows 18 px
+      this.el.scrollTop += key === "PageUp" ? -page : page;
+      return;
+    }
+    const bytes = keyToBytes(event, { appCursor: this.screen.appCursor, fullScreen: this.screen.alt });
     if (!bytes) return;
     event.preventDefault();
     this.send(Uint8Array.from(bytes));

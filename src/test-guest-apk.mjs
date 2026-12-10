@@ -1,0 +1,89 @@
+// Tests for the terminal Shell's apk (src/guest/apk.sh), run through a real
+// POSIX shell against a stand-in apk and alpine-repos.
+//
+// The TeX image configures no apk repository, and `apk add python3` was "no
+// such package" until one knew to run alpine-repos first. The wrapper runs
+// it the first time a command needs Alpine's package lists, and must leave
+// everything else alone: a package given as a file, `del`, `info`, and every
+// command once a repository is configured. A failure to reach the mirror
+// (the internet off) must stop there, with alpine-repos's own status.
+//
+// Run with: node src/test-guest-apk.mjs
+
+import { spawnSync } from "node:child_process";
+import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync, chmodSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join, dirname } from "node:path";
+import { fileURLToPath } from "node:url";
+
+let passed = 0, failed = 0;
+function check(name, ok, detail = "") {
+  if (ok) { passed++; console.log(`  PASS  ${name}`); }
+  else { failed++; console.log(`  FAIL  ${name}${detail ? `\n        ${detail}` : ""}`); }
+}
+
+const here = dirname(fileURLToPath(import.meta.url));
+const SCRIPT = readFileSync(join(here, "guest/apk.sh"), "utf8");
+
+let shell = null;
+for (const sh of ["sh", "C:/Program Files/Git/bin/sh.exe", "C:/Program Files/Git/usr/bin/sh.exe"]) {
+  const probe = spawnSync(sh, ["-c", "command -v grep >/dev/null && echo ok"], { encoding: "utf8" });
+  if (probe.stdout && probe.stdout.trim() === "ok") { shell = sh; break; }
+}
+
+if (!shell) {
+  console.log("  SKIP  no POSIX shell with grep here to run apk.sh on");
+} else {
+  const dir = mkdtempSync(join(tmpdir(), "rrd-apk-"));
+  try {
+    // The script's two fixed paths, pointed into the test's folder; the shell
+    // sees it as a POSIX path when the test runs on Windows' Git Bash.
+    const posix = (path) => {
+      const out = spawnSync(shell, ["-c", 'cd "$1" && pwd', "sh", path], { encoding: "utf8" }).stdout.trim();
+      return out || path;
+    };
+    const root = posix(dir);
+    const bin = join(dir, "bin");
+    mkdirSync(bin);
+    const repos = `${root}/repositories`;
+    const offline = "# packages install from files on this disk; no repository is configured\n";
+    const write = (name, text) => { writeFileSync(join(bin, name), text.replace(/\r\n/g, "\n")); chmodSync(join(bin, name), 0o755); };
+    write("apk", SCRIPT.replace("REAL=/sbin/apk", `REAL=${root}/bin/realapk`).split("/etc/apk/repositories").join(repos));
+    write("realapk", '#!/bin/sh\necho "REAL: $*"\n');
+    const reposWorks = `#!/bin/sh\necho ALPINE-REPOS\necho "https://mirror/main" > ${repos}\napk update\n`;
+    const reposFails = "#!/bin/sh\necho \"apk could not reach Alpine's mirror.\"\nexit 1\n";
+    const run = (command, { configured = false, reachable = true } = {}) => {
+      writeFileSync(join(dir, "repositories"), configured ? "https://mirror/main\n" : offline);
+      write("alpine-repos", reachable ? reposWorks : reposFails);
+      const result = spawnSync(shell, ["-c", `PATH="${root}/bin:$PATH"; ${command}; echo "rc=$?"`], { encoding: "utf8" });
+      return (result.stdout || "") + (result.stderr || "");
+    };
+
+    let out = run("apk add python3 py3-pip");
+    check("the first apk add with no repository sets Alpine's up, then installs",
+      /setting up Alpine's repositories first/.test(out) && /ALPINE-REPOS[\s\S]*REAL: update[\s\S]*REAL: add python3 py3-pip/.test(out) && /rc=0$/m.test(out), out);
+    out = run("apk add nano", { configured: true });
+    check("with one configured, apk add goes straight to apk", out.trim() === "REAL: add nano\nrc=0", out);
+    out = run("apk update");
+    check("apk update alone is alpine-repos's own update, not a second one",
+      (out.match(/REAL: update/g) || []).length === 1 && /rc=0$/m.test(out), out);
+    out = run("apk search gnuplot");
+    check("search needs the lists too", /ALPINE-REPOS[\s\S]*REAL: search gnuplot/.test(out), out);
+    out = run("apk add --allow-untrusted ./local.apk /tmp/x.apk");
+    check("a package given as a file needs no repository", out.trim() === "REAL: add --allow-untrusted ./local.apk /tmp/x.apk\nrc=0", out);
+    out = run("apk add ./local.apk nano");
+    check("but a file and a name together do", /ALPINE-REPOS[\s\S]*REAL: add \.\/local\.apk nano/.test(out), out);
+    for (const command of ["apk del nano", "apk info", "apk --version"]) {
+      out = run(command);
+      check(`${command} reads only the disk and goes straight through`, out.trim() === `REAL: ${command.slice(4)}\nrc=0`, out);
+    }
+    out = run("apk add gnuplot", { reachable: false });
+    check("a mirror it cannot reach stops there, with alpine-repos's status and words",
+      /could not reach Alpine's mirror/.test(out) && !/REAL: add/.test(out) && /rc=1$/m.test(out), out);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+}
+
+console.log(`\n${passed} passed, ${failed} failed`);
+process.exit(failed ? 1 : 0);

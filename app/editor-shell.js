@@ -518,6 +518,8 @@ function setPane(next) {
   // A collapsed tree shows nothing: in a window this narrow, collapsing it
   // means nothing, so the Files pane opens it.
   if (pane === "files" && NARROW.matches && $("sidebar").classList.contains("collapsed")) $("sidebarToggle").click();
+  // Nor would a folded tree section (applyFolds()).
+  if (pane === "files" && NARROW.matches && $("sidebar").classList.contains("tree-folded")) toggleFold("tree", true);
   if (pane === "pdf") { unseenPdf = false; showPaneBadge(); }
   try { sessionStorage.setItem(PANE_KEY, pane); } catch { /* ignore */ }
 }
@@ -1096,6 +1098,117 @@ showMachine();
 $("machineDot").addEventListener("click", () => {
   if (!(panelShown() && activeTab() === "term")) document.querySelector('[data-rail="term"]').click();
 });
+
+// ------------------------------------------------------------------ the sidebar's sections
+// The file tree and the file outline fold as VS Code's sections do: a
+// chevron on each header folds the section to its header, the other takes
+// the height, and with both open a grip between them shares it (the
+// outline's height, else its 40% at most). Kept in this browser. The
+// rail's button that hides the whole sidebar (tex.js's #sidebarToggle) is
+// apart from this.
+const FOLDS_KEY = "editor.sidebarFolds";
+function readFolds() {
+  try { return JSON.parse(localStorage.getItem(FOLDS_KEY) || "{}") || {}; } catch { return {}; }
+}
+function writeFolds(folds) {
+  try { localStorage.setItem(FOLDS_KEY, JSON.stringify(folds)); } catch { /* lasts the page */ }
+}
+function applyFolds() {
+  const folds = readFolds();
+  $("sidebar").classList.toggle("tree-folded", !!folds.tree);
+  $("sidebar").classList.toggle("outline-folded", !!folds.outline);
+  $("treeFold").setAttribute("aria-expanded", String(!folds.tree));
+  $("outlineFold").setAttribute("aria-expanded", String(!folds.outline));
+  $("treeFold").title = folds.tree ? "Show the file tree" : "Fold the file tree";
+  $("outlineFold").title = folds.outline ? "Show the file outline" : "Fold the file outline";
+  const pane = $("outlinePane");
+  const height = Number(folds.outlineHeight);
+  pane.style.height = height > 0 ? `${height}px` : "";
+  pane.style.maxHeight = height > 0 ? "none" : "";
+}
+function toggleFold(which, open = null) {
+  const folds = readFolds();
+  folds[which] = open === null ? !folds[which] : !open;
+  writeFolds(folds);
+  applyFolds();
+}
+$("treeFold").addEventListener("click", () => toggleFold("tree"));
+$("outlineFold").addEventListener("click", () => toggleFold("outline"));
+applyFolds();
+{
+  const grip = $("outlineGrip");
+  grip.addEventListener("pointerdown", (event) => {
+    event.preventDefault();
+    grip.setPointerCapture(event.pointerId);
+    grip.classList.add("dragging");
+    const move = (e) => {
+      const box = $("sidebar").getBoundingClientRect();
+      const head = $("sidebar").querySelector(".head").getBoundingClientRect().height;
+      // At least the outline's header and a few rows; the tree keeps as much.
+      const height = Math.round(Math.max(72, Math.min(box.bottom - e.clientY, box.height - head - 72)));
+      $("outlinePane").style.height = `${height}px`;
+      $("outlinePane").style.maxHeight = "none";
+    };
+    const up = () => {
+      grip.removeEventListener("pointermove", move);
+      grip.classList.remove("dragging");
+      const folds = readFolds();
+      folds.outlineHeight = parseInt($("outlinePane").style.height, 10) || 0;
+      writeFolds(folds);
+    };
+    grip.addEventListener("pointermove", move);
+    grip.addEventListener("lostpointercapture", up, { once: true });
+  });
+  // A double click gives the outline its own height back.
+  grip.addEventListener("dblclick", () => {
+    const folds = readFolds();
+    delete folds.outlineHeight;
+    writeFolds(folds);
+    applyFolds();
+  });
+}
+
+// ------------------------------------------------------------------ Linux commands
+// File > Install a Linux command… and Play LaTeX rain: each types a command
+// into the terminal's Shell (tex.js runInShell(), "rrd-shell-run"), which
+// starts the machine when it is off, so what it prints and asks is the
+// reader's. The Shell's apk sets up Alpine's repositories the first time
+// (src/guest/apk.sh).
+function openTerminal() {
+  if (!(panelShown() && activeTab() === "term")) document.querySelector('[data-rail="term"]').click();
+}
+function runInShell(command, { terminal = false } = {}) {
+  openTerminal();
+  document.dispatchEvent(new CustomEvent("rrd-shell-run", { detail: { command, terminal } }));
+}
+// Package names as Alpine spells them: letters, digits and + . _ -, a space between.
+const PACKAGES = /^[A-Za-z0-9][A-Za-z0-9+._-]*(\s+[A-Za-z0-9][A-Za-z0-9+._-]*)*$/;
+$("installCommand").addEventListener("click", () => {
+  $("apkMsg").hidden = true;
+  $("apkDialog").returnValue = "";
+  $("apkDialog").showModal();
+  $("apkName").focus();
+});
+for (const pick of document.querySelectorAll("#apkPicks [data-pkg]")) {
+  pick.addEventListener("click", () => { $("apkName").value = pick.dataset.pkg; $("apkName").focus(); });
+}
+$("apkInstall").addEventListener("click", (event) => {
+  const names = $("apkName").value.trim();
+  if (PACKAGES.test(names)) return;
+  event.preventDefault();
+  $("apkMsg").textContent = names ? "Package names are letters, digits and + . _ - only, separated by spaces." : "Type a package's name, or choose one above.";
+  $("apkMsg").hidden = false;
+  $("apkName").focus();
+});
+// Enter installs: the form's first submit button is Cancel.
+$("apkName").addEventListener("keydown", (event) => {
+  if (event.key === "Enter") { event.preventDefault(); $("apkInstall").click(); }
+});
+$("apkDialog").addEventListener("close", () => {
+  if ($("apkDialog").returnValue !== "install") return;
+  runInShell(`apk add ${$("apkName").value.trim().split(/\s+/).join(" ")}`);
+});
+$("playRain").addEventListener("click", () => runInShell("latex-rain", { terminal: true }));
 
 // ------------------------------------------------------------------ the status bar
 // VS Code's shape: the branch, sync, the machine and the compile's problems

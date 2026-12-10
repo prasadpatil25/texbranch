@@ -98,11 +98,11 @@ a workflow file in your repository after asking you.
   top, prompts and Ctrl+C work, in the page's light or dark theme; the
   line-at-a-time Console is a click away, and `latex-rain` is a small typing
   game), which you can stop again when you are done,
-  with Linux programs from Alpine's repositories: run `alpine-repos` once,
-  with the machine's internet on, then `apk add <package>` (large ones take
-  minutes in the emulated machine, and are saved with the project),
-  and an Internet switch for it (off by default, and offered the moment a
-  command asks for a site) that reaches the web
+  with Linux programs from Alpine's repositories: `apk add <package>` in
+  the Shell, or File > Install a Linux command (the first install fetches
+  Alpine's package lists; large packages take minutes in the emulated
+  machine, and are saved with the project), and an internet for it (on by
+  default, turned off per project in the settings) that reaches the web
   through the page. HTTP requests go through the browser's own fetch relay;
   HTTPS connections are tunneled through a WebSocket relay (src/net/tunnel.js)
   so the guest's TLS runs end to end with the real server.
@@ -187,7 +187,10 @@ key and this browser's copies of your projects. A public repository shows
 every project, its PDFs and its comments to anyone, and the editor says when
 yours is public. `SECURITY.md` has the threat model and what was tested.
 
-The machine's Internet is off per project until you turn it on. HTTP leaves
+The machine's internet is on unless you turn it off for a project (the
+editor's settings). A script in a project someone shares with you runs in
+your machine and could, with it on, send the project's files elsewhere over
+HTTPS: turn it off for projects you do not trust. HTTP leaves
 through your browser's own fetch, so a site answers only if it allows a page
 to read it. HTTPS goes through a relay (its address is in `tunnel.json` for the
 page's hostname: our dev relay beside the app, or a small Cloudflare Worker on

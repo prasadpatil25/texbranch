@@ -1366,15 +1366,22 @@ function hideMachineBar() {
 /**
  * The machine's internet (src/net/bridge.js): v86's fetch relay ends the
  * guest's HTTP in the page and fetches it from the tab, through the gate
- * here. Off by default and per project, in this browser: a shared project's
- * scripts run in the machine of whoever opens it, so nothing leaves the tab
- * until that person says so. The switch is read per request, so it takes
- * effect at once, machine running or not.
+ * here. **On by default**, and turned off per project in this browser (the
+ * projects turned off are kept, `tex.internetOff`). It was off by default
+ * with a checkbox beside the terminal: a shared project's scripts run in the
+ * machine of whoever opens it, and with the internet on could send the
+ * project anywhere over https. Weighed against every `apk add`, `pip` or
+ * `wget` failing until a box was found and ticked, the owner chose on: the
+ * projects opened are one's own and collaborators'. Off still refuses in the
+ * tab, and a site asked for then offers the switch (offerInternet()). The
+ * switch is read per request, so it takes effect at once, machine running
+ * or not. `tex.internet`, the projects turned on while off was the default,
+ * is no longer read: every project is on now unless turned off.
  */
-const INTERNET_ON = "tex.internet";
+const INTERNET_OFF = "tex.internetOff";
 function internetOn() {
   const key = projectKey();
-  try { return !!key && rememberedKey(localStorage.getItem(INTERNET_ON), key); } catch { return false; }
+  try { return !!key && !rememberedKey(localStorage.getItem(INTERNET_OFF), key); } catch { return !!key; }
 }
 
 /**
@@ -1458,23 +1465,30 @@ async function tunnelSignin() {
   return host.token || null;
 }
 
-/** The switch beside the terminal's input, made here so both pages have it. */
+/**
+ * The switch, made here so both pages have it: in editor.html's settings
+ * (`#internetSlot`, the gear on the rail), since it is on by default and
+ * rarely turned; on the classic page beside the terminal's input, as it was.
+ */
 function showInternet() {
   let label = document.getElementById("internetSwitch");
   if (!label) {
+    const slot = document.getElementById("internetSlot");
     label = document.createElement("label");
     label.id = "internetSwitch";
+    label.htmlFor = "internetOn";
     label.title = "Let this project's machine reach the web: http:// addresses are fetched by this browser, " +
       "and https:// ones go through the relay tunnel.json names for this page. Sites that do not allow " +
       "cross-origin reads do not answer; this computer and private networks never do. " +
-      "Off: nothing leaves the tab. Kept for this project in this browser.";
-    label.style.cssText = "display:inline-flex;align-items:center;gap:4px;margin-left:8px;flex:none;font-size:12px;cursor:pointer";
+      "Off: nothing leaves the tab. On unless turned off; kept for this project in this browser.";
+    if (!slot) label.style.cssText = "display:inline-flex;align-items:center;gap:4px;margin-left:8px;flex:none;font-size:12px;cursor:pointer";
     const box = document.createElement("input");
     box.type = "checkbox";
     box.id = "internetOn";
     box.addEventListener("change", () => setInternet(box.checked));
-    label.append(box, document.createTextNode("Internet"));
-    (document.getElementById("stopMachine") || document.getElementById("startMachine") || $("termInput")).insertAdjacentElement("afterend", label);
+    label.append(box, document.createTextNode(slot ? " The machine's internet" : "Internet"));
+    if (slot) slot.replaceWith(label);
+    else (document.getElementById("stopMachine") || document.getElementById("startMachine") || $("termInput")).insertAdjacentElement("afterend", label);
   }
   document.getElementById("internetOn").checked = internetOn();
 }
@@ -1485,8 +1499,8 @@ function setInternet(on) {
   const box = document.getElementById("internetOn");
   if (!key) { if (box) box.checked = false; return false; }
   try {
-    const stored = localStorage.getItem(INTERNET_ON);
-    localStorage.setItem(INTERNET_ON, on ? rememberKey(stored, key) : forgetKey(stored, key));
+    const stored = localStorage.getItem(INTERNET_OFF);
+    localStorage.setItem(INTERNET_OFF, on ? forgetKey(stored, key) : rememberKey(stored, key));
   } catch { /* ignore */ }
   if (box) box.checked = on;
   if (on) hideInternetBar();
@@ -1527,7 +1541,7 @@ function offerInternet(host) {
     on.type = "button";
     on.className = "btn";
     on.textContent = "Turn on the internet";
-    on.title = "For this project in this browser; the switch beside the terminal's input turns it off again";
+    on.title = "For this project in this browser; the switch in the settings (beside the terminal's input on the classic page) turns it off again";
     on.addEventListener("click", () => {
       if (setInternet(true)) status("The machine's internet is on: run the command again.", "ok");
     });
@@ -8720,7 +8734,12 @@ const SHELL_SID = "/tmp/rrd-shell.sid";
  * the shell's PATH through ENV (shellSpawn()).
  */
 const SHELL_BIN = "/run/rrd-bin";
-const SHELL_TOOLS = { "latex-rain": "../src/guest/latex-rain.sh", "alpine-repos": "../src/guest/alpine-repos.sh" };
+const SHELL_TOOLS = {
+  "latex-rain": "../src/guest/latex-rain.sh",
+  "alpine-repos": "../src/guest/alpine-repos.sh",
+  // Ahead of /sbin/apk on the shell's PATH: the first install sets up Alpine's repositories itself.
+  apk: "../src/guest/apk.sh"
+};
 let shellToolBytes = null;
 
 /** Write the shell's commands for this machine, once a boot. Never fatal: the shell is the point. */
@@ -8735,7 +8754,8 @@ async function installShellTools() {
     const tools = await shellToolBytes.catch((err) => { shellToolBytes = null; throw err; });
     if (!await preambleModule.ensureFormatDir(guestRun)) throw new Error("no tmpfs over the chroot's /run");
     const dir = SHELL_BIN.slice(1);
-    const env = new TextEncoder().encode(`case ":$PATH:" in *:${SHELL_BIN}:*) ;; *) PATH="$PATH:${SHELL_BIN}" ;; esac\n`);
+    // First on the PATH, so the page's apk stands in for /sbin/apk (src/guest/apk.sh).
+    const env = new TextEncoder().encode(`case ":$PATH:" in *:${SHELL_BIN}:*) ;; *) PATH="${SHELL_BIN}:$PATH" ;; esac\n`);
     for (const [name, bytes] of [...tools, ["env", env]]) {
       await texFiles.writeDiskFile(guestRun, state.emulator, { path: `${dir}/${name}`, bytes });
     }
@@ -8781,7 +8801,7 @@ function terminalSwitch() {
     document.head.appendChild(style);
   }
   for (const [id, label, title] of [
-    ["termModeShell", "Shell", "An interactive shell in the machine: vi, less, top, prompts and Ctrl+C work as in any terminal (alpine-repos lets apk install from Alpine; latex-rain is a game)"],
+    ["termModeShell", "Shell", "An interactive shell in the machine: vi, less, top, prompts and Ctrl+C work as in any terminal (apk add installs from Alpine, setting up its repositories the first time; latex-rain is a game)"],
     ["termModeConsole", "Console", "The machine's console and a command line: one command at a time, run with no input"]
   ]) {
     const button = document.createElement("button");
@@ -8818,7 +8838,7 @@ function applyTerminalMode() {
   shellButton.disabled = state.shellPort === false;
   shellButton.title = state.shellPort === false
     ? "This machine was restored from a saved state made without the shell's serial port; the console is its terminal"
-    : "An interactive shell in the machine: vi, less, top, prompts and Ctrl+C work as in any terminal (alpine-repos lets apk install from Alpine; latex-rain is a game)";
+    : "An interactive shell in the machine: vi, less, top, prompts and Ctrl+C work as in any terminal (apk add installs from Alpine, setting up its repositories the first time; latex-rain is a game)";
   if (shellOn) { shellNotice(); requestAnimationFrame(() => shell.view && shell.view.fit()); }
 }
 
@@ -8938,6 +8958,61 @@ function startShell() {
   });
   return shell.starting;
 }
+
+/**
+ * A command typed into the Shell for the page's menus (editor.html's File
+ * menu: "Install a Linux command…" and "Play LaTeX rain", sent as
+ * "rrd-shell-run"): the machine started when it is off, the Shell chosen and
+ * started, and the line sent as if typed, so its output, a question it asks
+ * and Ctrl+C are the reader's, as with any command. It waits for the
+ * shell's prompt and is not typed into a program that is running (vi, an
+ * install still going): that is said instead. Text left at the prompt is
+ * cleared first (Ctrl+U). A machine restored without the Shell's port runs
+ * the command in the Console, unless it needs a terminal (a game).
+ */
+async function runInShell(command, { terminal = false } = {}) {
+  if (!state.booted) {
+    if (!state.branchSession && !state.machineStarting) {
+      status("The machine is still starting; try again once it is up.", "warn");
+      return false;
+    }
+    if (!(await needMachine("the terminal"))) return false;
+  }
+  if (state.shellPort === false) {
+    if (terminal) {
+      status(`${command} needs the Shell, and this machine was restored without its port: the Console cannot play it.`, "warn");
+      return false;
+    }
+    $("termInput").value = command;
+    $("termInput").dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true }));
+    return true;
+  }
+  if (terminalMode() !== "shell") $("termModeShell").click();
+  await startShell();
+  if (!shell.started) return false;
+  const view = ensureShellView();
+  const grid = view.el.querySelector(".sh-grid");
+  // Busybox's prompt, `machine:/project# `, with whatever was typed after it.
+  const atPrompt = () => {
+    const lines = (grid ? grid.innerText : "").replace(/\s+$/, "").split("\n");
+    return /^[\w.-]+:\S*[#$]( |$)/.test(lines[lines.length - 1] || "");
+  };
+  const t0 = Date.now();
+  while (!atPrompt() && Date.now() - t0 < 8000) await new Promise((resolve) => setTimeout(resolve, 150));
+  if (!atPrompt()) {
+    status("The Shell is busy with another command: finish it (or press Ctrl+C there), then try again.", "warn");
+    view.focus();
+    return false;
+  }
+  shell.watchUntil = Date.now() + 60000;
+  state.emulator.serial_send_bytes(1, new TextEncoder().encode(`\x15${command}\r`));
+  view.focus();
+  return true;
+}
+document.addEventListener("rrd-shell-run", (event) => {
+  const { command, terminal } = event.detail || {};
+  if (typeof command === "string" && command) runInShell(command, { terminal: !!terminal }).catch(report);
+});
 
 /** The shell's port went with its machine. */
 function shellGone(reason) {

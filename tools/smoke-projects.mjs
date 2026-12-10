@@ -485,6 +485,32 @@ async function run() {
       await page(`location.origin === "http://localhost:${PORT}" && location.pathname.endsWith("/projects.html") && !/return=/.test(location.search) &&
         localStorage.getItem("rrd.auth") === ${JSON.stringify(signedNow)}`),
       await page(`location.href`));
+    // No sign-in at all in this tab (a project's link opened in a new tab, or
+    // shared): the editor's card offered only the token form. Now GitHub's
+    // sign-in first, the form folded, and back to the project once signed in.
+    await page(`localStorage.clear(); sessionStorage.clear(); true`);
+    await go(`http://localhost:${PORT}/app/editor.html?host=github&repo=${encodeURIComponent("me/first-signin")}&branch=first_signin&api=${encodeURIComponent(`http://localhost:${PORT}/__github`)}`);
+    record("an editor opened with no sign-in offers Sign in with GitHub first, the token form folded behind a button",
+      await waitFor("the sign-in offer", `!document.getElementById("signinGithub").hidden && document.getElementById("conn").hidden &&
+        !document.getElementById("useToken").hidden && document.activeElement === document.getElementById("signinGithub")`, 15000),
+      await page(`["signinGithub", "useToken", "conn"].map((id) => id + ":" + !document.getElementById(id).hidden).join(" ") + " | " + document.getElementById("openingStep").textContent`));
+    await contrastIn("the editor's sign-in card", { root: "#opening" });
+    await page(`document.getElementById("useToken").click(); true`);
+    record("Use an access token instead opens the form, the token's field focused",
+      await page(`!document.getElementById("conn").hidden && document.getElementById("useToken").hidden && document.activeElement === document.getElementById("token")`));
+    await page(`document.getElementById("signinGithub").click(); true`);
+    record("Sign in with GitHub is the projects page's sign-in, naming the project and not as an ended sign-in, the address clean",
+      await waitFor("the projects sign-in", `location.pathname.endsWith("/projects.html") && !document.getElementById("tokenStep").hidden &&
+        document.getElementById("signinMsg").textContent === "Sign in to open first signin." && !/bad/.test(document.getElementById("signinMsg").className) &&
+        !/[?&](signin|return)=/.test(location.search) && /[?&]api=/.test(location.search)`, 15000),
+      await page(`location.search + " | " + document.getElementById("signinMsg").className + " | " + document.getElementById("signinMsg").textContent`));
+    await waitFor("Sign in with GitHub", `!document.getElementById("oauthBox").hidden`, 6000);
+    await page(`document.getElementById("githubSignIn").click(); true`);
+    record("and signing in there comes back to the project, its repository kept",
+      await waitFor("back in the editor", `location.pathname.endsWith("/editor.html") &&
+        new URLSearchParams(location.search).get("branch") === "first_signin" &&
+        (JSON.parse(sessionStorage.getItem("rrd.auth") || localStorage.getItem("rrd.auth") || "null") || {}).repo === "me/first-signin"`, 30000),
+      await page(`location.href + " | " + sessionStorage.getItem("rrd.signin.again")`));
     // Sign in with GitHub, the OAuth App: listed by /user/repos, never as the GitHub App
     // (live, its token was taken for the app's and sent to /user/installations: 403).
     await page(`localStorage.clear(); sessionStorage.clear(); true`);
@@ -2098,6 +2124,10 @@ async function openButtonSection(branch) {
   await go(editorUrl);
   record("with no sign-in kept, the editor asks for a token",
     await waitFor("the form", `/Enter a token/.test(document.getElementById("status").textContent)`, 30000));
+  // Where the site offers GitHub's sign-in the form is folded behind "Use an access token instead".
+  // (signin.json's relay, or the bridge): asked once the page is up, so given a moment.
+  await waitFor("the sign-in offer", `!document.getElementById("useToken").hidden`, 5000);
+  await page(`(() => { const b = document.getElementById("useToken"); if (!b.hidden) b.click(); return true; })()`);
   await page(`document.getElementById("token").value = ${JSON.stringify(token)}; true`);
   // A person's click (isTrusted), not the page's own .click().
   const box = await page(`(() => { const r = document.getElementById("boot").getBoundingClientRect(); return { x: r.x + r.width / 2, y: r.y + r.height / 2 }; })()`);

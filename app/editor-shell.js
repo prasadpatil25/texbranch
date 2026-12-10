@@ -23,6 +23,7 @@ import { toggleWrap } from "../src/tex/assist.js";
 import { formatEdits } from "../src/tex/format.js";
 import { insertion, INSERTIONS, HEADINGS, STYLES } from "../src/tex/insert.js";
 import { titleOf, readAuth, relativeTime } from "../src/tex/projects.js";
+import { loadSignin } from "../src/host/signin.js";
 import { isBuildOutput } from "../src/tex/project.js";
 import { isDocument } from "../src/tex/maindoc.js";
 import { diagnosticCounts } from "../src/tex/editing.js";
@@ -1028,6 +1029,7 @@ function failed(message) {
   $("openingError").textContent = message || "";
   if (signedOut) { signedOutCard(); return; }
   $("conn").hidden = false;
+  $("useToken").hidden = true;
   $("token").value ? $("boot").focus() : $("token").focus();
 }
 
@@ -1043,6 +1045,8 @@ function signedOutCard() {
   $("openingError").hidden = false;
   $("openingError").textContent = signedOut.message;
   $("conn").hidden = true;
+  $("signinGithub").hidden = true;
+  $("useToken").hidden = true;
   $("signinAgain").hidden = false;
   $("signinAgain").focus();
 }
@@ -1295,11 +1299,60 @@ new MutationObserver(() => {
   const kind = params.get("host") || (auth && auth.kind);
   if (!auth || auth.kind !== kind) {
     opening.classList.add("failed");
-    $("openingStep").textContent = "Sign in to open this project: enter an access token, or sign in on the projects page.";
+    $("openingStep").textContent = "Sign in to open this project.";
     $("conn").hidden = false;
     $("token").focus();
+    if ((kind || "github") === "github") offerGithubSignin();
   }
 }
+
+/**
+ * No sign-in in this tab (a link opened in a new tab or another browser,
+ * or shared; without "Keep me signed in" the sign-in is the tab's): GitHub's
+ * own sign-in, where the site offers it, is the card's first way in, and
+ * the token form folds behind "Use an access token instead". The card
+ * offered only the token form, and named the projects page with no way to
+ * it. The sign-in itself is the projects page's (?signin=open), which comes
+ * straight back to this address once signed in (src/tex/projects.js
+ * returnTarget(), the way Sign in again comes back). Offered as the
+ * projects page offers it: signin.json names a relay for this hostname, or
+ * the bridge on loopback runs GitHub's flow.
+ */
+const SIGNIN_WITH = "rrd.signinWith";   // the projects page's: how this browser last came in
+async function offerGithubSignin() {
+  let offered = !!(await loadSignin());
+  if (!offered) {
+    try {
+      const status = await (await fetch("http://localhost:9000/_bridge/status", { signal: AbortSignal.timeout(1500) })).json();
+      offered = !!status.github;
+    } catch { /* no bridge */ }
+  }
+  // Connected or opening meanwhile (a token typed), or the sign-in ended
+  // (signedOutCard()): nothing to offer.
+  if (!offered || signedOut || booted() || !opening.classList.contains("failed") || $("openingError").textContent) return;
+  let last = null;
+  try { last = localStorage.getItem(SIGNIN_WITH); } catch { /* storage refused */ }
+  $("signinGithub").hidden = false;
+  // A browser that last came in with a token keeps the form open, as the
+  // projects page's fold does; so does a token already typed while this was asked.
+  if (last === "token" || $("token").value) return;
+  $("conn").hidden = true;
+  $("useToken").hidden = false;
+  $("signinGithub").focus();
+}
+$("signinGithub").addEventListener("click", () => {
+  const back = new URLSearchParams(location.search);
+  back.delete("seed");   // a new project's files were written when it opened
+  const rest = back.toString();
+  const query = new URLSearchParams({ signin: "open", return: location.pathname + (rest ? `?${rest}` : "") });
+  if (params.get("api")) query.set("api", params.get("api"));   // the projects page's development seam, taken only on this computer
+  location.assign(`./projects.html?${query}`);
+});
+$("useToken").addEventListener("click", () => {
+  $("useToken").hidden = true;
+  $("conn").hidden = false;
+  $("token").focus();
+});
 
 $("connect").addEventListener("click", () => { $("openingError").hidden = true; });
 $("showBootLog").addEventListener("click", () => document.querySelector('#panel .tab[data-pane="boot"]').click());

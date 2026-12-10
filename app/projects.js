@@ -165,8 +165,8 @@ function renewal(auth) {
  * signedIn(); not secret, and an hour at most).
  */
 const AGAIN_KEY = "rrd.signin.again";
-function keepAgain({ kind = "", repo = "", remember = false, back = null }) {
-  try { sessionStorage.setItem(AGAIN_KEY, JSON.stringify({ kind, repo, remember, back, at: Date.now() })); } catch { /* storage refused */ }
+function keepAgain({ kind = "", repo = "", remember = false, back = null, first = "" }) {
+  try { sessionStorage.setItem(AGAIN_KEY, JSON.stringify({ kind, repo, remember, back, first, at: Date.now() })); } catch { /* storage refused */ }
 }
 function readAgain({ take = false } = {}) {
   let again = null;
@@ -177,6 +177,8 @@ function readAgain({ take = false } = {}) {
   return again && Date.now() - again.at < 60 * 60 * 1000 ? again : null;
 }
 const AGAIN_NOTE = "Your GitHub sign-in has ended. Sign in again to carry on where you were.";
+/** A first sign-in for a project (`first`, its title): what the editor sent the page here for. */
+const openNote = (title) => `Sign in to open ${title}.`;
 
 function signinEnded(message) {
   if (!state.auth) return;   // every request the dead sign-in failed says so; once is enough
@@ -196,10 +198,15 @@ function signinEnded(message) {
 // out. With no sign-in, the card asks for one and the next goes back to the
 // project; with one (another tab's, made meanwhile), straight back. The
 // parameters come off the address at once, so a reload or the GitHub
-// sign-in's round trip does not do this again.
+// sign-in's round trip does not do this again. `?signin=open` is the same
+// for an editor opened with no sign-in at all (a link in a new tab or
+// another browser): nothing ended, so the card says which project it opens.
+// Straight back only with a sign-in to the editor's host: one to another
+// would send the editor here again.
 {
   const query = new URLSearchParams(location.search);
-  if (query.get("signin") === "again") {
+  const why = query.get("signin");
+  if (why === "again" || why === "open") {
     const target = returnTarget(query.get("return"), location.href);
     const keep = query.get("keep") === "1";
     query.delete("signin");
@@ -207,8 +214,11 @@ function signinEnded(message) {
     query.delete("keep");
     const rest = query.toString();
     try { window.history.replaceState(window.history.state, "", location.pathname + (rest ? `?${rest}` : "")); } catch { /* the address stays */ }
-    if (target && state.auth) location.replace(target.back);
-    else if (target) keepAgain({ kind: target.kind, repo: target.repo, remember: keep, back: target.back });
+    if (target && state.auth && state.auth.kind === target.kind) location.replace(target.back);
+    else if (target && !state.auth) {
+      const first = why === "open" ? (target.title || "the project") : "";
+      keepAgain({ kind: target.kind, repo: target.repo, remember: keep, back: target.back, first });
+    }
   }
 }
 
@@ -1558,7 +1568,8 @@ else if (!state.auth) {
   if (again) {
     if (again.kind && TOKEN_HINTS[again.kind]) { $("hostKind").value = again.kind; $("tokenHint").innerHTML = TOKEN_HINTS[again.kind]; }
     $("remember").checked = !!again.remember;
-    show($("signinMsg"), AGAIN_NOTE, "bad");
+    if (again.first) show($("signinMsg"), openNote(again.first));
+    else show($("signinMsg"), AGAIN_NOTE, "bad");
   }
 }
 else if (!state.auth.repo) { showSignin("repo"); loadRepositories(); }

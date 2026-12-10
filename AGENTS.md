@@ -214,7 +214,7 @@ Get-ChildItem src/test*.mjs | ForEach-Object { node $_.FullName }   # all of the
 Each prints `N passed, 0 failed` and exits non-zero on failure. There is no
 shared test library: each file defines its own `check(name, ok, detail)` /
 `eq` / `same` helpers and a header comment saying why the suite exists. Follow
-that shape when adding one. Current state: 66 suites, 4906 assertions, no
+that shape when adding one. Current state: 66 suites, 4933 assertions, no
 network, no tokens (`test-fake-github.mjs` self-skips with a reason when there
 is no POSIX shell; `test-tex-xz.mjs` compares with the system's `xz` -- Git
 Bash has one, PowerShell's PATH usually not -- and without it runs 5 of its
@@ -1806,7 +1806,16 @@ still the one this tab gave up on) and goes to
 `projects.html?signin=again&return=<the editor's address>`, which keeps the
 repository and the address in this tab (`rrd.signin.again`, an hour),
 strips the parameters, and shows the sign-in card; the next sign-in on the
-same host goes straight back to the project. The projects page removes
+same host goes straight back to the project. **An editor opened with no
+sign-in at all** (a project's link in a new tab or another browser: without
+"Keep me signed in" the sign-in is the tab's) offers Sign in with GitHub
+first where the site offers it (signin.json's relay, or the bridge), the
+token form behind "Use an access token instead" (open from the start for a
+browser that last came in with a token, `rrd.signinWith`): the same route
+as `?signin=open`, whose card names the project (`title` from
+`returnTarget()`) instead of saying a sign-in ended. It offered the token
+form alone. Either route goes straight back only with a sign-in to the
+editor's host, or the editor would send the page there again. The projects page removes
 nothing on a link's word: with a sign-in in place it goes straight back.
 Removing it there instead let a crafted link sign anyone out, and kept a
 revoked sign-in whose token had not yet expired, which sent the page back

@@ -387,10 +387,14 @@ export function editorReturn(value, pageHref) {
 /**
  * The editor's address (`editorReturn()`) and the repository it opens,
  * read back from that address: what a sign-in made again goes back to.
+ * `title` is the project's as the editor shows it (its `title`, else its
+ * branch's), for the card to name.
  */
 export function returnTarget(path, pageHref) {
   const back = editorReturn(path, pageHref);
   if (!back) return null;
   const query = new URL(back, pageHref).searchParams;
-  return { back, kind: query.get("host") || "", repo: query.get("repo") || "" };
+  const branch = query.get("branch") || "";
+  const title = query.get("title") || (branch ? titleOf(branch) : "");
+  return { back, kind: query.get("host") || "", repo: query.get("repo") || "", title };
 }

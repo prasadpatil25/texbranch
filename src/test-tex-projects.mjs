@@ -497,7 +497,11 @@ console.log("\nback to the project after signing in again: the editor beside the
   ]) eq(`not ${why}`, editorReturn(value, page), null);
   eq("the repository and host come from the address itself",
      returnTarget("./editor.html?host=github&repo=me%2Fpapers&branch=thesis", page),
-     { back: "/texbranch/app/editor.html?host=github&repo=me%2Fpapers&branch=thesis", kind: "github", repo: "me/papers" });
+     { back: "/texbranch/app/editor.html?host=github&repo=me%2Fpapers&branch=thesis", kind: "github", repo: "me/papers", title: "thesis" });
+  eq("its title, for the sign-in card to name: the branch read as words, as the editor reads it",
+     returnTarget("./editor.html?host=github&repo=me%2Fpapers&branch=uis_thesis-Template", page).title, "uis thesis Template");
+  eq("or the title the address carries",
+     returnTarget("./editor.html?host=github&repo=me%2Fpapers&branch=x&title=My%20Thesis", page).title, "My Thesis");
   eq("and nothing from an address that is not the editor's", returnTarget("https://evil.example/app/editor.html?repo=x", page), null);
 }
 

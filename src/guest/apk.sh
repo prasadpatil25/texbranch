@@ -42,4 +42,18 @@ if [ -n "$needs_lists" ] && ! configured; then
   [ "$1" = update ] && exit 0
   echo
 fi
-exec "$REAL" "$@"
+case "$1" in
+  add|del|upgrade|fix) changes=1 ;;
+  *) exec "$REAL" "$@" ;;
+esac
+# What changed the disk is told to the page, which syncs the machine at
+# once instead of after two idle minutes: an install is tens of megabytes,
+# a minute or more of upload, and closing the tab before it lands loses it.
+# The page's own OSC (src/ui/screen.js, PAGE_OSC), drawn as nothing; only
+# on a terminal, so the Console and a pipe never see it.
+"$REAL" "$@"
+rc=$?
+if [ -n "$changes" ] && [ "$rc" -eq 0 ] && [ -t 1 ]; then
+  printf '\033]7701;installed\007'
+fi
+exit "$rc"

@@ -11,7 +11,7 @@
 // Run with: node src/test-ui-screen.mjs
 
 import { PALETTES } from "./ui/shell.js";
-import { Screen, rowHtml, cellWidth, nearestColour, attrStyle, fgOf, bgOf, flagsOf, BOLD, REVERSE, DEFAULT } from "./ui/screen.js";
+import { Screen, PAGE_OSC, rowHtml, cellWidth, nearestColour, attrStyle, fgOf, bgOf, flagsOf, BOLD, REVERSE, DEFAULT } from "./ui/screen.js";
 
 let passed = 0, failed = 0;
 const failures = [];
@@ -282,6 +282,20 @@ console.log("\nwhat is not drawn is not printed");
   eq("a colour question is consumed too", s.rowText(0), "abcde");
   s.write(CSI + "1;2" + CSI + "m" + "f");
   eq("an escape inside a sequence starts again", s.rowText(0), "abcdef");
+}
+{
+  // The page's own OSC: the Shell's apk says an install ended, and the page
+  // syncs the machine at once.
+  const heard = [];
+  const s = new Screen({ rows: 2, cols: 30, onCommand: (words) => heard.push(words) });
+  s.write("a" + ESC + "]" + PAGE_OSC + ";installed\x07" + "b");
+  s.write(ESC + "]" + PAGE_OSC + ";other" + ESC + "\\");
+  eq("the page's OSC is handed over with its words and drawn as nothing", [s.rowText(0), heard], ["ab", ["installed", "other"]]);
+  s.write(ESC + "]" + PAGE_OSC + "0;installed\x07" + ESC + "]0;" + PAGE_OSC + "\x07");
+  eq("another number, or the number as a title, is not it", [heard.length, s.title], [2, String(PAGE_OSC)]);
+  const quiet = new Screen({ rows: 2, cols: 30 });
+  quiet.write(ESC + "]" + PAGE_OSC + ";installed\x07" + "c");
+  eq("a screen nobody listens on draws nothing for it either", quiet.rowText(0), "c");
 }
 
 console.log("\na new size");

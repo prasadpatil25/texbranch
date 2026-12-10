@@ -1963,6 +1963,40 @@ async function branchSessionSection(branch) {
     await key("PageDown", { shiftKey: true });
     record("and Shift+PageDown back down to the prompt",
       await page(`(() => { const v = document.getElementById("shellView"); return v.scrollTop >= ${bottom} - 1; })()`));
+
+    // An install syncs the machine at once, counting its upload in the status
+    // bar, and leaving asks until it lands. Alpine's mirror is out of reach
+    // here, so the disk changes by hand and the Shell sends what the Shell's
+    // apk sends after an install that worked (src/guest/apk.sh).
+    await page(`(() => {
+      const el = document.getElementById("syncstate");
+      window.__syncTexts = [];
+      new MutationObserver(() => window.__syncTexts.push(el.textContent)).observe(el, { childList: true, characterData: true, subtree: true });
+      return true;
+    })()`);
+    const leaveAsks = () => page(`(() => { const e = new Event("beforeunload", { cancelable: true }); dispatchEvent(e); return e.defaultPrevented; })()`);
+    const installsBefore = await page(`window.__smoke.state.installs`);
+    await type("dd if=/dev/urandom of=/var/tmp/smoke-install bs=256k count=12 2>/dev/null; sync; printf '\\033]7701;installed\\007'; echo done-installing");
+    const heard = await waitFor("the install's sync", `/an install in the Shell changed the machine's disk/.test(document.getElementById("log").textContent)`, 20000);
+    record("the Shell's install signal starts a machine sync at once", heard &&
+      await page(`window.__smoke.state.installs`) === installsBefore + 1, await page(`window.__smoke.state.installs`));
+    record("leaving asks while the install is not on the branch", await leaveAsks());
+    record("the signal draws nothing in the Shell",
+      await waitFor("done-installing", `/^done-installing\\s*$/m.test(${grid}) && !/7701;/.test(${grid}.replace(/printf .*/, ""))`, 15000),
+      (await page(grid)).slice(-200));
+    const landed = await waitFor("the install synced",
+      `window.__smoke.state.installsSynced === window.__smoke.state.installs && !window.__smoke.state.syncing`, 120000);
+    const texts = await page(`window.__syncTexts`);
+    const counted = texts.filter((t) => /^uploading the install: \d+ of \d+$/.test(t));
+    record("the status bar counted the upload up to the whole of it",
+      landed && counted.length >= 2 && (() => { const [, d, n] = /(\d+) of (\d+)/.exec(counted.at(-1)); return d === n && Number(n) >= 8; })(),
+      JSON.stringify(texts.slice(-6)));
+    record("once it landed the status bar and the leave question let it go",
+      !/install/.test(await page(`document.getElementById("syncstate").textContent`)) && !(await leaveAsks()),
+      await page(`document.getElementById("syncstate").textContent`));
+    await type("echo after-$((3*5))-install");
+    record("and the Shell, held still while the sync read the disk, carries on",
+      await waitFor("after-15-install", `${grid}.includes("after-15-install")`, 15000), (await page(grid)).slice(-200));
     // The grid's size, as the view measured it, is the port's.
     const rows = await page(`document.querySelectorAll("#shellView .sh-grid .sh-row").length`);
     await type("stty size");

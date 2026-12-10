@@ -189,7 +189,12 @@ const state = {
   release: undefined,
   // A sync is under way, and the page is leaving on purpose (the sync
   // indicator and the unload guard read them).
-  syncing: false, leaving: false
+  syncing: false, leaving: false,
+  // Installs this session (the Shell's apk, or apk in the Console) and how
+  // many of them a landed machine sync carried; the difference is a disk
+  // the branch does not have yet (installOwed()). And the machine sync's
+  // upload while it runs, { done, total }, for the status bar.
+  installs: 0, installsSynced: 0, upload: null
 };
 
 // The machine's TeX image has no biber. Either compile lane that reaches a
@@ -8082,6 +8087,27 @@ $("sync").addEventListener("click", () => {
   doSync({}).catch(report);
 });
 
+/** An apk command line that changes what is installed, for the Console. */
+const APK_CHANGE = /(^|[;&|(]\s*)apk\s+(add|del|upgrade|fix)\b/;
+
+/**
+ * An install changed the machine's disk: tens of megabytes, a minute or more
+ * of upload, which waited for two idle minutes and was lost with the tab if
+ * it closed first. The machine syncs now (planner.now()), the status bar
+ * counts the upload, and leaving asks until it has landed.
+ */
+function installed(where) {
+  if (!state.booted || !state.machine) return;
+  state.installs++;
+  log(`terminal: an install in ${where} changed the machine's disk; syncing it to the branch now`);
+  planner.now();
+}
+
+/** An install this session the branch does not have yet. */
+function installOwed() {
+  return !!(state.booted && state.machine && state.installs > state.installsSynced);
+}
+
 async function doSync({ autosave = false, lane = "full" } = {}) {
   // One sync at a time: the debounced autosave can be in flight when the Sync
   // button is pressed, and two syncs racing on one branch spend their conflict
@@ -8142,9 +8168,24 @@ function renderSyncState() {
   let text = "synced";
   let owing = false;
   let title = "Everything this tab changed is on the branch.";
-  if (state.syncing) {
+  const upload = state.upload;
+  if (state.syncing && upload && upload.total >= UPLOAD_SHOWN) {
+    // A large machine sync, an install's usually: a piece a request, at the
+    // governor's 150 a minute.
+    const left = Math.max(0, Math.ceil((upload.total - upload.done) / 150));
+    text = `${installOwed() ? "uploading the install" : "syncing"}: ${upload.done} of ${upload.total}`;
+    owing = installOwed();
+    title = `Putting the machine's disk on the branch: ${upload.done} of ${upload.total} pieces of up to 256 KB sent` +
+      (left > 1 ? `, about ${left} minutes left` : ", under a minute left") +
+      (owing ? ". Closing the tab before it is done loses what was installed." : ".");
+  } else if (state.syncing) {
     text = "syncing…";
     title = "Putting this machine's changes on the branch.";
+  } else if (installOwed() && state.syncable) {
+    text = "install not synced";
+    owing = true;
+    title = "What was installed is on this tab's machine only: it syncs again after two idle minutes, or press Sync. " +
+      "Closing the tab first loses it.";
   } else if (state.dirty || pendingSaves.size) {
     text = "unsaved";
     owing = true;
@@ -8167,6 +8208,8 @@ function renderSyncState() {
   el.className = `syncstate${owing ? " owed" : ""}`;
 }
 setInterval(renderSyncState, 1000);
+/** A machine sync of at least this many pieces shows its count; a smaller one is over in a blink. */
+const UPLOAD_SHOWN = 8;
 
 /**
  * Leaving with work only this tab holds: the browser's own "Leave site?"
@@ -8181,8 +8224,10 @@ addEventListener("beforeunload", (event) => {
   // A leave taken while the machine was busy writes behind the guest lock and
   // clears the editor's dirty flag to do it; that queued write is owed too, and
   // has to ask before the tab goes.
+  // An install is the one change of the machine lane's asked about: tens of
+  // megabytes only this tab's machine holds until its sync lands.
   if (!state.dirty && !pendingSaves.size && !queuedLeaveWrites.size &&
-      !(state.project.known && owedPaths().length)) return;
+      !(state.project.known && owedPaths().length) && !installOwed()) return;
   event.preventDefault();
   event.returnValue = "";
 });
@@ -8217,10 +8262,23 @@ async function syncHeld({ autosave, lane, release = () => {} }) {
     // What the planner had heard of when the disk was read: a compile or a
     // save that lands while the commits are out is still owed afterwards.
     let mark;
-    result = await state.machine.sync({
-      message: autosave ? "autosave" : undefined,
-      onCaptured: () => { mark = planner.captured(); if (paused) resumeShell(); release(); }
-    });
+    let installsRead = state.installs;
+    try {
+      result = await state.machine.sync({
+        message: autosave ? "autosave" : undefined,
+        onCaptured: () => {
+          mark = planner.captured();
+          installsRead = state.installs;
+          if (paused) resumeShell();
+          release();
+        },
+        onUpload: (progress) => { state.upload = progress; renderSyncState(); }
+      });
+    } finally {
+      state.upload = null;
+    }
+    // What the sync read is on the branch now, the installs before it included.
+    state.installsSynced = Math.max(state.installsSynced, installsRead);
     if (result.skipped) {
       if (!autosave) status("Nothing to sync.", "idle");
     } else {
@@ -8637,6 +8695,9 @@ async function runTerminalCommand(line) {
       scheduleSync();
     }
     await reconcileOpenFile(changes);
+    // The Console is not a terminal, so its apk says nothing to the page
+    // (src/guest/apk.sh); the command line says it instead.
+    if (code === 0 && APK_CHANGE.test(line)) installed("the Console");
   } catch (err) {
     // A run can fail while its command still owns the console: the timeout
     // leaves the program waiting, not the shell. One Ctrl+C hands it back;
@@ -8850,6 +8911,8 @@ function ensureShellView() {
       if (state.emulator && shell.started) state.emulator.serial_send_bytes(1, bytes);
     },
     onResize: () => sizeShell(),
+    // The Shell's apk, after an install that worked (src/guest/apk.sh).
+    onCommand: (words) => { if (words === "installed") installed("the Shell"); },
     onKey: (event) => {
       if (!state.booted) {
         // The machine is off: Enter starts it, as a command in the line box does.

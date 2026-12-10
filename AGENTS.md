@@ -215,7 +215,7 @@ Get-ChildItem src/test*.mjs | ForEach-Object { node $_.FullName }   # all of the
 Each prints `N passed, 0 failed` and exits non-zero on failure. There is no
 shared test library: each file defines its own `check(name, ok, detail)` /
 `eq` / `same` helpers and a header comment saying why the suite exists. Follow
-that shape when adding one. Current state: 67 suites, 4973 assertions, no
+that shape when adding one. Current state: 67 suites, 4999 assertions, no
 network, no tokens (`test-fake-github.mjs` self-skips with a reason when there
 is no POSIX shell; `test-tex-xz.mjs` compares with the system's `xz` -- Git
 Bash has one, PowerShell's PATH usually not -- and without it runs 5 of its
@@ -715,8 +715,23 @@ on (`--off` writes the comment back). The mirror sends no CORS, so only
 https:// reaches it, through the relay with TLS end to end. Measured on the
 machine through the dev relay: `apk update` 45-86 s, one or two relay
 connections a command; `apk add python3` (nine packages) 447 s, and Python
-ran; `apk add nano` seconds. What apk installs is on the disk, so the next
-sync uploads it to the branch. **The Shell's `apk` is the page's**
+ran; `apk add nano` seconds. What apk installs is on the disk, so a
+machine sync uploads it to the branch, **started as soon as the install
+ends** (`installed()`, `planner.now()`): it waited for two idle minutes,
+and an install is tens of megabytes, a minute or more of upload at the
+governor's rate (measured, src/analysis/sync-speed.mjs: 42 MB 65 s), so a
+tab closed meanwhile lost it. The Shell's apk tells the page with an OSC of
+the page's own, `ESC ] 7701 ; installed BEL` after an add, del, upgrade or
+fix that worked, written only to a terminal (`PAGE_OSC` in
+`src/ui/screen.js`, drawn as nothing; any program may send it, and all it
+does is start a sync early); the Console, not a terminal, is read from the
+command line instead (`APK_CHANGE`). While the sync uploads, the status
+bar counts it (`onUpload` on `Machine.sync()` and each host's
+`commit()`: a blob at a time on GitHub, a batch at a time on the others,
+no request of its own; shown from 8 pieces), and until it lands the sync
+state says so and leaving asks (`installOwed()`), the one machine-lane
+change asked about. A sync that fails or cannot start is tried again after
+the idle stretch, as any owed sync. **The Shell's `apk` is the page's**
 (`src/guest/apk.sh`, first on the PATH, `/sbin/apk` behind it): the
 first command that needs package lists (add, update, search, ...) with no
 repository configured runs alpine-repos itself, then the command, so

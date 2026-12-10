@@ -335,7 +335,7 @@ export class GitLabHost extends Host {
     return this.request("GET", this.base(`/repository/blobs/${id}/raw`), { binary: true });
   }
 
-  async commit({ branch, message, files, removed = [], parent = null, orphan = false, branchExists }) {
+  async commit({ branch, message, files, removed = [], parent = null, orphan = false, branchExists, onUpload = null }) {
     const before = this.requestCount;
 
     if (orphan) {
@@ -435,6 +435,11 @@ export class GitLabHost extends Host {
       // very first commit with the target branch named alone.
     }
 
+    // Progress a batch at a time, in the files whose bytes it carries.
+    const carried = (batch) => batch.filter((a) => a.content !== undefined).length;
+    const total = actions.length;
+    let done = 0;
+    if (onUpload) onUpload({ done, total });
     let result = null;
     for (let i = 0; i < batches.length; i++) {
       const body = {
@@ -447,6 +452,7 @@ export class GitLabHost extends Host {
       result = await this.governed(() =>
         this.request("POST", this.base("/repository/commits"), { body })
       );
+      if (onUpload) onUpload({ done: done += carried(batches[i]), total });
     }
     return { commit: result.id, requests: this.requestCount - before, commits: batches.length };
   }

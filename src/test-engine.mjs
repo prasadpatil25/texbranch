@@ -2070,5 +2070,31 @@ console.log("\na zero test on a view that does not start on a word boundary");
   check("a view shorter than a word", isZeroChunk(backing.subarray(1, 3)) === true);
 }
 
+// The page shows an install's sync going up: sync()'s onUpload reaches the
+// host's commit(), for that sync alone.
+console.log("\nupload progress");
+{
+  class TellingHost extends FakeHost {
+    async commit(options) {
+      this.asked = (this.asked || []).concat(typeof options.onUpload === "function");
+      const sent = options.files.filter((f) => !f.skipUpload).length;
+      if (options.onUpload) for (let done = 0; done <= sent; done++) options.onUpload({ done, total: sent });
+      return super.commit(options);
+    }
+  }
+  const host = new TellingHost();
+  const device = new MemoryDevice({ diskSize: DISK });
+  const machine = newMachine(host, device);
+  await machine.load({ diskSize: DISK, chunkSize: CHUNK, base: "base.img", baseIsBlank: true });
+  for (let i = 0; i < 3; i++) device.write(i * CHUNK, enc.encode(`chunk ${i}`));
+  const told = [];
+  const result = await machine.sync({ onUpload: (p) => told.push(`${p.done}/${p.total}`) });
+  eq("sync's onUpload hears the host count the chunks and the manifest up", told, ["0/4", "1/4", "2/4", "3/4", "4/4"]);
+  eq("the sync itself is as before", [result.chunks, result.uploaded], [3, 3]);
+  device.write(5 * CHUNK, enc.encode("later"));
+  await machine.sync();
+  eq("a sync that did not ask hands the host nothing", host.asked, [true, false]);
+}
+
 console.log(`\n${passed} passed, ${failed} failed`);
 if (failed) { console.log("failures: " + failures.join("; ")); process.exit(1); }

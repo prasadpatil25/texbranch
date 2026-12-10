@@ -67,6 +67,23 @@ export class SyncPlanner {
     if (this.machineOwed) this._armMachine();
   }
 
+  /**
+   * Something changed the disk that should be on the branch now, not after
+   * the idle stretch: an install (the Shell's apk says one ended). It is tens
+   * of megabytes, a minute or more of upload at the governor's rate, and
+   * waiting two idle minutes before starting left it likely to be in the tab
+   * alone when the tab was closed. The machine timer stays armed, so a sync
+   * that does not start (no lease) or fails is tried again after the idle
+   * stretch, as any owed sync is; the sync's synced() clears it.
+   */
+  now() {
+    this.changes++;
+    this.machineOwed = true;
+    this._clear("projectTimer");
+    this._armMachine();
+    this.run("full");
+  }
+
   /** The tab went out of sight: settle the machine now if it is owed. */
   hidden() {
     if (!this.machineOwed) return;

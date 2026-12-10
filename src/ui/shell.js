@@ -118,7 +118,7 @@ export class ShellView {
    * @param {(text: string) => boolean} [options.confirmPaste] whether a paste of several lines goes
    * @param {number} [options.scrollback]
    */
-  constructor(container, { send, onResize = () => {}, onKey = () => {}, confirmPaste, scrollback = 1000 }) {
+  constructor(container, { send, onResize = () => {}, onKey = () => {}, onCommand = () => {}, confirmPaste, scrollback = 1000 }) {
     const doc = container.ownerDocument;
     addStyle(doc);
     this.doc = doc;
@@ -158,7 +158,7 @@ export class ShellView {
     this.el.append(this.probe, this.back, this.grid, this.spare, this.note);
     container.appendChild(this.el);
 
-    this.screen = new Screen({ rows: 24, cols: 80, scrollback, onReply: (text) => this.send(this.encoder.encode(text)) });
+    this.screen = new Screen({ rows: 24, cols: 80, scrollback, onCommand, onReply: (text) => this.send(this.encoder.encode(text)) });
     this.rowNodes = [];
     this.cursorAt = -1;
     this.frame = 0;

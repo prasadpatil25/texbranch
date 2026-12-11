@@ -22,9 +22,12 @@
 // (bracketed paste, which it then reads as one).
 
 import { Screen, rowHtml } from "./screen.js";
-import { keyToBytes, textToBytes, pasteNeedsConfirming } from "./keyboard.js";
+import { keyToBytes, textToBytes, pasteNeedsConfirming, macOptionTypes } from "./keyboard.js";
 
 const STYLE_ID = "shellview-style";
+
+/** A Mac's Option types characters (keyToBytes()'s macOption); read once. */
+const MAC_OPTION = macOptionTypes();
 
 /**
  * The shell's colours in each page theme. A terminal's programs choose their
@@ -325,7 +328,9 @@ export class ShellView {
       this.el.scrollTop += key === "PageUp" ? -page : page;
       return;
     }
-    const bytes = keyToBytes(event, { appCursor: this.screen.appCursor, fullScreen: this.screen.alt });
+    const bytes = keyToBytes(event, {
+      appCursor: this.screen.appCursor, fullScreen: this.screen.alt, macOption: MAC_OPTION
+    });
     if (!bytes) return;
     event.preventDefault();
     this.send(Uint8Array.from(bytes));

@@ -1997,6 +1997,32 @@ async function branchSessionSection(branch) {
     await type("echo after-$((3*5))-install");
     record("and the Shell, held still while the sync read the disk, carries on",
       await waitFor("after-15-install", `${grid}.includes("after-15-install")`, 15000), (await page(grid)).slice(-200));
+
+    // What a command writes outside the project (pip, tlmgr, a file in the
+    // home folder) was owed to no one: the status bar said synced, hiding the
+    // tab synced nothing, and closing it lost the files. A command that only
+    // reads (its history line aside) owes nothing to ask about.
+    await type("ls / >/dev/null; echo read-only-done");
+    await waitFor("read-only-done", `/^read-only-done\\s*$/m.test(${grid})`, 15000);
+    await new Promise((resolve) => setTimeout(resolve, 3000));
+    record("a command that only reads leaves nothing to ask about",
+      !/disk not synced/.test(await page(`document.getElementById("syncstate").textContent`)) && !(await leaveAsks()),
+      await page(`document.getElementById("syncstate").textContent`));
+    const changesBefore = await page(`window.__smoke.state.terminalChanges`);
+    await type("dd if=/dev/urandom of=/root/smoke-note bs=64k count=8 2>/dev/null; echo wrote-home");
+    await waitFor("wrote-home", `/^wrote-home\\s*$/m.test(${grid})`, 15000);
+    const owed = await waitFor("the disk owed",
+      `/disk not synced/.test(document.getElementById("syncstate").textContent)`, 15000);
+    record("a command's write outside the project is owed and said in the status bar", owed &&
+      await page(`window.__smoke.state.terminalChanges`) > changesBefore,
+      await page(`document.getElementById("syncstate").textContent`));
+    record("and leaving asks until it is on the branch", await leaveAsks());
+    await page(`document.getElementById("sync").click(), true`);
+    const carried = await waitFor("the home folder synced",
+      `window.__smoke.state.terminalChangesSynced === window.__smoke.state.terminalChanges && !window.__smoke.state.syncing`, 120000);
+    record("a sync carries it, and the status bar and the leave question let it go",
+      carried && !/not synced/.test(await page(`document.getElementById("syncstate").textContent`)) && !(await leaveAsks()),
+      await page(`document.getElementById("syncstate").textContent`));
     // The grid's size, as the view measured it, is the port's.
     const rows = await page(`document.querySelectorAll("#shellView .sh-grid .sh-row").length`);
     await type("stty size");

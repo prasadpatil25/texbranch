@@ -93,9 +93,11 @@ const FUNCTION_NUMBERS = { F5: 15, F6: 17, F7: 18, F8: 19, F9: 20, F10: 21, F11:
  *   less) turns it on and reads the other form as Escape and a letter.
  * @param {boolean} [mode.fullScreen] the second screen is shown: a
  *   full-screen program has the keys, not the shell's line editor
+ * @param {boolean} [mode.macOption] the keyboard is a Mac's, whose Option
+ *   key types characters (macOptionTypes())
  * @returns {number[]|null}
  */
-export function keyToBytes(event, { appCursor = false, fullScreen = false } = {}) {
+export function keyToBytes(event, { appCursor = false, fullScreen = false, macOption = false } = {}) {
   const { key, ctrlKey, altKey, metaKey, shiftKey } = event;
   // Not every keydown names a key: Chrome sends some with none at all (its
   // autofill, an input method), and reading one as text threw "key is not
@@ -137,6 +139,17 @@ export function keyToBytes(event, { appCursor = false, fullScreen = false } = {}
     return altKey ? [ESC, code] : [code];
   }
 
+  // A Mac's Option is how its keyboards type characters: # on a British one,
+  // @ [ ] { } | and the backslash on a German one. The browser reports those as Alt and the
+  // character, and sent as meta (ESC and the character) they worked at
+  // busybox's prompt, which drops a lone escape, and nowhere else: nano took
+  // Option+3 for M-# (line numbers), vim left insert mode, Python's readline
+  // ran a command. So on a Mac Option types what it composed, as Terminal
+  // does unless told otherwise; Option with a key it leaves as it is (a
+  // layout with nothing there) is still meta, and Option+arrows still move
+  // by words, above.
+  if (altKey && macOption && single && composed(key, event.code)) return utf8(key);
+
   if (altKey) {
     // Alt sends the key prefixed by escape, which is how meta has always been
     // carried over a byte stream.
@@ -173,6 +186,29 @@ function control(key) {
 }
 
 const utf8 = (text) => [...new TextEncoder().encode(text)];
+
+/**
+ * Whether Option made the character: the key is not the letter or digit
+ * its physical key types (KeyL with "@", Digit3 with "#"). A key with no
+ * letter or digit on it (Minus, BracketLeft) cannot be told apart, and
+ * Option on one is taken for a character, as the Mac's own Terminal takes it.
+ */
+function composed(key, code) {
+  const match = /^(?:Key([A-Z])|Digit([0-9]))$/.exec(code || "");
+  if (!match) return true;
+  return key.toLowerCase() !== (match[1] || match[2]).toLowerCase();
+}
+
+/**
+ * Whether this browser's keyboard is a Mac's, whose Option composes
+ * characters. Read from the platform the browser reports: a Mac's keyboard
+ * cannot be told from its events alone.
+ */
+export function macOptionTypes(nav = globalThis.navigator) {
+  if (!nav) return false;
+  const platform = (nav.userAgentData && nav.userAgentData.platform) || nav.platform || "";
+  return /^mac/i.test(platform);
+}
 const ascii = (n) => [...String(n)].map((c) => c.charCodeAt(0));
 
 /**

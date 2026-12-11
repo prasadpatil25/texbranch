@@ -103,7 +103,9 @@ a workflow file in your repository after asking you.
   Alpine's package lists; large packages take minutes in the emulated
   machine, and are saved with the project: uploading starts as soon as the
   install ends, the status bar counts it, and the page asks before you leave
-  while it runs), and an internet for it (on by
+  while it runs; anything else a command writes outside the project, a
+  `pip install` or a file in the home folder, is saved with it too, and the
+  page asks before you leave until it is), and an internet for it (on by
   default, turned off per project in the settings) that reaches the web
   through the page. HTTP requests go through the browser's own fetch relay;
   HTTPS connections are tunneled through a WebSocket relay (src/net/tunnel.js)

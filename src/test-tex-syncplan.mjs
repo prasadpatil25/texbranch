@@ -279,5 +279,41 @@ console.log("\nan install syncs the machine at once");
   check("a change after the sync read the disk is still owed", t.planner.machineOwed && t.pending() > 0);
 }
 
+// A program in the terminal wrote to the disk outside the project (pip,
+// tlmgr, a file in the home folder): nothing marked it owed, so the status
+// bar said synced, hiding the tab synced nothing and closing it lost it.
+console.log("\nthe disk changed outside the project");
+{
+  const t = planned();
+  t.planner.machineChanged();
+  check("the machine is owed", t.planner.machineOwed);
+  t.advance(PROJECT_DELAY_MS);
+  eq("no project commit is started for it", t.runs, []);
+  t.advance(MACHINE_IDLE_MS - PROJECT_DELAY_MS);
+  eq("the machine syncs once the page has been idle", t.runs, [["full", MACHINE_IDLE_MS]]);
+}
+{
+  const t = planned();
+  t.planner.machineChanged();
+  t.planner.hidden();
+  eq("and at once when the tab is hidden", t.runs, [["full", 0]]);
+}
+{
+  const t = planned();
+  t.planner.machineChanged();
+  t.advance(MACHINE_IDLE_MS / 2);
+  t.planner.machineChanged();
+  t.advance(MACHINE_IDLE_MS / 2);
+  eq("a program that keeps writing does not hold the sync off", t.runs, [["full", MACHINE_IDLE_MS]]);
+}
+{
+  const t = planned();
+  t.planner.machineChanged();
+  const mark = t.planner.captured();
+  t.planner.machineChanged();
+  t.planner.synced(mark);
+  check("writes after a sync read the disk are still owed", t.planner.machineOwed && t.pending() > 0);
+}
+
 console.log(`\n${passed} passed, ${failed} failed`);
 if (failed) { console.log("failures: " + failures.join("; ")); process.exit(1); }

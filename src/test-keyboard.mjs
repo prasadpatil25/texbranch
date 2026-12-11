@@ -7,7 +7,7 @@
 //
 // Run with: node src/test-keyboard.mjs
 
-import { keyToBytes, textToBytes, pasteNeedsConfirming } from "./ui/keyboard.js";
+import { keyToBytes, textToBytes, pasteNeedsConfirming, macOptionTypes } from "./ui/keyboard.js";
 
 let passed = 0, failed = 0;
 const failures = [];
@@ -215,6 +215,28 @@ console.log("\nmodifiers, as xterm sends them");
   eq("AltGr's { too", keyToBytes(altGr("{")), [0x7b]);
   eq("and AltGr's € as its UTF-8", keyToBytes(altGr("€")), [0xe2, 0x82, 0xac]);
   eq("Ctrl+Alt+@ without AltGr is still ESC NUL", keyToBytes(key("@", { ctrlKey: true, altKey: true })), [0x1b, 0x00]);
+}
+{
+  // A Mac's Option composes characters, reported as Alt and the character:
+  // sent as ESC and the character, nano took a British # for M-# and vim
+  // left insert mode.
+  const mac = { macOption: true };
+  const option = (k, code, mods = {}) => ({ ...key(k, { altKey: true, ...mods }), code });
+  eq("Option+3's # on a British Mac is typed", keyToBytes(option("#", "Digit3"), mac), [0x23]);
+  eq("Option+L's @ on a German Mac is typed", keyToBytes(option("@", "KeyL"), mac), [0x40]);
+  eq("Option+Shift+7's backslash on a German Mac is typed", keyToBytes(option("\\", "Digit7", { shiftKey: true }), mac), [0x5c]);
+  eq("Option+5's [ is typed", keyToBytes(option("[", "Digit5"), mac), [0x5b]);
+  eq("Option+b's ∫ on a US Mac is its UTF-8", keyToBytes(option("∫", "KeyB"), mac), [0xe2, 0x88, 0xab]);
+  eq("Option with a key it leaves as it is is still meta", keyToBytes(option("b", "KeyB"), mac), [0x1b, 0x62]);
+  eq("and with a digit it leaves as it is", keyToBytes(option("3", "Digit3"), mac), [0x1b, 0x33]);
+  eq("Option+Left still moves a word", keyToBytes(option("ArrowLeft", "ArrowLeft"), mac), [0x1b, 0x5b, 0x31, 0x3b, 0x33, 0x44]);
+  eq("Option+Backspace still deletes a word", keyToBytes(option("Backspace", "Backspace"), mac), [0x1b, 0x7f]);
+  eq("a dead key (Option+e) sends nothing", keyToBytes(option("Dead", "KeyE"), mac), null);
+  eq("off a Mac, Alt+# is still meta", keyToBytes(option("#", "Digit3")), [0x1b, 0x23]);
+  check("a Mac is told by the platform it reports",
+    macOptionTypes({ platform: "MacIntel" }) && macOptionTypes({ userAgentData: { platform: "macOS" } }) &&
+    !macOptionTypes({ platform: "Win32" }) && !macOptionTypes({ userAgentData: { platform: "Windows" }, platform: "Win32" }) &&
+    !macOptionTypes(undefined));
 }
 
 // --- a keydown that names no key ---------------------------------------------

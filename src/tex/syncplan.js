@@ -62,6 +62,22 @@ export class SyncPlanner {
     this._armMachine();
   }
 
+  /**
+   * The machine's disk changed outside the project, where the page did not
+   * make the change: a program in the terminal (pip, tlmgr, a file in the
+   * home folder), seen as writes on the disk device. Only the machine lane
+   * owes it, so no project commit is started for it; and a timer already
+   * running is left alone, so a program that keeps writing does not hold the
+   * sync off. Before this nothing marked such a change owed: the status bar
+   * said synced, hiding the tab synced nothing, and closing it lost it.
+   */
+  machineChanged() {
+    this.changes++;
+    if (this.machineOwed) return;
+    this.machineOwed = true;
+    this._armMachine();
+  }
+
   /** The user is working (typing, compiling): the idle sync waits. */
   activity() {
     if (this.machineOwed) this._armMachine();

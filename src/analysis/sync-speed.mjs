@@ -108,10 +108,14 @@ async function graphqlTrial(round) {
   // Out of the tree again, so later trials' commits do not carry it.
   const removed = [];
   for (let i = 0; i < CHUNKS; i++) removed.push(`probe/r${round}/c${String(i).padStart(4, "0")}`);
+  // The sync is over before the cleanup, which no real sync makes.
+  const seconds = (Date.now() - started) / 1000;
   await host.commitOnBranch({ branch, expectedHead: head, message: `syncspeed: graphql ${round} removed`, removed });
   times.sort((a, b) => a - b);
-  return { variant: `GraphQL, ${perCommit} chunks a commit`, seconds: (Date.now() - started) / 1000,
-    requests: requests + 2, bytes, refused: g.stats.refused, waitedS: g.stats.waitedMs / 1000,
+  // A machine sync's reads before its commits, as a REST sync counts them:
+  // two resolveRef and a tree read (the trial made one of the resolves).
+  return { variant: `GraphQL, ${perCommit} chunks a commit`, seconds,
+    requests: requests + 3, bytes, refused: g.stats.refused, waitedS: g.stats.waitedMs / 1000,
     halvings: g.stats.halvings, perCommit: `median ${times[times.length >> 1].toFixed(2)} s, max ${times[times.length - 1].toFixed(2)} s, ${commits} commits` };
 }
 

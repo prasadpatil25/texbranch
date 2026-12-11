@@ -194,7 +194,11 @@ const state = {
   // many of them a landed machine sync carried; the difference is a disk
   // the branch does not have yet (installOwed()). And the machine sync's
   // upload while it runs, { done, total }, for the status bar.
-  installs: 0, installsSynced: 0, upload: null
+  installs: 0, installsSynced: 0, upload: null,
+  // The same for any terminal command that wrote to the disk outside the
+  // project (pip, tlmgr, a file in the home folder): seen on the disk
+  // device, since only /project is scanned (terminalWrote()).
+  terminalChanges: 0, terminalChangesSynced: 0, terminalUsed: false
 };
 
 // The machine's TeX image has no biber. Either compile lane that reaches a
@@ -8100,12 +8104,108 @@ function installed(where) {
   if (!state.booted || !state.machine) return;
   state.installs++;
   log(`terminal: an install in ${where} changed the machine's disk; syncing it to the branch now`);
+  shell.mark = diskCounts();
+  shell.wrote = 0;
   planner.now();
 }
 
 /** An install this session the branch does not have yet. */
 function installOwed() {
   return !!(state.booted && state.machine && state.installs > state.installsSynced);
+}
+
+// --- what the terminal wrote outside the project ---------------------------------
+//
+// The page marks the machine owed when something it knows of changes: a save,
+// a compile, a file under /project. A terminal command that changed the disk
+// anywhere else -- pip install, tlmgr install, an apk add that failed half
+// way, alpine-repos, a file in the home folder -- marked nothing: the status
+// bar said synced, hiding the tab synced nothing (the planner's hidden() only
+// runs an owed sync), leaving did not ask, and closing the tab lost it. The
+// disk device sees every write the guest makes, whoever made it, and keeps
+// the ranges no sync has captured yet (pending()); those are what is owed.
+
+/** At least this much written by one terminal command syncs at once, as an install does. */
+const TERMINAL_SYNC_BYTES = 8 * 1024 * 1024;
+
+/**
+ * Below this a command's writes are owed to the branch but not asked about
+ * when leaving: ash writes its history file after every command line, a
+ * block or two, and "Leave site?" after an `ls` would teach the question to
+ * be ignored. Such a write still syncs after two idle minutes, when the tab
+ * is hidden, or on Sync.
+ */
+const TERMINAL_OWED_BYTES = 64 * 1024;
+
+/** The disk device's write counters while a machine runs, else null. */
+function diskCounts() {
+  const stats = state.booted && state.device && state.device.stats;
+  return stats ? { writes: stats.writes, bytes: stats.bytes } : null;
+}
+
+/** The guest wrote what no sync has captured yet. */
+function diskUncaptured() {
+  return !!(state.booted && state.device && typeof state.device.pending === "function" &&
+    state.device.pending().length > 0);
+}
+
+/**
+ * Whatever wrote to the disk -- a program left running in the background, a
+ * file written back after the terminal's watch ended -- the machine owes a
+ * sync once the guest has written something no sync has captured. Asked
+ * every few seconds once the terminal has run something this session (the
+ * page's own writes are owed by what made them): the counter costs nothing
+ * to read.
+ */
+const diskSeen = { writes: -1 };
+function noticeDiskWrites() {
+  if (!state.terminalUsed) return;
+  const counts = diskCounts();
+  if (!counts || counts.writes === diskSeen.writes) return;
+  diskSeen.writes = counts.writes;
+  if (diskUncaptured()) planner.machineChanged();
+}
+setInterval(noticeDiskWrites, 5000);
+
+/**
+ * After a terminal command (or a quiet moment in one): what it wrote to the
+ * disk since `since`, with the guest's cache written out first so the
+ * device has seen it. Writes no sync has captured are owed to the branch
+ * (the planner's machineChanged()); `before` is what the same command wrote
+ * by its last quiet moment, and once the two pass TERMINAL_OWED_BYTES the
+ * change is the terminal's: the status bar says so, and leaving asks until
+ * a sync carries it (terminalOwed()). Returns the bytes written since `since`.
+ */
+async function terminalWrote(since, where, before = 0) {
+  if (!since) return 0;
+  state.terminalUsed = true;
+  // The command's writes may still be in the guest's page cache; written
+  // out, the device counts them. A sync would flush them anyway.
+  await fsModule.rc(guestRun, "sync").catch(() => {});
+  const now = diskCounts();
+  if (!now || now.writes === since.writes || !diskUncaptured()) return 0;
+  planner.machineChanged();
+  const bytes = Math.max(0, now.bytes - since.bytes);
+  if (before + bytes >= TERMINAL_OWED_BYTES) {
+    state.terminalChanges++;
+    if (before < TERMINAL_OWED_BYTES) {
+      log(`terminal: a command in ${where} is writing to the machine's disk outside the project; the branch is owed it`);
+    }
+  }
+  return bytes;
+}
+
+/** Something the terminal changed this session that the branch does not have yet. */
+function terminalOwed() {
+  return installOwed() ||
+    !!(state.booted && state.machine && state.terminalChanges > state.terminalChangesSynced);
+}
+
+/** A large write by one command is synced now, as an install is, not after two idle minutes. */
+function syncLargeWrite(bytes, where) {
+  if (bytes < TERMINAL_SYNC_BYTES || !state.booted || !state.machine) return;
+  log(`terminal: syncing what the command in ${where} wrote to the branch now`);
+  planner.now();
 }
 
 async function doSync({ autosave = false, lane = "full" } = {}) {
@@ -8173,19 +8273,21 @@ function renderSyncState() {
     // A large machine sync, an install's usually: a piece a request, at the
     // governor's 150 a minute.
     const left = Math.max(0, Math.ceil((upload.total - upload.done) / 150));
-    text = `${installOwed() ? "uploading the install" : "syncing"}: ${upload.done} of ${upload.total}`;
-    owing = installOwed();
+    const what = installOwed() ? "the install" : terminalOwed() ? "the disk" : "";
+    text = `${what ? `uploading ${what}` : "syncing"}: ${upload.done} of ${upload.total}`;
+    owing = !!what;
     title = `Putting the machine's disk on the branch: ${upload.done} of ${upload.total} pieces of up to 256 KB sent` +
       (left > 1 ? `, about ${left} minutes left` : ", under a minute left") +
-      (owing ? ". Closing the tab before it is done loses what was installed." : ".");
+      (owing ? `. Closing the tab before it is done loses what ${installOwed() ? "was installed" : "the terminal changed"}.` : ".");
   } else if (state.syncing) {
     text = "syncing…";
     title = "Putting this machine's changes on the branch.";
-  } else if (installOwed() && state.syncable) {
-    text = "install not synced";
+  } else if (terminalOwed() && state.syncable) {
+    const install = installOwed();
+    text = install ? "install not synced" : "disk not synced";
     owing = true;
-    title = "What was installed is on this tab's machine only: it syncs again after two idle minutes, or press Sync. " +
-      "Closing the tab first loses it.";
+    title = `${install ? "What was installed" : "What the terminal changed outside the project"} is on this tab's ` +
+      "machine only: it syncs after two idle minutes, when the tab is hidden, or on Sync. Closing the tab first loses it.";
   } else if (state.dirty || pendingSaves.size) {
     text = "unsaved";
     owing = true;
@@ -8224,10 +8326,11 @@ addEventListener("beforeunload", (event) => {
   // A leave taken while the machine was busy writes behind the guest lock and
   // clears the editor's dirty flag to do it; that queued write is owed too, and
   // has to ask before the tab goes.
-  // An install is the one change of the machine lane's asked about: tens of
-  // megabytes only this tab's machine holds until its sync lands.
+  // What the terminal changed (an install, pip, a file in the home folder) is
+  // the one change of the machine lane's asked about: only this tab's machine
+  // holds it until its sync lands, and no scan of the project sees it.
   if (!state.dirty && !pendingSaves.size && !queuedLeaveWrites.size &&
-      !(state.project.known && owedPaths().length) && !installOwed()) return;
+      !(state.project.known && owedPaths().length) && !terminalOwed()) return;
   event.preventDefault();
   event.returnValue = "";
 });
@@ -8263,12 +8366,14 @@ async function syncHeld({ autosave, lane, release = () => {} }) {
     // save that lands while the commits are out is still owed afterwards.
     let mark;
     let installsRead = state.installs;
+    let terminalRead = state.terminalChanges;
     try {
       result = await state.machine.sync({
         message: autosave ? "autosave" : undefined,
         onCaptured: () => {
           mark = planner.captured();
           installsRead = state.installs;
+          terminalRead = state.terminalChanges;
           if (paused) resumeShell();
           release();
         },
@@ -8279,6 +8384,7 @@ async function syncHeld({ autosave, lane, release = () => {} }) {
     }
     // What the sync read is on the branch now, the installs before it included.
     state.installsSynced = Math.max(state.installsSynced, installsRead);
+    state.terminalChangesSynced = Math.max(state.terminalChangesSynced, terminalRead);
     if (result.skipped) {
       if (!autosave) status("Nothing to sync.", "idle");
     } else {
@@ -8674,6 +8780,8 @@ async function runTerminalCommand(line) {
     // does not was "bad address". Asked once a boot, written only if the
     // disk's line differs: a disk change once per machine.
     await ensureResolver();
+    // The disk as the command finds it: what the page wrote above is not its.
+    const disk = diskCounts();
     // Sent on the console rather than through alpine.inside(): a run the user
     // can interrupt has to end when the interrupt lands, and the `rc=` marker
     // never comes once Ctrl+C has killed the line that would have printed it.
@@ -8695,9 +8803,12 @@ async function runTerminalCommand(line) {
       scheduleSync();
     }
     await reconcileOpenFile(changes);
+    // What it wrote outside the project, which the scan above does not see.
+    const wrote = await terminalWrote(disk, "the Console");
     // The Console is not a terminal, so its apk says nothing to the page
     // (src/guest/apk.sh); the command line says it instead.
     if (code === 0 && APK_CHANGE.test(line)) installed("the Console");
+    else syncLargeWrite(wrote, "the Console");
   } catch (err) {
     // A run can fail while its command still owns the console: the timeout
     // leaves the program waiting, not the shell. One Ctrl+C hands it back;
@@ -8830,7 +8941,11 @@ async function installShellTools() {
 }
 const shell = {
   view: null, started: false, starting: null, paused: false,
-  bytes: [], flush: 0, refreshTimer: 0, watchUntil: 0, sizeTimer: 0
+  bytes: [], flush: 0, refreshTimer: 0, watchUntil: 0, sizeTimer: 0,
+  // The disk's counters at the running command's last quiet moment (from its
+  // start, shellCommandStarted(); null back at the prompt), and what it has
+  // written since it started, for terminalWrote().
+  mark: null, wrote: 0
 };
 
 /** The terminal this browser chose: the shell unless the Console was. */
@@ -8920,7 +9035,7 @@ function ensureShellView() {
         return true;
       }
       if (!shell.started) { startShell(); return true; }
-      if (event.key === "Enter") shell.watchUntil = Date.now() + 60000;
+      if (event.key === "Enter") { shell.watchUntil = Date.now() + 60000; shellCommandStarted(); }
       return false;
     }
   });
@@ -9057,20 +9172,15 @@ async function runInShell(command, { terminal = false } = {}) {
   await startShell();
   if (!shell.started) return false;
   const view = ensureShellView();
-  const grid = view.el.querySelector(".sh-grid");
-  // Busybox's prompt, `machine:/project# `, with whatever was typed after it.
-  const atPrompt = () => {
-    const lines = (grid ? grid.innerText : "").replace(/\s+$/, "").split("\n");
-    return /^[\w.-]+:\S*[#$]( |$)/.test(lines[lines.length - 1] || "");
-  };
   const t0 = Date.now();
-  while (!atPrompt() && Date.now() - t0 < 8000) await new Promise((resolve) => setTimeout(resolve, 150));
-  if (!atPrompt()) {
+  while (!shellAtPrompt() && Date.now() - t0 < 8000) await new Promise((resolve) => setTimeout(resolve, 150));
+  if (!shellAtPrompt()) {
     status("The Shell is busy with another command: finish it (or press Ctrl+C there), then try again.", "warn");
     view.focus();
     return false;
   }
   shell.watchUntil = Date.now() + 60000;
+  shellCommandStarted();
   state.emulator.serial_send_bytes(1, new TextEncoder().encode(`\x15${command}\r`));
   view.focus();
   return true;
@@ -9109,9 +9219,13 @@ function sizeShell() {
   }, 250);
 }
 
-/** Output after an Enter: once it is quiet, the project is scanned for what changed. */
+/**
+ * Output after an Enter: once it is quiet, the project is scanned for what
+ * changed. Past the minute's watch, a command still running (an install of
+ * minutes) is watched until its prompt is back, for what it wrote.
+ */
 function shellOutput() {
-  if (Date.now() > shell.watchUntil) return;
+  if (Date.now() > shell.watchUntil && !shell.mark) return;
   clearTimeout(shell.refreshTimer);
   shell.refreshTimer = setTimeout(refreshFromShell, 1500);
 }
@@ -9129,10 +9243,38 @@ async function refreshFromShell() {
         scheduleSync();
       }
       await reconcileOpenFile(changes);
+      // And what it wrote outside the project, which no scan sees. Asked at
+      // every quiet moment of a command, each time from where the last left off.
+      if (shell.mark) {
+        shell.wrote += await terminalWrote(shell.mark, "the Shell", shell.wrote);
+        shell.mark = diskCounts();
+      }
+      // Back at its prompt the command is over: a large write syncs now, and
+      // the Shell's output is no longer watched for it.
+      if (shellAtPrompt()) {
+        const wrote = shell.wrote;
+        shell.mark = null;
+        shell.wrote = 0;
+        syncLargeWrite(wrote, "the Shell");
+      }
     });
   } catch (err) {
     log("terminal: " + err.message, "warn");
   }
+}
+
+/** A command was sent to the Shell: what the disk had written by then. */
+function shellCommandStarted() {
+  shell.mark = diskCounts();
+  shell.wrote = 0;
+  state.terminalUsed = true;
+}
+
+/** The Shell shows busybox's prompt, `machine:/project# `, with whatever was typed after it. */
+function shellAtPrompt() {
+  const grid = shell.view && shell.view.el.querySelector(".sh-grid");
+  const lines = (grid ? grid.innerText : "").replace(/\s+$/, "").split("\n");
+  return /^[\w.-]+:\S*[#$]( |$)/.test(lines[lines.length - 1] || "");
 }
 
 /** Hold the shell's programs still for a sync's read of the disk. */

@@ -15,14 +15,20 @@
 // Raising it was measured again for a machine sync of an install's size
 // (src/analysis/sync-speed.mjs, rrd-sandbox, 2026-12-10; random 256 KiB
 // chunks, 8 in flight). 42 MB, 160 chunks: 65-66 s at 150 a minute, 37-38 s
-// at 300, 37-62 s at 450, none refused. 126 MB, 480 chunks: 202 s at 150 and
-// none refused; 514 s at 300, seven refusals, each a pause. So a higher rate
-// pays only for a sync shorter than about a minute, and loses badly on a
-// longer one; the sustained ceiling lies somewhere between 170 and 300 a
-// minute, lower than the 662 a single burst first suggested. GraphQL commits
-// of 16 chunks each (one request for 4 MB) were no faster either, 48 s for
-// the 42 MB: commits on one branch go one after another, where blobs go
-// eight at a time, and one of them failed outright (499).
+// at 300, 37-62 s at 450, none refused (the 450 runs went at about 265 a
+// minute, 38 s of them). 126 MB, 480 chunks, one run of each: 202 s at 150
+// (about 145 a minute for 3.4 minutes) and none refused; 514 s at 300, seven
+// refusals, each a pause. So a higher rate paid only for a sync shorter than
+// about a minute and lost badly on a longer one. Where the sustained ceiling
+// lies these runs do not say: the 300 run came after about 1,400 writes in
+// the twenty minutes before it, which may have been what the host counted,
+// and no run held a rate between 150 and 300 for minutes. GraphQL commits of
+// 16 chunks each (one request for 4 MB) were faster than the 150 a minute
+// kept here: 48 s for the 42 MB against 65 s (the trial timed its cleanup
+// commit too), in 13 requests against 167, though commits on one branch go
+// one after another and one of the eleven failed outright (499). Moving the
+// machine lane's large syncs to them needs an answer for that failure (did
+// the commit land?) and more rounds than one session's.
 
 const DEFAULTS = {
   ratePerMin: 150,

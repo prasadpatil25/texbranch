@@ -215,7 +215,7 @@ Get-ChildItem src/test*.mjs | ForEach-Object { node $_.FullName }   # all of the
 Each prints `N passed, 0 failed` and exits non-zero on failure. There is no
 shared test library: each file defines its own `check(name, ok, detail)` /
 `eq` / `same` helpers and a header comment saying why the suite exists. Follow
-that shape when adding one. Current state: 67 suites, 4999 assertions, no
+that shape when adding one. Current state: 67 suites, 5017 assertions, no
 network, no tokens (`test-fake-github.mjs` self-skips with a reason when there
 is no POSIX shell; `test-tex-xz.mjs` compares with the system's `xz` -- Git
 Bash has one, PowerShell's PATH usually not -- and without it runs 5 of its
@@ -664,7 +664,11 @@ left -- Ctrl with anything but a letter sent nothing, and Ctrl+Backspace
 and Ctrl+Delete are the line editor's word deletions at the prompt, ESC DEL
 and ESC d, and xterm's on the second screen; busybox drops a sequence it
 does not know, so none types junk; AltGr, which Windows reports as
-Ctrl+Alt, types its character; Shift+PageUp/PageDown scroll the view;
+Ctrl+Alt, types its character, and so does a Mac's Option when it
+composes one (`macOption`, `composed()` in `src/ui/keyboard.js`: a
+British `#`, a German `@ [ ] { } |`), where ESC and the character was
+nano's M-# and left vim's insert mode -- Option with a key it leaves as it
+is stays meta, and Option+arrows move by words; Shift+PageUp/PageDown scroll the view;
 Ctrl+W, Ctrl+T and Ctrl+N never reach a page), and the port runs `-ixon`, so
 Ctrl+S no longer stops the output until a Ctrl+Q; its output is drawn on a grid that knows cursor
 addressing, scrolling regions, the second screen and the questions programs
@@ -729,9 +733,27 @@ command line instead (`APK_CHANGE`). While the sync uploads, the status
 bar counts it (`onUpload` on `Machine.sync()` and each host's
 `commit()`: a blob at a time on GitHub, a batch at a time on the others,
 no request of its own; shown from 8 pieces), and until it lands the sync
-state says so and leaving asks (`installOwed()`), the one machine-lane
-change asked about. A sync that fails or cannot start is tried again after
-the idle stretch, as any owed sync. **The Shell's `apk` is the page's**
+state says so and leaving asks (`installOwed()`). A sync that fails or
+cannot start is tried again after the idle stretch, as any owed sync.
+**So does any terminal command that wrote outside the project**
+(`terminalWrote()` in `app/tex.js`): the page marked the machine owed only
+for what it made or scanned (a save, a compile, a file under /project), so
+`pip install`, `tlmgr install`, an install that failed half way or a file
+in the home folder left the status bar at "synced", hiding the tab synced
+nothing (the planner's `hidden()` runs only an owed sync), leaving did not
+ask, and closing the tab lost it. The disk device counts every guest write
+and keeps the ranges no sync has captured (`pending()`); after a Console
+command, and at each quiet moment of a Shell command until its prompt is
+back (watched past the minute an Enter used to buy), the page runs the
+guest's `sync` and reads them. Writes not yet captured owe the machine
+lane (`planner.machineChanged()`: no project commit, and a running timer
+is not pushed back); past 64 KB for the command (`TERMINAL_OWED_BYTES`:
+ash writes its history after every line, and "Leave site?" after an `ls`
+would be ignored) the status bar says "disk not synced" and leaving asks
+(`terminalOwed()`) until a sync captured after it lands; past 8 MB it syncs
+at once, as an install does (`syncLargeWrite()`). Once the terminal has
+run anything, the counter is also read every 5 s (`noticeDiskWrites()`),
+for a program left running in the background. **The Shell's `apk` is the page's**
 (`src/guest/apk.sh`, first on the PATH, `/sbin/apk` behind it): the
 first command that needs package lists (add, update, search, ...) with no
 repository configured runs alpine-repos itself, then the command, so

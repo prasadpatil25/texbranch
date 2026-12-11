@@ -2156,6 +2156,13 @@ async function branchSessionSection(branch) {
     await click("#termModeConsole");
     record("the Console is the line box again", await page(`getComputedStyle(document.getElementById("termInput")).display !== "none" &&
       getComputedStyle(document.getElementById("shellView")).display === "none"`));
+    // The Console has the page's commands too: without them its apk was
+    // /sbin/apk's "no such package", and File > Install falls back to it.
+    // (busybox's command -v describes its first name only, so one each.)
+    await page(`document.getElementById("termInput").value = 'echo "tools: $(command -v apk) $(command -v alpine-repos)"'; document.getElementById("termInput").dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true })); true`);
+    record("the Console's apk and alpine-repos are the page's",
+      await waitFor("the Console's PATH", `/tools: \\/run\\/rrd-bin\\/apk \\/run\\/rrd-bin\\/alpine-repos/.test(document.getElementById("term").textContent)`, 30000),
+      (await page(`document.getElementById("term").textContent`)).slice(-200));
   } else {
     console.log("  (the machine has no second serial port: a state saved before it; the Shell is not offered)");
   }

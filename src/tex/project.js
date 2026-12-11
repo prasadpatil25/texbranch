@@ -84,9 +84,10 @@ export const BASE_PATH = "var/lib/rrd/project-base.json";
 /**
  * The machine lane's own messages, as src/core/machine.js and the page write
  * them: what a boot falls back on for a disk with no record (one captured
- * before records were kept).
+ * before records were kept). An autosave may say what it carries
+ * (`autosave: installed packages`).
  */
-export const MACHINE_MESSAGE = /^(autosave$|sync \d+: |create machine on |compaction: )/;
+export const MACHINE_MESSAGE = /^(autosave(: |$)|sync \d+: |create machine on |compaction: )/;
 
 const EMPTY = new Uint8Array(0);
 

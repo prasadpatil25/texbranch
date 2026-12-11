@@ -8091,8 +8091,12 @@ $("sync").addEventListener("click", () => {
   doSync({}).catch(report);
 });
 
-/** An apk command line that changes what is installed, for the Console. */
-const APK_CHANGE = /(^|[;&|(]\s*)apk\s+(add|del|upgrade|fix)\b/;
+/**
+ * An apk command line that changes what is installed, for the Console: past
+ * apk's own options and an option's value (`apk -U add`, `apk -X <url> add`),
+ * which src/guest/apk.sh reads the same way.
+ */
+const APK_CHANGE = /(^|[;&|(]\s*)apk\s+(?:-\S+\s+(?:[^-\s;&|]\S*\s+)?)*(add|del|upgrade|fix)\b/;
 
 /**
  * An install changed the machine's disk: tens of megabytes, a minute or more
@@ -8225,7 +8229,7 @@ async function doSync({ autosave = false, lane = "full" } = {}) {
 async function doSyncOnce({ autosave = false, lane = "full" } = {}) {
   if (branchMode()) {
     state.syncing = true;
-    try { return await branchSync({ autosave }); } finally { state.syncing = false; }
+    try { return await branchSync({ autosave }); } finally { state.syncing = false; renderSyncState(); }
   }
   if (!state.machine) return;
   // The sync holds the guest while it reads it: the unmount, the flush and
@@ -8242,6 +8246,9 @@ async function doSyncOnce({ autosave = false, lane = "full" } = {}) {
     return await syncHeld({ autosave, lane, release });
   } finally {
     state.syncing = false;
+    // Drawn now, not at the next tick: for up to a second the bar still said
+    // "uploading the install: 25 of 25" after the upload had landed.
+    renderSyncState();
     release();
   }
 }
@@ -8270,14 +8277,18 @@ function renderSyncState() {
   let title = "Everything this tab changed is on the branch.";
   const upload = state.upload;
   if (state.syncing && upload && upload.total >= UPLOAD_SHOWN) {
-    // A large machine sync, an install's usually: a piece a request, at the
-    // governor's 150 a minute.
-    const left = Math.max(0, Math.ceil((upload.total - upload.done) / 150));
+    // A large machine sync, an install's usually. The time left is the
+    // upload's own pace so far: a piece a request on GitHub at the governor's
+    // rate, a batch a request on GitLab and Forgejo, where 150 a minute was
+    // minutes off. Until ten seconds of it, no guess.
+    const elapsed = (Date.now() - upload.since) / 60000;
+    const left = upload.done && elapsed >= 1 / 6
+      ? Math.ceil((upload.total - upload.done) * elapsed / upload.done) : null;
     const what = installOwed() ? "the install" : terminalOwed() ? "the disk" : "";
     text = `${what ? `uploading ${what}` : "syncing"}: ${upload.done} of ${upload.total}`;
     owing = !!what;
     title = `Putting the machine's disk on the branch: ${upload.done} of ${upload.total} pieces of up to 256 KB sent` +
-      (left > 1 ? `, about ${left} minutes left` : ", under a minute left") +
+      (left === null ? "" : left > 1 ? `, about ${left} minutes left` : ", under a minute left") +
       (owing ? `. Closing the tab before it is done loses what ${installOwed() ? "was installed" : "the terminal changed"}.` : ".");
   } else if (state.syncing) {
     text = "syncing…";
@@ -8367,9 +8378,13 @@ async function syncHeld({ autosave, lane, release = () => {} }) {
     let mark;
     let installsRead = state.installs;
     let terminalRead = state.terminalChanges;
+    // An install's sync was "autosave" in the branch's history like any
+    // other; it says what it carries now, still in the machine lane's words
+    // (MACHINE_MESSAGE in src/tex/project.js).
+    const carries = installOwed() ? "installed packages" : terminalOwed() ? "terminal changes" : "";
     try {
       result = await state.machine.sync({
-        message: autosave ? "autosave" : undefined,
+        message: carries ? `autosave: ${carries}` : autosave ? "autosave" : undefined,
         onCaptured: () => {
           mark = planner.captured();
           installsRead = state.installs;
@@ -8377,7 +8392,10 @@ async function syncHeld({ autosave, lane, release = () => {} }) {
           if (paused) resumeShell();
           release();
         },
-        onUpload: (progress) => { state.upload = progress; renderSyncState(); }
+        onUpload: (progress) => {
+          state.upload = { ...progress, since: state.upload ? state.upload.since : Date.now() };
+          renderSyncState();
+        }
       });
     } finally {
       state.upload = null;
@@ -8741,7 +8759,10 @@ async function runTerminalCommand(line) {
   // where the .tex files live and where pdflatex and bibtex can be found, so
   // `ls` lists the paper and `pdflatex the-file.tex` just works. Each line is
   // its own invocation, so a `cd` halfway through one cannot strand the next.
-  const command = `cd /project && ${line.trim()}`;
+  // The page's own commands (SHELL_TOOLS) come first on its PATH, as in the
+  // Shell: without them `apk add` was /sbin/apk's "no such package" on a
+  // machine with no repository, and alpine-repos was not there to fix it.
+  const command = `PATH=${SHELL_BIN}:$PATH; cd /project && ${line.trim()}`;
   // The line the console will actually carry, wrapper and all: a command that
   // would cross the guest's limit has to be refused here, not wedge the shell.
   // `</dev/null` is what alpine.inside() sends, and it matters most here: a
@@ -8780,6 +8801,7 @@ async function runTerminalCommand(line) {
     // does not was "bad address". Asked once a boot, written only if the
     // disk's line differs: a disk change once per machine.
     await ensureResolver();
+    await installShellTools();
     // The disk as the command finds it: what the page wrote above is not its.
     const disk = diskCounts();
     // Sent on the console rather than through alpine.inside(): a run the user

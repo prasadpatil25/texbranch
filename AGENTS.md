@@ -215,7 +215,7 @@ Get-ChildItem src/test*.mjs | ForEach-Object { node $_.FullName }   # all of the
 Each prints `N passed, 0 failed` and exits non-zero on failure. There is no
 shared test library: each file defines its own `check(name, ok, detail)` /
 `eq` / `same` helpers and a header comment saying why the suite exists. Follow
-that shape when adding one. Current state: 67 suites, 5017 assertions, no
+that shape when adding one. Current state: 67 suites, 5034 assertions, no
 network, no tokens (`test-fake-github.mjs` self-skips with a reason when there
 is no POSIX shell; `test-tex-xz.mjs` compares with the system's `xz` -- Git
 Bash has one, PowerShell's PATH usually not -- and without it runs 5 of its
@@ -732,8 +732,13 @@ does is start a sync early); the Console, not a terminal, is read from the
 command line instead (`APK_CHANGE`). While the sync uploads, the status
 bar counts it (`onUpload` on `Machine.sync()` and each host's
 `commit()`: a blob at a time on GitHub, a batch at a time on the others,
-no request of its own; shown from 8 pieces), and until it lands the sync
-state says so and leaving asks (`installOwed()`). A sync that fails or
+no request of its own; shown from 8 pieces, with the time left at the
+upload's own pace once it has run ten seconds -- it assumed GitHub's 150
+pieces a minute, minutes off where a request is a batch), and until it
+lands the sync state says so and leaving asks (`installOwed()`). Its
+commit says what it carries, `autosave: installed packages` or
+`autosave: terminal changes`, where every one was `autosave`;
+`MACHINE_MESSAGE` takes both for the machine lane's. A sync that fails or
 cannot start is tried again after the idle stretch, as any owed sync.
 **So does any terminal command that wrote outside the project**
 (`terminalWrote()` in `app/tex.js`): the page marked the machine owed only
@@ -758,7 +763,14 @@ for a program left running in the background. **The Shell's `apk` is the page's*
 first command that needs package lists (add, update, search, ...) with no
 repository configured runs alpine-repos itself, then the command, so
 `apk add python3` just works; a package given as a file, `del` and
-`info` go straight through. **editor.html's File menu types commands into
+`info` go straight through. The applet is the first word past apk's own
+options (an option's value with it: `-X <url>`, `--root <dir>`, `-t
+<name>`): read from `$1`, `apk -U add` and `apk --no-cache add` set up no
+repository and told the page nothing. **The Console has the page's
+commands too** (its command runs with `SHELL_BIN` first on the PATH, the
+tools written by its first command of a boot): it ran `/sbin/apk`, so an
+`apk add` there, and File > Install on a machine without the Shell's
+port, was "no such package". **editor.html's File menu types commands into
 the Shell** (`runInShell()`, "rrd-shell-run"): Install a Linux command…
 (a dialog of package names, `apk add` typed) and Play LaTeX rain. It starts
 the machine when it is off, waits for the prompt, and refuses to type into

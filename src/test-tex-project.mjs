@@ -21,7 +21,7 @@
 //
 // Run with: node src/test-tex-project.mjs
 
-import { commit, pull, isBuildOutput, isTreePath, recordBase, baseText, newOnDisk, diskIndex, cleanable, BASE_PATH, textMerger, GRAPHQL_COMMIT_BYTES } from "./tex/project.js";
+import { commit, pull, MACHINE_MESSAGE, isBuildOutput, isTreePath, recordBase, baseText, newOnDisk, diskIndex, cleanable, BASE_PATH, textMerger, GRAPHQL_COMMIT_BYTES } from "./tex/project.js";
 import { guestChanges } from "./tex/editing.js";
 import { Machine } from "./core/machine.js";
 import { MemoryDevice } from "./device/memory.js";
@@ -1594,6 +1594,19 @@ console.log("\nGraphQL is used only where it was measured faster, and a refusal 
   await seedMachine(plain, "p");
   const r = await commit(plain, { branch: "p", writes: [{ path: "a.tex", bytes: enc.encode("a\n") }], index: new Map() });
   eq("a host without it commits as ever", r.requests, 4);
+}
+
+// A machine sync says what it carries (an install, what the terminal wrote),
+// and is still the machine lane's: the pull keeps the disk's copies under it,
+// and the projects list takes its branch for a project.
+{
+  for (const message of ["autosave", "autosave: installed packages", "autosave: terminal changes",
+    "sync 3: 12 chunks", "create machine on 22", "compaction: 40 chunks, history dropped"]) {
+    check(`"${message}" is the machine lane's`, MACHINE_MESSAGE.test(message));
+  }
+  for (const message of ["autosaved my thesis", "project: main.tex", "Update main.tex"]) {
+    check(`"${message}" is not`, !MACHINE_MESSAGE.test(message));
+  }
 }
 
 console.log(`\n${passed} passed, ${failed} failed`);

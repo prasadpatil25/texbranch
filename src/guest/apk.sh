@@ -16,33 +16,42 @@ configured() {
   grep -q -v -e '^#' -e '^[[:space:]]*$' /etc/apk/repositories 2>/dev/null
 }
 
+# The applet is the first word that is not an option: `apk -U add x` and
+# `apk --no-cache add x` are an add too, and keyed on $1 they went straight
+# to the real apk, with no repository and no word to the page. An option
+# that takes a value (`-X <repository>`, `--root <dir>`) takes the next
+# word with it; `--opt=value` is one word. Every word after the applet that
+# is not an option is a package, which for an add may be a file.
+applet= skip= files_only=1
+for arg in "$@"; do
+  if [ -n "$skip" ]; then skip=; continue; fi
+  case "$arg" in
+    -X|--repository|-p|--root|--arch|--cache-dir|--keys-dir|--repositories-file) skip=1; continue ;;
+    --wait|--progress-fd|--cache-max-age|-t|--virtual) skip=1; continue ;;
+    -*) continue ;;
+  esac
+  if [ -z "$applet" ]; then applet=$arg; continue; fi
+  case "$arg" in
+    */*|*.apk) ;;
+    *) files_only= ;;
+  esac
+done
+
 needs_lists=
-case "$1" in
+case "$applet" in
   add|update|upgrade|search|fetch|list|policy|dot) needs_lists=1 ;;
 esac
-if [ -n "$needs_lists" ] && [ "$1" = add ]; then
-  # Only files named: nothing to look up.
-  files_only=1
-  shift
-  for arg in "$@"; do
-    case "$arg" in
-      -*) ;;
-      */*|*.apk) ;;
-      *) files_only= ;;
-    esac
-  done
-  set -- add "$@"
-  [ -n "$files_only" ] && needs_lists=
-fi
+# Only files named: nothing to look up.
+[ "$applet" = add ] && [ -n "$files_only" ] && needs_lists=
 
 if [ -n "$needs_lists" ] && ! configured; then
   echo "apk: this machine installs from its disk's files only; setting up Alpine's repositories first."
   alpine-repos || exit $?
   # alpine-repos ran apk update; asked for that alone, it is done.
-  [ "$1" = update ] && exit 0
+  [ "$applet" = update ] && exit 0
   echo
 fi
-case "$1" in
+case "$applet" in
   add|del|upgrade|fix) changes=1 ;;
   *) exec "$REAL" "$@" ;;
 esac

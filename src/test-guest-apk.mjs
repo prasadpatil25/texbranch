@@ -106,6 +106,26 @@ if (!shell) {
     out = run("apk add python3", { tty: true });
     check("the first install, through alpine-repos, tells it too",
       /ALPINE-REPOS[\s\S]*REAL: add python3/.test(out) && out.includes(SIGNAL), JSON.stringify(out));
+
+    // The applet past apk's own options: keyed on $1, `apk -U add` and
+    // `apk --no-cache add` set up no repository and told the page nothing.
+    out = run("apk -U add python3", { tty: true });
+    check("apk -U add is an add: the repository first, the options kept, the page told",
+      /ALPINE-REPOS[\s\S]*REAL: -U add python3/.test(out) && out.includes(SIGNAL) && /rc=0$/m.test(out), JSON.stringify(out));
+    out = run("apk --no-cache add nano", { configured: true, tty: true });
+    check("so is apk --no-cache add", out === `REAL: --no-cache add nano\n${SIGNAL}rc=0\n`, JSON.stringify(out));
+    out = run("apk -X https://mirror/edge/testing add nano", { configured: true, tty: true });
+    check("an option's value is not taken for the applet", out.includes("REAL: -X https://mirror/edge/testing add nano") && out.includes(SIGNAL), JSON.stringify(out));
+    out = run("apk --root=/mnt --allow-untrusted add ./local.apk");
+    check("a file added past options still needs no repository", out.trim() === "REAL: --root=/mnt --allow-untrusted add ./local.apk\nrc=0", out);
+    out = run("apk add -t .build-deps gcc");
+    check("a virtual package's name is not a package to look up, its packages are", /ALPINE-REPOS[\s\S]*REAL: add -t \.build-deps gcc/.test(out), out);
+    out = run("apk -q del nano", { tty: true });
+    check("apk -q del goes straight through and tells the page", !/ALPINE-REPOS/.test(out) && out.includes(SIGNAL), JSON.stringify(out));
+    out = run("apk -v info");
+    check("and apk -v info straight through, saying nothing", out.trim() === "REAL: -v info\nrc=0", out);
+    out = run("apk -U update");
+    check("apk -U update alone is alpine-repos's own update", (out.match(/REAL: /g) || []).length === 1 && /rc=0$/m.test(out), out);
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }

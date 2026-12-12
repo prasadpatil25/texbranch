@@ -50,7 +50,7 @@ if (!shell) {
     const write = (name, text) => { writeFileSync(join(bin, name), text.replace(/\r\n/g, "\n")); chmodSync(join(bin, name), 0o755); };
     const apk = SCRIPT.replace("REAL=/sbin/apk", `REAL=${root}/bin/realapk`).split("/etc/apk/repositories").join(repos);
     // A package named "missing" fails, as apk does for one it cannot find.
-    write("realapk", '#!/bin/sh\necho "REAL: $*"\ncase "$*" in *missing*) exit 1 ;; esac\n');
+    write("realapk", '#!/bin/sh\necho "REAL: $*"\ncase "$*" in *missing*) exit 1 ;; *interrupt*) kill -INT $PPID; exit 130 ;; esac\n');
     const reposWorks = `#!/bin/sh\necho ALPINE-REPOS\necho "https://mirror/main" > ${repos}\napk update\n`;
     const reposFails = "#!/bin/sh\necho \"apk could not reach Alpine's mirror.\"\nexit 1\n";
     // The test's output is a pipe; `tty` stands the script's terminal test in
@@ -88,18 +88,27 @@ if (!shell) {
     // The page's own OSC after a change that worked, which starts the
     // machine's sync at once (src/ui/screen.js, PAGE_OSC).
     const SIGNAL = "\x1b]7701;installed\x07";
+    const START = "\x1b]7701;installing\x07";
+    const ENDED = "\x1b]7701;install-ended\x07";
     out = run("apk add nano", { configured: true, tty: true });
-    check("an install that worked tells the Shell's page, after apk's own output",
-      out === `REAL: add nano\n${SIGNAL}rc=0\n`, JSON.stringify(out));
+    check("an install says it started, then that it worked, after apk's own output",
+      out === `${START}REAL: add nano\n${SIGNAL}rc=0\n`, JSON.stringify(out));
     for (const command of ["apk del nano", "apk upgrade", "apk fix"]) {
       out = run(command, { configured: true, tty: true });
       check(`so does ${command}, which changes the disk too`, out.includes(SIGNAL) && /rc=0$/m.test(out), JSON.stringify(out));
     }
     out = run("apk add missing", { configured: true, tty: true });
-    check("one that failed does not, and keeps apk's status", !out.includes(SIGNAL) && /rc=1$/m.test(out), JSON.stringify(out));
+    check("one that failed says it ended, not that it worked, and keeps apk's status",
+      out.startsWith(START) && out.includes(ENDED) && !out.includes(SIGNAL) && /rc=1$/m.test(out), JSON.stringify(out));
+    out = run("apk add interrupt", { configured: true, tty: true });
+    check("Ctrl+C in the middle of one still says it ended",
+      out.startsWith(START) && out.includes(ENDED) && !out.includes(SIGNAL) && /rc=130$/m.test(out), JSON.stringify(out));
+    out = run("apk add gnuplot", { reachable: false, tty: true });
+    check("so does one whose repositories could not be set up, the setup counted in it",
+      out.startsWith(START) && out.includes(ENDED) && /rc=1$/m.test(out), JSON.stringify(out));
     for (const command of ["apk info", "apk search nano", "apk update"]) {
       out = run(command, { configured: true, tty: true });
-      check(`${command} changes nothing installed, and says nothing`, !out.includes(SIGNAL) && /rc=0$/m.test(out), JSON.stringify(out));
+      check(`${command} changes nothing installed, and says nothing`, !out.includes("\x1b") && /rc=0$/m.test(out), JSON.stringify(out));
     }
     out = run("apk add nano", { configured: true });
     check("nor into a pipe or the Console, which are not a terminal", !out.includes("\x1b"), JSON.stringify(out));
@@ -113,7 +122,7 @@ if (!shell) {
     check("apk -U add is an add: the repository first, the options kept, the page told",
       /ALPINE-REPOS[\s\S]*REAL: -U add python3/.test(out) && out.includes(SIGNAL) && /rc=0$/m.test(out), JSON.stringify(out));
     out = run("apk --no-cache add nano", { configured: true, tty: true });
-    check("so is apk --no-cache add", out === `REAL: --no-cache add nano\n${SIGNAL}rc=0\n`, JSON.stringify(out));
+    check("so is apk --no-cache add", out === `${START}REAL: --no-cache add nano\n${SIGNAL}rc=0\n`, JSON.stringify(out));
     out = run("apk -X https://mirror/edge/testing add nano", { configured: true, tty: true });
     check("an option's value is not taken for the applet", out.includes("REAL: -X https://mirror/edge/testing add nano") && out.includes(SIGNAL), JSON.stringify(out));
     out = run("apk --root=/mnt --allow-untrusted add ./local.apk");

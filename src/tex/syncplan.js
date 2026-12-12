@@ -45,6 +45,8 @@ export class SyncPlanner {
     this.projectTimer = null;
     this.machineTimer = null;
     this.machineOwed = false;
+    // An install is running (hold()): the idle sync waits for it to end.
+    this.held = false;
     // How many changes the planner has heard of: what a full sync had read
     // when it captured the disk (captured()), told back when it lands.
     this.changes = 0;
@@ -98,6 +100,22 @@ export class SyncPlanner {
     this._clear("projectTimer");
     this._armMachine();
     this.run("full");
+  }
+
+  /**
+   * An install is running in the terminal (the Shell's apk says one
+   * started): the idle sync waits until it ends. It was not activity -- the
+   * Shell's output never was -- so two quiet minutes into `apk add python3`
+   * (447 s, measured) the idle sync paused apk, uploaded the half of the
+   * install it found, and the sync the install's end started uploaded the
+   * chunks rewritten since again. Hiding the tab still syncs (a hidden tab
+   * may be discarded), as Sync does; the end of the install, now(), runs
+   * what is owed, and hold(false) puts the idle timer back for anything
+   * else.
+   */
+  hold(on) {
+    this.held = !!on;
+    if (!this.held && this.machineOwed && this.machineTimer === null) this._armMachine();
   }
 
   /** The tab went out of sight: settle the machine now if it is owed. */
@@ -175,7 +193,8 @@ export class SyncPlanner {
     this._clear("machineTimer");
     this.machineTimer = this.setTimer(() => {
       this.machineTimer = null;
-      if (this.machineOwed) this.run("full");
+      // Held: hold(false) arms the timer again.
+      if (this.machineOwed && !this.held) this.run("full");
     }, this.machineIdleMs);
   }
 

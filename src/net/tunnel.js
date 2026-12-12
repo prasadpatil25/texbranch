@@ -30,6 +30,7 @@
 // unaffected.
 
 import { isLoopback, isPrivate } from "./bridge.js";
+import { widenWindow } from "./window.js";
 
 /** Give up on a ClientHello longer than this (TLS allows 64 KiB in records). */
 const MAX_HELLO = 131072;
@@ -195,6 +196,9 @@ export function acceptTunnel(connection, {
   };
 
   connection.accept();
+  // v86 sends one segment and waits for the guest's acknowledgement, which
+  // Linux delays: downloads ran at ~34 KB/s (window.js).
+  widenWindow(connection);
 
   if (!enabled()) {
     // Off: nothing leaves the tab, but the hello is read for the name it

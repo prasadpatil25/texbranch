@@ -32,7 +32,8 @@ src/guest/        driving a guest shell: runner, control (client), fs, alpine, n
                   apk, which runs alpine-repos the first time (busybox ash,
                   put on the shell's PATH in memory by the page)
 src/net/          the tab's TCP/IP stack and the allowlisted outbound gateway
-                  (the older app's); bridge.js, the TeX machine's internet
+                  (the older app's); bridge.js, the TeX machine's internet;
+                  window.js, several segments in flight on v86's TCP
 src/tex/           project.js (the project lane), merge.js (the three-way
                   line merge a save of a file both sides changed tries),
                   review.js (comments and suggested changes: the record
@@ -215,7 +216,7 @@ Get-ChildItem src/test*.mjs | ForEach-Object { node $_.FullName }   # all of the
 Each prints `N passed, 0 failed` and exits non-zero on failure. There is no
 shared test library: each file defines its own `check(name, ok, detail)` /
 `eq` / `same` helpers and a header comment saying why the suite exists. Follow
-that shape when adding one. Current state: 68 suites, 5070 assertions, no
+that shape when adding one. Current state: 69 suites, 5103 assertions, no
 network, no tokens (`test-fake-github.mjs` self-skips with a reason when there
 is no POSIX shell; `test-tex-xz.mjs` compares with the system's `xz` -- Git
 Bash has one, PowerShell's PATH usually not -- and without it runs 5 of its
@@ -743,11 +744,27 @@ ran; `apk add nano` seconds. **Nearly all of an install is the download**
 18.7 MB): the lists 48-88 s, the download 594-616 s, the install from the
 downloaded files 18 s. python3's own package, 8.7 MB, took 254 s through
 the relay and 0.59 s fetched by the same computer, and apk used 19 s of CPU
-across a 615 s download: the machine waits, at about 34 KB/s. That is
-about one 1460-byte segment per 40 ms, which fits v86's own TCP (`pump()`
-in libv86.js sends one segment and nothing more until the guest
-acknowledges it) meeting Linux's delayed acknowledgement of a lone
-segment: inferred from the numbers, not yet tested, and not yet changed. What apk installs is on the disk, so a
+across a 615 s download: the machine waits, at about 34 KB/s. That was
+v86's own TCP: `pump()` in libv86.js sends one 1460-byte segment and
+nothing more until the guest acknowledges it, and Linux acknowledges a
+lone segment when its delayed-ACK timer fires, about 40 ms. **Each
+https connection now keeps six segments in flight** (`widenWindow()` in
+`src/net/window.js`, from `acceptTunnel()`; the connection's own
+properties patched, vendor/ untouched): every segment still goes through
+v86's pump, its sequence number and send buffer moved to that segment.
+Six because the ne2k drops a frame its receive ring cannot hold (eight
+full frames under Linux's driver), and fewer when the guest's window is
+smaller; v86 never retransmits, so a burst unacknowledged for 200 ms is
+sent again from the last acknowledged byte. Measured the same way, two
+runs: the lists 7 s, python3's package 5 s (0.54-0.60 s on the
+computer), the download 14-16 s, the install 12-13 s. In the
+measurement's runs, before the change too, apk fetch sometimes failed its
+last five packages with "No such file or directory", most likely
+because its steps run detached: a poll's Console command counted their writes as its own and
+synced at once (`syncLargeWrite()`), and the sync took the chroot's /proc
+and /dev down under them. The Shell had a smaller form of it: its
+programs, stopped through a sync, were let go before the mounts went
+back up, so `resumeShell()` now sends the remount ahead of the CONT. What apk installs is on the disk, so a
 machine sync uploads it to the branch, **started as soon as the install
 ends** (`installed()`, `planner.now()`): it waited for two idle minutes,
 and an install is tens of megabytes, a minute or more of upload at the

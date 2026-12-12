@@ -2012,6 +2012,24 @@ async function branchSessionSection(branch) {
     await type("echo after-$((3*5))-install");
     record("and the Shell, held still while the sync read the disk, carries on",
       await waitFor("after-15-install", `${grid}.includes("after-15-install")`, 15000), (await page(grid)).slice(-200));
+    // The sync takes the chroot's /proc and /dev down while the Shell's
+    // programs are stopped; they must be back before the programs wake (an
+    // apk woken without them failed its writes). A loop that looks for them
+    // every 20 ms runs across a sync, which the file it wrote makes owed.
+    await type("clear; dd if=/dev/urandom of=/root/smoke-mounts bs=64k count=2 2>/dev/null; sync; " +
+      "while :; do [ -e /proc/self/stat ] && [ -c /dev/null ] || echo \"mounts-gone-$((2+3))\"; sleep 0.02; done");
+    await sleep(1500);
+    // The 128 KB written owe the machine, so "synced" is a sync that landed
+    // while the loop ran (one can start and end between two looks for it).
+    await click("#sync");
+    const syncLanded = await waitFor("the sync to land", `!window.__smoke.state.syncing && document.getElementById("syncstate").textContent === "synced"`, 120000);
+    await sleep(1500);
+    await key("c", { ctrlKey: true });
+    const across = `(document.getElementById("shellView").querySelector(".sh-back").innerText + "\\n" + ${grid})`;
+    record("a program running across a sync finds /proc and /dev the whole time",
+      syncLanded && await waitFor("the prompt after the loop", `/machine:\\/project# *$/m.test(${grid})`, 10000) &&
+      !(await page(`${across}.includes("mounts-gone-5")`)), (await page(across)).slice(-300));
+    await type("clear; rm -f /root/smoke-mounts");
 
     // What a command writes outside the project (pip, tlmgr, a file in the
     // home folder) was owed to no one: the status bar said synced, hiding the
@@ -2323,6 +2341,13 @@ async function branchSessionSection(branch) {
         }
         return marker.test(await text());
       }, ms);
+      if (seen && !/-rc-0-/.test(marker.exec(await text())[0])) {
+        // A step that failed says why: apk names the package and the error.
+        await term(`echo "tm-why-${name}"; tail -c 1500 /tmp/tm-${name}.log`);
+        await sleep(5000);
+        const all = await text();
+        console.log(`      | apk timing, ${name} failed: ${JSON.stringify(all.slice(all.lastIndexOf(`tm-why-${name}`)).slice(0, 1800))}`);
+      }
       if (!seen) {
         await term(`echo "tm-gone-${name}"; tail -c 800 /tmp/tm-${name}.log; ps; dmesg | tail -5`);
         await sleep(10000);
@@ -2354,8 +2379,10 @@ async function branchSessionSection(branch) {
       host = { url, bytes, seconds: (Date.now() - t0) / 1000 };
       console.log(`      | apk timing: the same package fetched by this computer: ${JSON.stringify(host)}`);
     }
-    // A measurement: every step must report; a download a mirror dropped
-    // (apk fetch's rc 5, one package of 22 once) is part of what it measures.
+    // A measurement: every step must report. apk fetch's rc 5 (its last
+    // packages "No such file or directory") is most likely this driver's: a poll's
+    // Console command counts the detached step's writes as its own and
+    // syncs at once, and the sync takes the chroot's /proc and /dev down.
     record("apk add python3 timed in its parts (lists, download, install, one package again)",
       rows.every((r) => r.rc !== null) && !!host, JSON.stringify({ rows, host }));
   }

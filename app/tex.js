@@ -9366,15 +9366,21 @@ async function pauseShell() {
   return ok;
 }
 
-/** And let them go; the chroot's mounts, which the sync took down, go back up. */
+/**
+ * And let them go, the chroot's mounts first. The sync took /proc and /dev
+ * down while the programs were stopped, and the mounts went back up only
+ * after the CONT: a program woken in between (an apk mid-install) found
+ * neither, and apk failed its writes with "No such file or directory".
+ * Called as the sync lets the guest go, so the remount is one command ahead
+ * of the CONT in the console's queue, not behind whoever takes the guest
+ * next (a compile would have kept the Shell stopped to its end).
+ */
 function resumeShell() {
   if (!shell.paused) return;
   shell.paused = false;
-  fsModule.rc(guestRun, `s=$(cat ${SHELL_SID} 2>/dev/null) && [ -n "$s" ] && pkill -CONT -s "$s"`).catch(() => {});
-  setTimeout(() => {
-    if (!shell.started || state.chrootReady || !state.booted) return;
-    guestLock.run(async () => { if (shell.started && !state.chrootReady) await ensureChroot(); }).catch(() => {});
-  }, 0);
+  const cont = () => fsModule.rc(guestRun, `s=$(cat ${SHELL_SID} 2>/dev/null) && [ -n "$s" ] && pkill -CONT -s "$s"`).catch(() => {});
+  if (!shell.started || !state.booted || state.chrootReady || !state.chrootChecked) { cont(); return; }
+  alpineModule.prepare(guestRun).then(() => { state.chrootReady = true; }, () => {}).finally(cont);
 }
 
 applyTerminalMode();

@@ -18,6 +18,9 @@
 //   node tools/smoke-projects.mjs --https      also: the machine's https:// through the dev
 //                                              relay (tools/tunnel.mjs) to api.github.com,
 //                                              so it needs this computer's internet
+//   node tools/smoke-projects.mjs --apk-timing --https, plus apk add python3 timed in
+//                                              its parts: lists, download, install
+//                                              (minutes; Alpine's mirror through the relay)
 //   ... --keep                                 leave the branches it made (--real)
 //
 // --real writes to RRD_REPO: projects named with this run's id, the
@@ -54,7 +57,9 @@ const REAL = process.argv.includes("--real");
 const KEEP = process.argv.includes("--keep");
 const BUSYTEX = process.argv.includes("--busytex");
 const REMOTE_ASSETS = process.argv.includes("--remote-assets");
-const HTTPS = process.argv.includes("--https");
+// --apk-timing: with --https's relay up, where an install's time goes (apkTiming()).
+const APK_TIMING = process.argv.includes("--apk-timing");
+const HTTPS = APK_TIMING || process.argv.includes("--https");
 const PORT = Number(process.env.SMOKE_PORT || 8019);
 const CDP_PORT = Number(process.env.SMOKE_CDP_PORT || 9339);
 const CHROME = process.env.CHROME ||
@@ -2265,6 +2270,83 @@ async function branchSessionSection(branch) {
   record("an https:// private address is refused in the tab", await said("https-private-6", 120000) &&
     /internet: refused https:\/\//.test(await consoleText()) && !(await page(`document.getElementById("term").textContent.includes("https-leaked-4")`)),
     (await consoleText()).slice(-500));
+  /**
+   * Where `apk add python3`'s 447 s go (--apk-timing): Alpine's package
+   * lists, the packages' download, their install from the downloaded files
+   * with no network, and one large package downloaded again against the
+   * same file fetched by this computer, outside the machine. Each step is
+   * timed by the guest's clock around it (date: a sync takes the chroot's
+   * /proc down under a step, and /proc/uptime with it) and by the clock here from
+   * the command to its answer. The internet goes through the dev relay, with
+   * TLS in the machine, as on the site; the install syncs to the in-memory host.
+   */
+  async function apkTiming() {
+    const text = () => page(`document.getElementById("term").textContent`);
+    // Each step runs detached in the machine (the Console gives a command ten
+    // minutes), written there as a script, and says how long it took in a
+    // file the driver asks for every ten seconds: the guest's own clock is the
+    // measure, the driver's a check on it to within a poll.
+    const step = async (name, command, ms) => {
+      const t0 = Date.now();
+      const script = [
+        "a=$(date +%s)",
+        `{ ${command}\n}`,
+        "r=$?",
+        "b=$(date +%s)",
+        `echo "tm-${name}-$a-$b-rc-$r-$(cat /tmp/tm-extra 2>/dev/null)-end" > /tmp/tm-${name}.done`,
+        "rm -f /tmp/tm-extra", ""].join("\n");
+      await term(`rm -f /tmp/tm-${name}.done; echo ${Buffer.from(script).toString("base64")} | base64 -d > /tmp/tm-${name}.sh; ` +
+        `setsid sh /tmp/tm-${name}.sh </dev/null >/dev/null 2>&1 &`);
+      const marker = new RegExp(`tm-${name}-([\\d.]+)-([\\d.]+)-rc-(\\d+)-([^\\s]*?)-end`);
+      let polls = 0;
+      const seen = await until(async () => {
+        // Every two minutes, what the step is doing: its log's end and its processes.
+        const look = ++polls % 12 === 0;
+        await term(`cat /tmp/tm-${name}.done 2>/dev/null` + (look ?
+          ` || { echo "tm-look-${polls}"; tail -c 300 /tmp/tm-${name}.log; ps | grep -E 'apk|wget|ssl_client|tm-' | grep -v grep; }` : ""));
+        await sleep(10000);
+        if (look) {
+          const all = await text();
+          console.log(`      | apk timing, ${name} at ${Math.round((Date.now() - t0) / 1000)} s: ${JSON.stringify(all.slice(all.lastIndexOf(`tm-look-${polls}`)).slice(0, 900))}`);
+        }
+        return marker.test(await text());
+      }, ms);
+      if (!seen) {
+        await term(`echo "tm-gone-${name}"; tail -c 800 /tmp/tm-${name}.log; ps; dmesg | tail -5`);
+        await sleep(10000);
+        const all = await text();
+        console.log(`      | apk timing, ${name} never ended: ${JSON.stringify(all.slice(all.lastIndexOf(`tm-gone-${name}`)).slice(0, 3000))}`);
+        console.log(`      | the page's log: ${JSON.stringify((await consoleText()).slice(-2500))}`);
+      }
+      const wall = (Date.now() - t0) / 1000;
+      const m = seen ? marker.exec(await text()) : null;
+      const row = m ? { step: name, guest: Number(m[2]) - Number(m[1]), wall, rc: Number(m[3]), extra: m[4] } : { step: name, wall, rc: null };
+      console.log(`      | apk timing: ${JSON.stringify(row)}`);
+      return row;
+    };
+    const rows = [];
+    rows.push(await step("lists", "alpine-repos >/tmp/tm-lists.log 2>&1", 20 * 60000));
+    rows.push(await step("fetch", "rm -rf /tmp/pk; mkdir -p /tmp/pk; apk fetch -R -o /tmp/pk python3 >/tmp/tm-fetch.log 2>&1; " +
+      "r0=$?; echo \"$(ls /tmp/pk | wc -l)pkgs-$(du -sk /tmp/pk | cut -f1)kb\" >/tmp/tm-extra; (exit $r0)", 20 * 60000));
+    rows.push(await step("add", "apk add /tmp/pk/*.apk >/tmp/tm-add.log 2>&1", 15 * 60000));
+    // The largest package again: the download alone, and where it is.
+    rows.push(await step("one", "f=$(ls -S /tmp/pk | head -1); " +
+      "u=\"$(grep -v '^#' /etc/apk/repositories | head -1)/$(apk --print-arch)/$f\"; " +
+      "echo \"$(du -k /tmp/pk/$f | cut -f1)kb@$u\" >/tmp/tm-extra; wget -q -O /dev/null \"$u\"", 10 * 60000));
+    const one = rows[3];
+    let host = null;
+    if (one.extra && one.extra.includes("@")) {
+      const url = one.extra.slice(one.extra.indexOf("@") + 1);
+      const t0 = Date.now();
+      const bytes = (await (await fetch(url)).arrayBuffer()).byteLength;
+      host = { url, bytes, seconds: (Date.now() - t0) / 1000 };
+      console.log(`      | apk timing: the same package fetched by this computer: ${JSON.stringify(host)}`);
+    }
+    // A measurement: every step must report; a download a mirror dropped
+    // (apk fetch's rc 5, one package of 22 once) is part of what it measures.
+    record("apk add python3 timed in its parts (lists, download, install, one package again)",
+      rows.every((r) => r.rc !== null) && !!host, JSON.stringify({ rows, host }));
+  }
   if (HTTPS) {
     // The dev relay, as tunnel.json names it for this computer. The page is
     // reached as 127.0.0.1 and as localhost, so both are its origins.
@@ -2281,6 +2363,7 @@ async function branchSessionSection(branch) {
     record("https:// reaches GitHub through the relay, the guest's own TLS checking its certificate",
       done && /^https-rc-0/.test(tail) && tail.includes("https-answer-10"), JSON.stringify({ tail: tail.slice(0, 300), relay: relayOut.slice(-400) }));
     record("and the page says where it went", /internet: api\.github\.com:443 through the relay/.test(await consoleText()));
+    if (APK_TIMING) await apkTiming();
     relayProc.kill();
   }
   record("turned on again, the project is no longer among those kept off", await page(`!${offList}`));

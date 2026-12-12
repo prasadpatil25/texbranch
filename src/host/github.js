@@ -27,6 +27,28 @@ const TREE_BATCH = 1000;
 /** The batch is halved on a 5xx, down to this. */
 const TREE_BATCH_MIN = 50;
 
+/**
+ * A large upload that may go as a chain of GraphQL commits (_commitInParts()):
+ * from this many bytes, in commits of at most PART_BYTES. Below it the git
+ * data API's blobs, eight at a time, are as fast or faster: the governor lets
+ * a burst of twenty through at once, five megabytes of chunks, and only past
+ * it does its 150 a minute bound the upload, where a commit of sixteen chunks
+ * is one request. Measured on rrd-sandbox (src/analysis/sync-speed.mjs,
+ * RATES=150, 2026-12-12), the machine's whole sync of 160 random chunks
+ * (42 MB), three rounds in alternating order: 41.9-45.7 s as a chain of
+ * eleven 4 MB commits against 64.2-64.7 s as blobs, 14 requests against
+ * 167, nothing refused and no answer lost. 480 chunks (126 MB), two runs:
+ * 166.8 and 125.2 s as a chain of 31 commits against 307.7 and 342.2 s as
+ * blobs (the governor halving its concurrency 5 and 3 times on GitHub's
+ * latency), 38 and 34 requests against 488 and 489; the first run asked
+ * four parts again and landed whole. A 4 MB commit is the size the
+ * project lane measured as safe (10 MB went through, 25 MB timed out).
+ */
+export const PARTS_FROM_BYTES = 8 * 1024 * 1024;
+export const PART_BYTES = 4 * 1024 * 1024;
+/** Reads of the head, a second apart, after a part's answer was lost: GitHub's ref reads lag its writes. */
+const SETTLE_READS = 5;
+
 export class GitHubHost extends Host {
   static get defaultEndpoint() { return "https://api.github.com"; }
 
@@ -505,6 +527,7 @@ export class GitHubHost extends Host {
    * in that way and the ordinary path takes it from there.
    */
   async commit(options) {
+    if (this._inParts(options)) return await this._commitInParts(options);
     try {
       return await this._commit(options);
     } catch (err) {
@@ -518,6 +541,131 @@ export class GitHubHost extends Host {
       // The seed is a commit too, and a caller counting requests should see it.
       return { ...result, requests: result.requests + 1, seeded: true };
     }
+  }
+
+  /**
+   * Whether a commit goes as a chain of GraphQL commits: the caller says the
+   * parent's tree already holds every path it carries without bytes
+   * (`incremental`: the machine lane, whose tree is its chunk objects and
+   * the project's files, which a commit applied onto the head keeps), the
+   * branch exists, nothing is to be forced, GraphQL has not been refused this
+   * session, and the bytes to send are past PARTS_FROM_BYTES.
+   */
+  _inParts({ incremental, parent, orphan, branchExists, files = [] }) {
+    if (!incremental || !parent || orphan || branchExists === false) return false;
+    if (this.graphqlCommits === false || typeof this.commitOnBranch !== "function") return false;
+    const bytes = files.reduce((sum, f) => sum + (sends(f) ? f.bytes.length : 0), 0);
+    return bytes >= (this.partsFromBytes ?? PARTS_FROM_BYTES);
+  }
+
+  /**
+   * A large commit as a chain of GraphQL commits onto `parent`, each one
+   * request carrying up to PART_BYTES of the files to send, the last one
+   * carrying the rest, the last file (the machine's manifest) and the
+   * removals. Until the last lands the branch's manifest is the one before,
+   * whose objects are all still there: each part only adds. Each part names
+   * the head the one before it made, so a writer that moves the branch in
+   * between is refused at the next part, a lost race as the ref update's
+   * 422 is, and the caller's conflict path decides; what landed of the chain
+   * are objects no manifest names yet, which the next commit removes or uses.
+   *
+   * A part whose answer is lost (a 5xx, GitHub's 499, no answer at all) may
+   * have landed. It is asked again on the same head: answered, it had not;
+   * refused as stale, the head is read (a second apart while it still reads
+   * as the old one) and the part has landed if the head's parent is the head
+   * it was sent on and its message is the part's. Anything else GraphQL
+   * refuses -- a token without it, a deletion the tree does not have -- sends
+   * the rest the REST way from where the chain stands, its fast-forward
+   * keeping it safe: the files the chain committed are carried by id.
+   */
+  async _commitInParts(options) {
+    const { branch, message, files, removed = [], parent, onUpload = null, partMessage = null } = options;
+    const before = this.requestCount;
+    const last = files[files.length - 1];
+    const additions = files.filter((f) => f !== last && sends(f));
+    const limit = this.partBytes ?? PART_BYTES;
+    const parts = [];
+    for (const file of additions) {
+      const part = parts[parts.length - 1];
+      if (part && part.bytes + file.bytes.length <= limit) { part.files.push(file); part.bytes += file.bytes.length; }
+      else parts.push({ files: [file], bytes: file.bytes.length });
+    }
+    // The last file (the manifest) and the removals go in the last commit, so
+    // the branch never names an object it lacks; with room, the last part takes them.
+    if (parts.length && parts[parts.length - 1].bytes + last.bytes.length <= limit) parts[parts.length - 1].files.push(last);
+    else parts.push({ files: [last], bytes: last.bytes.length });
+    const total = additions.length;
+    const sent = new Set();
+    let head = parent;
+    if (onUpload) onUpload({ done: 0, total });
+    for (let i = 0; i < parts.length; i++) {
+      const final = i === parts.length - 1;
+      const text = final ? message : partMessage ? partMessage(i + 1, parts.length) : `${message} (part ${i + 1} of ${parts.length})`;
+      const request = {
+        branch, expectedHead: head, message: text, files: parts[i].files,
+        removed: final ? removed.map((r) => r.path) : []
+      };
+      let made;
+      try {
+        made = await this._part(request);
+      } catch (err) {
+        if (err.lostRace || err.name === "RateLimited" || !err.refused) throw err;
+        // Refused outright: nothing of this part landed. A token or server
+        // without GraphQL is not asked again this session.
+        if (refusesGraphql(err)) this.graphqlCommits = false;
+        const rest = await this._commit({
+          ...options, parent: head,
+          files: files.map((f) => (sent.has(f) ? { ...f, skipUpload: true, create: false } : f)),
+          onUpload: onUpload && ((p) => onUpload({ done: sent.size + p.done, total: sent.size + p.total }))
+        });
+        return { ...rest, requests: this.requestCount - before, parts: i };
+      }
+      head = made;
+      const had = sent.size;
+      for (const file of parts[i].files) if (file !== last) sent.add(file);
+      if (onUpload && sent.size > had) onUpload({ done: sent.size, total });
+    }
+    return { commit: head, requests: this.requestCount - before, parts: parts.length };
+  }
+
+  /** One part of a chain, sent again once if its answer was lost; returns the commit. Errors carry `refused` when nothing landed. */
+  async _part(request) {
+    try {
+      return (await this.commitOnBranch(request)).commit;
+    } catch (err) {
+      if (err.lostRace || err.name === "RateLimited") throw err;
+      if (!inDoubt(err)) { err.refused = true; throw err; }
+    }
+    try {
+      return (await this.commitOnBranch(request)).commit;
+    } catch (err) {
+      if (err.name === "RateLimited") throw err;
+      if (!err.lostRace) {
+        // Lost twice: whether either landed is not known, and the caller's
+        // in-doubt handling reads the branch at its next sync.
+        if (inDoubt(err)) throw err;
+        err.refused = true;
+        throw err;
+      }
+      // Stale: the first one may be what moved the head.
+      const landed = await this._landedOn(request);
+      if (landed) return landed;
+      throw err;
+    }
+  }
+
+  /** The commit a lost answer made on `request.expectedHead`, if the head is it; null otherwise. */
+  async _landedOn({ branch, expectedHead, message }) {
+    for (let read = 0; read < SETTLE_READS; read++) {
+      if (read) await new Promise((resolve) => setTimeout(resolve, this.settleMs ?? 1000));
+      const ref = await this.resolveRef(branch);
+      if (!ref) return null;
+      if (ref.commit === expectedHead) continue;
+      const commit = await this.request("GET", this.base(`/git/commits/${ref.commit}`));
+      const parents = (commit.parents || []).map((p) => p.sha);
+      return parents.length === 1 && parents[0] === expectedHead && commit.message === message ? ref.commit : null;
+    }
+    return null;
   }
 
   /** One file, through the API that works on a repository with no commits. */
@@ -666,6 +814,21 @@ export class GitHubHost extends Host {
     return { commit: commit.sha, requests: this.requestCount - before };
   }
 
+}
+
+/** A file a commit sends the bytes of: one to upload, or one the tree is to get back. */
+function sends(file) {
+  return !file.skipUpload || !!file.create;
+}
+
+/** No answer, or one that does not say whether the request was applied: a 5xx, the 499 GitHub has sent. */
+function inDoubt(err) {
+  return !!err.network || err.status === 499 || err.status >= 500 || (!err.status && !err.graphql);
+}
+
+/** GraphQL itself refused for this token or server, not this commit. */
+function refusesGraphql(err) {
+  return [401, 403, 404].includes(err.status) || (err.types || []).some((t) => /FORBIDDEN|INSUFFICIENT_SCOPES/.test(t));
 }
 
 /** A collaborator's role, from GitHub's permissions on them. */

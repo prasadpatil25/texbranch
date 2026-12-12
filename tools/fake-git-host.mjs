@@ -62,6 +62,12 @@ export function createFakeGitHost({ owner = "smoke", repo = "rrd", login = "smok
   const refs = new Map();      // "heads/x" -> commit id
   const log = [];              // every request, for a driver's assertions
   const hold = { name: null, ms: 0, open: 0 };
+  // What the next GraphQL commits meet, one entry each (a suite's): "lost"
+  // applies the commit and answers 502, as an answer lost on the way back;
+  // "failed" answers 502 having applied nothing; "forbidden" refuses, as a
+  // token without GraphQL is; a function runs first (another writer moving
+  // the branch); null is an ordinary commit.
+  const graphqlFaults = [];
   let clock = Date.UTC(2026, 9, 19, 9, 0, 0);
   const contents = new Map();  // path -> Buffer, the default branch's files the contents API wrote
   const runs = [];             // GitHub Actions runs
@@ -197,6 +203,12 @@ export function createFakeGitHost({ owner = "smoke", repo = "rrd", login = "smok
       // for a deletion of a path the head lacks.
       if (/createCommitOnBranch/.test(asked.query || "")) {
         const input = asked.variables.input;
+        const fault = graphqlFaults.shift() ?? null;
+        if (typeof fault === "function") await fault();
+        if (fault === "failed") return fail(res, 502, "Server Error");
+        if (fault === "forbidden") {
+          return json(res, 200, { data: { createCommitOnBranch: null }, errors: [{ type: "FORBIDDEN", message: "Resource not accessible by integration" }] });
+        }
         const name = `heads/${input.branch.branchName}`;
         const refused = (type, message) => json(res, 200, { data: { createCommitOnBranch: null }, errors: [{ type, message }] });
         if (hold.ms && name === hold.name) {
@@ -230,6 +242,7 @@ export function createFakeGitHost({ owner = "smoke", repo = "rrd", login = "smok
         commits.set(id, { tree, parents: [head], message, date, author });
         refs.set(name, id);
         if (name === "heads/main") followMain();
+        if (fault === "lost") return fail(res, 502, "Server Error");
         return json(res, 200, { data: { createCommitOnBranch: { commit: { oid: id } } } });
       }
       const nodes = [...refs].filter(([name]) => name.startsWith("heads/")).map(([name, sha]) => ({
@@ -606,7 +619,7 @@ export function createFakeGitHost({ owner = "smoke", repo = "rrd", login = "smok
   /** Commits from now on are by `name` (another person editing); null is the signed-in login again. */
   function actAs(name) { author = name || login; }
 
-  return { handle, snapshot, log, owner, repo, holdRef, held: () => hold.open, contents, runs, builds, created, seedMain, mainHead,
+  return { handle, snapshot, log, owner, repo, holdRef, graphqlFaults, held: () => hold.open, contents, runs, builds, created, seedMain, mainHead,
     collaborators, invitations, inviteMe, actAs, notModified: () => notModified };
 }
 

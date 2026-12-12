@@ -738,7 +738,16 @@ on (`--off` writes the comment back). The mirror sends no CORS, so only
 https:// reaches it, through the relay with TLS end to end. Measured on the
 machine through the dev relay: `apk update` 45-86 s, one or two relay
 connections a command; `apk add python3` (nine packages) 447 s, and Python
-ran; `apk add nano` seconds. What apk installs is on the disk, so a
+ran; `apk add nano` seconds. **Nearly all of an install is the download**
+(`smoke-projects --apk-timing`, three runs, Python 3.14's 22 packages,
+18.7 MB): the lists 48-88 s, the download 594-616 s, the install from the
+downloaded files 18 s. python3's own package, 8.7 MB, took 254 s through
+the relay and 0.59 s fetched by the same computer, and apk used 19 s of CPU
+across a 615 s download: the machine waits, at about 34 KB/s. That is
+about one 1460-byte segment per 40 ms, which fits v86's own TCP (`pump()`
+in libv86.js sends one segment and nothing more until the guest
+acknowledges it) meeting Linux's delayed acknowledgement of a lone
+segment: inferred from the numbers, not yet tested, and not yet changed. What apk installs is on the disk, so a
 machine sync uploads it to the branch, **started as soon as the install
 ends** (`installed()`, `planner.now()`): it waited for two idle minutes,
 and an install is tens of megabytes, a minute or more of upload at the
@@ -1820,6 +1829,7 @@ node tools/smoke-projects.mjs --real    # the same on github.com: GITHUB_TOKEN +
 node tools/smoke-projects.mjs --busytex # plus BusyTeX loaded twice in one profile, the second from this browser's copy
 node tools/smoke-projects.mjs --remote-assets  # the large files from another origin, as a static deployment fetches them
 node tools/smoke-projects.mjs --https          # plus the machine's https:// through the dev relay to api.github.com (needs the internet)
+node tools/smoke-projects.mjs --apk-timing     # --https, plus apk add python3 timed in its parts from Alpine's mirror (about 20 minutes)
                                                # (every run types into the terminal's Shell: a command, a file reaching the tree, Ctrl+C, the port's size,
                                                #  its colours in both themes, the internet bar, a game of latex-rain, alpine-repos with the internet off,
                                                #  File > Install a Linux command and Play LaTeX rain)

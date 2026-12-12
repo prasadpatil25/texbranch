@@ -2143,6 +2143,7 @@ async function branchSessionSection(branch) {
       await page(`document.getElementById("apkDialog").open && !document.getElementById("apkMsg").hidden`));
     await click('#apkPicks [data-pkg="nano"]');
     record("a pick fills the field", await page(`document.getElementById("apkName").value === "nano"`));
+    await page(`(window.__syncTexts = [], true)`);
     await click("#apkInstall");
     // The panel is a few rows: what scrolled off is in the view's scrollback.
     const shown = `(document.getElementById("shellView").querySelector(".sh-back").innerText + "\\n" + ${grid})`;
@@ -2150,6 +2151,17 @@ async function branchSessionSection(branch) {
       await waitFor("apk add nano", `/apk add nano[\\s\\S]*setting up Alpine's repositories first[\\s\\S]*could not reach Alpine/.test(${shown})`, 120000),
       (await page(shown)).slice(-400));
     await waitFor("the prompt again", `/could not reach[\\s\\S]*machine:\\/project# *$/m.test(${shown})`, 20000);
+    // The Shell's apk (busybox's ash, its EXIT trap) said the install started
+    // and that it ended: the status bar said so meanwhile, the idle sync was
+    // held, and with it over neither is left behind.
+    record("the install said it started: the status bar said installing, the log the idle sync waits",
+      (await page(`window.__syncTexts`)).includes("installing…") &&
+      await page(`/an install started in the Shell/.test(document.getElementById("log").textContent)`),
+      JSON.stringify((await page(`window.__syncTexts`)).slice(-6)));
+    record("and that it ended, though it failed: nothing installing is left, and leaving does not ask for it",
+      await waitFor("the install's end", `window.__smoke.state.installing === null && document.getElementById("syncstate").textContent !== "installing…"`, 10000) &&
+      !(await page(`(() => { const e = new Event("beforeunload", { cancelable: true }); dispatchEvent(e); return e.defaultPrevented; })()`)),
+      await page(`document.getElementById("syncstate").textContent`));
     await type("alpine-repos --off");
     await waitFor("alpine-repos --off", `/files only again/.test(${grid})`, 20000);
     // File > Play LaTeX rain: the game, typed into the Shell.

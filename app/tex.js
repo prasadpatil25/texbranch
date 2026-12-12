@@ -198,7 +198,10 @@ const state = {
   // The same for any terminal command that wrote to the disk outside the
   // project (pip, tlmgr, a file in the home folder): seen on the disk
   // device, since only /project is scanned (terminalWrote()).
-  terminalChanges: 0, terminalChangesSynced: 0, terminalUsed: false
+  terminalChanges: 0, terminalChangesSynced: 0, terminalUsed: false,
+  // An install running in the terminal ({ where, since }), from the Shell's
+  // apk saying it started until it says it ended (installStarted()).
+  installing: null
 };
 
 // The machine's TeX image has no biber. Either compile lane that reaches a
@@ -8113,6 +8116,36 @@ function installed(where) {
   planner.now();
 }
 
+/**
+ * An install started in the terminal: the Shell's apk says so before it
+ * changes anything (`installing`, src/guest/apk.sh), the Console's command
+ * line before it runs. Until it ends the status bar says so, leaving asks,
+ * and the idle sync waits (planner.hold()): the Shell's output was never
+ * activity, and two quiet minutes into an install of minutes (python3,
+ * 447 s) the idle sync paused apk and uploaded the half of it it found,
+ * whose chunks the sync at the install's end uploaded again.
+ */
+function installStarted(where) {
+  if (!state.booted || !state.machine) return;
+  state.installing = { where, since: Date.now() };
+  planner.hold(true);
+  log(`terminal: an install started in ${where}; the idle sync waits for it to end`);
+  renderSyncState();
+}
+
+/** The install ended, whether it worked (installed() follows) or not. */
+function installEnded() {
+  if (!state.installing) return;
+  state.installing = null;
+  planner.hold(false);
+  renderSyncState();
+}
+
+/** An install is running in this tab's machine. */
+function installRunning() {
+  return !!(state.installing && state.booted && state.machine);
+}
+
 /** An install this session the branch does not have yet. */
 function installOwed() {
   return !!(state.booted && state.machine && state.installs > state.installsSynced);
@@ -8276,7 +8309,13 @@ function renderSyncState() {
   let owing = false;
   let title = "Everything this tab changed is on the branch.";
   const upload = state.upload;
-  if (state.syncing && upload && upload.total >= UPLOAD_SHOWN) {
+  if (installRunning() && !(state.syncing && upload && upload.total >= UPLOAD_SHOWN)) {
+    const minutes = Math.floor((Date.now() - state.installing.since) / 60000);
+    text = "installing…";
+    owing = true;
+    title = `An install is running in ${state.installing.where}` + (minutes ? ` (${minutes} min so far)` : "") +
+      ": it syncs to the branch as soon as it ends. Closing the tab before then loses it.";
+  } else if (state.syncing && upload && upload.total >= UPLOAD_SHOWN) {
     // A large machine sync, an install's usually. The time left is the
     // upload's own pace so far: a piece a request on GitHub at the governor's
     // rate, a batch a request on GitLab and Forgejo, where 150 a minute was
@@ -8341,7 +8380,7 @@ addEventListener("beforeunload", (event) => {
   // the one change of the machine lane's asked about: only this tab's machine
   // holds it until its sync lands, and no scan of the project sees it.
   if (!state.dirty && !pendingSaves.size && !queuedLeaveWrites.size &&
-      !(state.project.known && owedPaths().length) && !terminalOwed()) return;
+      !(state.project.known && owedPaths().length) && !terminalOwed() && !installRunning()) return;
   event.preventDefault();
   event.returnValue = "";
 });
@@ -8804,6 +8843,9 @@ async function runTerminalCommand(line) {
     await installShellTools();
     // The disk as the command finds it: what the page wrote above is not its.
     const disk = diskCounts();
+    // The Console is not a terminal, so its apk says nothing to the page
+    // (src/guest/apk.sh); the command line says an install starts instead.
+    if (APK_CHANGE.test(line)) installStarted("the Console");
     // Sent on the console rather than through alpine.inside(): a run the user
     // can interrupt has to end when the interrupt lands, and the `rc=` marker
     // never comes once Ctrl+C has killed the line that would have printed it.
@@ -8812,6 +8854,7 @@ async function runTerminalCommand(line) {
       timeoutMs: 10 * 60 * 1000,
       until: (tail) => fsModule.ended(tail) || (termInterrupted && fsModule.atPrompt(tail))
     });
+    if (state.installing && state.installing.where === "the Console") installEnded();
     const exits = output.match(/rc=(\d+)/g);
     const code = exits ? Number(exits[exits.length - 1].slice(3)) : null;
     if (code === null) log("terminal: interrupted", "warn");
@@ -8838,6 +8881,7 @@ async function runTerminalCommand(line) {
     if (termRunning) interruptGuest();
     log("terminal: " + err.message, "bad");
   } finally {
+    if (state.installing && state.installing.where === "the Console") installEnded();
     release?.();
     termRunning = false;
     termBusy = false;
@@ -9049,7 +9093,11 @@ function ensureShellView() {
     },
     onResize: () => sizeShell(),
     // The Shell's apk, after an install that worked (src/guest/apk.sh).
-    onCommand: (words) => { if (words === "installed") installed("the Shell"); },
+    onCommand: (words) => {
+      if (words === "installing") installStarted("the Shell");
+      else if (words === "installed") { installEnded(); installed("the Shell"); }
+      else if (words === "install-ended") installEnded();
+    },
     onKey: (event) => {
       if (!state.booted) {
         // The machine is off: Enter starts it, as a command in the line box does.
@@ -9085,6 +9133,7 @@ function shellNotice() {
 
 /** The machine's second port, wired to the view: its bytes drawn a batch at a time. */
 function wireShell(emulator) {
+  installEnded();
   shell.started = false;
   shell.starting = null;
   if (!state.shellPort) {
@@ -9214,6 +9263,7 @@ document.addEventListener("rrd-shell-run", (event) => {
 
 /** The shell's port went with its machine. */
 function shellGone(reason) {
+  installEnded();
   const had = shell.started;
   shell.started = false;
   shell.starting = null;
@@ -9273,7 +9323,8 @@ async function refreshFromShell() {
       }
       // Back at its prompt the command is over: a large write syncs now, and
       // the Shell's output is no longer watched for it.
-      if (shellAtPrompt()) {
+      if (shellAtPrompt({ empty: true })) {
+        if (state.installing && state.installing.where === "the Shell") installEnded();
         const wrote = shell.wrote;
         shell.mark = null;
         shell.wrote = 0;
@@ -9292,11 +9343,18 @@ function shellCommandStarted() {
   state.terminalUsed = true;
 }
 
-/** The Shell shows busybox's prompt, `machine:/project# `, with whatever was typed after it. */
-function shellAtPrompt() {
+/**
+ * The Shell shows busybox's prompt, `machine:/project# `, with whatever was
+ * typed after it; `empty`, with nothing after it. A command's end needs the
+ * empty one: the trailing blank lines are trimmed, so a command that has
+ * printed nothing yet leaves its own line, prompt and all, last -- and a
+ * quiet `dd` read as finished at its first pause, its writes after that no
+ * longer counted as the command's.
+ */
+function shellAtPrompt({ empty = false } = {}) {
   const grid = shell.view && shell.view.el.querySelector(".sh-grid");
   const lines = (grid ? grid.innerText : "").replace(/\s+$/, "").split("\n");
-  return /^[\w.-]+:\S*[#$]( |$)/.test(lines[lines.length - 1] || "");
+  return (empty ? /^[\w.-]+:\S*[#$]$/ : /^[\w.-]+:\S*[#$]( |$)/).test(lines[lines.length - 1] || "");
 }
 
 /** Hold the shell's programs still for a sync's read of the disk. */

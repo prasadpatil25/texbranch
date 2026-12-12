@@ -44,6 +44,25 @@ esac
 # Only files named: nothing to look up.
 [ "$applet" = add ] && [ -n "$files_only" ] && needs_lists=
 
+# What changes the disk is told to the page, with the page's own OSC
+# (src/ui/screen.js, PAGE_OSC), drawn as nothing; only on a terminal, so
+# the Console and a pipe never see it. `installing` as it starts, the
+# repositories' setup included: the page says so, asks before the tab is
+# left, and holds its idle sync, which otherwise paused apk two quiet
+# minutes in and uploaded half an install. And always an end, from the
+# EXIT trap, Ctrl+C included (the INT trap makes it an exit the EXIT trap
+# sees): `installed` when it worked, which syncs the machine at once -- an
+# install is tens of megabytes, a minute or more of upload, and closing
+# the tab before it lands loses it -- and `install-ended` when it did not.
+case "$applet" in
+  add|del|upgrade|fix) changes=1 ;;
+esac
+if [ -n "$changes" ] && [ -t 1 ]; then
+  printf '\033]7701;installing\007'
+  trap 'if [ "$?" -eq 0 ]; then printf "\033]7701;installed\007"; else printf "\033]7701;install-ended\007"; fi' EXIT
+  trap 'exit 130' INT
+fi
+
 if [ -n "$needs_lists" ] && ! configured; then
   echo "apk: this machine installs from its disk's files only; setting up Alpine's repositories first."
   alpine-repos || exit $?
@@ -51,18 +70,6 @@ if [ -n "$needs_lists" ] && ! configured; then
   [ "$applet" = update ] && exit 0
   echo
 fi
-case "$applet" in
-  add|del|upgrade|fix) changes=1 ;;
-  *) exec "$REAL" "$@" ;;
-esac
-# What changed the disk is told to the page, which syncs the machine at
-# once instead of after two idle minutes: an install is tens of megabytes,
-# a minute or more of upload, and closing the tab before it lands loses it.
-# The page's own OSC (src/ui/screen.js, PAGE_OSC), drawn as nothing; only
-# on a terminal, so the Console and a pipe never see it.
+[ -n "$changes" ] || exec "$REAL" "$@"
 "$REAL" "$@"
-rc=$?
-if [ -n "$changes" ] && [ "$rc" -eq 0 ] && [ -t 1 ]; then
-  printf '\033]7701;installed\007'
-fi
-exit "$rc"
+exit "$?"

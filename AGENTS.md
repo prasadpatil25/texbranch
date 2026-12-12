@@ -215,7 +215,7 @@ Get-ChildItem src/test*.mjs | ForEach-Object { node $_.FullName }   # all of the
 Each prints `N passed, 0 failed` and exits non-zero on failure. There is no
 shared test library: each file defines its own `check(name, ok, detail)` /
 `eq` / `same` helpers and a header comment saying why the suite exists. Follow
-that shape when adding one. Current state: 68 suites, 5062 assertions, no
+that shape when adding one. Current state: 68 suites, 5070 assertions, no
 network, no tokens (`test-fake-github.mjs` self-skips with a reason when there
 is no POSIX shell; `test-tex-xz.mjs` compares with the system's `xz` -- Git
 Bash has one, PowerShell's PATH usually not -- and without it runs 5 of its
@@ -748,7 +748,19 @@ the page's own, `ESC ] 7701 ; installed BEL` after an add, del, upgrade or
 fix that worked, written only to a terminal (`PAGE_OSC` in
 `src/ui/screen.js`, drawn as nothing; any program may send it, and all it
 does is start a sync early); the Console, not a terminal, is read from the
-command line instead (`APK_CHANGE`). While the sync uploads, the status
+command line instead (`APK_CHANGE`). **It says when one starts too**
+(`installing`, before the repositories' setup, and `install-ended` for one
+that failed, from an EXIT trap that Ctrl+C reaches through an INT trap):
+until the end the status bar says "installing…", leaving asks
+(`installRunning()`), and the planner holds its idle sync (`hold()` in
+`src/tex/syncplan.js`). The Shell's output was never activity, so two
+quiet minutes into an install of minutes the idle sync paused apk, uploaded
+the half it found, and the sync at the end uploaded the chunks rewritten
+since again. Hiding the tab still syncs, as Sync does. A Shell back at an
+empty prompt ends any install apk did not end itself (killed outright);
+`shellAtPrompt({ empty: true })` is that test, since the trimmed grid's
+last line is the command's own while it has printed nothing, and a quiet
+`dd` had read as finished at its first pause. While the sync uploads, the status
 bar counts it (`onUpload` on `Machine.sync()` and each host's
 `commit()`: a blob at a time on GitHub, a batch at a time on the others,
 no request of its own; shown from 8 pieces, with the time left at the

@@ -315,5 +315,42 @@ console.log("\nthe disk changed outside the project");
   check("writes after a sync read the disk are still owed", t.planner.machineOwed && t.pending() > 0);
 }
 
+// An install running in the Shell: the idle sync paused apk two quiet
+// minutes in and uploaded half an install.
+console.log("\nan install holds the idle sync");
+{
+  const t = planned();
+  t.planner.machineChanged();
+  t.planner.hold(true);
+  t.advance(MACHINE_IDLE_MS * 3);
+  eq("no idle sync while it runs", t.runs, []);
+  t.planner.hold(false);
+  t.planner.now();
+  eq("its end syncs at once", t.runs, [["full", MACHINE_IDLE_MS * 3]]);
+}
+{
+  const t = planned();
+  t.planner.machineChanged();
+  t.planner.hold(true);
+  t.advance(MACHINE_IDLE_MS * 2);
+  t.planner.hold(false);
+  eq("ended without a sync of its own (it failed), the idle timer is back", t.pending() > 0 && t.runs.length === 0, true);
+  t.advance(MACHINE_IDLE_MS);
+  eq("and the owed sync runs after the idle stretch", t.runs, [["full", MACHINE_IDLE_MS * 3]]);
+}
+{
+  const t = planned();
+  t.planner.machineChanged();
+  t.planner.hold(true);
+  t.planner.hidden();
+  eq("hiding the tab still syncs", t.runs, [["full", 0]]);
+}
+{
+  const t = planned();
+  t.planner.hold(true);
+  t.planner.hold(false);
+  eq("a hold with nothing owed arms nothing", t.pending(), 0);
+}
+
 console.log(`\n${passed} passed, ${failed} failed`);
 if (failed) { console.log("failures: " + failures.join("; ")); process.exit(1); }

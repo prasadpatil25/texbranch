@@ -26,9 +26,10 @@
 // 16 chunks each (one request for 4 MB) were faster than the 150 a minute
 // kept here: 48 s for the 42 MB against 65 s (the trial timed its cleanup
 // commit too), in 13 requests against 167, though commits on one branch go
-// one after another and one of the eleven failed outright (499). Moving the
-// machine lane's large syncs to them needs an answer for that failure (did
-// the commit land?) and more rounds than one session's.
+// one after another and one of the eleven failed outright (499). A large
+// machine sync on GitHub now goes that way (GitHubHost._commitInParts(),
+// which asks again after a lost answer and checks whether it landed); the
+// whole sync, measured in three rounds, is in src/host/github.js.
 
 const DEFAULTS = {
   ratePerMin: 150,

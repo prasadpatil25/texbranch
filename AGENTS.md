@@ -215,7 +215,7 @@ Get-ChildItem src/test*.mjs | ForEach-Object { node $_.FullName }   # all of the
 Each prints `N passed, 0 failed` and exits non-zero on failure. There is no
 shared test library: each file defines its own `check(name, ok, detail)` /
 `eq` / `same` helpers and a header comment saying why the suite exists. Follow
-that shape when adding one. Current state: 67 suites, 5034 assertions, no
+that shape when adding one. Current state: 68 suites, 5062 assertions, no
 network, no tokens (`test-fake-github.mjs` self-skips with a reason when there
 is no POSIX shell; `test-tex-xz.mjs` compares with the system's `xz` -- Git
 Bash has one, PowerShell's PATH usually not -- and without it runs 5 of its
@@ -282,7 +282,26 @@ Mechanics (`src/host/adapter.js` capabilities, `src/host/github.js:20`):
   commit + ref), and any other GraphQL refusal goes the REST way for that
   save, the head's compare-and-swap keeping it safe. A steady machine
   sync is also N+6 where N is dirty chunks + manifest; establishing costs N+4
-  (the ref check is a single 404). On a batch host each is one request,
+  (the ref check is a single 404). **A large one is a chain of GraphQL
+  commits** (`_commitInParts()` in `src/host/github.js`): from 8 MB to send
+  (`PARTS_FROM_BYTES`, past the governor's burst of twenty blobs), on a
+  branch that exists, when the machine says its parent's tree already holds
+  every object it carries without bytes (`incremental`), the chunks go up
+  4 MB a `createCommitOnBranch` (`PART_BYTES`), each part's
+  `expectedHeadOid` the head the part before made, and the manifest and the
+  removals ride the last, so the branch never names an object it lacks. The
+  parts before it say `sync N: part i of k`, the machine lane's words
+  (`MACHINE_MESSAGE`). Measured (`src/analysis/sync-speed.mjs`, three rounds):
+  42 MB in 41.9-45.7 s and 14 requests against 64.2-64.7 s and 167; 126 MB
+  in 125-167 s against 308-342 s (two runs), 34-38 requests against 489. A
+  writer that moves the branch mid-chain is a lost race the machine replays
+  (the parts that landed are objects no manifest names, removed by the next
+  commit); a part whose answer is lost (5xx, the 499 one run sent, no
+  answer) is asked again on the same head, and refused as stale it has
+  landed when the head's parent and message are its own; anything else
+  GraphQL refuses sends the rest the REST way from the chain's head, the
+  chunks the chain committed carried by id (`test-host-github-parts.mjs`,
+  against `fake-git-host.mjs`'s `graphqlFaults`). On a batch host each is one request,
   or several when the body is over the host's ceiling (32 MB, our own
   figure): files first in commits that fit, the manifest and the deletions
   in the last, on GitLab and Forgejo alike. Forgejo refused a 46 MB sync on

@@ -1976,7 +1976,11 @@ async function branchSessionSection(branch) {
     })()`);
     const leaveAsks = () => page(`(() => { const e = new Event("beforeunload", { cancelable: true }); dispatchEvent(e); return e.defaultPrevented; })()`);
     const installsBefore = await page(`window.__smoke.state.installs`);
-    await type("dd if=/dev/urandom of=/var/tmp/smoke-install bs=256k count=12 2>/dev/null; sync; printf '\\033]7701;installed\\007'; echo done-installing");
+    // 12 MB, past PARTS_FROM_BYTES: on the in-memory GitHub the sync goes
+    // as a chain of GraphQL commits (src/host/github.js), as an install's does.
+    const chainBefore = fake ? fake.log.filter((r) => r.route === "/graphql").length : 0;
+    const blobsBefore = fake ? fake.log.filter((r) => r.method === "POST" && r.route.endsWith("/git/blobs")).length : 0;
+    await type("dd if=/dev/urandom of=/var/tmp/smoke-install bs=256k count=48 2>/dev/null; sync; printf '\\033]7701;installed\\007'; echo done-installing");
     const heard = await waitFor("the install's sync", `/an install in the Shell changed the machine's disk/.test(document.getElementById("log").textContent)`, 20000);
     record("the Shell's install signal starts a machine sync at once", heard &&
       await page(`window.__smoke.state.installs`) === installsBefore + 1, await page(`window.__smoke.state.installs`));
@@ -1991,6 +1995,12 @@ async function branchSessionSection(branch) {
     record("the status bar counted the upload up to the whole of it",
       landed && counted.length >= 2 && (() => { const [, d, n] = /(\d+) of (\d+)/.exec(counted.at(-1)); return d === n && Number(n) >= 8; })(),
       JSON.stringify(texts.slice(-6)));
+    if (fake) {
+      const graphql = fake.log.filter((r) => r.route === "/graphql").length - chainBefore;
+      const blobs = fake.log.filter((r) => r.method === "POST" && r.route.endsWith("/git/blobs")).length - blobsBefore;
+      record("the install's sync went up as GraphQL commits of several chunks, not a blob a chunk",
+        landed && graphql >= 3 && blobs < 8, JSON.stringify({ graphql, blobs }));
+    }
     record("once it landed the status bar and the leave question let it go",
       !/install/.test(await page(`document.getElementById("syncstate").textContent`)) && !(await leaveAsks()),
       await page(`document.getElementById("syncstate").textContent`));

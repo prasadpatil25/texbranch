@@ -782,8 +782,15 @@ export class Machine {
     // its bytes, and otherwise stays in the repository, where restore reads it
     // by id.
     const bytesById = new Map(prepared.map((c) => [c.id, c.bytes]));
+    // Whether the tree this commit builds on already has every object it
+    // carries without bytes: then a host may apply the new ones and the
+    // removals onto the parent instead of naming the whole tree (GitHub's
+    // chain of GraphQL commits for a large sync, _commitInParts()). One it
+    // lacks and has no bytes for could only be named by id.
+    let incremental = true;
     for (const id of nextIds) {
       if (freshIds.has(id)) continue;
+      if (!this._treeIds.has(id) && !bytesById.has(id)) incremental = false;
       const back = !this._treeIds.has(id) && bytesById.has(id);
       files.push({
         path: objectPath(id), bytes: back ? bytesById.get(id) : new Uint8Array(0), id,
@@ -817,6 +824,9 @@ export class Machine {
       const committed = await this.host.commit({
         branch: this.branch, message, files, removed,
         parent, branchExists: parent !== null,
+        // A chain's commits before the last, in the machine lane's own words
+        // (`sync N: `), so every head of it reads as this lane's.
+        incremental, partMessage: (part, parts) => `sync ${next.sync}: part ${part} of ${parts}`,
         // The chunks going up, for a caller that shows a large sync's progress
         // (sync()'s onUpload); a conflict's replay reports its own upload.
         ...(this._onUpload ? { onUpload: this._onUpload } : {})

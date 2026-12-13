@@ -22,6 +22,7 @@ import { prefetchRanges, prefetch } from "../src/device/prefetch.js";
 import { Governor } from "../src/core/governor.js";
 import { Terminal } from "../src/ui/terminal.js";
 import { ShellView } from "../src/ui/shell.js";
+import { Speaker, beepOf } from "../src/ui/beep.js";
 import * as fsModule from "../src/guest/fs.js";
 import * as alpineModule from "../src/guest/alpine.js";
 import { makeRunner, serialize, exclusive, cancellable, CancelledError, MAX_LINE_BYTES } from "../src/guest/runner.js";
@@ -8976,7 +8977,9 @@ const SHELL_TOOLS = {
   "latex-rain": "../src/guest/latex-rain.sh",
   "alpine-repos": "../src/guest/alpine-repos.sh",
   // Ahead of /sbin/apk on the shell's PATH: the first install sets up Alpine's repositories itself.
-  apk: "../src/guest/apk.sh"
+  apk: "../src/guest/apk.sh",
+  // The machine has no speaker the page hears: its tones are played by the page (src/ui/beep.js).
+  beep: "../src/guest/beep.sh"
 };
 let shellToolBytes = null;
 
@@ -9006,7 +9009,7 @@ async function installShellTools() {
   }
 }
 const shell = {
-  view: null, started: false, starting: null, paused: false,
+  view: null, started: false, starting: null, paused: false, speaker: new Speaker(),
   bytes: [], flush: 0, refreshTimer: 0, watchUntil: 0, sizeTimer: 0,
   // The disk's counters at the running command's last quiet moment (from its
   // start, shellCommandStarted(); null back at the prompt), and what it has
@@ -9092,9 +9095,12 @@ function ensureShellView() {
       if (state.emulator && shell.started) state.emulator.serial_send_bytes(1, bytes);
     },
     onResize: () => sizeShell(),
-    // The Shell's apk, after an install that worked (src/guest/apk.sh).
+    // The Shell's apk, after an install that worked (src/guest/apk.sh), and
+    // its beep (src/guest/beep.sh), which the machine itself cannot sound.
     onCommand: (words) => {
-      if (words === "installing") installStarted("the Shell");
+      const tone = beepOf(words);
+      if (tone) shell.speaker.play(tone);
+      else if (words === "installing") installStarted("the Shell");
       else if (words === "installed") { installEnded(); installed("the Shell"); }
       else if (words === "install-ended") installEnded();
     },

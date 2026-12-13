@@ -2056,6 +2056,30 @@ async function branchSessionSection(branch) {
     record("a sync carries it, and the status bar and the leave question let it go",
       carried && !/not synced/.test(await page(`document.getElementById("syncstate").textContent`)) && !(await leaveAsks()),
       await page(`document.getElementById("syncstate").textContent`));
+    // `beep` made no sound: the kernel has no PC speaker driver. The Shell's
+    // beep has the page play the tone (src/guest/beep.sh, src/ui/beep.js).
+    await page(`(() => {
+      window.__tones = [];
+      const param = () => ({ value: 0, setValueAtTime() {}, linearRampToValueAtTime() {}, cancelScheduledValues() {} });
+      window.AudioContext = class {
+        constructor() { this.state = "running"; this.currentTime = 0; this.destination = {}; }
+        resume() { return Promise.resolve(); }
+        createGain() { return { gain: param(), connect: (n) => n, disconnect() {} }; }
+        createOscillator() {
+          const o = { type: "", frequency: param(), connect: (n) => n, start() {}, stop: (t) => window.__tones.push([o.type, o.frequency.value, t]) };
+          return o;
+        }
+      };
+      return true;
+    })()`);
+    await type("beep -f 750 -l 300 && echo beeped-$((1+1))");
+    const beeped = await waitFor("beeped-2", `/^beeped-2\\s*$/m.test(${grid})`, 15000);
+    const tones = await page(`window.__tones`);
+    record("beep -f 750 -l 300 in the Shell plays a 750 Hz tone for 300 ms in the page, and draws nothing of its signal",
+      beeped && tones.length === 1 && tones[0][0] === "square" && tones[0][1] === 750 && Math.abs(tones[0][2] - 0.3) < 1e-6 &&
+      !/7701/.test(await page(grid)), JSON.stringify(tones));
+    await type("clear");
+
     // The grid's size, as the view measured it, is the port's.
     const rows = await page(`document.querySelectorAll("#shellView .sh-grid .sh-row").length`);
     await type("stty size");

@@ -24,6 +24,14 @@
 // not do: an interactive ash waits for its foreground job with WUNTRACED,
 // so it would see the job stop, report it "Stopped" and take the terminal
 // back from it.
+//
+// A hold's end is a chain the console runs after the sync has let the guest
+// go: the remount, the release in the same command (`prepare()`'s `after`),
+// then the keys that waited. Nothing awaited it, and the console runs
+// commands in the order they come: a sync started right behind one that had
+// nothing to upload closed the gate and sent its stop before that chain
+// ended, so the release landed after the new stop and the old chain opened
+// the new hold's gate. `ShellHold.pause()` waits for the last resume first.
 
 /** The exit status of `holdCommand()` that says nothing was running, so nothing was stopped. */
 export const IDLE = 3;
@@ -50,6 +58,11 @@ export function releaseCommand(sidFile) {
 
 // The bytes that end a line for the shell (CR, LF) or end the shell (EOT).
 const SUBMITS = new Set([0x0d, 0x0a, 0x04]);
+
+/** Whether keys sent to the Shell would start a command (or end the shell). */
+export function submits(bytes) {
+  return bytes.some((b) => SUBMITS.has(b));
+}
 
 /**
  * The Shell's keys on their way to the port. Open, every byte goes through.
@@ -90,5 +103,91 @@ export class InputGate {
   drop() {
     this.closed = false;
     this.held = [];
+  }
+}
+
+/**
+ * One Shell's holds, a sync at a time: the gate, the guest's stop, and the
+ * resume in the order the console must run them.
+ */
+export class ShellHold {
+  /**
+   * @param {Object} options
+   * @param {(command: string) => Promise<{code: number}>} options.rc a console command and its exit status
+   * @param {string} options.sidFile where the Shell's loop wrote its session id
+   * @param {InputGate} options.gate the Shell's keys
+   * @param {(holding: "stopped"|"keys"|null) => void} [options.onChange]
+   */
+  constructor({ rc, sidFile, gate, onChange = () => {} }) {
+    this.rc = rc;
+    this.sidFile = sidFile;
+    this.gate = gate;
+    this.onChange = onChange;
+    /** "stopped" (the session), "keys" (only the gate), or null. */
+    this.holding = null;
+    this.paused = false;
+    /** The last resume, settled once its keys go again. */
+    this.resuming = Promise.resolve();
+  }
+
+  /**
+   * Hold the Shell for a sync's read of the disk. True when held (stopped,
+   * or idle with its Enter waiting); false when there was no shell to hold.
+   * @param {{running?: () => boolean}} [options] whether the page knows a
+   *   command runs, asked once the gate is closed and no Enter can follow
+   */
+  async pause({ running = () => false } = {}) {
+    await this.resuming;
+    this.gate.close();
+    const force = running();
+    const { code } = await this.rc(holdCommand(this.sidFile, { force })).catch(() => ({ code: -1 }));
+    if (code !== 0 && code !== IDLE) {
+      this.gate.open();
+      return false;
+    }
+    this.paused = true;
+    this._set(code === 0 ? "stopped" : "keys");
+    return true;
+  }
+
+  /**
+   * Let the Shell go: the remount when one is given, the stopped session's
+   * release in its command, then the keys that waited. Called while the
+   * caller still holds the guest, so the first command is sent before any
+   * other caller's; a second call is the first's.
+   * @param {{remount?: ((after: string) => Promise<unknown>) | null}} [options]
+   *   puts the chroot's mounts back, running `after` in the same command
+   * @returns {Promise<void>} settled once the keys go again
+   */
+  resume({ remount = null } = {}) {
+    if (!this.paused) return this.resuming;
+    this.paused = false;
+    const release = this.holding === "stopped" ? releaseCommand(this.sidFile) : "";
+    let work;
+    try {
+      work = remount ? remount(release) : release ? this.rc(release) : Promise.resolve();
+    } catch (err) {
+      work = Promise.reject(err);
+    }
+    // A remount that failed may not have reached its release: sent again, a
+    // session already going is not changed by it.
+    if (remount && release) work = Promise.resolve(work).catch(() => this.rc(release));
+    this.resuming = Promise.resolve(work).catch(() => {}).then(() => {
+      this._set(null);
+      this.gate.open();
+    });
+    return this.resuming;
+  }
+
+  /** A new machine's Shell: nothing held, nothing waiting. */
+  reset() {
+    this.gate.drop();
+    this.paused = false;
+    this._set(null);
+  }
+
+  _set(holding) {
+    this.holding = holding;
+    this.onChange(holding);
   }
 }

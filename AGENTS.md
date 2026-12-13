@@ -29,8 +29,11 @@ src/device/       the five-operation device contract + memory.js and nbd.js;
 src/guest/        driving a guest shell: runner, control (client), fs, alpine, net;
                   latex-rain.sh, the terminal's game, alpine-repos.sh, apk
                   pointed at Alpine's repositories, and apk.sh, the Shell's
-                  apk, which runs alpine-repos the first time (busybox ash,
-                  put on the shell's PATH in memory by the page)
+                  apk, which runs alpine-repos the first time, and beep.sh,
+                  the Shell's beep, its tones played by the page (busybox
+                  ash, put on the shell's PATH in memory by the page);
+                  shellhold.js, what a sync stops of the Shell and the keys
+                  it holds back meanwhile
 src/net/          the tab's TCP/IP stack and the allowlisted outbound gateway
                   (the older app's); bridge.js, the TeX machine's internet;
                   window.js, several segments in flight on v86's TCP
@@ -92,7 +95,8 @@ src/tex/           project.js (the project lane), merge.js (the three-way
 src/ui/           terminal renderer (terminal.js, the console) and keyboard
                   mapping; screen.js, the full-screen grid the terminal
                   panel's Shell draws on (xterm's sequences a Linux
-                  machine's programs send), and shell.js, its view
+                  machine's programs send), and shell.js, its view;
+                  beep.js, the Shell's beeps played with WebAudio
 src/analysis/     measurement harnesses behind the engine's tables (some need tokens)
 app/projects.html+projects.js  the starting page: GitHub sign-in through the
                   bridge or a token (each host's sign-up linked; the
@@ -216,7 +220,7 @@ Get-ChildItem src/test*.mjs | ForEach-Object { node $_.FullName }   # all of the
 Each prints `N passed, 0 failed` and exits non-zero on failure. There is no
 shared test library: each file defines its own `check(name, ok, detail)` /
 `eq` / `same` helpers and a header comment saying why the suite exists. Follow
-that shape when adding one. Current state: 69 suites, 5103 assertions, no
+that shape when adding one. Current state: 71 suites, 5146 assertions, no
 network, no tokens (`test-fake-github.mjs` self-skips with a reason when there
 is no POSIX shell; `test-tex-xz.mjs` compares with the system's `xz` -- Git
 Bash has one, PowerShell's PATH usually not -- and without it runs 5 of its
@@ -702,7 +706,18 @@ console plus SIGWINCH to the shell's session (`pkill -WINCH -s`); and the
 guest has no hostname, so the loop names it `machine` for the prompt. A
 sync holds the shell's programs still while it reads the disk (`pkill
 -STOP -s`, `-CONT` at the capture: they write without the guest's lock),
-and after an Enter, once the shell has been quiet 1.5 s, the project is
+**but not a shell at its idle prompt** (`holdCommand()` in
+`src/guest/shellhold.js`): idle is no command sent since the page last
+drew the empty prompt (`shell.submitted`) and no process past the loop and
+the shell (a job left with `&`). The count alone took a `while` loop of
+builtins around a `sleep` for idle between sleeps, and the smoke test's
+loop found /proc and /dev gone. Stopped whole, the shell echoed
+nothing typed until the capture ended. At an idle prompt the page holds
+back Enter and Ctrl+D (`InputGate`, the bytes before them sent) and sends
+them after the remount; everything else is typed, echoed and edited as
+ever. Stopping the programs alone and not the shell would not do: an
+interactive ash waits for its job with WUNTRACED and would take the
+terminal back from it, "Stopped". And after an Enter, once the shell has been quiet 1.5 s, the project is
 scanned for what it changed, as after a line-box command. The line box is
 kept as the Console (the switch at the start of the input row, this
 browser's `tex.terminal`), and taken by itself for a machine restored from
@@ -730,7 +745,14 @@ mounted), and reached through `ENV`, which the interactive shell reads
 after Alpine's profile has set PATH afresh. Inside a function ash's `$1`
 is the function's, so the script keeps its words in numbered variables;
 it plays from 8 rows (the editor's panel gives about 9), its fall timed by
-the height. And `alpine-repos` (`src/guest/alpine-repos.sh`): the image
+the height. `beep` (`src/guest/beep.sh`): v86's kernel has no PC speaker
+driver (`pcspkr`'s input driver is not built in; checked in the bzImage's
+strings), so a beep's KIOCSOUND reaches nothing and `beep -f 750 -l 300`
+was silent, whatever v86's speaker (off, `disable_speaker`). The page's
+beep sends each tone as the page's OSC (`beep <hz> <ms>`) and waits its
+length; the page plays a square wave (`Speaker` in `src/ui/beep.js`, one
+tone at a time, 20 Hz-20 kHz, at most 10 s: any program may send it). Off
+a terminal (the Console) it says where beeps play. And `alpine-repos` (`src/guest/alpine-repos.sh`): the image
 configures no apk repository (`/etc/apk/repositories` is a comment: it
 installs from the disk's files), so any package it lacks was "no such
 package"; the command writes Alpine's main and community for the disk's

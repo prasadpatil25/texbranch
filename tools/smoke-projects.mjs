@@ -2056,6 +2056,70 @@ async function branchSessionSection(branch) {
     record("a sync carries it, and the status bar and the leave question let it go",
       carried && !/not synced/.test(await page(`document.getElementById("syncstate").textContent`)) && !(await leaveAsks()),
       await page(`document.getElementById("syncstate").textContent`));
+    // A sync stopped the Shell's whole session while it read the disk, the
+    // shell at its prompt included: nothing typed was echoed until the
+    // capture ended. At an idle prompt only the Enter waits now
+    // (src/guest/shellhold.js): what is typed while the sync holds the disk
+    // is drawn then, and the command runs once the hold is over.
+    await type("clear; dd if=/dev/urandom of=/root/smoke-hold bs=64k count=2 2>/dev/null; echo hold-ready");
+    await waitFor("hold-ready", `/^hold-ready\\s*$/m.test(${grid})`, 15000);
+    await sleep(2000);
+    await page(`(() => {
+      const v = document.getElementById("shellView"), g = v.querySelector(".sh-grid");
+      window.__holdSeen = [];
+      new MutationObserver(() => {
+        const t = g.innerText;
+        window.__holdSeen.push({ hold: window.__smoke.state.shellHold || null,
+          echoed: t.includes("echo typed-in-sync"), ran: /^typed-in-sync-7\\s*$/m.test(t) });
+      }).observe(g, { childList: true, subtree: true, characterData: true });
+      window.__typedInHold = new Promise((resolve) => {
+        const t = setInterval(() => {
+          if (window.__smoke.state.shellHold !== "keys") return;
+          clearInterval(t);
+          for (const k of "echo typed-in-sync-$((3+4))") v.dispatchEvent(new KeyboardEvent("keydown", { key: k, bubbles: true, cancelable: true }));
+          v.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true, cancelable: true }));
+          resolve(true);
+        }, 2);
+        setTimeout(() => { clearInterval(t); resolve(false); }, 60000);
+      });
+      return true;
+    })()`);
+    await click("#sync");
+    const typedInHold = await page(`window.__typedInHold`);
+    const ranAfter = await waitFor("typed-in-sync-7", `/^typed-in-sync-7\\s*$/m.test(${grid})`, 120000);
+    await waitFor("the hold's sync", `!window.__smoke.state.syncing`, 120000);
+    const seen = await page(`window.__holdSeen`);
+    const firstEcho = seen.find((s) => s.echoed), firstRun = seen.find((s) => s.ran);
+    record("a sync leaves a Shell at its prompt taking keys: what is typed is drawn while the disk is held",
+      typedInHold && firstEcho && firstEcho.hold === "keys", JSON.stringify(seen.slice(0, 8)));
+    record("and the command typed then runs once the hold is over", ranAfter && firstRun && firstRun.hold === null,
+      JSON.stringify(firstRun));
+    await type("clear; rm -f /root/smoke-hold");
+
+    // `beep` made no sound: the kernel has no PC speaker driver. The Shell's
+    // beep has the page play the tone (src/guest/beep.sh, src/ui/beep.js).
+    await page(`(() => {
+      window.__tones = [];
+      const param = () => ({ value: 0, setValueAtTime() {}, linearRampToValueAtTime() {}, cancelScheduledValues() {} });
+      window.AudioContext = class {
+        constructor() { this.state = "running"; this.currentTime = 0; this.destination = {}; }
+        resume() { return Promise.resolve(); }
+        createGain() { return { gain: param(), connect: (n) => n, disconnect() {} }; }
+        createOscillator() {
+          const o = { type: "", frequency: param(), connect: (n) => n, start() {}, stop: (t) => window.__tones.push([o.type, o.frequency.value, t]) };
+          return o;
+        }
+      };
+      return true;
+    })()`);
+    await type("beep -f 750 -l 300 && echo beeped-$((1+1))");
+    const beeped = await waitFor("beeped-2", `/^beeped-2\\s*$/m.test(${grid})`, 15000);
+    const tones = await page(`window.__tones`);
+    record("beep -f 750 -l 300 in the Shell plays a 750 Hz tone for 300 ms in the page, and draws nothing of its signal",
+      beeped && tones.length === 1 && tones[0][0] === "square" && tones[0][1] === 750 && Math.abs(tones[0][2] - 0.3) < 1e-6 &&
+      !/7701/.test(await page(grid)), JSON.stringify(tones));
+    await type("clear");
+
     // The grid's size, as the view measured it, is the port's.
     const rows = await page(`document.querySelectorAll("#shellView .sh-grid .sh-row").length`);
     await type("stty size");

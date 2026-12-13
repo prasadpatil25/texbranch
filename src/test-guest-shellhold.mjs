@@ -14,7 +14,7 @@ import { spawnSync } from "node:child_process";
 import { mkdtempSync, mkdirSync, rmSync, writeFileSync, chmodSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { holdCommand, releaseCommand, InputGate, IDLE } from "./guest/shellhold.js";
+import { holdCommand, releaseCommand, InputGate, IDLE, ShellHold, submits } from "./guest/shellhold.js";
 import { MAX_LINE_BYTES } from "./guest/runner.js";
 
 let passed = 0, failed = 0;
@@ -63,6 +63,97 @@ const bytes = (s) => Uint8Array.from(Buffer.from(s, "latin1"));
   gate.write(bytes("\rabc"));
   check("an Enter first holds the whole write", sent.length === 0 && text(gate.held) === "\rabc");
   gate.open();
+}
+
+check("an Enter, a line feed or Ctrl+D submits; other keys do not",
+  submits(bytes("ls\r")) && submits(bytes("\n")) && submits(bytes("\x04")) && !submits(bytes("ls\x7f\t\x03")));
+
+// --- a hold and its resume, in the console's order ------------------------------
+//
+// The console runs one command at a time, in the order they come, each
+// taking a while. A resume used to send its release only after the remount
+// answered, and nothing waited for it: a sync right behind one that had
+// nothing to upload stopped the session before that release ran, so the
+// release let it go mid-read, and the old resume opened the new hold's gate.
+
+function fakeConsole({ processes = 3 } = {}) {
+  const guest = { ran: [], stopped: false, mounted: true, processes };
+  let chain = Promise.resolve();
+  guest.rc = (command) => {
+    const result = chain.then(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 5));
+      guest.ran.push(command);
+      if (/^remount/.test(command)) guest.mounted = true;
+      if (/pkill -CONT/.test(command)) guest.stopped = false;
+      if (/pkill -STOP/.test(command)) {
+        if (/if true;/.test(command) || guest.processes > 2) { guest.stopped = true; return { code: 0 }; }
+        return { code: IDLE };
+      }
+      return { code: 0 };
+    });
+    chain = result.catch(() => {});
+    return result;
+  };
+  guest.remount = (after) => guest.rc(`remount${after ? `; ${after}` : ""}`);
+  return guest;
+}
+const kind = (command) => /^remount.*CONT/.test(command) ? "remount+cont" : /^remount/.test(command) ? "remount"
+  : /STOP/.test(command) ? "hold" : /CONT/.test(command) ? "cont" : command;
+
+{
+  const guest = fakeConsole();
+  const gate = new InputGate(() => {});
+  const seen = [];
+  const hold = new ShellHold({ rc: guest.rc, sidFile: "/tmp/sid", gate, onChange: (h) => seen.push(h) });
+  let closedWhenAsked = null;
+  check("a program running: held, the session stopped",
+    await hold.pause({ running: () => { closedWhenAsked = gate.closed; return false; } }) && guest.stopped && hold.holding === "stopped");
+  check("whether a command runs is asked once the gate is closed, so no Enter can follow the answer", closedWhenAsked === true);
+  // The sync ends at once (nothing to upload) and the next one starts at once.
+  guest.mounted = false;
+  hold.resume({ remount: guest.remount });
+  const second = hold.pause({ running: () => true });
+  check("the next hold waits for the resume", await second && guest.stopped,
+    JSON.stringify({ stopped: guest.stopped, ran: guest.ran.map(kind) }));
+  check("the remount and the release went as one command, before the next stop",
+    JSON.stringify(guest.ran.map(kind)) === JSON.stringify(["hold", "remount+cont", "hold"]), JSON.stringify(guest.ran.map(kind)));
+  check("and the next hold's gate stays closed", gate.closed);
+  await hold.resume();
+  check("a resume with nothing to remount sends the release alone", kind(guest.ran[guest.ran.length - 1]) === "cont" && !guest.stopped);
+  check("the hold is said as it changes", JSON.stringify(seen) === JSON.stringify(["stopped", null, "stopped", null]), JSON.stringify(seen));
+}
+{
+  const guest = fakeConsole({ processes: 2 });
+  const sent = [];
+  const gate = new InputGate((b) => sent.push(b));
+  const hold = new ShellHold({ rc: guest.rc, sidFile: "/tmp/sid", gate });
+  check("an idle prompt: held by its keys only", await hold.pause() && !guest.stopped && hold.holding === "keys");
+  gate.write(bytes("ls\r"));
+  guest.mounted = false;
+  const resumed = hold.resume({ remount: guest.remount });
+  const second = hold.pause();
+  check("an Enter typed meanwhile waits for the remount", text(sent) === "ls" && gate.held.length === 1, text(sent));
+  await resumed;
+  check("then goes, after the remount and with no release to send",
+    text(sent) === "ls|\r" && JSON.stringify(guest.ran.map(kind)) === JSON.stringify(["hold", "remount"]), JSON.stringify(guest.ran.map(kind)));
+  await second;
+  check("the old resume did not open the next hold's gate", gate.closed && hold.holding === "keys");
+  gate.write(bytes("pwd\r"));
+  check("so an Enter typed during it waits too", text(sent) === "ls|\r|pwd" && gate.held.length === 1, text(sent));
+  await hold.resume();
+  check("a resume of an idle prompt with nothing to remount sends nothing", guest.ran.length === 3 && text(sent).endsWith("|\r"));
+  check("a second resume is the first's", hold.resume() === hold.resuming);
+}
+{
+  const guest = fakeConsole();
+  const gate = new InputGate(() => {});
+  const hold = new ShellHold({ rc: () => Promise.reject(new Error("the machine is gone")), sidFile: "/tmp/sid", gate });
+  check("no shell to hold: not held, the gate open again", !(await hold.pause()) && !gate.closed && hold.holding === null);
+  const failing = new ShellHold({ rc: guest.rc, sidFile: "/tmp/sid", gate: new InputGate(() => {}) });
+  await failing.pause({ running: () => true });
+  await failing.resume({ remount: () => Promise.reject(new Error("mount refused")) });
+  check("a remount that failed still lets the session go, and the keys", !guest.stopped && !failing.gate.closed,
+    JSON.stringify(guest.ran.map(kind)));
 }
 
 // --- the guest's side -------------------------------------------------------------

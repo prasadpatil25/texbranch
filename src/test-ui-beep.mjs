@@ -16,6 +16,7 @@ import { join, dirname } from "node:path";
 import { fileURLToPath } from "node:url";
 import { beepOf, Speaker, MAX_MS } from "./ui/beep.js";
 import { Screen, PAGE_OSC } from "./ui/screen.js";
+import { ShellView } from "./ui/shell.js";
 
 let passed = 0, failed = 0;
 function check(name, ok, detail = "") {
@@ -39,6 +40,36 @@ for (const words of ["installed", "beep", "beep 750", "beep -1 30", "beep 750 30
   screen.write(`a\x1b]${PAGE_OSC};beep 750 300\x07b`);
   check("the Shell's screen hands the OSC's words over and draws nothing for it",
     same(heard, ["beep 750 300"]) && same(beepOf(heard[0]), { hz: 750, ms: 300 }));
+}
+
+// A hidden tab has no animation frames. The view read its bytes into the
+// screen only at a frame, so `make; beep` in a hidden tab was silent until
+// the tab was shown, and then every beep came at once, each cutting the last.
+{
+  const frames = [];
+  const node = () => ({
+    style: {}, classList: { toggle() {} }, children: [], hidden: false, textContent: "",
+    scrollTop: 0, clientHeight: 0, clientWidth: 0, scrollHeight: 0, childElementCount: 0,
+    set innerHTML(v) { this._html = v; }, get innerHTML() { return this._html || ""; },
+    setAttribute() {}, addEventListener() {}, append(...n) { this.children.push(...n); },
+    appendChild(n) { this.children.push(n); return n; }, removeChild(n) { return n; },
+    getBoundingClientRect: () => ({ width: 300 }), focus() {}, remove() {}
+  });
+  const doc = {
+    head: node(), getElementById: () => null, createElement: node,
+    defaultView: { requestAnimationFrame: (f) => { frames.push(f); return frames.length; },
+      getComputedStyle: () => ({ paddingLeft: "0", paddingRight: "0", paddingTop: "0", paddingBottom: "0", lineHeight: "18" }) }
+  };
+  doc.head.ownerDocument = doc;
+  const container = node();
+  container.ownerDocument = doc;
+  const heard = [];
+  const view = new ShellView(container, { send: () => {}, onCommand: (w) => heard.push(w) });
+  view.write(new TextEncoder().encode(`done\r\n\x1b]${PAGE_OSC};beep 750 300\x07machine:/project# `));
+  check("a beep reaches the page with no frame drawn (a hidden tab)", same(heard, ["beep 750 300"]), JSON.stringify(heard));
+  check("and the screen already has the prompt the page tests for, drawn or not",
+    view.screen.lastText() === "machine:/project#", JSON.stringify(view.screen.lastText()));
+  check("the drawing still waits for the frame", frames.length === 1);
 }
 
 // --- the speaker -----------------------------------------------------------------
@@ -128,9 +159,14 @@ if (!shell) {
     out = run("-f 1000 -l 50 -r 2 -D 30");
     check("-D waits after each, the last too",
       out === "TONE 1000 50\nSLEEP 0.050\nSLEEP 0.030\nTONE 1000 50\nSLEEP 0.050\nSLEEP 0.030\nrc=0", out);
-    out = run("-f 500 -l 100 -n -f 800");
-    check("-n plays what came before it and starts another, keeping the length",
-      out === "TONE 500 100\nSLEEP 0.100\nTONE 800 100\nSLEEP 0.100\nrc=0", out);
+    out = run("-f 500 -l 100 -r 2 -d 10 -n -f 800");
+    check("-n plays what came before it and starts another from the defaults, as beep and busybox's applet do",
+      out === "TONE 500 100\nSLEEP 0.100\nSLEEP 0.010\nTONE 500 100\nSLEEP 0.100\nTONE 800 200\nSLEEP 0.200\nrc=0", out);
+    out = run("-l 0300 -d 0100 -r 2");
+    check("a number with leading zeros is the same number, not octal",
+      out === "TONE 440 300\nSLEEP 0.300\nSLEEP 0.100\nTONE 440 300\nSLEEP 0.300\nrc=0", out);
+    out = run("-l 08 -f 000");
+    check("08 is eight, not an error, and 000 is silence", out === "TONE 0 8\nSLEEP 0.008\nrc=0", out);
     out = run("-f high");
     check("a value that is not a number is refused, nothing played", /needs a whole number/.test(out) && !/TONE/.test(out) && /^rc=1$/m.test(out), out);
     out = run("-q");

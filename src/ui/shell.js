@@ -165,7 +165,6 @@ export class ShellView {
     this.rowNodes = [];
     this.cursorAt = -1;
     this.frame = 0;
-    this.pending = [];
 
     this.el.addEventListener("keydown", (event) => this._key(event));
     this.el.addEventListener("paste", (event) => this._paste(event));
@@ -183,9 +182,15 @@ export class ShellView {
     this.fit();
   }
 
-  /** Bytes from the far side; drawn at the next frame. */
+  /**
+   * Bytes from the far side: read into the screen now, drawn at the next
+   * frame. Read at the frame, a hidden tab (which has none) read nothing
+   * until it was shown again: a program's beep or an install's end waited
+   * for the reader to come back, and the page's own test of the prompt saw
+   * the screen as it last was.
+   */
   write(bytes) {
-    this.pending.push(bytes);
+    this.screen.write(bytes);
     this._schedule();
   }
 
@@ -210,7 +215,6 @@ export class ShellView {
 
   /** A new machine: a blank screen, the scrollback kept. */
   reset() {
-    this.pending = [];
     this.screen.reset();
     this._schedule();
   }
@@ -268,7 +272,6 @@ export class ShellView {
   _render() {
     const s = this.screen;
     const stick = this.el.scrollTop + this.el.clientHeight >= this.el.scrollHeight - 4;
-    for (const bytes of this.pending.splice(0)) s.write(bytes);
     if (s.clearedScrollback) { this.back.textContent = ""; s.clearedScrollback = false; }
     if (s.scrolled) {
       const lines = s.scrollback.slice(-Math.min(s.scrolled, s.scrollback.length));

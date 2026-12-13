@@ -23,7 +23,7 @@ import { Governor } from "../src/core/governor.js";
 import { Terminal } from "../src/ui/terminal.js";
 import { ShellView } from "../src/ui/shell.js";
 import { Speaker, beepOf } from "../src/ui/beep.js";
-import { holdCommand, releaseCommand, InputGate, IDLE as SHELL_IDLE } from "../src/guest/shellhold.js";
+import { InputGate, ShellHold, submits } from "../src/guest/shellhold.js";
 import * as fsModule from "../src/guest/fs.js";
 import * as alpineModule from "../src/guest/alpine.js";
 import { makeRunner, serialize, exclusive, cancellable, CancelledError, MAX_LINE_BYTES } from "../src/guest/runner.js";
@@ -9011,18 +9011,39 @@ async function installShellTools() {
   }
 }
 const shell = {
-  view: null, started: false, starting: null, paused: false, stopped: false,
+  view: null, started: false, starting: null,
   // The keys on their way to the port, held back from an Enter on while a
-  // sync reads the disk (src/guest/shellhold.js); and whether a command has
-  // been sent that the empty prompt has not yet been seen to end.
+  // sync reads the disk, and the holds themselves (src/guest/shellhold.js,
+  // made below); and whether a command has been sent that the empty prompt
+  // has not yet been seen to end: the output batches drawn so far, and how
+  // many there were when the command was sent.
   gate: new InputGate((bytes) => { if (state.emulator && shell.started) state.emulator.serial_send_bytes(1, bytes); }),
-  submitted: false, speaker: new Speaker(),
+  hold: null, submitted: false, outputSeq: 0, submittedAt: 0, speaker: new Speaker(),
   bytes: [], flush: 0, refreshTimer: 0, watchUntil: 0, sizeTimer: 0,
   // The disk's counters at the running command's last quiet moment (from its
   // start, shellCommandStarted(); null back at the prompt), and what it has
   // written since it started, for terminalWrote().
   mark: null, wrote: 0
 };
+shell.hold = new ShellHold({
+  rc: (command) => fsModule.rc(guestRun, command), sidFile: SHELL_SID, gate: shell.gate,
+  // Read by the smoke test: "stopped", "keys" (only an Enter waits) or null.
+  onChange: (holding) => { state.shellHold = holding; }
+});
+
+/**
+ * Keys for the Shell, the reader's and the page's own (runInShell()) alike:
+ * through the gate a sync closes, and an Enter marks a command running. The
+ * File menu's commands went to the port directly, so one chosen during a
+ * sync's hold of an idle Shell ran at once, with /proc and /dev down.
+ */
+function typeIntoShell(bytes) {
+  if (submits(bytes)) {
+    shell.submitted = true;
+    shell.submittedAt = shell.outputSeq;
+  }
+  shell.gate.write(bytes);
+}
 
 /** The terminal this browser chose: the shell unless the Console was. */
 function terminalMode() {
@@ -9098,10 +9119,7 @@ function ensureShellView() {
   if (shell.view) return shell.view;
   const pane = $("term").parentNode;
   shell.view = new ShellView(pane, {
-    send: (bytes) => {
-      if (bytes.some((b) => b === 0x0d || b === 0x0a || b === 0x04)) shell.submitted = true;
-      shell.gate.write(bytes);
-    },
+    send: typeIntoShell,
     onResize: () => sizeShell(),
     // The Shell's apk, after an install that worked (src/guest/apk.sh), and
     // its beep (src/guest/beep.sh), which the machine itself cannot sound.
@@ -9156,8 +9174,8 @@ function wireShell(emulator) {
     return;
   }
   if (shell.view) shell.view.reset();
-  shell.gate.drop();
-  shell.paused = shell.stopped = shell.submitted = false;
+  shell.hold.reset();
+  shell.submitted = false;
   emulator.add_listener("serial1-output-byte", (byte) => {
     // Before a shell is on it the port has only noise (a byte at boot).
     if (state.emulator !== emulator || (!shell.started && !shell.starting)) return;
@@ -9168,6 +9186,7 @@ function wireShell(emulator) {
         const bytes = Uint8Array.from(shell.bytes);
         shell.bytes = [];
         ensureShellView().write(bytes);
+        shell.outputSeq++;
         shellOutput();
       }, 0);
     }
@@ -9268,7 +9287,7 @@ async function runInShell(command, { terminal = false } = {}) {
   }
   shell.watchUntil = Date.now() + 60000;
   shellCommandStarted();
-  state.emulator.serial_send_bytes(1, new TextEncoder().encode(`\x15${command}\r`));
+  typeIntoShell(new TextEncoder().encode(`\x15${command}\r`));
   view.focus();
   return true;
 }
@@ -9283,7 +9302,7 @@ function shellGone(reason) {
   const had = shell.started;
   shell.started = false;
   shell.starting = null;
-  shell.paused = false;
+  shell.hold.reset();
   shell.watchUntil = 0;
   clearTimeout(shell.refreshTimer);
   clearTimeout(shell.sizeTimer);
@@ -9313,10 +9332,7 @@ function sizeShell() {
  * minutes) is watched until its prompt is back, for what it wrote.
  */
 function shellOutput() {
-  // The command is over once the empty prompt is drawn: checked after the
-  // view's own frame, which draws what just arrived (a hidden tab has no
-  // frames, and its Shell counts as busy: stopped whole by a sync, as before).
-  if (shell.submitted) requestAnimationFrame(() => { if (shellAtPrompt({ empty: true })) shell.submitted = false; });
+  commandOver();
   if (Date.now() > shell.watchUntil && !shell.mark) return;
   clearTimeout(shell.refreshTimer);
   shell.refreshTimer = setTimeout(refreshFromShell, 1500);
@@ -9372,9 +9388,21 @@ function shellCommandStarted() {
  * longer counted as the command's.
  */
 function shellAtPrompt({ empty = false } = {}) {
-  const grid = shell.view && shell.view.el.querySelector(".sh-grid");
-  const lines = (grid ? grid.innerText : "").replace(/\s+$/, "").split("\n");
-  return (empty ? /^[\w.-]+:\S*[#$]$/ : /^[\w.-]+:\S*[#$]( |$)/).test(lines[lines.length - 1] || "");
+  // The screen's own lines, not the drawn grid's text: those trail the bytes
+  // by a frame, wait for the tab to be shown, and have no line breaks while
+  // the Console is (the view not displayed), where the test was always false.
+  const last = shell.view ? shell.view.screen.lastText() : "";
+  return (empty ? /^[\w.-]+:\S*[#$]$/ : /^[\w.-]+:\S*[#$]( |$)/).test(last);
+}
+
+/**
+ * The command sent is over once the empty prompt is on the screen in output
+ * that came after it. Output alone is not proof: just after an Enter the
+ * screen still shows the prompt it was typed at, its echo not yet back, and
+ * a sync then took a pasted command for an idle prompt.
+ */
+function commandOver() {
+  if (shell.submitted && shell.outputSeq > shell.submittedAt && shellAtPrompt({ empty: true })) shell.submitted = false;
 }
 
 /**
@@ -9386,20 +9414,13 @@ function shellAtPrompt({ empty = false } = {}) {
  */
 async function pauseShell() {
   if (!shell.started || !state.booted) return false;
-  shell.gate.close();
   // Idle only at its prompt: a command running nothing but the shell's own
   // builtins between programs (a `while` loop around a `sleep`) has no
   // process of its own to count most of the time, and the guest alone took
   // it for idle and left it running with /proc and /dev down. The guest's
   // count still catches what an idle prompt left running (a job with `&`).
-  if (shell.submitted && shellAtPrompt({ empty: true })) shell.submitted = false;
-  const force = shell.submitted;
-  const { code } = await fsModule.rc(guestRun, holdCommand(SHELL_SID, { force })).catch(() => ({ code: -1 }));
-  if (code !== 0 && code !== SHELL_IDLE) { shell.gate.open(); return false; }
-  shell.paused = true;
-  shell.stopped = code === 0;
-  state.shellHold = shell.stopped ? "stopped" : "keys";
-  return true;
+  // Asked once the gate is closed, so no Enter can follow the answer.
+  return shell.hold.pause({ running: () => { commandOver(); return shell.submitted; } });
 }
 
 /**
@@ -9409,21 +9430,18 @@ async function pauseShell() {
  * neither, and apk failed its writes with "No such file or directory".
  * Called as the sync lets the guest go, so the remount is one command ahead
  * of the CONT in the console's queue, not behind whoever takes the guest
- * next (a compile would have kept the Shell stopped to its end). The keys
- * that waited go last, so a command typed meanwhile finds the mounts too.
+ * next (a compile would have kept the Shell stopped to its end), and the
+ * CONT in the same command (prepare()'s `after`): queued after the remount
+ * answered, a compile's command could land between them, and the Shell
+ * stayed stopped through it. The keys that waited go last, so a command
+ * typed meanwhile finds the mounts too. The next sync's pauseShell() waits
+ * for all of it (ShellHold).
  */
 function resumeShell() {
-  if (!shell.paused) return;
-  shell.paused = false;
-  const stopped = shell.stopped;
-  shell.stopped = false;
-  const keys = () => { state.shellHold = null; shell.gate.open(); };
-  const go = () => {
-    if (!stopped) { keys(); return; }
-    fsModule.rc(guestRun, releaseCommand(SHELL_SID)).catch(() => {}).finally(keys);
-  };
-  if (!shell.started || !state.booted || state.chrootReady || !state.chrootChecked) { go(); return; }
-  alpineModule.prepare(guestRun).then(() => { state.chrootReady = true; }, () => {}).finally(go);
+  const remount = shell.started && state.booted && !state.chrootReady && state.chrootChecked
+    ? (after) => alpineModule.prepare(guestRun, { after }).then(() => { state.chrootReady = true; })
+    : null;
+  return shell.hold.resume({ remount });
 }
 
 applyTerminalMode();

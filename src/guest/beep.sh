@@ -12,8 +12,9 @@
 # beep [-f HZ] [-l MS] [-d MS] [-D MS] [-r N] [-n ...]
 #   -f frequency (440), -l length (200), -r repetitions (1), -d delay between
 #   repetitions, -D delay after each one, the last too, -n a new tone after
-#   this one, keeping the values given so far. The options and defaults
-#   are the beep program's; busybox's applet has -f -l -d -r -n too.
+#   this one, from the defaults again (as beep and busybox's applet start
+#   it). The options and defaults are the beep program's; busybox's applet
+#   has -f -l -d -r -n too.
 
 out=
 if [ -t 1 ]; then out=1; elif [ -t 2 ]; then out=2; fi
@@ -34,13 +35,21 @@ wait_ms() {
 trap 'say 0 0; exit 130' INT
 trap 'say 0 0; exit 143' TERM
 
+# A whole number into $value, its leading zeros dropped: the shell's
+# arithmetic reads 0300 as octal (192) and refuses 08, where the page reads
+# the same digits as decimal.
 number() {
   case "$2" in
     ''|*[!0-9]*) echo "beep: $1 needs a whole number, not '$2'" >&2; exit 1 ;;
   esac
+  value=$2
+  while :; do
+    case "$value" in 0?*) value=${value#0} ;; *) break ;; esac
+  done
 }
 
-freq=440 len=200 delay=100 after=0 reps=1
+defaults() { freq=440 len=200 delay=100 after=0 reps=1; }
+defaults
 
 play() {
   i=0
@@ -52,15 +61,13 @@ play() {
     elif [ "$i" -lt "$reps" ]; then wait_ms "$delay"
     fi
   done
-  reps=1
 }
 
 while [ $# -gt 0 ]; do
   case "$1" in
     -f|-l|-d|-D|-r)
       [ $# -ge 2 ] || { echo "beep: $1 needs a value" >&2; exit 1; }
-      value=${2%%.*}
-      number "$1" "$value"
+      number "$1" "${2%%.*}"
       case "$1" in
         -f) freq=$value ;; -l) len=$value ;; -d) delay=$value after=0 ;;
         -D) after=$value ;; -r) reps=$value ;;
@@ -71,7 +78,7 @@ while [ $# -gt 0 ]; do
       value=${1#??} flag=${1%"${1#??}"}
       shift
       set -- "$flag" "$value" "$@" ;;
-    -n|--new) play; shift ;;
+    -n|--new) play; defaults; shift ;;
     -h|--help)
       echo "usage: beep [-f HZ] [-l MS] [-d MS] [-D MS] [-r N] [-n ...]"
       exit 0 ;;

@@ -220,7 +220,7 @@ Get-ChildItem src/test*.mjs | ForEach-Object { node $_.FullName }   # all of the
 Each prints `N passed, 0 failed` and exits non-zero on failure. There is no
 shared test library: each file defines its own `check(name, ok, detail)` /
 `eq` / `same` helpers and a header comment saying why the suite exists. Follow
-that shape when adding one. Current state: 71 suites, 5146 assertions, no
+that shape when adding one. Current state: 71 suites, 5171 assertions, no
 network, no tokens (`test-fake-github.mjs` self-skips with a reason when there
 is no POSIX shell; `test-tex-xz.mjs` compares with the system's `xz` -- Git
 Bash has one, PowerShell's PATH usually not -- and without it runs 5 of its
@@ -715,7 +715,18 @@ loop found /proc and /dev gone. Stopped whole, the shell echoed
 nothing typed until the capture ended. At an idle prompt the page holds
 back Enter and Ctrl+D (`InputGate`, the bytes before them sent) and sends
 them after the remount; everything else is typed, echoed and edited as
-ever. Stopping the programs alone and not the shell would not do: an
+ever. The File menu's commands go through the same gate (`typeIntoShell()`):
+sent to the port directly, one chosen during a hold ran at once with /proc
+and /dev down. The release rides the remount's own command (`prepare()`'s
+`after`), and the next hold waits for the last resume to end
+(`ShellHold`): the console runs commands in order, and a sync right behind
+one with nothing to upload stopped the session before the old release ran,
+which then let it go mid-read and opened the new hold's gate. The prompt
+test reads the screen's model (`Screen.lastText()`), which the view now
+fills as bytes arrive and draws at the next frame: the drawn grid trailed
+the bytes, waited for a hidden tab to be shown, and had no line breaks
+while the Console was shown; and a command counts as over only at an empty
+prompt in output that came after its Enter. Stopping the programs alone and not the shell would not do: an
 interactive ash waits for its job with WUNTRACED and would take the
 terminal back from it, "Stopped". And after an Enter, once the shell has been quiet 1.5 s, the project is
 scanned for what it changed, as after a line-box command. The line box is
@@ -751,8 +762,11 @@ strings), so a beep's KIOCSOUND reaches nothing and `beep -f 750 -l 300`
 was silent, whatever v86's speaker (off, `disable_speaker`). The page's
 beep sends each tone as the page's OSC (`beep <hz> <ms>`) and waits its
 length; the page plays a square wave (`Speaker` in `src/ui/beep.js`, one
-tone at a time, 20 Hz-20 kHz, at most 10 s: any program may send it). Off
-a terminal (the Console) it says where beeps play. And `alpine-repos` (`src/guest/alpine-repos.sh`): the image
+tone at a time, 20 Hz-20 kHz, at most 10 s: any program may send it),
+also in a hidden tab, since the view reads its bytes as they arrive. `-n`
+starts the next tone from the defaults, as beep(1) and busybox's applet do,
+and a number's leading zeros are dropped (the shell's arithmetic read 0300
+as octal). Off a terminal (the Console) it says where beeps play. And `alpine-repos` (`src/guest/alpine-repos.sh`): the image
 configures no apk repository (`/etc/apk/repositories` is a comment: it
 installs from the disk's files), so any package it lacks was "no such
 package"; the command writes Alpine's main and community for the disk's

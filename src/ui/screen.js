@@ -720,6 +720,19 @@ export class Screen {
     return lines[r].ch.join("").replace(/\s+$/, "");
   }
 
+  /**
+   * The last row with anything on it, trailing blanks cut: where a shell's
+   * prompt is when it waits ("" on a blank screen). Read from the model, so
+   * it is current as soon as the bytes are written, drawn or not.
+   */
+  lastText() {
+    for (let r = this.rows - 1; r >= 0; r--) {
+      const text = this.rowText(r);
+      if (text) return text;
+    }
+    return "";
+  }
+
   /** The screen as text, one row a line: what the suite reads. */
   screenText() {
     return this.lines.map((_, r) => this.rowText(r)).join("\n").replace(/\n+$/, "");

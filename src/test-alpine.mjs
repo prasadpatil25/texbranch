@@ -304,6 +304,15 @@ console.log("\npreparing a chroot");
   eq("in one command too", guest.seen.length, 3);
   check("and are down", guest.state.mounts.size === 0);
   eq("taking down what is not mounted takes down nothing", (await release_(guest)).released, []);
+
+  // The Shell's release after a sync rides the remount's own line, so no
+  // other caller's command lands between the two.
+  const seen = guest.seen.length;
+  await prepare(guest, { after: 'pkill -CONT -s "$s"' });
+  eq("a command to run after the mounts goes in the same line", guest.seen.length, seen + 1);
+  check("after every mount step, whatever they answered",
+        /&& echo "\$n:\/disk\/dev";; esac; \}; pkill -CONT -s "\$s"$/.test(guest.seen[guest.seen.length - 1]),
+        guest.seen[guest.seen.length - 1]);
 }
 {
   // The chain stops at the first mount that fails, and that one is named.
@@ -358,6 +367,10 @@ console.log("\npreparing a chroot");
       try { await prepare(real("/disk/sys")); } catch (e) { err = e; }
       check("a mount the shell refuses is named", err && /preparing \/disk\/sys failed/.test(err.message), err && err.message);
       eq("the chain stopped there", (await release_(real())).released, ["/disk/proc"]);
+      await prepare(real(), { after: "echo ran >> ./after" });
+      try { await prepare(real("/disk/sys"), { after: "echo ran >> ./after" }); } catch { /* named above */ }
+      eq("a command after the mounts runs once they are up, and also when one failed",
+         spawnSync(shell, [], { cwd: dir, encoding: "utf8", input: "cat ./after\n" }).stdout.trim(), "ran\nran");
       // openDisk() through the same shell, against a mountpoint in the scratch
       // directory that holds a release file -- and one that does not.
       spawnSync(shell, [], { cwd: dir, encoding: "utf8", input: "mkdir -p d/etc e && printf '3.24.0\\n' > d/etc/alpine-release\n" });

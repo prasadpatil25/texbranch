@@ -183,8 +183,13 @@ export async function unpack(run, {
  * grep` pair and a `mkdir`, nine programs started for the three mounts
  * themselves, and on a machine just restored from its saved state each
  * program's first start is slow (openDisk()).
+ *
+ * `after` is a command run in the same line once the mounts are tried,
+ * whether or not they all went up: the terminal's Shell, let go after a
+ * sync, rides here, so nothing another caller sends lands between the
+ * remount and it.
  */
-export async function prepare(run, { mountpoint = MOUNTPOINT } = {}) {
+export async function prepare(run, { mountpoint = MOUNTPOINT, after = "" } = {}) {
   const targets = CHROOT_MOUNTS.map((spec) => `${mountpoint}/${spec.target}`);
   const steps = CHROOT_MOUNTS.map((spec, i) => {
     const target = targets[i];
@@ -192,7 +197,7 @@ export async function prepare(run, { mountpoint = MOUNTPOINT } = {}) {
     return `{ case "$pm" in *" ${target} "*) echo "$w:${target}";; ` +
       `*) { [ -d ${target} ] || mkdir -p ${target}; } && ${mount} 2>&1 && echo "$n:${target}";; esac; }`;
   });
-  const { output } = await rc(run, `w=was; n=new; pm=$(mount); ${steps.join(" && ")}`);
+  const { output } = await rc(run, `w=was; n=new; pm=$(mount); ${steps.join(" && ")}${after ? `; ${after}` : ""}`);
   const mounted = [];
   for (const target of targets) {
     const answer = answerFor(output, target, ["was", "new"]);

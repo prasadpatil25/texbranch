@@ -2096,6 +2096,39 @@ async function branchSessionSection(branch) {
       JSON.stringify(firstRun));
     await type("clear; rm -f /root/smoke-hold");
 
+    // The File menu's commands (runInShell()) went to the port directly, past
+    // the hold: one chosen while a sync held an idle Shell ran at once, with
+    // /proc and /dev down. They wait for the hold's end as typed keys do.
+    await type("clear; dd if=/dev/urandom of=/root/smoke-hold bs=64k count=2 2>/dev/null; echo hold-ready");
+    await waitFor("hold-ready", `/^hold-ready\\s*$/m.test(${grid})`, 15000);
+    await sleep(2000);
+    await page(`(() => {
+      const g = document.querySelector("#shellView .sh-grid");
+      window.__menuSeen = [];
+      new MutationObserver(() => {
+        window.__menuSeen.push({ hold: window.__smoke.state.shellHold || null,
+          ran: /^menu-in-sync-5\\s*$/m.test(g.innerText) });
+      }).observe(g, { childList: true, subtree: true, characterData: true });
+      window.__menuInHold = new Promise((resolve) => {
+        const t = setInterval(() => {
+          if (window.__smoke.state.shellHold !== "keys") return;
+          clearInterval(t);
+          document.dispatchEvent(new CustomEvent("rrd-shell-run", { detail: { command: "echo menu-in-sync-$((2+3))" } }));
+          resolve(true);
+        }, 2);
+        setTimeout(() => { clearInterval(t); resolve(false); }, 60000);
+      });
+      return true;
+    })()`);
+    await click("#sync");
+    const menuInHold = await page(`window.__menuInHold`);
+    const menuRan = await waitFor("menu-in-sync-5", `/^menu-in-sync-5\\s*$/m.test(${grid})`, 120000);
+    await waitFor("the menu's sync", `!window.__smoke.state.syncing`, 120000);
+    const menuRun = (await page(`window.__menuSeen`)).find((s) => s.ran);
+    record("a File menu command sent while a sync holds the Shell runs once the hold is over",
+      menuInHold && menuRan && menuRun && menuRun.hold === null, JSON.stringify(menuRun));
+    await type("clear; rm -f /root/smoke-hold");
+
     // `beep` made no sound: the kernel has no PC speaker driver. The Shell's
     // beep has the page play the tone (src/guest/beep.sh, src/ui/beep.js).
     await page(`(() => {

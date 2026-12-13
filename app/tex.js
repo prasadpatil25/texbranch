@@ -23,6 +23,7 @@ import { Governor } from "../src/core/governor.js";
 import { Terminal } from "../src/ui/terminal.js";
 import { ShellView } from "../src/ui/shell.js";
 import { Speaker, beepOf } from "../src/ui/beep.js";
+import { holdCommand, releaseCommand, InputGate, IDLE as SHELL_IDLE } from "../src/guest/shellhold.js";
 import * as fsModule from "../src/guest/fs.js";
 import * as alpineModule from "../src/guest/alpine.js";
 import { makeRunner, serialize, exclusive, cancellable, CancelledError, MAX_LINE_BYTES } from "../src/guest/runner.js";
@@ -8962,7 +8963,8 @@ $("termrow").addEventListener("click", (event) => {
 // scanned for what the shell changed (the tree, the open file, the project
 // lane). And a sync holds the shell's programs still (SIGSTOP to its session,
 // then SIGCONT) while it reads the disk, since they write without the guest's
-// lock.
+// lock; a shell at its idle prompt is left to take keys, and only an Enter
+// waits (pauseShell(), src/guest/shellhold.js).
 
 const TERMINAL_KEY = "tex.terminal";
 const SHELL_SID = "/tmp/rrd-shell.sid";
@@ -9009,7 +9011,12 @@ async function installShellTools() {
   }
 }
 const shell = {
-  view: null, started: false, starting: null, paused: false, speaker: new Speaker(),
+  view: null, started: false, starting: null, paused: false, stopped: false,
+  // The keys on their way to the port, held back from an Enter on while a
+  // sync reads the disk (src/guest/shellhold.js); and whether a command has
+  // been sent that the empty prompt has not yet been seen to end.
+  gate: new InputGate((bytes) => { if (state.emulator && shell.started) state.emulator.serial_send_bytes(1, bytes); }),
+  submitted: false, speaker: new Speaker(),
   bytes: [], flush: 0, refreshTimer: 0, watchUntil: 0, sizeTimer: 0,
   // The disk's counters at the running command's last quiet moment (from its
   // start, shellCommandStarted(); null back at the prompt), and what it has
@@ -9092,7 +9099,8 @@ function ensureShellView() {
   const pane = $("term").parentNode;
   shell.view = new ShellView(pane, {
     send: (bytes) => {
-      if (state.emulator && shell.started) state.emulator.serial_send_bytes(1, bytes);
+      if (bytes.some((b) => b === 0x0d || b === 0x0a || b === 0x04)) shell.submitted = true;
+      shell.gate.write(bytes);
     },
     onResize: () => sizeShell(),
     // The Shell's apk, after an install that worked (src/guest/apk.sh), and
@@ -9148,6 +9156,8 @@ function wireShell(emulator) {
     return;
   }
   if (shell.view) shell.view.reset();
+  shell.gate.drop();
+  shell.paused = shell.stopped = shell.submitted = false;
   emulator.add_listener("serial1-output-byte", (byte) => {
     // Before a shell is on it the port has only noise (a byte at boot).
     if (state.emulator !== emulator || (!shell.started && !shell.starting)) return;
@@ -9303,6 +9313,10 @@ function sizeShell() {
  * minutes) is watched until its prompt is back, for what it wrote.
  */
 function shellOutput() {
+  // The command is over once the empty prompt is drawn: checked after the
+  // view's own frame, which draws what just arrived (a hidden tab has no
+  // frames, and its Shell counts as busy: stopped whole by a sync, as before).
+  if (shell.submitted) requestAnimationFrame(() => { if (shellAtPrompt({ empty: true })) shell.submitted = false; });
   if (Date.now() > shell.watchUntil && !shell.mark) return;
   clearTimeout(shell.refreshTimer);
   shell.refreshTimer = setTimeout(refreshFromShell, 1500);
@@ -9363,13 +9377,29 @@ function shellAtPrompt({ empty = false } = {}) {
   return (empty ? /^[\w.-]+:\S*[#$]$/ : /^[\w.-]+:\S*[#$]( |$)/).test(lines[lines.length - 1] || "");
 }
 
-/** Hold the shell's programs still for a sync's read of the disk. */
+/**
+ * Hold the Shell still for a sync's read of the disk (src/guest/shellhold.js):
+ * its session stopped when something runs in it; at an idle prompt only the
+ * keys that would start a command wait, in the page, and the shell goes on
+ * echoing and editing what is typed. Stopped whole, a Shell at its prompt
+ * took no keys until the capture ended.
+ */
 async function pauseShell() {
   if (!shell.started || !state.booted) return false;
-  const { ok } = await fsModule.rc(guestRun,
-    `s=$(cat ${SHELL_SID} 2>/dev/null) && [ -n "$s" ] && pkill -STOP -s "$s"`).catch(() => ({ ok: false }));
-  shell.paused = ok;
-  return ok;
+  shell.gate.close();
+  // Idle only at its prompt: a command running nothing but the shell's own
+  // builtins between programs (a `while` loop around a `sleep`) has no
+  // process of its own to count most of the time, and the guest alone took
+  // it for idle and left it running with /proc and /dev down. The guest's
+  // count still catches what an idle prompt left running (a job with `&`).
+  if (shell.submitted && shellAtPrompt({ empty: true })) shell.submitted = false;
+  const force = shell.submitted;
+  const { code } = await fsModule.rc(guestRun, holdCommand(SHELL_SID, { force })).catch(() => ({ code: -1 }));
+  if (code !== 0 && code !== SHELL_IDLE) { shell.gate.open(); return false; }
+  shell.paused = true;
+  shell.stopped = code === 0;
+  state.shellHold = shell.stopped ? "stopped" : "keys";
+  return true;
 }
 
 /**
@@ -9379,14 +9409,21 @@ async function pauseShell() {
  * neither, and apk failed its writes with "No such file or directory".
  * Called as the sync lets the guest go, so the remount is one command ahead
  * of the CONT in the console's queue, not behind whoever takes the guest
- * next (a compile would have kept the Shell stopped to its end).
+ * next (a compile would have kept the Shell stopped to its end). The keys
+ * that waited go last, so a command typed meanwhile finds the mounts too.
  */
 function resumeShell() {
   if (!shell.paused) return;
   shell.paused = false;
-  const cont = () => fsModule.rc(guestRun, `s=$(cat ${SHELL_SID} 2>/dev/null) && [ -n "$s" ] && pkill -CONT -s "$s"`).catch(() => {});
-  if (!shell.started || !state.booted || state.chrootReady || !state.chrootChecked) { cont(); return; }
-  alpineModule.prepare(guestRun).then(() => { state.chrootReady = true; }, () => {}).finally(cont);
+  const stopped = shell.stopped;
+  shell.stopped = false;
+  const keys = () => { state.shellHold = null; shell.gate.open(); };
+  const go = () => {
+    if (!stopped) { keys(); return; }
+    fsModule.rc(guestRun, releaseCommand(SHELL_SID)).catch(() => {}).finally(keys);
+  };
+  if (!shell.started || !state.booted || state.chrootReady || !state.chrootChecked) { go(); return; }
+  alpineModule.prepare(guestRun).then(() => { state.chrootReady = true; }, () => {}).finally(go);
 }
 
 applyTerminalMode();

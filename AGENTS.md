@@ -31,7 +31,9 @@ src/guest/        driving a guest shell: runner, control (client), fs, alpine, n
                   pointed at Alpine's repositories, and apk.sh, the Shell's
                   apk, which runs alpine-repos the first time, and beep.sh,
                   the Shell's beep, its tones played by the page (busybox
-                  ash, put on the shell's PATH in memory by the page)
+                  ash, put on the shell's PATH in memory by the page);
+                  shellhold.js, what a sync stops of the Shell and the keys
+                  it holds back meanwhile
 src/net/          the tab's TCP/IP stack and the allowlisted outbound gateway
                   (the older app's); bridge.js, the TeX machine's internet;
                   window.js, several segments in flight on v86's TCP
@@ -218,7 +220,7 @@ Get-ChildItem src/test*.mjs | ForEach-Object { node $_.FullName }   # all of the
 Each prints `N passed, 0 failed` and exits non-zero on failure. There is no
 shared test library: each file defines its own `check(name, ok, detail)` /
 `eq` / `same` helpers and a header comment saying why the suite exists. Follow
-that shape when adding one. Current state: 70 suites, 5128 assertions, no
+that shape when adding one. Current state: 71 suites, 5146 assertions, no
 network, no tokens (`test-fake-github.mjs` self-skips with a reason when there
 is no POSIX shell; `test-tex-xz.mjs` compares with the system's `xz` -- Git
 Bash has one, PowerShell's PATH usually not -- and without it runs 5 of its
@@ -704,7 +706,18 @@ console plus SIGWINCH to the shell's session (`pkill -WINCH -s`); and the
 guest has no hostname, so the loop names it `machine` for the prompt. A
 sync holds the shell's programs still while it reads the disk (`pkill
 -STOP -s`, `-CONT` at the capture: they write without the guest's lock),
-and after an Enter, once the shell has been quiet 1.5 s, the project is
+**but not a shell at its idle prompt** (`holdCommand()` in
+`src/guest/shellhold.js`): idle is no command sent since the page last
+drew the empty prompt (`shell.submitted`) and no process past the loop and
+the shell (a job left with `&`). The count alone took a `while` loop of
+builtins around a `sleep` for idle between sleeps, and the smoke test's
+loop found /proc and /dev gone. Stopped whole, the shell echoed
+nothing typed until the capture ended. At an idle prompt the page holds
+back Enter and Ctrl+D (`InputGate`, the bytes before them sent) and sends
+them after the remount; everything else is typed, echoed and edited as
+ever. Stopping the programs alone and not the shell would not do: an
+interactive ash waits for its job with WUNTRACED and would take the
+terminal back from it, "Stopped". And after an Enter, once the shell has been quiet 1.5 s, the project is
 scanned for what it changed, as after a line-box command. The line box is
 kept as the Console (the switch at the start of the input row, this
 browser's `tex.terminal`), and taken by itself for a machine restored from

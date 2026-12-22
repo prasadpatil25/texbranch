@@ -87,6 +87,7 @@ import { TEX_PROGRAMS } from "./busytex-runs.js";
 import { keepStorage, prunePreloadCache, describeLoad } from "./busytex-cache.js";
 import { asset } from "./assets.js";
 import { labelsFromAux, xrefFile } from "./xref.js";
+import { chapterName, onlyChapter } from "./maindoc.js";
 
 /**
  * Where spikes/tex/busytex.mjs puts the engine and packs: beside the app, or
@@ -290,7 +291,8 @@ export class BusytexCompiler {
   constructor({
     assets = ASSETS,
     WorkerImpl = globalThis.Worker,
-    fetchImpl = globalThis.fetch
+    fetchImpl = globalThis.fetch,
+    formatDelayMs = null
   } = {}) {
     this.assets = assets instanceof URL ? assets : new URL(assets, import.meta.url);
     this.WorkerImpl = WorkerImpl;
@@ -313,6 +315,12 @@ export class BusytexCompiler {
     // What each job's last good compile wrote that a pass reads back, per
     // engine: handed to its next compile (compile()).
     this._carried = new Map();
+    // How long after a compile its preamble is made a format for the next
+    // (busytex-format.js), or null for never; and the jobs forget() named,
+    // whose next compile reads everything.
+    this._formatDelay = formatDelayMs;
+    this._formatTimer = null;
+    this._scratch = new Set();
     // Each document compiled for another's pointers: the signature of the
     // sources it was compiled from, and its labels (compile()'s `xref`).
     this._xref = new Map();
@@ -324,6 +332,7 @@ export class BusytexCompiler {
   /** Forget what a job's last compiles left to carry (Clean: from scratch). */
   forget(job) {
     this._xref.clear();
+    this._scratch.add(job);
     for (const key of [...this._carried.keys()]) if (key.startsWith(`${job}\n`)) this._carried.delete(key);
   }
 
@@ -520,6 +529,31 @@ export class BusytexCompiler {
   }
 
   /**
+   * Ask the worker for the last compile's preamble as a format, while no
+   * compile runs. Its answer is only news: a compile started meanwhile takes
+   * the worker's messages for itself, and the format is there all the same.
+   */
+  _prepareFormat(onStep) {
+    const worker = this._worker;
+    if (!worker || this._pending) return;
+    const id = ++this._readId;
+    worker.onmessage = ({ data }) => {
+      if (!data || data.request_id !== id || !data.format) return;
+      worker.onmessage = null;
+      try { onStep({ type: "format", ...data.format }); } catch { /* a listener's failure is its own */ }
+    };
+    // A crash here is no compile's: the next one starts a fresh worker, and
+    // does not ask for this again.
+    worker.onerror = (event) => {
+      event?.preventDefault?.();
+      worker.terminate();
+      this._formatDelay = null;
+      if (this._worker === worker) { this._worker = null; this._ready = null; }
+    };
+    worker.postMessage({ prepare_format: true, request_id: id });
+  }
+
+  /**
    * One file from the worker's project filesystem, or null when it is not
    * there. The wrapper worker adds this single-file read; the upstream one
    * only exposes a walk of the whole project. A request the wrapper cannot
@@ -672,12 +706,14 @@ export class BusytexCompiler {
   // pipeline already runs pdfTeX and LuaHBTeX with --halt-on-error and XeTeX
   // without; this asks the worker to add it to XeTeX's (busytex-runs.js
   // shapeRuns()).
-  async compile(run, emulator, { job, compiler = "pdflatex", onStep = () => {}, tree = null, biber = null, source = null, xref = [], haltOnError = false } = {}) {
+  async compile(run, emulator, { job, compiler = "pdflatex", onStep = () => {}, tree = null, biber = null, source = null, xref = [], haltOnError = false, onlyPath = null } = {}) {
     if (!job) throw new Error("a job name is required");
     const driver = driverFor(compiler);
     if (!driver) {
       throw new Error(`BusyTeX does not run ${JSON.stringify(compiler)}; it runs ${Object.keys(DRIVERS).join(", ")}`);
     }
+    clearTimeout(this._formatTimer);
+    const fromScratch = this._scratch.delete(job);
     const worker = await this.load(onStep);
     const started = Date.now();
     const generation = this._generation;
@@ -730,7 +766,7 @@ export class BusytexCompiler {
         const before = Date.now();
         const built = await this.compile(run, emulator, { job: dep, compiler, tree, biber, source, haltOnError });
         cancelled();
-        const aux = (this._carried.get(key) || new Map()).get(`${dep}.aux`);
+        const aux = this._carried.get(key)?.files.get(`${dep}.aux`);
         known = { signature, labels: aux ? labelsFromAux(new TextDecoder().decode(aux)) : new Map() };
         this._xref.set(key, known);
         onStep({ type: "xref-build", job: dep, ms: Date.now() - before, errors: built.log.errors.length,
@@ -855,19 +891,36 @@ export class BusytexCompiler {
     // carried path is one the engine wrote and was not handed, never a
     // source, and a machine compile's older list read first would cost every
     // compile the fixed point. Bytes, as the runs wrote them, so the
-    // comparison is exact.
+    // comparison is exact. Unless the project's copy is not the one that
+    // compile saw: a .bbl uploaded since, or a file of that name written in
+    // the editor, is newer than what was carried, and is what is read.
     const carryKey = `${job}\n${driver}`;
-    const handedBack = this._carried.get(carryKey) || null;
+    const last = this._carried.get(carryKey) || null;
+    const handedBack = last ? new Map(last.files) : null;
     if (handedBack) {
-      for (const [path, bytes] of handedBack) {
+      for (const [path, bytes] of last.files) {
         const existing = files.find((file) => file.path === path);
         if (existing) {
-          existing.contents = bytes;
+          const now = project.get(path);
+          const then = last.project.get(path);
+          if (now && !(then && sameBytes(now, then))) handedBack.set(path, now);
+          else existing.contents = bytes;
           continue;
         }
         files.push({ path, contents: bytes });
         present.add(path);
       }
+    }
+
+    // One chapter alone (maindoc.js chapterName()): the file the editor has
+    // open, when the main document \include s it.
+    let only = null;
+    const mainFile = onlyPath && files.find((file) => file.path === `${job}.tex`);
+    if (mainFile) {
+      // Sources travel as text, anything else as bytes.
+      const bytes = typeof mainFile.contents === "string" ? new TextEncoder().encode(mainFile.contents) : mainFile.contents;
+      only = chapterName(new TextDecoder().decode(bytes), onlyPath);
+      if (only) mainFile.contents = onlyChapter(bytes, only);
     }
 
     // The compile, and again for each round of files its log names missing
@@ -893,6 +946,10 @@ export class BusytexCompiler {
       driver,
       // Read by the page's worker wrapper (busytex-worker.js), not BusyTeX.
       halt_on_error: !!haltOnError,
+      // Which of the files are the last compile's own output, handed back:
+      // the wrapper's to report again, as nothing else would be.
+      carried_files: handedBack ? [...handedBack.keys()] : [],
+      from_scratch: fromScratch,
       // Where the engine asks for a file it lacks while it runs (remote.js):
       // the page's service worker, when it registered one. The wrapper hands
       // it on only when that worker answers for it.
@@ -1053,7 +1110,10 @@ export class BusytexCompiler {
         if (data) keep.set(path, data);
       }
       if (biberBbl) keep.set(`${job}.bbl`, biberBbl);
-      this._carried.set(carryKey, keep);
+      // With the project's copies of the same names as this compile saw them,
+      // for the next to tell whether one has changed since.
+      const seen = new Map([...keep.keys()].filter((path) => project.has(path)).map((path) => [path, project.get(path)]));
+      this._carried.set(carryKey, { files: keep, project: seen });
     } else {
       this._carried.delete(carryKey);
     }
@@ -1078,6 +1138,9 @@ export class BusytexCompiler {
     const code = result.exit_code === 0 ? 0 : 1;
     onStep({ type: "pass", pass: 1, ms, code, errors: log.errors.length, attempts, runs, skipped });
     onStep({ type: "done", totalMs: ms, pages: log.pages, errors: log.errors.length });
+    if (this._formatDelay !== null && compiler === "pdflatex" && result.fixed_point === true && pdf && !log.errors.length) {
+      this._formatTimer = setTimeout(() => this._prepareFormat(onStep), this._formatDelay);
+    }
 
     // Synctex is a convenience: a file the parser does not understand must not
     // turn a successful compile into a failure.
@@ -1099,6 +1162,8 @@ export class BusytexCompiler {
       // the families mapped to their files (XeLaTeX, LuaLaTeX).
       fromTree,
       fonts: mapped,
+      // The one chapter compiled, as \include names it; null for the whole document.
+      only,
       bibtex: null,
       convert: null,
       installs: [],
@@ -1134,4 +1199,4 @@ export class BusytexCompiler {
 }
 
 /** The app's engine: one per tab, started on the first pdfLaTeX compile. */
-export const busytexCompiler = new BusytexCompiler();
+export const busytexCompiler = new BusytexCompiler({ formatDelayMs: 1000 });

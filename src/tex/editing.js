@@ -441,6 +441,17 @@ export function renames(files, from, to) {
 }
 
 /**
+ * A file's text, for a change that will be written back: refused when the
+ * bytes are not UTF-8, since a Latin-1 .bib read leniently would be written
+ * with every accent replaced, and a byte order mark kept.
+ */
+export function editableText(path, bytes) {
+  try { return new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(bytes); } catch {
+    throw new Error(`${path} is not UTF-8 text, so it was not changed`);
+  }
+}
+
+/**
  * A path typed for a new file or a rename, normalized, or an error saying
  * why not. It must be a valid project path, and free: not an existing file,
  * not an existing folder, and not inside something that is a file.

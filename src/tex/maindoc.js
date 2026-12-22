@@ -61,3 +61,33 @@ export function needsSources({ files, saved = null }) {
 export function jobOf(file) {
   return file.replace(/\.tex$/i, "");
 }
+
+/**
+ * The name `path` is \include'd by in a main document, as written there
+ * (what \includeonly compares), or null: not one of its chapters, or a
+ * document that chooses its chapters itself.
+ */
+export function chapterName(mainText, path) {
+  const code = String(mainText || "").split(/\r?\n/).map((line) => line.replace(/((?:^|[^\\])(?:\\\\)*)%.*$/, "$1")).join("\n");
+  if (/\\includeonly\s*\{/.test(code)) return null;
+  const plain = (name) => name.trim().replace(/^(?:\.\/)+/, "").replace(/\.tex$/i, "");
+  for (const match of code.matchAll(/\\include\s*\{([^}#\\,]+)\}/g)) {
+    if (plain(match[1]) === plain(path)) return match[1].trim();
+  }
+  return null;
+}
+
+/**
+ * The main document's bytes compiling one chapter alone. On its first line,
+ * so every line keeps its number: errors, SyncTeX and the editor agree. The
+ * other chapters' .aux files are still read, so numbers, references and the
+ * table of contents stay the whole document's.
+ */
+export function onlyChapter(bytes, name) {
+  const prefix = new TextEncoder().encode(`\\includeonly{${name}}`);
+  const from = bytes[0] === 0xef && bytes[1] === 0xbb && bytes[2] === 0xbf ? 3 : 0;
+  const out = new Uint8Array(prefix.length + bytes.length - from);
+  out.set(prefix);
+  out.set(bytes.subarray(from), prefix.length);
+  return out;
+}

@@ -53,7 +53,8 @@ src/tex/           project.js (the project lane), merge.js (the three-way
                   busytex (BusyTeX: the WASM pdfLaTeX, XeLaTeX and LuaLaTeX),
                   busytex-worker (its single-file .bcf read, and its files
                   through busytex-cache: this browser's copy), busytex-runs
-                  (the engine runs a BusyTeX compile leaves out), bibtex8 (pdfTeX's
+                  (the engine runs a BusyTeX compile leaves out), busytex-format
+                  (the tab's preamble format, checked before it is used), bibtex8 (pdfTeX's
                   .aux escapes for BusyTeX's BibTeX), biber (BusyTeX's
                   standalone biber runner, used by both compile lanes),
                   preamble (a document's preamble dumped as a format),
@@ -67,6 +68,9 @@ src/tex/           project.js (the project lane), merge.js (the three-way
                   sign-in, the Suggest fix key, the private databases),
                   insert (the editor page's Insert menu: figure, table, lists,
                   math, references, each with what it leaves selected),
+                  search (find and replace across the project's files),
+                  doi (a DOI's BibTeX entry from its registry, tidied),
+                  mathml (a formula as MathML, the math preview),
                   visual (Visual mode's reading of a source: the spans it
                   draws and their markup, and a figure's file as LaTeX
                   finds it),
@@ -129,6 +133,9 @@ app/review.js     editor.html's Review: threads in the PDF pane, highlights
 app/visual.js     editor.html's Visual mode: the CodeMirror plugin that
                   draws src/tex/visual.js's spans (its figures asked of
                   tex.js with "rrd-figure")
+app/tools.js      editor.html's writing tools: Find in the project, Citation
+                  from a DOI, the math preview (its files reached through
+                  tex.js, "rrd-project")
 app/share.js      the Share dialog, both pages': who can reach the
                   repository, adding and removing them, the project's link
                   (its own markup and styles; tex.js opens it on "rrd-share")
@@ -220,7 +227,7 @@ Get-ChildItem src/test*.mjs | ForEach-Object { node $_.FullName }   # all of the
 Each prints `N passed, 0 failed` and exits non-zero on failure. There is no
 shared test library: each file defines its own `check(name, ok, detail)` /
 `eq` / `same` helpers and a header comment saying why the suite exists. Follow
-that shape when adding one. Current state: 71 suites, 5171 assertions, no
+that shape when adding one. Current state: 74 suites, 5304 assertions, no
 network, no tokens (`test-fake-github.mjs` self-skips with a reason when there
 is no POSIX shell; `test-tex-xz.mjs` compares with the system's `xz` -- Git
 Bash has one, PowerShell's PATH usually not -- and without it runs 5 of its
@@ -609,7 +616,9 @@ input, offered while the tab or GitHub compiles, and once a session in a
 bar above the editor when the engine turns away from a running machine):
 it ran until the tab closed, a gigabyte of the tab's memory and the
 lease's commit every four minutes for nothing but the terminal. The stop
-syncs both lanes first and refuses while anything is still owed, a compile
+syncs both lanes first (again, twice at most, when a terminal's scan marked
+something between the sync and the check: it refused, two smoke runs of
+two) and refuses while anything is still owed, a compile
 or a terminal command runs, another tab holds the branch, or the boot's
 pull failed (`stopProblem()` in `src/tex/editing.js`); the editor takes no
 edit meanwhile (a `changeFilter`). Then the lease is released, the
@@ -947,6 +956,23 @@ still be loading when the shell runs, and a list sent then reached no one
 (Visual drew nothing; Review only worked by handing over again on
 "rrd-session"). Overleaf's Visual Editor parses with a Lezer
 grammar and is AGPL; this reader is ours, one pass, no dependency.
+**The writing tools** (`app/tools.js`) reach the project's files through
+"rrd-project": tex.js answers with `read(accept)`, `known(accept)` (what the
+page holds already, nothing asked of the guest) and `update(paths, change)`,
+which reads, changes and writes in one hold of the guest, journals the
+writes and marks them dirty as an upload is. The open file is never in an
+`update`: it is changed through the view, so its undo has the change. *Find
+in the project* keeps the texts before and after a Replace all, and its undo
+puts back only a file that is still as the replace left it. *Citation from a
+DOI* asks doi.org for `application/x-bibtex` (CORS checked for Crossref and
+DataCite, no preflight), rewrites the entry (a key of author, year and first
+word, `month` as BibTeX defines it, no link that repeats the DOI), and cites
+an entry the bibliography already has rather than add it again. **The math
+preview** is the browser's own MathML (`src/tex/mathml.js`): no KaTeX, no
+fonts. Its markup goes in as HTML and is built from escaped text alone,
+which `src/test-tex-mathml.mjs` checks along with every prefix of its
+formulas (a lone `\` being typed threw, once); a command it does not know is
+drawn as its name in the warning colour, never dropped.
 **editor.html keeps every opened file as a tab** (editor-shell.js; each
 file's undo, cursor and scroll were already kept, `Buffers` in
 `src/tex/editing.js`), remembered per project in this browser. The shell
@@ -1360,7 +1386,27 @@ had been 1.3-3.8 s on the path; the fetch took 0.8-1.1 s beside the
 restore and the build waited 20-109 ms for it, and the job less the
 restore went from 3.7-6.6 s (4.9 s on average) to 2.6-3.4 s, one build at
 6.7 s (3.6 s on average). The restore alone moves 9.8-16.3 s from build to
-build, so a single build's total shows none of it. **It is kept under a limit**
+build, so a single build's total shows none of it. **What the copy lacks is fetched alone** (`packages.js` in the
+workflow, `fetch_lacked()`): the copy carries an index of the whole tree
+(`rrd/packages.tsv`: each package's revision, its files and a digest of
+them), so the packages the preflight or a compile's log names come from
+CTAN's containers, or from texlive.info's archive of the image's day when
+CTAN has moved on, and are used only when their files are the whole tree's
+byte for byte. The whole tree is still the answer for a program, a format,
+the hyphenation, more than 40 packages or 80 MB, and the log says which.
+What a package's own source loads is fetched as a guess, at most 12 packages
+and 8 MB: followed without a bound, four packages missing became
+thirty-three, one after another, past the limit after 51 s. Never from
+`tex/latex-dev/`, LaTeX's next release under the same file names. Measured
+on the sandbox: four missing packages (siunitx, cleveref, raleway, forest)
+31.5 s from click to PDF, where the whole tree took 121 s, and 18.4 s for
+the build after. **The copy is kept in a draft release too**
+(`rrd-texlive`), since GitHub drops a cache nobody used for a week: with
+every cache deleted, a build took it from there, 21.7 s to the PDF. **The
+first build makes room before it pulls the image**: GitHub's runner ran out
+of disk ("No space left on device"), so preinstalled SDKs no build uses go
+first, on GitHub's own runners only.
+**It is kept under a limit**
 (`OWN_LIMIT_MB`, 1 GiB): each unit (a package's folder, a font family, a
 lone file) carries the day a trace last reached it (`rrd/used.tsv`), and
 past the limit the units unused longest go first, never one this
@@ -1735,6 +1781,11 @@ microtype broke a rare line differently and shifted fqdoa's last pages): on fqdo
 matches the machine page for page (13/13 identical extracted text, identical
 line counts and column bounds, sampled glyph positions 0.00 pt apart; the PDF
 is 730,242 B against the machine's 734,518 B).
+
+**A save made while the guest is busy is journaled at once** (`whenSaveable()`):
+the autosave waits for the guest behind a compile pass, and the journal
+entry used to wait with it, so a tab that crashed during a pass lost what
+was typed since it began.
 
 **A file opens while the guest is busy.** Every read goes through the
 console one command at a time, and a compile pass is one command: a file
@@ -2338,6 +2389,11 @@ Measured, so do not undo these without measuring again:
   `.aux` digest before pass 1 rides `prepare()`'s command, after pass 1 the
   tools' question, and after a later pass is asked only while something is
   unresolved, so a document that settles pays no round trip for it.
+- **An error does not end the chain while something still moves.** A
+  document with one bad command stopped before BibTeX, its citations and
+  contents never resolved. A pass that wrote a PDF goes on as a clean one
+  does, unless it took over a minute (`ERROR_PASS_MS`) or Stop on first error
+  is set: then the error is the answer.
 - **A pass owes another for what it rewrote that LaTeX keeps quiet about.**
   A table of contents, the lists of figures, tables, algorithms and
   listings, and beamer's navigation are written at a pass's end and
@@ -2439,6 +2495,23 @@ Measured, so do not undo these without measuring again:
   compile after biber is outside biber's `try`: an engine crash there is
   the engine's (`engineCrashed`, the machine fallback), not a biber failure
   with the first run's PDF shown.
+- **The tab dumps a preamble format too** (`src/tex/busytex-format.js`,
+  mylatexformat, in the engine's memory for the session): between compiles, a
+  second after one that settled, the preamble is dumped and the last run is
+  made again with it; the format is used only when that PDF holds the same
+  objects as the one shown (`samePdf()`: dates, the ID, font labels and
+  repeated colour operators apart) and the run was at least 10% faster.
+  Refused otherwise, for that preamble: tcolorbox's shadings are PDF objects
+  a format does not keep (24 of them). Measured in headless Chrome: a
+  pgfplots page's recompile 1.1 s → 0.33 s, a beamer deck 1.1 s →
+  0.34-0.40 s. An error under a format is run again without it. **Draft
+  figures were measured and rejected**: the journal sample gained nothing
+  beyond the noise. **Only the open chapter** (`#onlyChapter`, the tab's
+  engine, never remembered) puts `\includeonly` on the main document's first
+  line: 4.3 s → 1.7 s on a made chaptered document; Publish is off for its
+  PDF. **Auto-compile turns itself on** for the tab when a compile took under
+  4 s (`AUTO_COMPILE_MS`), only while the user has chosen neither
+  (`tex.autoCompile`), and an automatic compile never opens the log view.
 - **A BusyTeX compile starts where the job's last good one ended.** Every
   compile began from an empty project directory, so an unchanged recompile
   ran its whole pass sequence again. The worker now reports what a compile's
@@ -2455,7 +2528,13 @@ Measured, so do not undo these without measuring again:
   so does one after Clean (`forget()`). `.bcf` and `.run.xml` are not in
   the comparison: biber's and latexmk's to read, no run's, and a compile's
   first run writes a .bcf it was not handed, which counted as a change and
-  kept every biblatex document from its fixed point.
+  kept every biblatex document from its fixed point. **What was handed over
+  is reported again** (`handle.carried` in `busytex-runs.js`): counted as an
+  input like the sources, a carried file the next run left unchanged was in
+  no `generated`, so it was dropped, and every second compile started from
+  nothing; the labels an `\Sref` project hands over went the same way. And
+  bibtex8's decoded `.aux` is put back raw once it has run: left decoded, it
+  never equalled what pdfTeX writes, and the run after was never left out.
 - **The machine chain reads in archives too** (`readMany()` in
   `src/tex/compile.js`): the root `.tex` sources in one command before the
   passes (they were a `read()` each, for an xref scan that finds nothing in

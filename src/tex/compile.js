@@ -407,9 +407,14 @@ export async function compile(run, emulator, {
     });
 
     // A hard error does not clear by rerunning: the same missing backslash is
-    // missing on every pass. Show it now rather than spending three more
-    // passes to confirm the compiler is consistent about it.
-    if (log.errors.length) { stopped = "error"; break; }
+    // missing on every pass. But a pass that wrote its pages past one still
+    // has citations and a table of contents to come, and stopped here, one
+    // stray command left a new document's every citation [?] for as long as
+    // it stood, where GitHub's latexmk -f and the tab resolve them. So the
+    // passes go on while something they read has moved (below), and only
+    // while they are quick: past ERROR_PASS_MS each, the error comes first.
+    const failed = log.errors.length > 0;
+    if (failed && (haltOnError || !log.pages || ms > ERROR_PASS_MS)) { stopped = "error"; break; }
 
     // The digest of the .aux this pass wrote, when a question below already
     // asked for it; undefined when nothing has asked yet. And the read-back
@@ -479,6 +484,10 @@ export async function compile(run, emulator, {
       stopped = "settled";
       break;
     }
+    if (failed && ((!rerun && !asksRerun(log) && !unresolved(log, { citationsFinal })) || pass === maxPasses)) {
+      stopped = "error";
+      break;
+    }
     if (pass === maxPasses) break;
 
     // Undefined references or citations are all that is left, and the next
@@ -489,6 +498,10 @@ export async function compile(run, emulator, {
     // unresolved, so a document that settles pays no round trip for it.
     if (unresolved(log, { citationsFinal })) {
       if (auxWritten === undefined) auxWritten = (await toolState(run, emulator, job, ["aux"])).digests.get("aux") ?? null;
+      if (failed && !rerun && !asksRerun(log) && (auxWritten === null || auxWritten === auxRead)) {
+        stopped = "error";
+        break;
+      }
       if (!rerun && !asksRerun(log) && auxWritten !== null && auxWritten === auxRead) {
         onStep({
           type: "unresolved", pass,
@@ -664,6 +677,13 @@ export async function compile(run, emulator, {
  */
 export const DIGEST_AFTER_MS = 30000;
 
+/**
+ * A pass longer than this that ended with an error ends the compile there,
+ * though its citations may have a pass to come: a thesis pass is minutes on
+ * the machine, and the error is what the reader is waiting for.
+ */
+export const ERROR_PASS_MS = 60 * 1000;
+
 const plural = (n, one, many = `${one}s`) => `${n} ${n === 1 ? one : many}`;
 
 /**
@@ -708,7 +728,7 @@ export function passSummary(result) {
         ? "One pass was enough: the files the last compile left (.aux, .toc, .bbl) were already right, so another would print the same PDF." + scratch
         : `Stopped after ${label}: the last one changed nothing another pass would read.` };
     case "unresolved":
-      return { label, why: `Stopped after ${label}: what is still undefined (a \ref to a label that does not exist, a key the .bib lacks) no further pass can resolve.` };
+      return { label, why: `Stopped after ${label}: what is still undefined (a \\ref to a label that does not exist, a key the .bib lacks) no further pass can resolve.` };
     case "error":
       return { label, why: `Stopped after ${label} at the errors: another pass would print them again.` };
     case "ceiling":
@@ -812,10 +832,9 @@ function asksRerun(log) {
   return log.warnings.some((w) => w.kind === "rerun");
 }
 
-/** A clean pass that left references, or citations that can still come, undefined. */
+/** Whether a pass left references, or citations that can still come, undefined. */
 function unresolved(log, { citationsFinal = false } = {}) {
-  return log.errors.length === 0 &&
-         (log.references.length > 0 || (!citationsFinal && log.citations.length > 0));
+  return log.references.length > 0 || (!citationsFinal && log.citations.length > 0);
 }
 
 /** The tool inputs pass 1 writes, which prepare() clears before it. */

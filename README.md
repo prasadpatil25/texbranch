@@ -63,11 +63,21 @@ a workflow file in your repository after asking you.
 - Syntax highlighting, bracket matching, folding, an outline of sections,
   word wrap, bold and italic shortcuts, and an Insert menu for figures, tables,
   lists, maths and references.
+- A maths preview: the formula the cursor is in, drawn as you type it, with
+  the project's own macros (View > Math preview turns it off).
+- *Find in the project* (Ctrl+Shift+F): search every source file, by text,
+  whole word or regular expression, and replace in all of them, with an undo.
+- *Citation from a DOI* (Insert menu): paste a DOI or an arXiv number, and its
+  BibTeX entry is added to the bibliography and cited where the cursor is.
 - A Visual mode that shows the source as a document while you edit it:
   headings, emphasis, lists, references and figures drawn in place, the
   markup shown again where the cursor is. The file itself stays plain LaTeX.
 - Format document, which re-indents the file or the selection by its
   environments and braces.
+- Compiling by itself after you stop typing, switched on when the tab's
+  compiles are quick enough for it, until you choose; and *Only the open
+  chapter*, which compiles one `\include`d chapter of a long document in the
+  tab.
 - SyncTeX both ways between the source and the PDF.
 - A log view with errors, warnings and box warnings apart, each with the
   lines TeX wrote for it and a hint in plain words: the package a command
@@ -185,7 +195,8 @@ write the one build file, and its token renews itself every 8 hours.
 
 *Suggest fix* sends the error, the lines around it and the project's file
 names (no other contents) only to the provider you choose, with your key;
-TeXBranch runs no model and sees none of it. The key stays in this tab unless
+TeXBranch runs no model and sees none of it. *Citation from a DOI* sends the
+DOI, and nothing else, to doi.org, which passes it to its registry. The key stays in this tab unless
 you ask the browser to remember it. Signing out removes the sign-in, that
 key and this browser's copies of your projects. A public repository shows
 every project, its PDFs and its comments to anyone, and the editor says when

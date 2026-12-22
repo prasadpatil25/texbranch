@@ -117,14 +117,17 @@ export function runKey(cmd) {
  * @param {Object} pipeline BusyTeX's BusytexPipeline instance
  * @param {Object} [options]
  * @param {(bytes: Uint8Array) => Uint8Array|null} [options.decodeCaretEscapes] bibtex8.js's
+ * @param {Object} [options.formats] busytex-format.js's TabFormats: the document's preamble, dumped
  * @returns {{runs: number, skipped: number, last: Object|null, reset: () => void}|null}
  */
-export function shapeRuns(pipeline, { decodeCaretEscapes = null } = {}) {
+export function shapeRuns(pipeline, { decodeCaretEscapes = null, formats = null } = {}) {
   if (!pipeline || typeof pipeline._run_cmd !== "function") return null;
   if (pipeline.__rrdRuns) return pipeline.__rrdRuns;
   const runCmd = pipeline._run_cmd;
   const handle = {
-    runs: 0, skipped: 0, last: null, inputs: null, halt: false,
+    runs: 0, skipped: 0, last: null, inputs: null, halt: false, carried: null, formats,
+    // Between compiles: the last one's preamble made a format for the next.
+    prepare: () => (formats ? formats.prepare(pipeline, runCmd, handle.last) : Promise.resolve({ state: "skipped", ms: 0 })),
     reset() { this.runs = 0; this.skipped = 0; this.last = null; this.inputs = null; }
   };
 
@@ -143,8 +146,18 @@ export function shapeRuns(pipeline, { decodeCaretEscapes = null } = {}) {
     } else if (!handle.halt && TEX_PROGRAMS.has(program) && halts) {
       cmd = cmd.filter((arg) => !/^--?halt-on-error$/.test(arg));
     }
-    if (program === "bibtex8" && decodeCaretEscapes) decodeAux(FS, auxPath, decodeCaretEscapes);
-    if (!TEX_PROGRAMS.has(program)) return runCmd.call(this, Module, FS, cmd, errorMessages, verbose, logPath, blgPath, auxPath, ...rest);
+    if (!TEX_PROGRAMS.has(program)) {
+      // The .aux goes back as TeX wrote it once bibtex8 has read it: left
+      // decoded, the next run read other bytes than the last one wrote, so a
+      // document with an accented heading and a classic \bibliography never
+      // reached its fixed point (three runs where one was enough, measured).
+      const raw = program === "bibtex8" && decodeCaretEscapes ? decodeAux(FS, auxPath, decodeCaretEscapes) : null;
+      try {
+        return runCmd.call(this, Module, FS, cmd, errorMessages, verbose, logPath, blgPath, auxPath, ...rest);
+      } finally {
+        if (raw) FS.writeFile(auxPath, raw);
+      }
+    }
 
     const root = this.project_dir;
     const last = handle.last;
@@ -167,7 +180,19 @@ export function shapeRuns(pipeline, { decodeCaretEscapes = null } = {}) {
     }
 
     handle.runs++;
-    let result = runCmd.call(this, Module, FS, cmd, errorMessages, verbose, logPath, blgPath, auxPath, ...rest);
+    const started = clock();
+    const fast = formats && !handle.clean ? formats.commandWith(FS, root, cmd, handle.inputs) : null;
+    let result = runCmd.call(this, Module, FS, fast || cmd, errorMessages, verbose, logPath, blgPath, auxPath, ...rest);
+    // An error in a run that loaded the format is run again without it, so
+    // the error shown is the document's; if there is none then, the format
+    // was the cause and is dropped.
+    if (fast && /^! /m.test(String((result && result.log) ?? ""))) {
+      const logs = rest[rest.length - 1];
+      if (Array.isArray(logs)) logs.pop();
+      for (const [path, file] of before) if (file.bytes) FS.writeFile(path, file.bytes);
+      result = runCmd.call(this, Module, FS, cmd, errorMessages, verbose, logPath, blgPath, auxPath, ...rest);
+      if (!/^! /m.test(String((result && result.log) ?? ""))) formats.refuse();
+    }
     // Not stopping on errors, a run that wrote its pages is not a failure,
     // as on the machine: the pipeline ends the compile at a run whose
     // terminal output names an error, and LuaHBTeX runs in nonstopmode on
@@ -177,7 +202,7 @@ export function shapeRuns(pipeline, { decodeCaretEscapes = null } = {}) {
       result = { ...result, exit_code: 0 };
     }
     handle.last = {
-      key: runKey(cmd), before, after: filesState(FS, root, before),
+      key: runKey(cmd), cmd, ms: clock() - started, names: handle.inputs, before, after: filesState(FS, root, before),
       log: String((result && result.log) ?? ""), aux: readText(FS, auxPath),
       exitCode: result ? result.exit_code : 1
     };
@@ -188,7 +213,13 @@ export function shapeRuns(pipeline, { decodeCaretEscapes = null } = {}) {
     const compile = pipeline.compile;
     pipeline.compile = async function (...args) {
       handle.reset();
-      handle.inputs = new Set((Array.isArray(args[0]) ? args[0] : []).map((file) => String(file.path)));
+      // What the page carried here from the job's last compile is written by
+      // the runs again, not a source: it is reported back with the rest.
+      // Taken for an input, it was reported by no compile it was handed to,
+      // so every second compile of a document started from scratch.
+      const carried = new Set(handle.carried || []);
+      handle.inputs = new Set((Array.isArray(args[0]) ? args[0] : [])
+        .map((file) => String(file.path)).filter((path) => !carried.has(path)));
       const result = await compile.apply(this, args);
       if (!result || typeof result !== "object") return result;
       const last = handle.last;
@@ -206,6 +237,8 @@ export function shapeRuns(pipeline, { decodeCaretEscapes = null } = {}) {
   return handle;
 }
 
+const clock = () => (typeof performance !== "undefined" ? performance.now() : Date.now());
+
 /** Whether a TeX log says the run wrote pages: `Output written on main.pdf (2 pages, ...)`. */
 export function wrotePages(log) {
   return /^Output written on .+\((?:[1-9]\d*) pages?\b/m.test(String(log ?? ""));
@@ -215,8 +248,9 @@ export function wrotePages(log) {
  * The files a compile's runs wrote that a later run reads back -- the .aux
  * and those of \include d files, the contents lists, hyperref's outline,
  * bibtex8's .bbl -- by their path in the project, as bytes: the last run's
- * state (filesState(): no artifact, no transcript) less the files the
- * compile was given, and less the .bcf, which every run writes anew.
+ * state (filesState(): no artifact, no transcript) less the sources the
+ * compile was given (what an earlier compile's runs wrote, handed back, is
+ * not one), and less the .bcf, which every run writes anew.
  */
 export function generatedFiles(state, root, inputs = new Set()) {
   const out = {};
@@ -230,13 +264,21 @@ export function generatedFiles(state, root, inputs = new Set()) {
   return out;
 }
 
-/** pdfTeX's ^^xx escapes decoded in place, before bibtex8 reads the .aux (bibtex8.js). */
+/**
+ * pdfTeX's ^^xx escapes decoded in place, before bibtex8 reads the .aux
+ * (bibtex8.js). The bytes as they were, for the caller to put back, or null
+ * when nothing was decoded.
+ */
 function decodeAux(FS, path, decode) {
   try {
-    const decoded = decode(FS.readFile(path));
-    if (decoded) FS.writeFile(path, decoded);
+    const raw = FS.readFile(path);
+    const decoded = decode(raw);
+    if (!decoded) return null;
+    FS.writeFile(path, decoded);
+    return raw;
   } catch {
     // The engine's own error is the one to report.
+    return null;
   }
 }
 

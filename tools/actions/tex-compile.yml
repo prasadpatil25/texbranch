@@ -14,8 +14,13 @@
 # - The repository's own TeX Live first: the files its builds have opened,
 #   each package's whole folder and each font family's folders, a few
 #   hundred MB where the whole tree is 4.9 GB (2.2 GB in the cache, 35-80 s
-#   to restore). A build that finds it lacking -- a file, a font, a program
-#   no earlier build used -- compiles again on the whole tree.
+#   to restore). A build that finds it lacking a package fetches that
+#   package alone, the very revision the whole tree has (packages.js), and
+#   keeps it; what that cannot settle -- a program, a font by a name no
+#   file has -- compiles again on the whole tree.
+#   GitHub drops a cache nobody used for a week, and the next build took
+#   four minutes; the copy is also kept in a draft release, which only
+#   those who can write to the repository see and which does not expire.
 #   Before that compile, a package the main document loads by name that
 #   the copy lacks sends the build to the whole tree at once (a preflight);
 #   what such a package loads in turn is the compile's to find, as before.
@@ -126,7 +131,7 @@ jobs:
       cancel-in-progress: true
     outputs:
       traced: ${{ steps.publish.outputs.traced }}
-      prune: ${{ steps.get.outputs.prune }}
+      prune: ${{ steps.get.outputs.prune || steps.grown.outputs.prune }}
     steps:
       - name: Check the inputs
         run: |
@@ -177,6 +182,231 @@ jobs:
             });
           '
           : > "$RUNNER_TEMP/xref-out.jsonl"
+
+          # node packages.js <copy> <project> <lacked> <fetched>: what the
+          # repository's copy lacks, package by package. A build that lacked
+          # appendix.sty, 6 KB, restored the whole tree for it (45-71 s, most of it
+          # the restore). The copy carries an index of the whole tree
+          # (rrd/packages.tsv, made by the rebuild job): each package's revision,
+          # its files, and a digest over their bytes there. So the file a lacked
+          # line names leads to its package, the package's container is fetched by
+          # that very revision, and it is used only when its files are the whole
+          # tree's byte for byte. Prints "fetched", "none" (no TeX Live has it, so
+          # the whole tree would not help either) or "whole", which every doubt is.
+          cat > "$RUNNER_TEMP/packages.js" <<'PACKAGES'
+          const fs = require("fs"), path = require("path"), crypto = require("crypto");
+          const { execFile } = require("child_process");
+          // BEGIN resolveLacks
+          function readIndex(text) {
+            const index = { date: "", packages: new Map(), owners: new Map() };
+            let pkg = null;
+            for (const line of text.split("\n")) {
+              const f = line.split("\t");
+              if (f[0] === "D") index.date = f[1];
+              else if (f[0] === "P") index.packages.set(f[1], pkg = { name: f[1], revision: f[2], digest: f[3], bytes: Number(f[4]), files: [] });
+              else if (f[0] === "F" && pkg) {
+                pkg.files.push(f[1]);
+                // LaTeX's next release, under the same file names.
+                if (f[1].includes("/tex/latex-dev/")) continue;
+                const base = f[1].slice(f[1].lastIndexOf("/") + 1);
+                if (!index.owners.has(base)) index.owners.set(base, []);
+                index.owners.get(base).push({ pkg: pkg.name, file: f[1] });
+              }
+            }
+            return index;
+          }
+          // The packages that hold what a file name asks for and the copy does not.
+          function ownersOf(index, held, name) {
+            const base = name.slice(name.lastIndexOf("/") + 1);
+            for (const choice of [base, base + ".tex", base + ".sty"]) {
+              const all = (index.owners.get(choice) || []).filter((o) => !name.includes("/") || ("/" + o.file).endsWith("/" + name));
+              if (all.length) return { known: true, held: all.some((o) => held.has(o.file)), packages: [...new Set(all.filter((o) => !held.has(o.file)).map((o) => o.pkg))] };
+            }
+            return { known: false, held: false, packages: [] };
+          }
+          function resolveLacks(lines, index, held) {
+            const packages = new Set();
+            let whole = false;
+            const take = (found) => {
+              if (found.packages.length > 4) whole = true;
+              else found.packages.forEach((p) => packages.add(p));
+            };
+            const plain = (s) => s.toLowerCase().replace(/[^a-z0-9]/g, "");
+            const family = (name) => {
+              const packs = new Set();
+              for (const [base, owners] of index.owners) {
+                const stem = (base.match(/^(.+)\.(?:otf|ttf|ttc)$/i) || [])[1];
+                if (!stem || (plain(stem) !== plain(name) && plain(stem.replace(/-[^-]*$/, "")) !== plain(name))) continue;
+                owners.filter((o) => !held.has(o.file)).forEach((o) => packs.add(o.pkg));
+              }
+              // Files are not always named as their family is (Latin Modern Roman
+              // is lmroman): not finding it here says nothing.
+              if (packs.size) take({ packages: [...packs] }); else whole = true;
+            };
+            for (const line of lines.filter((l) => l.trim())) {
+              let m;
+              if ((m = /File `([^']+)' not found|can't find file `([^']+)'|Missing input file '([^']+)'|couldn't open (?:style|database) file (\S+)/.exec(line))) {
+                take(ownersOf(index, held, m[1] || m[2] || m[3] || m[4]));
+              } else if ((m = /Font shape `([^/']+)\/([^/']+)\/[^']*' undefined/.exec(line))) {
+                // LaTeX asks for the .fd as it is spelled, then in lower case.
+              const as = ownersOf(index, held, m[1] + m[2] + ".fd");
+              take(as.known ? as : ownersOf(index, held, (m[1] + m[2]).toLowerCase() + ".fd"));
+              } else if ((m = /Running mktextfm (\S+)/.exec(line))) {
+                take(ownersOf(index, held, m[1].replace(/\.tfm$/, "") + ".tfm"));
+              } else if ((m = /=(\S+) at \S+ not loadable: Metric/.exec(line))) {
+                const tfm = ownersOf(index, held, m[1] + ".tfm");
+                if (tfm.known) take(tfm); else family(m[1]);
+              } else if ((m = /The font "([^"]*)" cannot be found/.exec(line))) {
+                family(m[1]);
+              } else whole = true;
+            }
+            return { packages: [...packages], whole };
+          }
+          // What a package's own sources load by name.
+          function loads(text) {
+            const names = new Set();
+            const code = text.split(/\r?\n/).map((l) => l.replace(/((?:^|[^\\])(?:\\\\)*)%.*$/, "$1")).join("\n");
+            for (const m of code.matchAll(/\\(?:usepackage|RequirePackage|RequirePackageWithOptions|LoadClass|LoadClassWithOptions)\s*(?:\[[^\]]*\]\s*)?\{([^}#\\]+)\}/g)) {
+              for (const name of m[1].split(",").map((n) => n.trim())) {
+                if (/^[A-Za-z0-9_.-]+$/.test(name)) names.add(name + (/LoadClass/.test(m[0]) ? ".cls" : ".sty"));
+              }
+            }
+            return [...names];
+          }
+          // END resolveLacks
+          // BEGIN packageDigest
+          function packageDigest(dir, files) {
+            const hash = crypto.createHash("sha256");
+            for (const file of [...files].sort()) {
+              hash.update(file + "\0" + crypto.createHash("sha256").update(fs.readFileSync(path.join(dir, file))).digest("hex") + "\n");
+            }
+            return hash.digest("hex");
+          }
+          // END packageDigest
+          const MAX_PACKAGES = 40, MAX_BYTES = 80 << 20;
+          const MAX_GUESSED = 12, MAX_GUESSED_BYTES = 8 << 20;
+          const [copy, project, lacked, record] = process.argv.slice(2);
+          const answer = (word) => { console.log(word); process.exit(0); };
+          // The whole tree is a minute or more: the log says what for.
+          const whole = (why) => { console.error(`the whole of TeX Live, since ${why}`); answer("whole"); };
+          const index = readIndex(fs.readFileSync(path.join(copy, "rrd/packages.tsv"), "utf8"));
+          const held = new Set(fs.readFileSync(path.join(copy, "rrd/files.txt"), "utf8").split("\n").filter(Boolean));
+          const shipped = new Set(fs.readdirSync(project, { recursive: true }).map((f) => path.basename(String(f))));
+          const first = resolveLacks(fs.readFileSync(lacked, "utf8").split("\n"), index, held);
+          if (first.whole) whole("what is missing names no package of its own");
+          if (!first.packages.length) answer("none");
+          const bases = [
+            "https://mirror.ctan.org/systems/texlive/tlnet/archive/",
+            // Every day's archive, for a revision CTAN no longer has: the
+            // day the tree was installed, or the one before it.
+            ...[0, 1].map((back) => `https://texlive.info/tlnet-archive/${new Date(Date.parse(index.date) - back * 864e5)
+              .toISOString().slice(0, 10).replace(/-/g, "/")}/tlnet/archive/`)
+          ];
+          const temp = fs.mkdtempSync(path.join(process.env.RUNNER_TEMP, "packages-"));
+          const got = [];
+          // One container, tried at each base in turn: its folder, or why not.
+          const run = (command, args) => new Promise((done, fail) => {
+            execFile(command, args, { encoding: "utf8", maxBuffer: 1 << 28 }, (err, stdout) => (err ? fail(err) : done(stdout)));
+          });
+          async function container(name) {
+            const pkg = index.packages.get(name);
+            const dir = path.join(temp, name), archive = dir + ".tar.xz", failures = [];
+            for (const base of bases) {
+              const started = Date.now();
+              const failed = (why) => failures.push(`${new URL(base).host}: ${why} after ${((Date.now() - started) / 1000).toFixed(1)} s`);
+              try {
+                await run("curl", ["-fsSL", "--proto", "=https,http", "--connect-timeout", "10", "--max-time", "30", "-o", archive, `${base}${name}.r${pkg.revision}.tar.xz`]);
+                fs.rmSync(dir, { recursive: true, force: true });
+                fs.mkdirSync(path.join(dir, "texmf-dist"), { recursive: true });
+                const relocated = !/^texmf-dist\//m.test(await run("tar", ["-tJf", archive]));
+                await run("tar", ["-xJf", archive, "-C", relocated ? path.join(dir, "texmf-dist") : dir, "--no-same-owner"]);
+                if (packageDigest(dir, pkg.files) === pkg.digest) return { pkg, dir };
+                failed("another revision's files");
+              } catch (err) { failed(`${err.cmd ? err.cmd.split(" ")[0] : "read"} ${err.code ?? ""}`.trim()); }
+            }
+            return { pkg, failures };
+          }
+          (async () => {
+          const sizeOf = (names) => names.reduce((sum, name) => sum + index.packages.get(name).bytes, 0);
+          const megabytes = (bytes) => Math.round(bytes / 1048576);
+          let bytes = sizeOf(first.packages);
+          for (const name of first.packages) {
+            if (!/^[0-9a-f]{64}$/.test(index.packages.get(name).digest)) whole(`${name} is not what its container holds, or changes a format`);
+          }
+          if (first.packages.length > MAX_PACKAGES || bytes > MAX_BYTES) whole(`the ${first.packages.length} packages missing are ${megabytes(bytes)} MB`);
+          // What a package's sources name is a guess at what it loads: most
+          // of it stands behind an option or \IfFileExists, and followed
+          // without end, four packages missing were thirty-three fetched and
+          // past the limit. So the guess is kept small, and one that does not
+          // fit or does not come is left out: the compile says what it lacked.
+          let queue = first.packages, guessed = 0, guessedBytes = 0;
+          const seen = new Set(queue);
+          while (queue.length) {
+            const next = [];
+            const results = [];
+            const waiting = [...queue];
+            await Promise.all(Array.from({ length: 6 }, async () => { while (waiting.length) results.push(await container(waiting.shift())); }));
+            for (const { pkg, dir, failures } of results) {
+              if (!dir) {
+                const why = `${pkg.name} r${pkg.revision} could not be fetched as it is there (${failures.join("; ")})`;
+                if (first.packages.includes(pkg.name)) whole(why);
+                console.error(`left out: ${why}`);
+                continue;
+              }
+              got.push({ ...pkg, dir });
+              pkg.files.forEach((f) => held.add(f));
+            }
+            for (const { pkg, dir } of results) {
+              for (const f of dir ? pkg.files.filter((f) => /\.(?:sty|cls)$/i.test(f)) : []) {
+                for (const load of loads(fs.readFileSync(path.join(dir, f), "latin1"))) {
+                  const owners = ownersOf(index, held, load);
+                  if (shipped.has(load) || owners.held) continue;
+                  for (const p of owners.packages.slice(0, 1)) {
+                    const size = index.packages.get(p).bytes;
+                    if (seen.has(p) || guessed >= MAX_GUESSED || guessedBytes + size > MAX_GUESSED_BYTES || !/^[0-9a-f]{64}$/.test(index.packages.get(p).digest)) continue;
+                    seen.add(p); next.push(p); guessed++; guessedBytes += size;
+                  }
+                }
+              }
+            }
+            queue = next;
+          }
+          // All of them or none: the copy changes once every one is good.
+          const today = Math.floor(Date.now() / 86400000);
+          const folders = new Map(), files = [];
+          for (const pkg of got) {
+            for (const file of pkg.files) {
+              const to = path.join(copy, file);
+              if (fs.existsSync(to)) continue;
+              fs.mkdirSync(path.dirname(to), { recursive: true });
+              fs.copyFileSync(path.join(pkg.dir, file), to);
+              fs.chmodSync(to, 0o644);
+              files.push(file);
+              const within = path.posix.dirname(file).replace(/^texmf-dist\/?/, "");
+              if (!folders.has(within)) folders.set(within, []);
+              folders.get(within).push(path.posix.basename(file));
+            }
+          }
+          const lists = path.join(copy, "rrd/files.txt");
+          fs.writeFileSync(lists, [...new Set([...fs.readFileSync(lists, "utf8").split("\n").filter(Boolean), ...files])].sort().join("\n") + "\n");
+          // Used today, by the units the rebuild prunes by (unitOf() there).
+          const unitOf = (rel) => {
+            const p = rel.split("/");
+            if (p[0] === "texmf-dist" && ["tex", "bibtex", "scripts", "makeindex", "biber"].includes(p[1]) && p.length > 4) return p.slice(0, 4).join("/");
+            if (p[0] === "texmf-dist" && p[1] === "fonts" && p.length > 5) return `font:${p[4]}`;
+            return rel;
+          };
+          const units = new Set(files.map(unitOf)), usedFile = path.join(copy, "rrd/used.tsv");
+          const used = fs.existsSync(usedFile) ? fs.readFileSync(usedFile, "utf8").split("\n").filter((l) => l && !units.has(l.split("\t")[1])) : [];
+          fs.writeFileSync(usedFile, [...used, ...[...units].map((u) => `${today}\t${u}`)].join("\n") + "\n");
+          // kpathsea looks files up in ls-R; a folder's list may be anywhere in it.
+          fs.appendFileSync(path.join(copy, "texmf-dist/ls-R"), [...folders].map(([dir, names]) => `\n./${dir}:\n${names.join("\n")}\n`).join(""));
+          fs.appendFileSync(record, got.map((p) => `${p.name}\n`).join(""));
+          console.error(`fetched ${got.map((p) => p.name).join(", ")}: ${files.length} files`);
+          answer(files.some((f) => /\.(?:otf|ttf|ttc|pfb)$/i.test(f)) ? "fetched fonts" : "fetched");
+          })().catch((err) => whole(err.message));
+          PACKAGES
+          : > "$RUNNER_TEMP/fetched.txt"
           # node xref.js <folder> <job> <latexmk exit>: the xref files <job>.aux
           # makes. labelsFromAux() and xrefFile() are src/tex/xref.js's, the
           # same text (src/test-tex-actions.mjs runs both on the same .aux).
@@ -280,6 +510,14 @@ jobs:
             fi
             if [ ! -d ~/texlive/rrd ]; then
               setenv FULL_MISS 1
+              # The image and the tree out of it are some 15 GB together, more than
+              # GitHub's runner has free since late 2026: it died here with "No space
+              # left on device". What its own image carries and no build runs goes
+              # first; never on a machine that is somebody's own.
+              if [ "${RUNNER_ENVIRONMENT:-}" = github-hosted ]; then
+                sudo rm -rf /opt/hostedtoolcache/CodeQL /usr/share/dotnet /usr/share/swift /usr/local/.ghcup /usr/local/lib/android
+              fi
+              df -h / | tail -n 1
               docker pull -q "$(image)"
               local root id
               root=$(docker run --rm "$(image)" sh -c 'dirname "$(dirname "$(dirname "$(readlink -f "$(command -v pdflatex)")")")"')
@@ -388,6 +626,27 @@ jobs:
               echo "$missing" | sed "s/.*/File \`&' not found, before compiling/" > "$RUNNER_TEMP/lacked.txt"
               setenv NEED_WHOLE 1
             fi
+          }
+
+          # What lacked.txt names, fetched into the copy (packages.js): 0 when it
+          # was, 1 when only the whole tree will do, 2 when no TeX Live has it.
+          fetch_lacked() {
+            [ "$TREE" = own ] && [ -f ~/texlive-own/rrd/packages.tsv ] || return 1
+            local t said
+            t=$(now)
+            said=$(node "$RUNNER_TEMP/packages.js" ~/texlive-own work/project "$1" "$RUNNER_TEMP/fetched.txt") || said=whole
+            setenv PACKAGES_MS "$(( ${PACKAGES_MS:-0} + $(now) - t ))"
+            case "$said" in
+              fetched*)
+                # Fonts XeTeX and LuaTeX find by name are fontconfig's to know.
+                if [ "$said" = "fetched fonts" ] && [ "$COMPILER" != pdflatex ]; then
+                  sudo fc-cache -s > /dev/null 2>&1 || true
+                  cp -p /var/cache/fontconfig/* ~/texlive-own/rrd/fc-cache/ 2> /dev/null || true
+                fi
+                return 0 ;;
+              none) return 2 ;;
+              *) return 1 ;;
+            esac
           }
 
           # One latexmk; traced when it runs on the whole tree, for the
@@ -516,9 +775,25 @@ jobs:
           key: ${{ env.OWN_PREFIX }}none
           restore-keys: ${{ env.OWN_PREFIX }}
 
+      # The cache let it go (a week unused): the draft release has it.
+      - name: Fetch the repository's TeX Live from its release
+        if: inputs.source == 'cache' && steps.own.outputs.cache-matched-key == '' && inputs.clean == ''
+        id: rel
+        run: |
+          name="own-$(printf '%s' "$TAG" | sha256sum | cut -c1-12).tar.zst"
+          id=$(gh api "repos/$REPO/releases?per_page=100" \
+            --jq "[.[] | select(.draft and .tag_name == \"rrd-texlive\") | .assets[] | select(.name == \"$name\" and .state == \"uploaded\")][0].id // empty" 2>/dev/null) || id=""
+          if [ -n "$id" ] && gh api -H "Accept: application/octet-stream" "repos/$REPO/releases/assets/$id" > "$RUNNER_TEMP/own.tar.zst" &&
+             tar --zstd -xf "$RUNNER_TEMP/own.tar.zst" -C ~; then
+            echo "hit=1" >> "$GITHUB_OUTPUT"
+          else
+            rm -rf ~/texlive-own
+          fi
+          rm -f "$RUNNER_TEMP/own.tar.zst"
+
       # The image when the rebuild job has made it; the archive until then.
       - name: Restore the whole of TeX Live as an image
-        if: inputs.source == 'cache' && (steps.own.outputs.cache-matched-key == '' || inputs.clean != '')
+        if: inputs.source == 'cache' && ((steps.own.outputs.cache-matched-key == '' && steps.rel.outputs.hit != '1') || inputs.clean != '')
         id: tli
         uses: actions/cache/restore@v4
         with:
@@ -526,7 +801,7 @@ jobs:
           key: ${{ env.IMAGE_KEY }}
 
       - name: Restore the whole of TeX Live
-        if: inputs.source == 'cache' && (steps.own.outputs.cache-matched-key == '' || inputs.clean != '') && steps.tli.outputs.cache-hit != 'true'
+        if: inputs.source == 'cache' && ((steps.own.outputs.cache-matched-key == '' && steps.rel.outputs.hit != '1') || inputs.clean != '') && steps.tli.outputs.cache-hit != 'true'
         id: tl
         uses: actions/cache/restore@v4
         with:
@@ -550,7 +825,7 @@ jobs:
       - name: Get TeX Live
         id: get
         env:
-          OWN_KEY: ${{ steps.own.outputs.cache-matched-key }}
+          OWN_KEY: ${{ steps.own.outputs.cache-matched-key || (steps.rel.outputs.hit == '1' && 'release') || '' }}
         run: |
           . "$RUNNER_TEMP/rrd.sh"
           sudo mount --bind "$PWD/work/project" /tmp/rrd/project
@@ -565,7 +840,8 @@ jobs:
             # the limit held, 2.86 GB on a real repository) is rebuilt once
             # after this build, traced or not. A file read, not a du: this
             # is on the way to the PDF.
-            if [ "$(cat ~/texlive-own/rrd/limit 2>/dev/null)" != "$OWN_LIMIT_MB" ]; then
+            # So is one with no index of the whole tree's packages.
+            if [ "$(cat ~/texlive-own/rrd/limit 2>/dev/null)" != "$OWN_LIMIT_MB" ] || [ ! -f ~/texlive-own/rrd/packages.tsv ]; then
               echo "prune=1" >> "$GITHUB_OUTPUT"
             fi
           else
@@ -598,6 +874,10 @@ jobs:
             echo "---"
           fi
           preflight_packages
+          if [ "${NEED_WHOLE:-0}" = 1 ]; then
+            rc=0; fetch_lacked "$RUNNER_TEMP/lacked.txt" || rc=$?
+            [ "$rc" = 1 ] || setenv NEED_WHOLE 0
+          fi
           if [ "${NEED_WHOLE:-0}" != 1 ]; then
             compile_carried
             tail -n 40 latexmk.out
@@ -612,14 +892,23 @@ jobs:
             # Missing here and not missing on the whole tree: the copy lacks it.
             known=~/texlive-own/rrd/known.txt
             [ -f "$known" ] || known=/dev/null
-            new=$(lacking | comm -23 - "$known")
-            if [ -n "$new" ]; then
+            # A package a round, or several: what the next one loads shows
+            # only when it is there. Past the third, the whole tree.
+            for round in 1 2 3 4; do
+              new=$(lacking | comm -23 - "$known")
+              [ -n "$new" ] || break
               echo "the repository's TeX Live lacks what this build needs:"
               echo "$new" | head -n 5
+              echo "$new" > "$RUNNER_TEMP/lacked-now.txt"
+              rc=1
+              if [ "$round" -lt 4 ]; then rc=0; fetch_lacked "$RUNNER_TEMP/lacked-now.txt" || rc=$?; fi
+              if [ "$rc" = 2 ]; then echo "no TeX Live has it: the whole tree would not help"; break; fi
               # For build.json: the page names what was lacking.
-              echo "$new" > "$RUNNER_TEMP/lacked.txt"
-              setenv NEED_WHOLE 1
-            fi
+              echo "$new" >> "$RUNNER_TEMP/lacked.txt"
+              if [ "$rc" = 1 ]; then setenv NEED_WHOLE 1; break; fi
+              compile_once again
+              tail -n 40 latexmk.out
+            done
           fi
           setenv T_COMPILE "$(now)"
 
@@ -701,10 +990,14 @@ jobs:
               // (a thesis that wanted appendix.sty: 93.6 s, 80 s the restore).
               lacked: fs.existsSync(e.RUNNER_TEMP + "/lacked.txt")
                 ? fs.readFileSync(e.RUNNER_TEMP + "/lacked.txt", "utf8").split("\n").filter(Boolean).slice(0, 5) : [],
+              // The packages fetched into the copy for it, and the time that took.
+              packages: fs.existsSync(e.RUNNER_TEMP + "/fetched.txt")
+                ? fs.readFileSync(e.RUNNER_TEMP + "/fetched.txt", "utf8").split("\n").filter(Boolean) : [],
               ms: { checkout: n("T_CHECKOUT") - n("T_START"), pull: n("T_PULL") - n("T_CHECKOUT"),
                     compile: n("T_COMPILE") - (e.T_WHOLE ? n("T_WHOLE") : n("T_PULL")),
                     ...(e.T_WHOLE ? { first: n("T_FIRST") - n("T_PULL"), whole: n("T_WHOLE") - n("T_FIRST") } : {}),
                     // The fetch of project/ beside the restore, and how long the build still waited for it.
+                    ...(e.PACKAGES_MS ? { packages: n("PACKAGES_MS") } : {}),
                     ...(e.FETCH_MS ? { fetch: n("FETCH_MS"), waited: n("WAITED_MS") } : {}),
                     job: Number(process.argv[3]) - n("T_START") }
             }, null, 2));
@@ -735,6 +1028,36 @@ jobs:
           name: rrd-trace
           path: ${{ runner.temp }}/rrd-trace
           retention-days: 1
+
+      # The copy with the packages this build fetched, or taken from the
+      # release because the cache had none: kept for the next one. The PDF
+      # is out, and the page is no longer waiting.
+      - name: Make a key for the copy with what was fetched
+        id: grown
+        if: inputs.source == 'cache' && inputs.clean == ''
+        env:
+          FROM_RELEASE: ${{ steps.rel.outputs.hit }}
+        run: |
+          [ -f ~/texlive-own/rrd/files.txt ] || exit 0
+          if [ -s "$RUNNER_TEMP/fetched.txt" ] || [ "$FROM_RELEASE" = 1 ]; then
+            cd ~/texlive-own/rrd
+            echo "key=${OWN_PREFIX}$(cat files.txt known.txt used.tsv limit | sha256sum | cut -c1-16)" >> "$GITHUB_OUTPUT"
+            # Well past its limit: the rebuild prunes it.
+            if [ "$(du -sm ~/texlive-own | cut -f1)" -gt $((OWN_LIMIT_MB * 5 / 4)) ]; then echo "prune=1" >> "$GITHUB_OUTPUT"; fi
+          fi
+
+      - name: Keep the copy with what was fetched
+        if: steps.grown.outputs.key != '' && steps.grown.outputs.key != steps.own.outputs.cache-matched-key
+        uses: actions/cache/save@v4
+        with:
+          path: ~/texlive-own
+          key: ${{ steps.grown.outputs.key }}
+
+      - name: Drop the copy without it
+        if: steps.grown.outputs.key != '' && steps.own.outputs.cache-matched-key != '' && steps.grown.outputs.key != steps.own.outputs.cache-matched-key
+        env:
+          OLD_KEY: ${{ steps.own.outputs.cache-matched-key }}
+        run: gh cache delete "$OLD_KEY" -R "$REPO" || true
 
   # After the PDF is out, on a runner of its own: the repository's own TeX
   # Live, rebuilt from what a traced build opened and what the earlier copy
@@ -792,8 +1115,31 @@ jobs:
         if: steps.tli.outputs.cache-hit == 'true'
         run: mkdir -p ~/texlive && sudo mount -t squashfs -o loop,ro ~/texlive-image/whole.sqfs ~/texlive
 
+      # Neither is in the cache any more: out of the Docker image, as the
+      # first build in a repository takes it. Nobody waits for it here.
+      - name: Take the whole of TeX Live from its Docker image
+        if: steps.tli.outputs.cache-hit != 'true' && steps.tl.outputs.cache-hit != 'true'
+        run: |
+          image="texlive/texlive:$TAG"
+          # The image and the tree out of it are some 15 GB together, more than
+          # GitHub's runner has free since late 2026: it died here with "No space
+          # left on device". What its own image carries and no build runs goes
+          # first; never on a machine that is somebody's own.
+          if [ "${RUNNER_ENVIRONMENT:-}" = github-hosted ]; then
+            sudo rm -rf /opt/hostedtoolcache/CodeQL /usr/share/dotnet /usr/share/swift /usr/local/.ghcup /usr/local/lib/android
+          fi
+          df -h / | tail -n 1
+          docker pull -q "$image"
+          root=$(docker run --rm "$image" sh -c 'dirname "$(dirname "$(dirname "$(readlink -f "$(command -v pdflatex)")")")"')
+          id=$(docker create "$image")
+          docker cp "$id:$root" ~/texlive
+          mkdir -p ~/texlive/rrd
+          docker cp "$id:/etc/fonts/conf.d/09-texlive-fonts.conf" ~/texlive/rrd/09-texlive-fonts.conf
+          docker rm -f "$id" > /dev/null
+          echo "$root" > ~/texlive/rrd/root
+          docker rmi -f "$image" > /dev/null
+
       - name: Rebuild the repository's TeX Live
-        if: steps.tli.outputs.cache-hit == 'true' || steps.tl.outputs.cache-hit == 'true'
         env:
           OWN_KEY: ${{ steps.own.outputs.cache-matched-key }}
         run: |
@@ -994,14 +1340,62 @@ jobs:
           # The same files, the same known lacks, the same days of use and
           # the same limit: nothing to keep.
           if [ -n "$old" ] && cmp -s files.txt "$old" && cmp -s known.txt ~/texlive-own/rrd/known.txt &&
-             cmp -s used.tsv ~/texlive-own/rrd/used.tsv && cmp -s limit ~/texlive-own/rrd/limit; then
+             cmp -s used.tsv ~/texlive-own/rrd/used.tsv && cmp -s limit ~/texlive-own/rrd/limit &&
+             [ -f ~/texlive-own/rrd/packages.tsv ]; then
             echo "the repository's TeX Live already holds all of it"; exit 0
+          fi
+          # The index of the whole tree's packages (packages.js above): the
+          # same for an image whatever the copy holds, so made once.
+          if ! cp ~/texlive-own/rrd/packages.tsv . 2>/dev/null; then
+            node - ~/texlive > packages.tsv <<'INDEX'
+          const fs = require("fs"), path = require("path"), crypto = require("crypto");
+          const [dir] = process.argv.slice(2);
+          // BEGIN packageDigest
+          function packageDigest(dir, files) {
+            const hash = crypto.createHash("sha256");
+            for (const file of [...files].sort()) {
+              hash.update(file + "\0" + crypto.createHash("sha256").update(fs.readFileSync(path.join(dir, file))).digest("hex") + "\n");
+            }
+            return hash.digest("hex");
+          }
+          // END packageDigest
+          // BEGIN packageIndex
+          function packageIndex(tlpdb, date, digestOf, bytesOf) {
+            const out = [`D\t${date}`];
+            for (const block of tlpdb.split(/\n\n+/)) {
+              const field = (name) => (block.match(new RegExp(`^${name} (.*)$`, "m")) || [])[1] || "";
+              const name = field("name");
+              // Not the ones a program's platform or the installation itself are.
+              if (!name || name.includes(".") || /^(?:collection|scheme)-/.test(name)) continue;
+              const lines = block.split("\n");
+              const at = lines.findIndex((l) => l.startsWith("runfiles"));
+              if (at < 0) continue;
+              const files = [];
+              for (let i = at + 1; i < lines.length && lines[i].startsWith(" "); i++) {
+                files.push(lines[i].trim().split(" ")[0].replace(/^RELOC\//, "texmf-dist/"));
+              }
+              // Its files alone do not install one that makes a format or adds
+              // hyphenation patterns to the others.
+              const plain = files.every((f) => f.startsWith("texmf-dist/")) && !/^execute Add(?:Format|Hyphen)/m.test(block);
+              let digest = "-";
+              if (plain) try { digest = digestOf(files); } catch { /* a file of it is gone from the tree */ }
+              out.push(`P\t${name}\t${field("revision")}\t${digest}\t${bytesOf(files)}`, ...files.map((f) => `F\t${f}`));
+            }
+            return out.join("\n") + "\n";
+          }
+          // END packageIndex
+          const db = path.join(dir, "tlpkg/texlive.tlpdb");
+          process.stdout.write(packageIndex(fs.readFileSync(db, "utf8"), fs.statSync(db).mtime.toISOString().slice(0, 10),
+            (files) => packageDigest(dir, files),
+            (files) => files.reduce((n, f) => { try { return n + fs.statSync(path.join(dir, f)).size; } catch { return n; } }, 0)));
+          INDEX
+            echo "the index of the whole tree: $(grep -c '^P' packages.tsv) packages"
           fi
           rm -rf ~/texlive-own
           mkdir -p ~/texlive-own/rrd
           (cd ~/texlive && tar -cf - --no-recursion -T "$GITHUB_WORKSPACE/files.txt") | tar -xf - -C ~/texlive-own
           cp ~/texlive/rrd/root ~/texlive/rrd/09-texlive-fonts.conf ~/texlive-own/rrd/
-          cp files.txt known.txt used.tsv limit ~/texlive-own/rrd/
+          cp files.txt known.txt used.tsv limit packages.tsv ~/texlive-own/rrd/
           # kpathsea searches the trees through ls-R; the copy needs its own.
           bin=$(echo ~/texlive/bin/*-linux)
           for t in texmf-dist texmf-var; do
@@ -1031,13 +1425,31 @@ jobs:
         if: env.OWN_NEW_KEY != '' && env.OWN_OLD_KEY != '' && env.OWN_OLD_KEY != env.OWN_NEW_KEY
         run: gh cache delete "$OWN_OLD_KEY" -R "$REPO" || true
 
+      # And where the cache's week does not reach. A draft: no tag, and seen
+      # only by those who can write here. One file an image, replaced; a
+      # failure costs the next idle week its head start, not this build.
+      - name: Keep it in a draft release too
+        if: env.OWN_NEW_KEY != ''
+        continue-on-error: true
+        run: |
+          name="own-$(printf '%s' "$TAG" | sha256sum | cut -c1-12).tar.zst"
+          tar --zstd -cf "$RUNNER_TEMP/$name" -C ~ texlive-own
+          have=$(gh api "repos/$REPO/releases?per_page=100" --jq '[.[] | select(.draft and .tag_name == "rrd-texlive")] | length')
+          if [ "$have" = 0 ]; then
+            gh release create rrd-texlive -R "$REPO" --draft --title "TeX Live for builds" \
+              --notes "The part of TeX Live this repository's documents use, kept by the build workflow so that a build after a quiet week is not a slow one. Deleting it is safe: the next build makes it again."
+          fi
+          gh release upload rrd-texlive "$RUNNER_TEMP/$name" -R "$REPO" --clobber
+          gh release view rrd-texlive -R "$REPO" --json assets --jq '.assets[].name' | grep '^own-' | grep -vxF "$name" |
+            while read -r old; do gh release delete-asset rrd-texlive "$old" -R "$REPO" -y; done || true
+
       # The whole tree as one image, made here from the archive when the
       # repository has none yet: after the PDF is out, so no build waits for
       # it (mksquashfs, zstd level 3: 4.5 s for a 1.2 GB tree where 15 took
       # 39 s, 2.5% bigger). Its font cache goes in with it: mounted, the
       # image is read-only.
       - name: Make the whole of TeX Live an image
-        if: steps.tl.outputs.cache-hit == 'true'
+        if: steps.tli.outputs.cache-hit != 'true'
         id: mkimage
         run: |
           root=$(cat ~/texlive/rrd/root)

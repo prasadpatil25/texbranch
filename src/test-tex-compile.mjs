@@ -401,6 +401,26 @@ console.log("\na hard error stops after the pass that found it");
         guest.seen.filter((c) => c.includes("pdflatex")).every((c) => !c.includes("-halt-on-error")));
 }
 
+console.log("\nan error does not cost the document its citations");
+{
+  // The pass wrote its pages past the error, and its .aux asks for bibtex:
+  // the next pass is what typesets them, as GitHub's latexmk -f runs it.
+  const failing = new TextEncoder().encode(new TextDecoder().decode(errLog) +
+    "\nLaTeX Warning: Citation `knuth' on page 1 undefined on input line 9.\n\nOutput written on main.pdf (1 page, 9123 bytes).\n");
+  const digest = (n) => String(n).repeat(32);
+  const first = toolGuest((call) => (call === 0 ? { aux: digest(1) } : call === 1 ? { bbl: digest(2) } : { aux: digest(3), bbl: digest(2) }),
+    { log: failing, citations: true, auxBefore: digest(3) });
+  const result = await compile(first.guest, first.emulator, {});
+  check("bibtex ran, and a pass after it", result.bibtex?.ran && result.passes.length > 1, JSON.stringify(result.passes));
+  eq("which stopped at the error, once nothing it reads moved", result.stopped, "error");
+  eq("not converged", result.converged, false);
+  const halted = toolGuest({ bbl: digest(2) }, { log: failing, citations: true });
+  eq("stop on first error is still one pass", (await compile(halted.guest, halted.emulator, { haltOnError: true })).passes.length, 1);
+  const pageless = new TextEncoder().encode(new TextDecoder().decode(errLog).replace(/^Output written.*$/gm, ""));
+  const noPages = toolGuest((call) => ({ bbl: digest(call) }), { log: pageless, citations: true });
+  eq("and so is an error that left no pages", (await compile(noPages.guest, noPages.emulator, {})).passes.length, 1);
+}
+
 console.log("\nstop on first error");
 {
   const emulator = fakeEmulator({ "main.log": errLog, "main.pdf": new Uint8Array([1]) });
@@ -2026,6 +2046,8 @@ console.log("\nwhat the status bar says of a compile's passes, and why that many
   check("an unresolved reference says no pass resolves it", /no further pass/.test(machine(2, "unresolved").why));
   check("the ceiling says to compile again", /most passes/.test(machine(4, "ceiling").why) && /4/.test(machine(4, "ceiling").why));
   eq("a result without `stopped` still counts its passes", machine(2, undefined), { label: "2 passes", why: "" });
+  check("a tooltip that names \\ref names it whole", [1, 2, 3].flatMap((n) => ["settled", "unresolved", "error", "ceiling"].map((w) => machine(n, w).why))
+    .every((why) => !why.includes("\r") && !/(^|[^\\])\bef\b/.test(why)));
   const upToDate = passSummary({ upToDate: true, passes: [] });
   eq("nothing changed: up to date", upToDate.label, "up to date");
   check("and no pass ran", /no pass ran/.test(upToDate.why), upToDate.why);

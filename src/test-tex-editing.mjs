@@ -12,11 +12,11 @@
 
 import {
   SaveGate, DirtyPaths, Buffers, FileCopies, PendingSaves, isBinary, projectFile, placeDiagnostics,
-  listDiagnostics, diagnosticSources, diagnosticCounts, previewKind, guestChanges, renames, filesUnder, checkNewPath, isCompiledPdf,
+  listDiagnostics, diagnosticSources, diagnosticCounts, previewKind, guestChanges, renames, filesUnder, editableText, checkNewPath, isCompiledPdf,
   stopProblem, rememberKey, rememberedKey, forgetKey
 } from "./tex/editing.js";
 import { parse as parseLog } from "./tex/log.js";
-import { candidates as mainCandidates, chooseMain, needsSources, isDocument, jobOf } from "./tex/maindoc.js";
+import { candidates as mainCandidates, chooseMain, needsSources, isDocument, jobOf, chapterName, onlyChapter } from "./tex/maindoc.js";
 
 let passed = 0, failed = 0;
 const failures = [];
@@ -346,6 +346,12 @@ console.log("\nwhich document Compile builds");
   check("\\documentclass on a line makes a document", isDocument("% header\n\\documentclass[11pt]{article}\n"));
   check("a commented-out one does not", !isDocument("% \\documentclass{article}\n\\section{x}\n"));
   check("nor does a fragment", !isDocument("\\section{Abstract}\nText.\n"));
+  eq("a chapter is found by the name \\include gives it", [
+    chapterName("\\include{ch/one}\n\\include{ two.tex }", "ch/one.tex"), chapterName("\\include{ch/one}\n\\include{ two.tex }", "two.tex"),
+    chapterName("\\include{./three}", "three.tex")], ["ch/one", "two.tex", "./three"]);
+  eq("not one commented out, only \\input, or in a document that chooses its own", [
+    chapterName("% \\include{one}", "one.tex"), chapterName("\\input{one}", "one.tex"), chapterName("\\includeonly{two}\\include{one}", "one.tex")], [null, null, null]);
+  eq("a byte order mark does not end up inside the first line", new TextDecoder().decode(onlyChapter(new Uint8Array([0xef, 0xbb, 0xbf, 97]), "x")), "\\includeonly{x}a");
   eq("the job is the name without .tex", jobOf("Resume v0.2.tex"), "Resume v0.2");
 }
 
@@ -486,6 +492,15 @@ const runawaySource = "\\documentclass{article}\n\\begin{document}\nText {with} 
   check("with it, at the brace's line, its hint naming it", placed[0].line === 8 && placed[0].file === "main.tex" &&
     /line 8/.test(placed[0].hint) && placed[0].severity === "error", JSON.stringify(placed[0]));
   eq("and the other errors as they were", placed.slice(1).map((d) => d.message), without.slice(1).map((d) => d.message));
+}
+
+console.log("text that will be written back");
+{
+  const bytes = new TextEncoder().encode("\ufeffM\u00fcller\r\n");
+  check("is read as it is, byte order mark and line endings kept", new TextEncoder().encode(editableText("a.bib", bytes)).join() === bytes.join());
+  let said = "";
+  try { editableText("old.bib", Uint8Array.from([0x4d, 0xfc, 0x6c])); } catch (err) { said = err.message; }
+  check("and refused when it is not UTF-8, which would lose its accents", said.includes("old.bib is not UTF-8 text"), said);
 }
 
 console.log(`\n${passed} passed, ${failed} failed`);

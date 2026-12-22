@@ -46,9 +46,10 @@ self.onmessage = (event) => {
 };
 
 (async () => {
-  const [{ decodeCaretEscapes }, { shapeRuns }, { AssetCache }, { remoteAnswers }] = await Promise.all([
+  const [{ decodeCaretEscapes }, { shapeRuns }, { TabFormats }, { AssetCache }, { remoteAnswers }] = await Promise.all([
     import(new URL("bibtex8.js", self.location.href).href),
     import(new URL("busytex-runs.js", self.location.href).href),
+    import(new URL("busytex-format.js", self.location.href).href),
     import(new URL("busytex-cache.js", self.location.href).href),
     import(new URL("remote.js", self.location.href).href)
   ]);
@@ -104,15 +105,32 @@ self.onmessage = (event) => {
     throw new Error("the BusyTeX worker installed no message handler");
   }
   inner = self.onmessage;
+  const formats = new TabFormats();
+  let runs = null;
+  let preparing = null;
   const handle = (event) => {
+    // A format is being made and checked: one engine, one job at a time.
+    if (preparing) { preparing.then(() => handle(event)); return; }
     const data = event && event.data;
+    // Between compiles: the last document's preamble as a format, for its
+    // next one (busytex-format.js). A compile asked for meanwhile waits for it.
+    if (data && data.prepare_format) {
+      preparing = (runs ? runs.prepare() : Promise.resolve({ state: "skipped", ms: 0 })).then(
+        (format) => self.postMessage({ request_id: data.request_id, format }),
+        (err) => { formats.refuse(); self.postMessage({ request_id: data.request_id, format: { state: "refused", reason: String(err && err.message || err), ms: 0 } }); }).then(() => { preparing = null; });
+      return;
+    }
     if (!data || !Object.prototype.hasOwnProperty.call(data, "read_project_file")) {
       // A compile: the pipeline exists once the page's first message has
       // been handled, and is shaped once (shapeRuns() keeps to itself after).
       if (data && data.files && self.pipeline) {
-        const runs = shapeRuns(self.pipeline, { decodeCaretEscapes });
+        runs = shapeRuns(self.pipeline, { decodeCaretEscapes, formats });
         // Stop on first error, for this compile's engine runs.
         if (runs) runs.halt = !!data.halt_on_error;
+        // The files among this compile's that its last one wrote (busytex.js).
+        if (runs) runs.carried = data.carried_files || null;
+        // From scratch: the preamble too is read, not loaded.
+        if (runs) runs.clean = !!data.from_scratch;
       }
       return inner(event);
     }

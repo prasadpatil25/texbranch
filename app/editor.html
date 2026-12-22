@@ -50,9 +50,12 @@
 <link rel="modulepreload" href="../src/tex/archive.js">
 <link rel="modulepreload" href="../src/tex/bibtex8.js">
 <link rel="modulepreload" href="../src/tex/busytex-runs.js">
+<link rel="modulepreload" href="../src/tex/doi.js">
 <link rel="modulepreload" href="../src/tex/hints.js">
+<link rel="modulepreload" href="../src/tex/mathml.js">
 <link rel="modulepreload" href="../src/tex/opentype.js">
 <link rel="modulepreload" href="../src/tex/review.js">
+<link rel="modulepreload" href="../src/tex/search.js">
 <link rel="modulepreload" href="../src/tex/visual.js">
 <link rel="modulepreload" href="../src/tex/xz.js">
 <link rel="modulepreload" href="../src/ui/keyboard.js">
@@ -375,6 +378,36 @@ main.only-editor #editorGrip, main.only-pdf #editorGrip { display: none; }
 /* Install TeX does something only on a machine without TeX: hidden while it cannot. */
 .menu-pop > #provision:disabled { display: none; }
 #apkDialog { width: min(520px, calc(100vw - 32px)); }
+/* The writing tools (app/tools.js). */
+#searchDialog { width: min(720px, calc(100vw - 32px)); }
+#doiDialog { width: min(600px, calc(100vw - 32px)); }
+#searchDialog form, #doiDialog form { text-align: left; }
+.search-opts { display: flex; flex-wrap: wrap; gap: 4px 16px; margin: 8px 0; font-size: 12.5px; color: var(--ink-2); }
+.search-opts label { display: inline-flex; align-items: center; gap: 5px; }
+#searchResults { max-height: 46vh; overflow: auto; border-top: 1px solid var(--rule); }
+#searchResults:empty { display: none; }
+.search-file { font-weight: 600; font-size: 12.5px; padding: 8px 4px 3px; color: var(--ink); }
+#searchResults .search-row {
+  display: grid; grid-template-columns: 44px 1fr; gap: 8px; width: 100%; padding: 3px 4px; border: 0; border-radius: 4px;
+  background: none; color: var(--ink-2); font: 12px/1.5 "IBM Plex Mono", ui-monospace, monospace; text-align: left; cursor: pointer;
+}
+#searchResults .search-row > span:last-child { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+#searchResults .search-row:hover, #searchResults .search-row:focus-visible { background: var(--surface-2); color: var(--ink); }
+.search-line { text-align: right; color: var(--ink-2); }
+.search-row mark { background: none; color: var(--ink); font-weight: 700; border-bottom: 2px solid var(--accent); }
+#doiEntry {
+  max-height: 34vh; overflow: auto; margin: 6px 0; padding: 8px 10px; border: 1px solid var(--rule); border-radius: 6px;
+  color: var(--ink); font: 12px/1.5 "IBM Plex Mono", ui-monospace, monospace; white-space: pre-wrap; overflow-wrap: anywhere;
+}
+#editor .cm-tooltip:has(> .math-preview), #editor .cm-tooltip.math-preview {
+  background: var(--surface); color: var(--ink); border: 1px solid var(--rule); border-radius: 6px; box-shadow: var(--shadow);
+}
+.math-preview { padding: 6px 12px; max-width: min(640px, 80vw); max-height: 40vh; overflow: auto; font-size: 17px; }
+.math-preview math { math-style: normal; }
+.math-preview .unknown { color: var(--warn); font: 12px "IBM Plex Mono", ui-monospace, monospace; }
+.math-preview mtable.left mtd { text-align: left; }
+.math-preview mtable.aligned mtd { padding-left: 0; padding-right: 0; text-align: right; }
+.math-preview mtable.aligned mtd:nth-child(even) { text-align: left; padding-right: 1.5em; }
 #apkDialog form { text-align: left; }
 .apk-picks { display: flex; flex-wrap: wrap; gap: 6px; margin: 8px 0; }
 .apk-picks button { font-size: 12px; padding: 3px 9px; }
@@ -969,6 +1002,7 @@ dialog form { text-align: right; margin-top: 8px; }
         <button data-cmd="redo">Redo<span class="kbd">Ctrl+Shift+Z</span></button>
         <hr>
         <button data-cmd="find">Find and replace<span class="kbd">Ctrl+F</span></button>
+        <button id="projectSearch" type="button" title="Search every source file of the project, and replace in all of them">Find in the project…<span class="kbd">Ctrl+Shift+F</span></button>
         <button data-cmd="gotoLine">Go to line<span class="kbd">Ctrl+Alt+G</span></button>
         <hr>
         <button data-cmd="comment">Comment or uncomment<span class="kbd">Ctrl+/</span></button>
@@ -992,6 +1026,7 @@ dialog form { text-align: right; margin-top: 8px; }
         <button data-view="files"><span class="check"></span>File tree</button>
         <button data-view="build"><span class="check"></span>Build files in the tree</button>
         <button data-view="panel"><span class="check"></span>Bottom panel</button>
+        <button id="mathToggle" type="button" title="Draw the formula the cursor is in, as it is typed"><span class="check"></span>Math preview</button>
         <div class="group">Panels</div>
         <button data-panel="term">Terminal</button>
         <button data-panel="console">Console</button>
@@ -1161,8 +1196,9 @@ dialog form { text-align: right; margin-top: 8px; }
               <span class="menu" data-menu>
                 <button class="menu-btn" id="compileMenuBtn" type="button" title="Compile options" aria-label="Compile options"><svg class="i" viewBox="0 0 24 24" style="width:12px;height:12px"><path d="M6 9l6 6 6-6"/></svg></button>
                 <div class="menu-pop compile-pop" role="menu">
-                  <label for="autoCompile" title="Compile by itself after each pause in typing, once the edit is saved. Off by default: a compile on the machine takes tens of seconds and holds it while it runs."><input type="checkbox" id="autoCompile" disabled> Auto compile</label>
+                  <label for="autoCompile" title="Compile by itself after each pause in typing, once the edit is saved. Until you choose, a document the tab compiles in a few seconds does so; the machine and GitHub compile only when asked."><input type="checkbox" id="autoCompile" disabled> Auto compile</label>
                   <label for="haltOnError" title="Stop the compile at the first error: the error shows sooner, and there is no PDF until it is fixed. Off by default: TeX goes on past errors and writes what it can."><input type="checkbox" id="haltOnError"> Stop on first error</label>
+                  <label for="onlyChapter" title="Only the open chapter: compile just the file open in the editor, when the main document includes it with \include. The other chapters keep the numbers of their last compile. The tab's engine only."><input type="checkbox" id="onlyChapter" disabled> Only the open chapter</label>
                   <button id="cleanCompile" disabled title="Delete the main document's auxiliary files (.aux, .toc, .bbl and the rest), then compile it from scratch.">Recompile from scratch</button>
                   <hr>
                   <div class="row"><label for="mainDoc">Main document</label>
@@ -1353,6 +1389,7 @@ dialog form { text-align: right; margin-top: 8px; }
     <tr><td><kbd>Ctrl</kbd>+<kbd>B</kbd> / <kbd>Ctrl</kbd>+<kbd>I</kbd></td><td>Wrap the selection in \textbf / \textit, or unwrap it</td></tr>
     <tr><td><kbd>Ctrl</kbd>+<kbd>/</kbd></td><td>Comment or uncomment the selected lines with %</td></tr>
     <tr><td><kbd>Ctrl</kbd>+<kbd>F</kbd></td><td>Find and replace in the open file</td></tr>
+    <tr><td><kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>F</kbd></td><td>Find and replace in every file of the project</td></tr>
     <tr><td><kbd>Shift</kbd>+<kbd>Alt</kbd>+<kbd>F</kbd></td><td>Format the open file, or the selected lines</td></tr>
     <tr><td><kbd>Ctrl</kbd>+<kbd>Alt</kbd>+<kbd>G</kbd></td><td>Go to a line</td></tr>
     <tr><td><kbd>Ctrl</kbd>+<kbd>Space</kbd></td><td>Complete a command, environment, \ref label or \cite key</td></tr>
@@ -1407,6 +1444,45 @@ dialog form { text-align: right; margin-top: 8px; }
       <span class="spacer"></span>
       <button value="cancel" formnovalidate>Cancel</button>
       <button value="install" id="apkInstall">Install</button>
+    </div>
+  </form>
+</dialog>
+<dialog id="searchDialog">
+  <h3>Find in the project</h3>
+  <form id="searchForm" method="dialog">
+    <div class="ai-row"><label for="searchQuery">Find</label><input id="searchQuery" type="text" spellcheck="false" autocomplete="off"></div>
+    <div class="ai-row"><label for="searchReplacement">Replace with</label><input id="searchReplacement" type="text" spellcheck="false" autocomplete="off"></div>
+    <div class="search-opts">
+      <label for="searchCase"><input type="checkbox" id="searchCase"> Match case</label>
+      <label for="searchWord"><input type="checkbox" id="searchWord"> Whole word</label>
+      <label for="searchRegex" title="JavaScript's regular expressions; the replacement may use $1, $2 for the groups"><input type="checkbox" id="searchRegex"> Regular expression</label>
+    </div>
+    <p class="ai-note" id="searchMsg" role="status"></p>
+    <div id="searchResults" tabindex="-1"></div>
+    <div class="ai-acts">
+      <button type="button" id="searchUndo" hidden>Undo replace</button>
+      <span class="spacer"></span>
+      <button value="cancel" formnovalidate>Close</button>
+      <button type="button" id="searchReplaceAll" disabled>Replace all</button>
+      <button value="find" id="searchFind">Find</button>
+    </div>
+  </form>
+</dialog>
+<dialog id="doiDialog">
+  <h3>Citation from a DOI</h3>
+  <p class="ai-note">Looks the publication up at doi.org and adds its BibTeX entry to the bibliography. Only the DOI is sent.</p>
+  <form id="doiForm" method="dialog">
+    <div class="ai-row"><label for="doiInput">DOI or arXiv</label><input id="doiInput" type="text" spellcheck="false" autocomplete="off" placeholder="10.1109/5.771073"></div>
+    <p class="ai-note" id="doiMsg" role="status"></p>
+    <div id="doiFound" hidden>
+      <pre id="doiEntry"></pre>
+      <div class="ai-row"><label for="doiBib">Add to</label><select id="doiBib"></select></div>
+    </div>
+    <div class="ai-acts">
+      <span class="spacer"></span>
+      <button value="cancel" formnovalidate>Cancel</button>
+      <button type="button" id="doiLookUp">Look up</button>
+      <button type="button" id="doiAdd" disabled>Add and cite</button>
     </div>
   </form>
 </dialog>

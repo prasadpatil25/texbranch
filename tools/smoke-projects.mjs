@@ -171,7 +171,20 @@ const ASSET_BASE = `http://127.0.0.1:${ASSET_PORT}/`;
 const appAssetAsks = [];
 const assetAsks = [];
 
+/** Requests to the sign-in relay: how many are out, and when the last ended. */
+const renewals = { open: 0, at: 0 };
+/**
+ * Before the page is left: the test app's tokens live 40 s, so each page
+ * renews its own as it opens, and a refresh token works once -- left with the
+ * answer unread, the browser held a spent one and was signed out.
+ */
+const renewalsRead = () => until(() => !renewals.open && Date.now() - renewals.at > 1200, 15000);
+
 const server = http.createServer(async (req, res) => {
+  if (req.url.startsWith("/__relay/")) {
+    renewals.open++;
+    res.on("close", () => { renewals.open--; renewals.at = Date.now(); });
+  }
   try {
     const u = new URL(req.url, "http://x");
     const url = decodeURIComponent(u.pathname);
@@ -479,16 +492,21 @@ async function run() {
     // The projects page removes nothing on a link's word: with a good sign-in,
     // ?signin=again goes straight back to the editor, and one naming another
     // site is ignored.
-    const signedNow = await page(`localStorage.getItem("rrd.auth")`);
+    // The test app's tokens live 40 s, so the page may renew one in between:
+    // the same sign-in is everything but the token and its dates.
+    const signedIn = `(() => { const a = JSON.parse(localStorage.getItem("rrd.auth") || "null"); if (!a || !a.token) return null; for (const k of ["token", "refresh", "expiresAt", "refreshExpiresAt"]) delete a[k]; return JSON.stringify(a); })()`;
+    const signedNow = await page(signedIn);
+    await renewalsRead();
     await go(`http://localhost:${PORT}/app/projects.html?signin=again&return=${encodeURIComponent(new URL(endedEditor).pathname + new URL(endedEditor).search)}&api=${encodeURIComponent(`http://localhost:${PORT}/__github`)}`);
     record("a ?signin=again link signs no one out: with a good sign-in it goes straight back to the project",
-      await waitFor("back in the editor", `location.pathname.endsWith("/editor.html") && localStorage.getItem("rrd.auth") === ${JSON.stringify(signedNow)}`, 15000),
+      await waitFor("back in the editor", `location.pathname.endsWith("/editor.html") && ${signedIn} === ${JSON.stringify(signedNow)}`, 15000) && !!signedNow,
       await page(`location.href`));
+    await renewalsRead();
     await go(`http://localhost:${PORT}/app/projects.html?signin=again&return=${encodeURIComponent("https://evil.example/app/editor.html?branch=x")}&api=${encodeURIComponent(`http://localhost:${PORT}/__github`)}`);
     await sleep(1500);
     record("and an address that is not this site's editor is not followed",
       await page(`location.origin === "http://localhost:${PORT}" && location.pathname.endsWith("/projects.html") && !/return=/.test(location.search) &&
-        localStorage.getItem("rrd.auth") === ${JSON.stringify(signedNow)}`),
+        ${signedIn} === ${JSON.stringify(signedNow)}`),
       await page(`location.href`));
     // No sign-in at all in this tab (a project's link opened in a new tab, or
     // shared): the editor's card offered only the token form. Now GitHub's
@@ -1141,6 +1159,7 @@ async function run() {
     await waitFor("code mode", `!document.querySelector("#editor .cm-vis-h, #editor .cm-vis-marker, #editor .cm-vis-chip, #editor .cm-vis-figure")`, 3000) &&
     (await page(`window.__smoke.view.state.doc.toString()`)) === visualBefore + visualText);
   await page(`(() => { const v = window.__smoke.view; v.dispatch({ changes: { from: 0, to: v.state.doc.length, insert: ${JSON.stringify(visualBefore)} } }); return true; })()`);
+  await writingToolsSection("with the machine");
 
   // A phone (390 x 844): one pane at a time, chosen from the bar along the
   // bottom. The narrow layout used to show the editor or the PDF with no
@@ -2581,6 +2600,10 @@ async function tabSessionSection(branch) {
 
   // A new session: Lato comes from this browser's copy (src/tex/container-cache.js), not unpacked again.
   const firstMs = unpacked ? Number((unpacked[0].match(/\(([0-9.]+) s\)$/) || [])[1]) : NaN;
+  // The edit on the branch first: the compile can end before the autosave's
+  // fifteen seconds, and a session opened then has the text without Lato.
+  await click("#sync");
+  await waitFor("synced", `document.getElementById("syncstate").textContent === "synced"`, 60000);
   await sleep(2000); // the copy is kept behind the compile
   await go(editorUrl);
   await waitFor("the session again", `/without its machine/.test(document.getElementById("log").textContent)`, 60000);
@@ -2602,6 +2625,98 @@ async function tabSessionSection(branch) {
  * asks for the machine, the machine is made on that branch and keeps the
  * files (Machine.load()'s projectOnly; peekManifest()).
  */
+/**
+ * editor.html's writing tools (app/tools.js) on the open project, its main
+ * document and references.bib as the article template has them: a search
+ * and a replacement that reach a file that is not open, the formula at the
+ * cursor drawn, and a citation from a DOI (doi.org answered here, with what
+ * Crossref sends). Leaves the project as it was.
+ */
+async function writingToolsSection(where) {
+  section(`find in the project, the math preview and a citation from a DOI, ${where}`);
+  const doc = () => page(`window.__smoke.view.state.doc.toString()`);
+  const before = await doc();
+  const file = await page(`window.__smoke.state.currentFile`);
+  const text = "\n\\newcommand{\\half}{\\frac{1}{2}}\nSmokeword $x_1^2 + \\half$ here.\n";
+  await page(`(() => { const v = window.__smoke.view; const at = v.state.doc.toString().lastIndexOf("\\\\end{document}"); v.dispatch({ changes: { from: at, insert: ${JSON.stringify(text)} } }); return true; })()`);
+
+  // The formula: drawn by the browser's own MathML, with the file's macro.
+  const cursorAt = (what, offset = 0) => page(`(() => { const v = window.__smoke.view; const at = v.state.doc.toString().lastIndexOf(${JSON.stringify(what)}); v.dispatch({ selection: { anchor: at + ${offset} }, scrollIntoView: true }); v.focus(); return at; })()`);
+  await cursorAt("x_1^2", 2);
+  record("the formula the cursor is in is drawn, its macro expanded",
+    await waitFor("the preview", `(() => { const m = document.querySelector("#editor .math-preview math"); return !!m && !!m.querySelector("msubsup") && !!m.querySelector("mfrac") && m.getBoundingClientRect().width > 20; })()`, 5000),
+    await page(`document.querySelector("#editor .math-preview")?.outerHTML || "no preview"`));
+  await shot("math-preview");
+  await contrastIn("the math preview", { root: "#editor .math-preview" });
+  await cursorAt("Smokeword", 3);
+  record("and goes when the cursor leaves it", await waitFor("no preview", `!document.querySelector("#editor .math-preview")`, 3000));
+  await click("#mathToggle");
+  await cursorAt("x_1^2", 2);
+  await sleep(300);
+  record("View > Math preview turns it off", !(await page(`!!document.querySelector("#editor .math-preview")`)));
+  await click("#mathToggle");
+  record("and on again", await waitFor("the preview again", `!!document.querySelector("#editor .math-preview")`, 3000));
+  await cursorAt("Smokeword", 0);
+
+  // Search and replace: "knuth1984" is in references.bib and cited here.
+  const bibKey = "Knuth";
+  for (const type of ["rawKeyDown", "keyUp"]) await send("Input.dispatchKeyEvent", { type, modifiers: 10, key: "F", code: "KeyF", windowsVirtualKeyCode: 70 });
+  record("Ctrl+Shift+F opens the project's search", await waitFor("the dialog", `document.getElementById("searchDialog").open`, 3000));
+  await typeInto("#searchQuery", bibKey);
+  record("which finds it in files that are not open",
+    await waitFor("results", `[...document.querySelectorAll("#searchResults .search-file")].some((e) => /\\.bib$/.test(e.textContent)) && /match(es)? in \\d+ file/.test(document.getElementById("searchMsg").textContent)`, 15000),
+    await page(`document.getElementById("searchMsg").textContent`));
+  await shot("project-search");
+  await contrastIn("Find in the project", { root: "#searchDialog" });
+  await typeInto("#searchReplacement", "Smokeknuth");
+  await click("#searchReplaceAll");
+  const bibText = () => page(`new Promise((done) => document.dispatchEvent(new CustomEvent("rrd-project", { detail: { take: (api) => api.read((p) => /\\.bib$/.test(p)).then((m) => done([...m.values()].join("\\n"))) } })))`);
+  record("Replace all changes it there, and says how many",
+    await waitFor("replaced", `/^Replaced \\d+ match/.test(document.getElementById("searchMsg").textContent)`, 20000) && /Smokeknuth/.test(await bibText()),
+    await page(`document.getElementById("searchMsg").textContent`));
+  await click("#searchUndo");
+  record("Undo replace puts it back",
+    await waitFor("undone", `/^Put back \\d+ file/.test(document.getElementById("searchMsg").textContent)`, 20000) && !/Smokeknuth/.test(await bibText()) && !/Smokeknuth/.test(await doc()),
+    await page(`document.getElementById("searchMsg").textContent`));
+  await typeInto("#searchQuery", "Smokeword");
+  await waitFor("one result", `document.querySelectorAll("#searchResults .search-row").length === 1`, 10000);
+  await click("#searchResults .search-row");
+  record("a result opens its line", await waitFor("the line", `(() => { const v = window.__smoke.view; return !document.getElementById("searchDialog").open && /Smokeword/.test(v.state.doc.lineAt(v.state.selection.main.head).text); })()`, 5000));
+
+  // A citation: the registry's answer, tidied, in the .bib and cited here.
+  await page(`(() => { const was = window.fetch; window.__fetchWas = was; window.fetch = (url, init) => String(url).startsWith("https://doi.org/")
+    ? Promise.resolve(/771073$/.test(url) ? new Response(" @article{Paskin_1999, title={Toward unique identifiers}, DOI={10.1109/5.771073}, journal={Proceedings of the IEEE}, author={Paskin, N.}, year={1999}, month=July }", { status: 200 }) : new Response("", { status: 404 }))
+    : was(url, init); return true; })()`);
+  await cursorAt("Smokeword", 9);
+  await click("#doiCite");
+  await typeInto("#doiInput", "10.1109/none");
+  await click("#doiLookUp");
+  record("a DOI nobody registered is said", await waitFor("not found", `/No publication is registered/.test(document.getElementById("doiMsg").textContent)`, 15000));
+  await typeInto("#doiInput", "https://doi.org/10.1109/5.771073");
+  await click("#doiLookUp");
+  record("a DOI's entry is shown before it is added", await waitFor("the entry", `!document.getElementById("doiFound").hidden && /@article\\{paskin1999toward,|@article\\{paskin1999unique,/.test(document.getElementById("doiEntry").textContent)`, 15000),
+    await page(`document.getElementById("doiMsg").textContent + document.getElementById("doiEntry").textContent`));
+  await shot("doi-citation");
+  await contrastIn("Citation from a DOI", { root: "#doiDialog" });
+  await click("#doiAdd");
+  record("Add and cite puts it in the bibliography and cites it at the cursor",
+    await waitFor("cited", `/Smokeword\\\\cite\\{paskin1999/.test(window.__smoke.view.state.doc.toString()) && !document.getElementById("doiDialog").open`, 20000) && /@article\{paskin1999/.test(await bibText()),
+    (await doc()).slice(-200));
+  await click("#doiCite");
+  await typeInto("#doiInput", "10.1109/5.771073");
+  await click("#doiLookUp");
+  record("asked for again, the entry that is there is cited, not added twice",
+    await waitFor("already there", `/already has it, as paskin1999/.test(document.getElementById("doiMsg").textContent) && document.getElementById("doiAdd").textContent === "Cite it"`, 15000));
+  await page(`document.getElementById("doiDialog").close(); window.fetch = window.__fetchWas; true`);
+
+  // As it was: the entry out of the .bib, the document's own text back.
+  await page(`new Promise((done) => document.dispatchEvent(new CustomEvent("rrd-project", { detail: { take: async (api) => {
+    const bibs = [...(await api.read((p) => /\\.bib$/.test(p))).keys()];
+    done((await api.update(bibs, (path, text) => text.replace(/\\r?\\n\\r?\\n@article\\{paskin1999[\\s\\S]*$/, "\\n"))).size); } } })))`);
+  await page(`(() => { const v = window.__smoke.view; v.dispatch({ changes: { from: 0, to: v.state.doc.length, insert: ${JSON.stringify(before)} } }); return true; })()`);
+  record("the project is left as it was", !/paskin/.test(await bibText()) && (await doc()) === before && (await page(`window.__smoke.state.currentFile`)) === file);
+}
+
 async function newProjectSection() {
   const consoleText = () => page(`document.getElementById("log").textContent`);
   await go(projectsUrl);
@@ -2630,6 +2745,7 @@ async function newProjectSection() {
   await sleep(2500);
   await click("#sync");
   await waitFor("synced", `document.getElementById("syncstate").textContent === "synced"`, 60000);
+  await writingToolsSection("without the machine");
   await click("#compile");
   record("GitHub compiles it, still no machine", await waitFor("the build", `/GitHub build: [0-9.]+ s from the dispatch/.test(document.getElementById("log").textContent) && document.getElementById("compile").textContent !== "Stop"`, REAL ? 900000 : 120000) &&
     !(await page(`window.__smoke.state.booted`)));

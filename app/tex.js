@@ -69,7 +69,7 @@ import {
   searchPages, COLUMN_PADDING
 } from "../src/tex/viewer.js";
 import {
-  SaveGate, DirtyPaths, Buffers, FileCopies, PendingSaves, isBinary, projectFile, placeDiagnostics,
+  editableText, SaveGate, DirtyPaths, Buffers, FileCopies, PendingSaves, isBinary, projectFile, placeDiagnostics,
   listDiagnostics, diagnosticSources, previewKind, guestChanges, renames, filesUnder, checkNewPath, isCompiledPdf,
   stopProblem, rememberKey, rememberedKey, forgetKey
 } from "../src/tex/editing.js";
@@ -885,7 +885,7 @@ async function openBranchSession(seen, { open = null, carry = {} } = {}) {
   state.lease = null;
   state.syncable = true;
   enable(["sync", "compile", "cleanCompile", "addFiles", "uploadFiles", "newFile", "mainDoc", "engineKind", "compiler",
-    "autoCompile", "wordCount", "history", "zipProject", "switch"], true);
+    "autoCompile", "onlyChapter", "wordCount", "history", "zipProject", "switch"], true);
   applyEngineKind();
   await offerJournal();
   $("termInput").disabled = false;
@@ -1243,8 +1243,18 @@ function stopMachine() {
     log("stopping the machine: its disk goes to the branch first, then this tab carries on without it");
     status("Stopping the machine: syncing it first…", "idle");
     stopWarmup();
-    if (await doSync({}) === null) throw new Error("The machine was not stopped: another writer moved the branch first.");
-    const release = await guestLock.acquire();
+    // A scan after a terminal command that waited out the sync marks what it
+    // finds between the sync and the check, the page's own last save
+    // included, and the stop then refused, though asked again it worked. No
+    // edit comes in meanwhile, so what is owed is synced again, twice at most.
+    let release;
+    for (let again = 2; ; again--) {
+      if (await doSync({}) === null) throw new Error("The machine was not stopped: another writer moved the branch first.");
+      release = await guestLock.acquire();
+      const nothingOwed = { owed: 0, machineOwed: false };
+      if (!again || !stopProblem(now()) || stopProblem({ ...now(), ...nothingOwed })) break;
+      release();
+    }
     let seen, carry;
     try {
       const problem = stopProblem(now());
@@ -1996,7 +2006,7 @@ $("boot").addEventListener("click", async (event) => {
     bootHold = await guestLock.acquire();
     state.booted = true;
     enable(["sync", "compile", "cleanCompile", "addFiles", "uploadFiles", "newFile", "mainDoc", "engineKind", "compiler",
-      "autoCompile", "wordCount", "history", "zipProject", "lint", "switch"], true);
+      "autoCompile", "onlyChapter", "wordCount", "history", "zipProject", "lint", "switch"], true);
     applyEngineKind();
     $("termInput").disabled = false;
     termPlaceholder();
@@ -3411,7 +3421,7 @@ const editorExtensions = [
   autocompletion({ override: [texCompletions], icons: false }),
   keymap.of([
     { key: "Mod-Enter", run: () => { runCompile(); return true; } },
-    { key: "Mod-s", run: () => { guestLock.run(saveNow).catch(report); return true; } },
+    { key: "Mod-s", run: () => { whenSaveable(saveNow).catch(report); return true; } },
     { key: "Mod-b", run: wrapSelection("textbf") },
     { key: "Mod-i", run: wrapSelection("textit") },
     ...closeBracketsKeymap, ...completionKeymap, ...defaultKeymap, ...historyKeymap, ...searchKeymap,
@@ -3496,13 +3506,29 @@ applyTheme();
 function scheduleSave() {
   clearTimeout(state.saveTimer);
   state.saveTimer = setTimeout(() => {
-    guestLock.run(async () => {
+    whenSaveable(async () => {
       const wrote = await saveNow();
       // The check reads what was just written, in the same hold of the guest.
       if (wrote && lintOn() && state.booted) await lintFile(state.currentFile).catch(() => {});
       return wrote;
     }).then((wrote) => { if (wrote) autoCompileAfterSave(); }).catch(report);
   }, SAVE_DEBOUNCE_MS);
+}
+
+/**
+ * Run a save when it can write. Without the machine nothing stands between
+ * the page and its copy of the files, so it runs now: queued behind a compile
+ * in the tab, half a minute of a thesis, the edits typed meanwhile were in
+ * the editor alone, neither synced nor kept by the journal, and a tab that
+ * died took them. On the machine the write waits for the guest as ever, a
+ * compile's passes included, but the journal has the text at once.
+ */
+function whenSaveable(save) {
+  if (branchMode()) return save();
+  if (guestLock.busy && state.currentFile && state.dirty && !state.previewing) {
+    journalRecord(state.currentFile, toBytes(view.state.doc.toString()));
+  }
+  return guestLock.run(save);
 }
 
 /**
@@ -4075,6 +4101,81 @@ function renderLevel(node, prefix, depth, box) {
 
 // A file opened by path, as a tree row's click opens it: the editor page's
 // tabs ask this way, since a file in a collapsed folder has no row to click.
+/**
+ * The project's files as text, for editor.html's tools (app/tools.js,
+ * "rrd-project"): a save that has not reached the disk yet is its file's
+ * text, binary files are left out.
+ */
+async function projectTexts(accept) {
+  const paths = state.files.filter(accept);
+  const read = branchMode() ? await diskReadMany(paths) : await guestLock.run(() => diskReadMany(paths));
+  const decoder = new TextDecoder();
+  const out = new Map();
+  for (const path of paths) {
+    const bytes = pendingSaves.get(path) ?? read.get(path);
+    if (bytes && !isBinary(path, bytes)) out.set(path, decoder.decode(bytes));
+  }
+  return out;
+}
+
+/**
+ * Change files of the project by path, in one hold of the guest: each is
+ * read, given to `change(path, text)` (null for a file that is not there)
+ * and written when it answers another text, as an upload is -- one archive,
+ * marked for the project lane, kept in this browser until a commit carries
+ * it. Resolves to path -> {before, after} of those written.
+ */
+async function updateProject(paths, change) {
+  if (!(state.booted || state.branchSession)) throw new Error("the project is still opening");
+  const release = await guestLock.acquire();
+  try {
+    const read = await diskReadMany(paths.filter((path) => state.files.includes(path)));
+    const done = new Map();
+    const writes = [];
+    for (const path of paths) {
+      const bytes = pendingSaves.get(path) ?? read.get(path);
+      if (!bytes && state.files.includes(path)) throw new Error(`${path} could not be read`);
+      const before = bytes ? editableText(path, bytes) : null;
+      const after = change(path, before);
+      if (after === null || after === before) continue;
+      writes.push({ path: before === null ? checkNewPath(path, state.files) : path, bytes: toBytes(after) });
+      done.set(path, { before, after });
+    }
+    if (!writes.length) return done;
+    await diskApply({ writes });
+    for (const { path, bytes } of writes) {
+      journalRecord(path, bytes);
+      pendingSaves.drop(path);
+      copies.put(path, bytes);
+      if (state.project) state.project.dirty.mark(path);
+    }
+    await reconcileOpenFile(await refreshFiles());
+    scheduleSync();
+    log(`changed ${writes.map((w) => w.path).join(", ")}`, "ok");
+    return done;
+  } finally {
+    release();
+  }
+}
+
+document.addEventListener("rrd-project", (event) => {
+  if (!(state.booted || state.branchSession) || !event.detail) return;
+  event.detail.take({
+    current: state.previewing ? null : state.currentFile,
+    read: projectTexts,
+    update: updateProject,
+    // Those the page holds already, nothing asked of the guest or the host.
+    known: (accept) => {
+      const out = new Map();
+      for (const path of state.files.filter(accept)) {
+        const bytes = pendingSaves.get(path) ?? (branchMode() && state.branchSession.edits.get(path)) ?? copies.get(path);
+        if (bytes) out.set(path, new TextDecoder().decode(bytes));
+      }
+      return out;
+    }
+  });
+});
+
 document.addEventListener("rrd-open", (event) => {
   const path = event.detail && event.detail.path;
   if (path && path !== state.currentFile && state.files.includes(path)) openFile(path).catch(report);
@@ -5575,14 +5676,18 @@ function compileButton(running) {
 // --- auto-compile ---------------------------------------------------------------
 
 /**
- * Compile after each pause in typing, once the edit is on the disk. Opt-in
- * and per browser: a compile here is tens of seconds of the machine, which
- * Overleaf's servers can spend freely and a tab cannot. Edits that land
- * while a compile runs ask for one more compile, not one per save.
+ * Compile after each pause in typing, once the edit is on the disk. The
+ * switch is this browser's. Until it is touched, the document decides
+ * (autoCompileByDefault()): one the tab compiles in a few seconds compiles
+ * by itself, and on the machine, where a compile is tens of seconds and
+ * holds it, or on GitHub, which spends the repository's minutes, nothing
+ * does unasked. Edits that land while a compile runs ask for one more
+ * compile, not one per save.
  */
+const AUTO_COMPILE_MS = 4000;
 try { $("autoCompile").checked = localStorage.getItem("tex.autoCompile") === "1"; } catch { /* ignore */ }
 $("autoCompile").addEventListener("change", () => {
-  try { localStorage.setItem("tex.autoCompile", $("autoCompile").checked ? "1" : ""); } catch { /* ignore */ }
+  try { localStorage.setItem("tex.autoCompile", $("autoCompile").checked ? "1" : "0"); } catch { /* ignore */ }
   log(`auto-compile ${$("autoCompile").checked ? "on: each saved edit compiles" : "off"}`);
 });
 
@@ -5600,13 +5705,28 @@ $("haltOnError").addEventListener("change", () => {
 });
 const haltOnError = () => $("haltOnError").checked;
 
+/** What a compile says about compiling by itself, in a browser that never touched the switch. */
+function autoCompileByDefault(result, backend) {
+  try { if (localStorage.getItem("tex.autoCompile") !== null) return; } catch { return; }
+  const box = $("autoCompile");
+  const quick = backend === "busytex" && result.totalMs <= AUTO_COMPILE_MS;
+  if (quick && !box.checked && result.pdf && !result.log.errors.length) {
+    box.checked = true;
+    log(`this document compiles in ${(result.totalMs / 1000).toFixed(1)} s in the tab, so it now compiles by itself when typing pauses ` +
+      "(Auto compile, in Compile's options, turns it off)", "ok");
+  } else if (box.checked && (backend !== "busytex" || result.totalMs > 2 * AUTO_COMPILE_MS)) {
+    box.checked = false;
+    log("compiles take longer now, so this document no longer compiles by itself (Auto compile, in Compile's options, turns it on)");
+  }
+}
+
 function autoCompileAfterSave() {
   if (!$("autoCompile").checked || !(state.booted || state.branchSession) || !state.mainDoc) return;
   if (state.compiling) { state.compileAgain = true; return; }
-  runCompile();
+  runCompile({ auto: true });
 }
 
-async function runCompile({ onlyIfCurrent = false } = {}) {
+async function runCompile({ onlyIfCurrent = false, auto = false } = {}) {
   if (!state.booted) {
     if (!state.branchSession || onlyIfCurrent) {
       if (!onlyIfCurrent) status("Boot a machine first.", "bad");
@@ -5736,6 +5856,8 @@ async function runCompile({ onlyIfCurrent = false } = {}) {
           source: state.booted ? null : sessionSource(),
           xref,
           haltOnError: haltOnError(),
+          // Only the open chapter, when asked and when it is one.
+          onlyPath: $("onlyChapter").checked ? state.currentFile : null,
           // A .bcf makes BusyTeX's compile hand the job to the page's biber;
           // the engine's own biber flattens nested .bib paths.
           biber: { run: (request) => biberRunner().run(request) },
@@ -5762,6 +5884,9 @@ async function runCompile({ onlyIfCurrent = false } = {}) {
             }
             if (e.type === "fonts" || (e.type === "tree" && e.families && e.families.length)) {
               for (const { family, files } of e.families) log(`BusyTeX sets ${family} from its files: ${files.join(", ")}`);
+            }
+            if (e.type === "format" && e.state === "ready") {
+              log(`the preamble is loaded ready-made from now on, checked to give the same PDF: about ${(e.saves / 1000).toFixed(1)} s less a run`);
             }
             if (e.type === "pass") {
               // The engine runs BusyTeX made, and those its worker left out
@@ -5892,6 +6017,11 @@ async function runCompile({ onlyIfCurrent = false } = {}) {
       // of it the restore, on a thesis that wanted appendix.sty).
       const lacked = [...new Set((record.lacked || []).map((line) => (line.match(/[`']([^'`]+)'|"([^"]+)"|file ([^\s)'"`]+)/) || [])
         .slice(1).find(Boolean) || line.trim()))].slice(0, 3);
+      // The packages it lacked, fetched into the copy one by one instead of
+      // the whole tree (the workflow's packages.js), and the time that took.
+      const packages = (record.packages || []).length
+        ? `; it lacked ${lacked.join(", ") || "something"}, so ${record.packages.join(", ")} ${record.packages.length > 1 ? "were" : "was"} ` +
+          `fetched in ${s(runner.packages)} s and kept for the next build` : "";
       // A build whose errors left no PDF (pdfLaTeX's fatal ones) says so:
       // "to the PDF" read as though there were one.
       const to = out.pdf ? "the PDF" : "its outputs, no PDF";
@@ -5903,7 +6033,8 @@ async function runCompile({ onlyIfCurrent = false } = {}) {
           (record.carried ? `; ${record.carried} files carried from the last build` : "") + ")" +
           (out.url ? `; ${out.url}` : ""), exit === 0 ? "ok" : "warn");
       else log(`GitHub build: ${s(ms)} s from the dispatch to ${to}; on the runner, ${tree} in ${s(runner.pull)} s ` +
-          `and the compile ${s(runner.compile)} s (latexmk exit ${exit}; ${record.texlive || "TeX Live"}` +
+          `and the compile ${s(runner.compile == null ? null : runner.compile - (runner.packages || 0))} s (latexmk exit ${exit}; ` +
+          `${record.texlive || "TeX Live"}${packages}` +
           (record.carried ? `; ${record.carried} files carried from the last build` : "") +
           (record.stateRetry ? ", which broke it, so it ran again from the sources" : "") +
           (record.clean ? "; from scratch" : "") + ")" +
@@ -6086,8 +6217,20 @@ async function runCompile({ onlyIfCurrent = false } = {}) {
                preambleModule.formatEligible({ job, compiler })) {
       dumpAfter = { job, compiler };
     }
-    showDiagnostics(result.log, result.job, { pdf: !!result.pdf, fresh: true });
+    // A compile nobody clicked for does not put its errors in the PDF's
+    // place: half a command typed is most of them.
+    showDiagnostics(result.log, result.job, { pdf: !!result.pdf, fresh: !auto || !!result.pdf });
     showPasses(result);
+    autoCompileByDefault(result, backend);
+    if ($("onlyChapter").checked) {
+      if (result.only) {
+        log(`only ${result.only}.tex was compiled; the other chapters keep the numbers of their last compile`);
+      } else {
+        log(backend === "busytex"
+          ? `${state.currentFile || "the open file"} is not a chapter ${job}.tex includes with \\include, so all of it was compiled`
+          : "only the tab's engine compiles one chapter alone, so all of the document was compiled", "warn");
+      }
+    }
     // The panel leaves rerun requests out -- the chain acts on them -- but one
     // the last pass still made means the pass ceiling came first, and the
     // PDF may be a pass behind (a longtable's widths, a biblatex label).
@@ -6137,7 +6280,7 @@ async function runCompile({ onlyIfCurrent = false } = {}) {
       state.lastGood = { pdf: result.pdf, synctex: result.synctex, job: result.job, at: new Date() };
       state.pdfs.set(result.job, { result, at: state.lastGood.at });
       state.synctexDoc = result.synctex;
-      pdfNotice(null);
+      pdfNotice(result.only ? `Only ${result.only}.tex is compiled here, with the rest of the document's numbers.` : null);
       await showPdf(result.pdf);
     } else if (state.lastGood && state.lastGood.job === result.job) {
       state.synctexDoc = state.lastGood.synctex;
@@ -6162,7 +6305,8 @@ async function runCompile({ onlyIfCurrent = false } = {}) {
         : `Compiled: ${pages}, ${(result.totalMs / 1000).toFixed(1)} s.`) +
         (cites ? ` ${cites} citation${cites > 1 ? "s" : ""} still undefined.` : ""),
       errors ? "bad" : cites ? "warn" : "ok");
-    enable(["publish"], !!result.pdf);
+    // One chapter is no document to publish.
+    enable(["publish"], !!result.pdf && !result.only);
     enable(["downloadPdf"], !!result.pdf || !!result.dvi);
     enable(["showInPdf"], !!state.synctexDoc);
     // A slow machine compile is offered the tab's engine (offerTab()).
@@ -6206,7 +6350,7 @@ async function runCompile({ onlyIfCurrent = false } = {}) {
     } else if (state.compileAgain) {
       // Edits saved while this compile ran asked for one more.
       state.compileAgain = false;
-      if ($("autoCompile").checked) setTimeout(() => runCompile(), 0);
+      if ($("autoCompile").checked) setTimeout(() => runCompile({ auto: true }), 0);
     } else if (dumpAfter) {
       // The next compile's preamble, dumped while nobody waits on it.
       buildPreamble(dumpAfter);

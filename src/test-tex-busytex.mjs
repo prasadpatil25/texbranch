@@ -1103,6 +1103,22 @@ console.log("\nthe engine runs a compile leaves out");
   await escaped.compile();
   check("bibtex8 reads the key's own bytes", (escapedFs.text("/p/main.bbl") || "").includes("sünkel"), escapedFs.text("/p/main.bbl"));
 
+  // An accented heading beside a classic bibliography: the .aux TeX wrote is
+  // put back once bibtex8 has read it decoded, or the next run reads other
+  // bytes than the last wrote and no run is ever a repeat.
+  const accentFs = memoryFs({ "/p/main.tex": "x" });
+  const accented = fakePipeline(accentFs, {
+    tex: (FS) => { FS.writeFile("/p/main.aux", "\\@writefile{toc}{^^c3^^8dndice}\n\\bibdata{refs}\n"); return "Output written"; },
+    bibtex: (FS) => FS.writeFile("/p/main.bbl", FS.text("/p/main.aux").includes("Índice") ? "read decoded" : "read raw")
+  });
+  accentFs.writeFile("/p/main.aux", "\\@writefile{toc}{^^c3^^8dndice}\n\\bibdata{refs}\n");
+  accentFs.writeFile("/p/main.bbl", "read decoded");
+  shapeRuns(accented, { decodeCaretEscapes });
+  await accented.compile();
+  eq("bibtex8 read it decoded, and it is as TeX wrote it after",
+     [accentFs.text("/p/main.bbl"), accentFs.text("/p/main.aux").includes("^^c3^^8d")], ["read decoded", true]);
+  eq("so a recompile that changes nothing is one run", accented.engineRuns, 1);
+
   // The pieces.
   eq("a run's key leaves out only what reaches the terminal",
      runKey(["pdflatex", "--interaction=batchmode", "main.tex"]) ===
@@ -1117,6 +1133,142 @@ console.log("\nthe engine runs a compile leaves out");
   fs.writeFile("/p/a.aux", "2");
   check("and with other bytes is not", !sameFiles(first, filesState(fs, "/p", rewritten)));
   eq("a pipeline without _run_cmd is left alone", shapeRuns({}), null);
+}
+
+console.log("\na job's files are carried through every compile, not every second one");
+{
+  // The page's compiler and the worker's shapeRuns() together, over an engine
+  // that asks for a rerun when it starts without an .aux. Tested apart, each
+  // was right and the pair was not: the worker took the carried .aux for a
+  // source and reported nothing, so the compile after started from scratch.
+  const encoder = new TextEncoder();
+  let version = 1;
+  class PipelineWorker {
+    constructor() {
+      let clock = 0;
+      const nodes = new Map();
+      const FS = {
+        readdir: (dir) => [".", "..", ...[...nodes.keys()].filter((p) => p.startsWith(`${dir}/`)).map((p) => p.slice(dir.length + 1))],
+        stat: (path) => ({ mode: 1, size: nodes.get(path).bytes.length, mtime: new Date(nodes.get(path).time) }),
+        isDir: () => false, isFile: () => true,
+        readFile: (path, options) => {
+          if (!nodes.has(path)) throw new Error("no such file");
+          return options && options.encoding === "utf8" ? new TextDecoder().decode(nodes.get(path).bytes) : nodes.get(path).bytes.slice();
+        },
+        writeFile: (path, data) => nodes.set(path, { bytes: typeof data === "string" ? encoder.encode(data) : data, time: ++clock })
+      };
+      this.pipeline = {
+        project_dir: "/p", print() {},
+        _run_cmd() {
+          const settled = nodes.has("/p/main.aux") && FS.readFile("/p/main.aux", { encoding: "utf8" }).includes(`{${version}}`);
+          FS.writeFile("/p/main.aux", `\\newlabel{a}{{${version}}{1}}\n`);
+          return { exit_code: 0, log: `${settled ? "" : "Rerun to get cross-references right.\n"}Output written on main.pdf (1 page, 9 bytes).` };
+        },
+        async compile(files) {
+          nodes.clear();
+          for (const file of files) FS.writeFile(`/p/${file.path}`, file.contents);
+          const once = () => this._run_cmd(null, FS, ["pdflatex", "main.tex"], [], "silent", "/p/main.log", "", "/p/main.aux", "", null, []);
+          let result = once();
+          for (let i = 0; i < 3 && /Rerun to get/.test(result.log); i++) result = once();
+          result = once();
+          return { pdf: new Uint8Array([37]), log: result.log, exit_code: 0 };
+        }
+      };
+      this.runs = shapeRuns(this.pipeline);
+    }
+    postMessage(message) {
+      queueMicrotask(async () => {
+        if (!message.files) { this.onmessage({ data: { initialized: true } }); return; }
+        this.runs.carried = message.carried_files || null;
+        PipelineWorker.sent = message;
+        this.onmessage({ data: await this.pipeline.compile(message.files) });
+      });
+    }
+    terminate() {}
+  }
+  const compiler = new BusytexCompiler({ WorkerImpl: PipelineWorker, assets: base, fetchImpl: packFetch(null) });
+  const project = new Map([["main.tex", encoder.encode("\\documentclass{article}\\begin{document}\\label{a}\\end{document}")]]);
+  const source = { read: async () => ({ paths: [...project.keys()], files: new Map(project) }), write: async () => {} };
+  const runs = async () => (await compiler.compile(null, null, { job: "main", source })).passes[0].runs;
+  const counts = [];
+  for (let i = 0; i < 5; i++) counts.push(await runs());
+  eq("the first compile takes two runs, every later one a single one", counts, [2, 1, 1, 1, 1]);
+  version = 2;
+  eq("a label that moved is a second run", await runs(), 2);
+  eq("and what it wrote, not what it was handed, is carried on", await runs(), 1);
+  check("which is this document's label for a reader of it",
+    new TextDecoder().decode(compiler._carried.get("main\npdftex_bibtex8").files.get("main.aux")).includes("{2}"));
+  // The project's own copy of a carried name, new since: it is read.
+  const auxSent = () => new TextDecoder().decode(encoder.encode(PipelineWorker.sent.files.find((f) => f.path === "main.aux").contents));
+  project.set("main.aux", encoder.encode("\\newlabel{mine}{{9}{9}}\n"));
+  await runs();
+  check("a file of that name that came into the project is read, not the carried one", auxSent().includes("mine"), auxSent());
+  await runs();
+  check("and only the once: unchanged since, the runs' own is carried again",
+    !new TextDecoder().decode(PipelineWorker.sent.files.find((f) => f.path === "main.aux").contents).includes("mine"));
+
+  // One chapter alone.
+  const text = "% !TEX root\n\\documentclass{report}\\begin{document}\n\\include{ch/one}\n\\include{two}\\end{document}";
+  project.set("main.tex", encoder.encode(text));
+  project.set("two.tex", encoder.encode("\\chapter{B}"));
+  const sentMain = () => {
+    const { contents } = PipelineWorker.sent.files.find((f) => f.path === "main.tex");
+    return typeof contents === "string" ? contents : new TextDecoder().decode(contents);
+  };
+  const one = await compiler.compile(null, null, { job: "main", source, onlyPath: "ch/one.tex" });
+  eq("the open chapter alone is asked for, on the first line, so every line keeps its number",
+    [sentMain(), one.only], [`\\includeonly{ch/one}${text}`, "ch/one"]);
+  const all = await compiler.compile(null, null, { job: "main", source, onlyPath: "notes.tex" });
+  eq("a file that is no chapter compiles the whole document", [sentMain(), all.only], [text, null]);
+  await compiler.compile(null, null, { job: "main", source });
+  eq("and the project's own copy was never changed", [sentMain(), new TextDecoder().decode(project.get("main.tex"))], [text, text]);
+  compiler.stop();
+}
+
+console.log("\nthe preamble is made a format between compiles, and only then");
+{
+  const encoder = new TextEncoder();
+  const asked = [];
+  class FormatWorker {
+    constructor() { FormatWorker.last = this; }
+    postMessage(message) {
+      queueMicrotask(() => {
+        if (message.prepare_format) { asked.push(message.request_id); this.onmessage?.({ data: { request_id: message.request_id, format: { state: "ready", saves: 400, ms: 1 } } }); return; }
+        if (!message.files) { this.onmessage({ data: { initialized: true } }); return; }
+        FormatWorker.sent = message;
+        this.onmessage({ data: { pdf: new Uint8Array([37]), log: FormatWorker.log, exit_code: 0, fixed_point: FormatWorker.fixed } });
+      });
+    }
+    terminate() {}
+  }
+  const files = new Map([["main.tex", encoder.encode("\\documentclass{article}\\begin{document}x\\end{document}")]]);
+  const source = { read: async () => ({ paths: ["main.tex"], files }), write: async () => {} };
+  const steps = [];
+  const pause = () => new Promise((resolve) => setTimeout(resolve, 15));
+  const compiler = new BusytexCompiler({ WorkerImpl: FormatWorker, assets: base, fetchImpl: packFetch(null), formatDelayMs: 1 });
+  const once = async (options = {}) => { await compiler.compile(null, null, { job: "main", source, onStep: (e) => steps.push(e), ...options }); await pause(); };
+  FormatWorker.log = "Output written on main.pdf (1 page, 9 bytes)."; FormatWorker.fixed = true;
+  await once();
+  eq("a settled pdfLaTeX compile is followed by one", [asked.length, steps.at(-1).type, steps.at(-1).saves], [1, "format", 400]);
+  await once({ compiler: "xelatex" });
+  eq("XeLaTeX's is not", asked.length, 1);
+  FormatWorker.fixed = false;
+  await once();
+  eq("nor one that has not settled: there is no run to check it against", asked.length, 1);
+  FormatWorker.fixed = true; FormatWorker.log = "! Undefined control sequence.\nl.1 \\x\nOutput written on main.pdf (1 page, 9 bytes).";
+  await once();
+  eq("nor one with errors", asked.length, 1);
+  compiler.forget("main");
+  await once();
+  eq("after Clean the next compile is from scratch, the one after it not",
+    [FormatWorker.sent.from_scratch, (await once(), FormatWorker.sent.from_scratch)], [true, false]);
+  FormatWorker.log = "Output written on main.pdf (1 page, 9 bytes).";
+  await compiler.compile(null, null, { job: "main", source });
+  await compiler.compile(null, null, { job: "main", source });
+  await pause();
+  eq("compiles that follow each other at once share one", asked.length, 2);
+  compiler.stop();
+  await pause();
 }
 
 console.log("\na job's next compile starts where its last good one ended");

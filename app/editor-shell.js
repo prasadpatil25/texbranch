@@ -29,6 +29,7 @@ import { isDocument } from "../src/tex/maindoc.js";
 import { diagnosticCounts } from "../src/tex/editing.js";
 import { initReview } from "./review.js";
 import { visualEditor, isVisualFile } from "./visual.js";
+import { initTools } from "./tools.js";
 import {
   PROVIDERS, providerById, buildPrompt, askModel, parseFix, planEdits, FixError,
   readFixSettings, writeFixSettings, forgetFixKey, consented, consent
@@ -268,6 +269,13 @@ for (const [kind, label] of Object.entries(INSERTIONS)) {
   b.dataset.insert = kind;
   b.textContent = label;
   $("insertMenu").append(b);
+  if (kind === "cite") {
+    const doi = document.createElement("button");
+    doi.id = "doiCite";
+    doi.title = "Fetch a publication's BibTeX entry by its DOI or arXiv number, add it to the bibliography and cite it here.";
+    doi.textContent = "Citation from a DOI\u2026";
+    $("insertMenu").append(doi);
+  }
 }
 {
   const menu = $("formatMenu");
@@ -773,6 +781,7 @@ const waitOpen = async (path, ms = 6000) => {
 };
 
 // Review: comments and suggested changes, in the PDF pane as the log view is.
+initTools({ editorView, flash });
 review = initReview({ editorView, openPath: () => openPath, waitOpen, onOpen: () => setLogs(false) });
 
 // Visual mode's extension, handed over once the open file and the file list

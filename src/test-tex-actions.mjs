@@ -287,7 +287,7 @@ console.log("the workflow file and what the page sends");
       else scripts.push({ lines: [run[2]] });
     }
   }
-  eq("the workflow's twelve scripts were found", scripts.length, 12);
+  eq("the workflow's seventeen scripts were found", scripts.length, 17);
   // A script handed to node in single quotes ends at its first quote: a
   // comment's "project/'s" cut the build record's script short on the
   // runner, and the suite, which runs that script itself, never saw it.
@@ -314,7 +314,7 @@ console.log("the workflow file and what the page sends");
   // latexmk keeps a record of the failed run and, with the sources unchanged, answered a
   // retry "Nothing to do" (measured on github.com: every retry on the whole tree failed).
   check("a retry forces latexmk past its record of the failed run",
-        WORKFLOW.split("compile_once again").length === 3 && WORKFLOW.includes('force="-g"') &&
+        WORKFLOW.split("compile_once again").length === 4 && WORKFLOW.includes('force="-g"') &&
         WORKFLOW.includes('rm -f "work/project/$JOB_DIR/$JOB.fdb_latexmk"'));
   check("a carried file never replaces one the branch holds", /if \[ ! -e "work\/project\/\$f" \]/.test(WORKFLOW));
   // GitHub keeps one job waiting and cancels the one it replaces: a rebuild
@@ -534,10 +534,10 @@ console.log("the repository's TeX Live stays under its limit");
   }
   check("the copy is kept again when only the days or the limit moved, under a key that names them",
     WORKFLOW.includes("cmp -s used.tsv ~/texlive-own/rrd/used.tsv") && WORKFLOW.includes("cmp -s limit ~/texlive-own/rrd/limit") &&
-    WORKFLOW.includes("cat files.txt known.txt used.tsv limit | sha256sum") && WORKFLOW.includes("cp files.txt known.txt used.tsv limit ~/texlive-own/rrd/"));
+    WORKFLOW.includes("cat files.txt known.txt used.tsv limit | sha256sum") && WORKFLOW.includes("cp files.txt known.txt used.tsv limit packages.tsv ~/texlive-own/rrd/"));
   check("a copy not pruned under this limit is rebuilt after the build that restored it, traced or not",
     WORKFLOW.includes(`[ "$(cat ~/texlive-own/rrd/limit 2>/dev/null)" != "$OWN_LIMIT_MB" ]`) &&
-    WORKFLOW.includes("prune: ${{ steps.get.outputs.prune }}") &&
+    WORKFLOW.includes("prune: ${{ steps.get.outputs.prune || steps.grown.outputs.prune }}") &&
     WORKFLOW.includes("if: (needs.compile.outputs.traced == '1' || needs.compile.outputs.prune == '1') && inputs.source == 'cache'") &&
     /^ {2}OWN_LIMIT_MB: 1024$/m.test(WORKFLOW));
 }
@@ -584,8 +584,108 @@ console.log("build.json, when the repository's copy lacked something");
     rmSync(dir, { recursive: true, force: true });
   }
   check("the compile records what the copy lacked, and the fallback when the whole tree was ready",
-    WORKFLOW.includes(`echo "$new" > "$RUNNER_TEMP/lacked.txt"`) && WORKFLOW.includes(`setenv T_FIRST "$T_COMPILE"`) &&
+    WORKFLOW.includes(`echo "$new" >> "$RUNNER_TEMP/lacked.txt"`) && WORKFLOW.includes(`setenv T_FIRST "$T_COMPILE"`) &&
     /whole_tree\n\s+setenv T_WHOLE "\$\(now\)"/.test(WORKFLOW));
+}
+
+console.log("a package the copy lacks is fetched alone, not the whole tree with it");
+{
+  const { createHash } = await import("node:crypto");
+  const crypto = await import("node:crypto");
+  const { mkdtempSync, mkdirSync, writeFileSync: write, rmSync } = await import("node:fs");
+  const fs = await import("node:fs");
+  const path = await import("node:path");
+  const { tmpdir } = await import("node:os");
+  const text = WORKFLOW.split("\n").map((l) => l.replace(/^ {10}/, "")).join("\n");
+  const parts = (name) => [...text.matchAll(new RegExp(`// BEGIN ${name}\\n([\\s\\S]*?)// END ${name}`, "g"))].map((m) => m[1]);
+  const digests = parts("packageDigest");
+  eq("the build and the rebuild digest a package's files with the same text", [digests.length, digests[0] === digests[1]], [2, true]);
+  const { packageDigest } = new Function("fs", "path", "crypto", `${digests[0]}; return { packageDigest };`)(fs, path, crypto);
+  const { packageIndex } = new Function(`${parts("packageIndex")[0]}; return { packageIndex };`)();
+  const { readIndex, resolveLacks, ownersOf, loads } = new Function(`${parts("resolveLacks")[0]}; return { readIndex, resolveLacks, ownersOf, loads };`)();
+  const tlpdb = [
+    ["name appendix", "revision 53718", "relocated 1", "docfiles size=1", " RELOC/doc/latex/appendix/README", "runfiles size=2",
+      " RELOC/tex/latex/appendix/appendix.sty"],
+    ["name lato", "revision 54512", "runfiles size=9", " texmf-dist/fonts/tfm/typoland/lato/Lato-Regular-T1-TLF.tfm",
+      " texmf-dist/fonts/truetype/typoland/lato/Lato-Regular.ttf", " texmf-dist/tex/latex/lato/T1Lato-TLF.fd", " texmf-dist/tex/latex/lato/lato.sty",
+      "execute addMap lato.map"],
+    ["name cyrillic", "revision 1", "runfiles size=1", " texmf-dist/tex/latex/cyrillic/t2aenc.def", "execute AddHyphen name=russian"],
+    ["name latexmk", "revision 2", "runfiles size=1", " texmf-dist/scripts/latexmk/latexmk.pl"],
+    ["name latexmk.x86_64-linux", "revision 2", "binfiles size=1", " bin/x86_64-linux/latexmk"],
+    ["name collection-basic", "revision 9", "depend latexmk"]
+  ].map((b) => b.join("\n")).join("\n\n") + "\n";
+  const index = readIndex(packageIndex(tlpdb, "2026-11-22", (files) => createHash("sha256").update(files.join()).digest("hex"), () => 7));
+  eq("the index holds each package's revision and files as the tree has them, the day it was installed too",
+     [index.date, [...index.packages.keys()], index.packages.get("appendix").files, index.packages.get("appendix").revision],
+     ["2026-11-22", ["appendix", "lato", "cyrillic", "latexmk"], ["texmf-dist/tex/latex/appendix/appendix.sty"], "53718"]);
+  eq("one that changes the hyphenation is left to the whole tree", index.packages.get("cyrillic").digest, "-");
+  const held = new Set(["texmf-dist/scripts/latexmk/latexmk.pl"]);
+  const settle = (...lines) => resolveLacks(lines, index, held);
+  eq("a missing file leads to its package", settle("./main.tex:3: LaTeX Error: File `appendix.sty' not found."), { packages: ["appendix"], whole: false });
+  eq("as preflight's words do, and latexmk's", [settle("File `lato.sty' not found, before compiling"), settle("Latexmk: Missing input file 'lato.sty'")],
+     [{ packages: ["lato"], whole: false }, { packages: ["lato"], whole: false }]);
+  eq("so does a font's shape, its metric and its family",
+     [settle("LaTeX Font Warning: Font shape `T1/Lato-TLF/m/n' undefined"), settle("Font T1/x/m/n/10=Lato-Regular-T1-TLF at 10.0pt not loadable: Metric (TFM) file"),
+      settle('! Package fontspec Error: The font "Lato" cannot be found.')].map((r) => [r.packages.length, r.whole]),
+     [[1, false], [1, false], [1, false]]);
+  eq("a file no TeX Live has asks for nothing: the whole tree would not have it either", settle("File `figs/plot.png' not found"), { packages: [], whole: false });
+  eq("nor does one the copy holds", settle("File `latexmk.pl' not found"), { packages: [], whole: false });
+  eq("a program, or a family no file is named after, is the whole tree's to settle",
+     [settle("sh: 1: pygmentize: not found").whole, settle('The font "Latin Modern Roman" cannot be found').whole], [true, true]);
+  const twice = readIndex(["D\t2026-11-22", "P\ttools\t1\tx\t1", "F\ttexmf-dist/tex/latex/tools/array.sty", "P\tlatex-tools-dev\t1\tx\t1",
+    "F\ttexmf-dist/tex/latex-dev/tools/array.sty", "P\tother\t1\tx\t1", "F\ttexmf-dist/tex/generic/other/array.sty"].join("\n"));
+  eq("LaTeX's next release, under the same file names, is never a package's owner", ownersOf(twice, new Set(), "array.sty").packages, ["tools", "other"]);
+  eq("a load the copy already answers is not fetched from another package too", ownersOf(twice, new Set(["texmf-dist/tex/latex/tools/array.sty"]), "array.sty").held, true);
+  eq("what a package loads is read from its source, comments and macros' arguments apart",
+     loads("\\RequirePackage{etoolbox, xkeyval}\n% \\RequirePackage{old}\n\\RequirePackage[a]{b}\\LoadClass{article}\\usepackage{#1}"),
+     ["etoolbox.sty", "xkeyval.sty", "b.sty", "article.cls"]);
+  const dir = mkdtempSync(path.join(tmpdir(), "rrd-packages-"));
+  try {
+    mkdirSync(path.join(dir, "a"));
+    write(path.join(dir, "a/x.sty"), "one"); write(path.join(dir, "a/y.sty"), "two");
+    const whole = packageDigest(dir, ["a/x.sty", "a/y.sty"]);
+    eq("the digest is of the files, in any order", packageDigest(dir, ["a/y.sty", "a/x.sty"]), whole);
+    write(path.join(dir, "a/y.sty"), "TWO");
+    check("and a byte of difference is another", packageDigest(dir, ["a/x.sty", "a/y.sty"]) !== whole);
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+
+  // fetch_lacked and the compile step's loop, through a shell: what each
+  // answer of packages.js does to the build.
+  const { findShell } = await import("../tools/fake-github.mjs");
+  const { spawnSync } = await import("node:child_process");
+  const shell = findShell();
+  if (!shell) console.log("  SKIP  no POSIX shell here to run fetch_lacked on");
+  else {
+    const fn = text.match(/\nfetch_lacked\(\) \{\n[\s\S]*?\n\}\n/)[0];
+    const loop = text.slice(text.indexOf("for round in 1 2 3 4; do")).match(/^[\s\S]*?\n {2}done\n/)[0];
+    const build = (answers, lacks) => {
+      const r = spawnSync(shell, [], { encoding: "utf8", input: [
+        "set -e", 'RUNNER_TEMP=$(mktemp -d); HOME="$RUNNER_TEMP/home"; mkdir -p "$HOME/texlive-own/rrd"; : > "$HOME/texlive-own/rrd/packages.tsv"',
+        "TREE=own; COMPILER=pdflatex; known=/dev/null; : > latexmk.out 2>/dev/null || cd $RUNNER_TEMP",
+        'cd "$RUNNER_TEMP"; : > latexmk.out; echo 0 > runs; echo 0 > asks',
+        "now() { echo 5; }", 'setenv() { export "$1=$2"; }',
+        `node() { local n; n=$(($(cat asks) + 1)); echo $n > asks; echo "${answers.join(" ")}" | tr ' ' '\n' | sed -n "\${n}p"; }`,
+        `lacking() { echo "${lacks.join(" ")}" | tr ' ' '\n' | sed -n "$(($(cat runs) + 1))p" | sed '/^-$/d'; }`,
+        "compile_once() { echo $(($(cat runs) + 1)) > runs; }",
+        fn, loop, 'echo "whole=${NEED_WHOLE:-0} compiles=$(cat runs) lacked=$(cat lacked.txt 2>/dev/null | paste -sd, -)"'
+      ].join("\n") + "\n" });
+      return r.stdout.trim().split("\n").at(-1) + (r.status ? ` exit ${r.status} ${r.stderr}` : "");
+    };
+    eq("a package fetched: compiled again on the copy, and done", build(["fetched"], ["a.sty", "-"]), "whole=0 compiles=1 lacked=a.sty");
+    eq("what it loads in turn is fetched in the next round", build(["fetched", "fetched"], ["a.sty", "b.sty", "-"]), "whole=0 compiles=2 lacked=a.sty,b.sty");
+    eq("nothing to fetch: the build is done, on the copy", build(["none"], ["x.png"]), "whole=0 compiles=0 lacked=");
+    eq("only the whole tree will do", build(["whole"], ["prog"]), "whole=1 compiles=0 lacked=prog");
+    eq("and after three rounds it does", build(["fetched", "fetched", "fetched"], ["a", "b", "c", "d"]), "whole=1 compiles=3 lacked=a,b,c,d");
+  }
+  eq("room is made on GitHub's own runners, and nowhere else, before each time the Docker image comes down",
+    [(WORKFLOW.match(/if \[ "\$\{RUNNER_ENVIRONMENT:-\}" = github-hosted \]; then\n\s+sudo rm -rf /g) || []).length, (WORKFLOW.match(/sudo rm -rf \/(?:opt|usr)/g) || []).length], [2, 2]);
+  const steps = [...WORKFLOW.matchAll(/^ {6}- name: (.+)$/gm)].map((m) => m[1]);
+  check("the copy with what was fetched is kept after the PDF is out",
+    steps.indexOf("Keep the copy with what was fetched") > steps.indexOf("Publish to <branch>-pdf"));
+  check("the cache is asked before the release, and the whole tree only when both lack the copy",
+    steps.indexOf("Restore the repository's TeX Live") < steps.indexOf("Fetch the repository's TeX Live from its release") &&
+    (WORKFLOW.match(/steps\.own\.outputs\.cache-matched-key == '' && steps\.rel\.outputs\.hit != '1'/g) || []).length === 2);
+  check("the release is a draft, which makes no tag and only writers see", /gh release create rrd-texlive [^\n]*--draft/.test(WORKFLOW));
 }
 
 console.log("a build that failed on what the last build left");

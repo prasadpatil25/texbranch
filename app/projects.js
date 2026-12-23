@@ -23,6 +23,7 @@ import { createHost } from "../src/host/index.js";
 import { DeviceLogin } from "../src/host/device-flow.js";
 import { loadSignin } from "../src/host/signin.js";
 import { githubAppRenewer, appFields, signinPeers } from "../src/host/session.js";
+import { renewalWorker } from "../src/host/exchange.js";
 import { zip, unzip, projectEntries } from "../src/tex/zip.js";
 import {
   projectsOf, titleOf, slugify, branchProblem, relativeTime, refsOf,
@@ -1524,6 +1525,8 @@ $("signOut").addEventListener("click", async () => {
     });
     if (!yes) return;
   }
+  // A renewal still on its way must not bring the sign-in back.
+  await renewalWorker().forget();
   const { failed } = await signOut({ ...stores(), idb: globalThis.indexedDB || null });
   state.auth = null;
   state.host = null;

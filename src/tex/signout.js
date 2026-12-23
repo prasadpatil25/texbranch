@@ -6,7 +6,8 @@
 // the editor's edits not yet on their branch (`rrd-journal`), the machines'
 // disk chunks (`rrd-objects`, a private repository's whole disk), the
 // preambles dumped as formats (`rrd-formats`), and a new project's first
-// files (`rrd-seeds`). On a shared computer the next person to use the
+// files (`rrd-seeds`). A renewed sign-in no page has taken yet is there too
+// (`rrd-renewals`, src/host/exchange.js). On a shared computer the next person to use the
 // browser could read every one of them from its storage. Sign-out now
 // clears them. What stays is what anyone may read and what is slow to fetch
 // again: TeX Live's containers (`rrd-containers`), BusyTeX's files and packs,
@@ -28,7 +29,7 @@ import { clearAuth } from "./projects.js";
 import { forgetFixKey } from "./fixer.js";
 
 /** This browser's copies of project contents, by database. */
-export const PRIVATE_DATABASES = ["rrd-journal", "rrd-objects", "rrd-formats", "rrd-seeds"];
+export const PRIVATE_DATABASES = ["rrd-journal", "rrd-objects", "rrd-formats", "rrd-seeds", "rrd-renewals"];
 
 /**
  * Empty every store of one database, if the browser has it. Resolves true

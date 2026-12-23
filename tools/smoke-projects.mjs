@@ -171,20 +171,7 @@ const ASSET_BASE = `http://127.0.0.1:${ASSET_PORT}/`;
 const appAssetAsks = [];
 const assetAsks = [];
 
-/** Requests to the sign-in relay: how many are out, and when the last ended. */
-const renewals = { open: 0, at: 0 };
-/**
- * Before the page is left: the test app's tokens live 40 s, so each page
- * renews its own as it opens, and a refresh token works once -- left with the
- * answer unread, the browser held a spent one and was signed out.
- */
-const renewalsRead = () => until(() => !renewals.open && Date.now() - renewals.at > 1200, 15000);
-
 const server = http.createServer(async (req, res) => {
-  if (req.url.startsWith("/__relay/")) {
-    renewals.open++;
-    res.on("close", () => { renewals.open--; renewals.at = Date.now(); });
-  }
   try {
     const u = new URL(req.url, "http://x");
     const url = decodeURIComponent(u.pathname);
@@ -202,7 +189,8 @@ const server = http.createServer(async (req, res) => {
     if (RELAY && url.startsWith("/__relay/")) {
       const chunks = [];
       for await (const chunk of req) chunks.push(chunk);
-      if (new URLSearchParams(Buffer.concat(chunks).toString()).get("grant_type") === "refresh_token") relayRenewals++;
+      const renewing = new URLSearchParams(Buffer.concat(chunks).toString()).get("grant_type") === "refresh_token";
+      if (renewing) relayRenewals++;
       const headers = {};
       for (const name of ["origin", "content-type", "accept"]) if (req.headers[name]) headers[name] = req.headers[name];
       const answer = await relay(new Request(`http://localhost:${PORT}${url.slice("/__relay".length)}`, {
@@ -210,6 +198,8 @@ const server = http.createServer(async (req, res) => {
       }), { CLIENT_ID: RELAY_CLIENT, CLIENT_SECRET: "test-client-secret-do-not-trust",
         APP_CLIENT_ID: RELAY_APP, APP_CLIENT_SECRET: "test-app-secret-do-not-trust",
         ALLOWED_ORIGINS: `http://localhost:${PORT}`, GITHUB_BASE: FAKE_GITHUB });
+      // GitHub has spent the refresh token by now; only its answer is late.
+      if (renewing && relayLate) { relaySpent++; await sleep(relayLate); }
       res.writeHead(answer.status, Object.fromEntries(answer.headers));
       return res.end(Buffer.from(await answer.arrayBuffer()));
     }
@@ -273,6 +263,9 @@ const RELAY_CLIENT = "Iv1.test-client-do-not-trust";
 const RELAY_APP = "Iv23.test-app-do-not-trust";
 /** Renewals of an app token the relay has passed on. */
 let relayRenewals = 0;
+/** Hold a renewal's answer back this long (ms), and how many were held once GitHub had answered. */
+let relayLate = 0;
+let relaySpent = 0;
 if (!REAL && await bridgeFree()) {
   helpers.push(spawn(process.execPath, [join(ROOT, "tools/fake-github.mjs"), "--port", "9100",
     "--callback", `http://localhost:${PORT}/app/projects.html`], { stdio: "ignore" }));
@@ -496,18 +489,42 @@ async function run() {
     // the same sign-in is everything but the token and its dates.
     const signedIn = `(() => { const a = JSON.parse(localStorage.getItem("rrd.auth") || "null"); if (!a || !a.token) return null; for (const k of ["token", "refresh", "expiresAt", "refreshExpiresAt"]) delete a[k]; return JSON.stringify(a); })()`;
     const signedNow = await page(signedIn);
-    await renewalsRead();
     await go(`http://localhost:${PORT}/app/projects.html?signin=again&return=${encodeURIComponent(new URL(endedEditor).pathname + new URL(endedEditor).search)}&api=${encodeURIComponent(`http://localhost:${PORT}/__github`)}`);
     record("a ?signin=again link signs no one out: with a good sign-in it goes straight back to the project",
       await waitFor("back in the editor", `location.pathname.endsWith("/editor.html") && ${signedIn} === ${JSON.stringify(signedNow)}`, 15000) && !!signedNow,
       await page(`location.href`));
-    await renewalsRead();
     await go(`http://localhost:${PORT}/app/projects.html?signin=again&return=${encodeURIComponent("https://evil.example/app/editor.html?branch=x")}&api=${encodeURIComponent(`http://localhost:${PORT}/__github`)}`);
     await sleep(1500);
     record("and an address that is not this site's editor is not followed",
       await page(`location.origin === "http://localhost:${PORT}" && location.pathname.endsWith("/projects.html") && !/return=/.test(location.search) &&
         ${signedIn} === ${JSON.stringify(signedNow)}`),
       await page(`location.href`));
+    // A page left while its renewal is out: GitHub has spent the refresh token
+    // and the answer finds nobody. The next page was signed out by that; now
+    // the service worker holds the answer for it (src/host/renew-sw.js).
+    for (const remember of [true, false]) {
+      const which = remember ? "kept in the browser" : "of this tab alone";
+      const list = `http://localhost:${PORT}/app/projects.html?api=${encodeURIComponent(`http://localhost:${PORT}/__github`)}`;
+      const before = await page(`(() => { const a = { ...JSON.parse(localStorage.getItem("rrd.auth") || sessionStorage.getItem("rrd.auth")), expiresAt: Date.now() - 1000 };
+        localStorage.removeItem("rrd.auth"); sessionStorage.removeItem("rrd.auth");
+        (${remember} ? localStorage : sessionStorage).setItem("rrd.auth", JSON.stringify(a)); return a.refresh; })()`);
+      relayLate = 3000;
+      relaySpent = 0;
+      await go(list);
+      const spent = await until(() => relaySpent === 1, 15000);
+      relayLate = 0;
+      await go(list);
+      const stored = `JSON.parse((${remember} ? localStorage : sessionStorage).getItem("rrd.auth") || "null")`;
+      record(`a page left during a renewal leaves the next one signed in (a sign-in ${which})`,
+        spent && await waitFor("the renewed sign-in", `(() => { const a = ${stored}; return !!a && a.refresh !== ${JSON.stringify(before)} && a.expiresAt > Date.now() &&
+          (document.getElementById("signin").hidden || document.getElementById("tokenStep").hidden); })()`, 15000),
+        await page(`document.getElementById("signinMsg").textContent + " | spent: ${relaySpent} | signed in: " + (${stored} !== null)`));
+      record("and its answer waits nowhere once taken", await until(async () => await page(`new Promise((resolve) => {
+        const open = indexedDB.open("rrd-renewals");
+        open.onsuccess = () => { const db = open.result; const all = db.transaction("answers").objectStore("answers").count();
+          all.onsuccess = () => { db.close(); resolve(all.result === 0); }; };
+        open.onerror = () => resolve(false); })`), 5000));
+    }
     // No sign-in at all in this tab (a project's link opened in a new tab, or
     // shared): the editor's card offered only the token form. Now GitHub's
     // sign-in first, the form folded, and back to the project once signed in.

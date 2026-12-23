@@ -227,7 +227,7 @@ Get-ChildItem src/test*.mjs | ForEach-Object { node $_.FullName }   # all of the
 Each prints `N passed, 0 failed` and exits non-zero on failure. There is no
 shared test library: each file defines its own `check(name, ok, detail)` /
 `eq` / `same` helpers and a header comment saying why the suite exists. Follow
-that shape when adding one. Current state: 74 suites, 5304 assertions, no
+that shape when adding one. Current state: 74 suites, 5325 assertions, no
 network, no tokens (`test-fake-github.mjs` self-skips with a reason when there
 is no POSIX shell; `test-tex-xz.mjs` compares with the system's `xz` -- Git
 Bash has one, PowerShell's PATH usually not -- and without it runs 5 of its
@@ -519,7 +519,10 @@ the text is gone (or its file: asked to show it, the list says so at once,
 where it waited six seconds for the editor). The list is drawn again when
 the record changes, every 30 s while someone else writes; a reply being
 typed is kept by thread (`drafts`) with its cursor and the list's scroll,
-and unsent text counts for "Leave site?". A suggestion is one selection and its replacement,
+and unsent text counts for "Leave site?". A read of the record that a
+change made here overtook is dropped (`ReviewReads` in `src/tex/review.js`):
+one sent before a Resolve landed came back after it, and on github.com the
+comment was open again until the next check. A suggestion is one selection and its replacement,
 accepted as an ordinary edit in the open file (saved and synced as typing
 is), or rejected; Overleaf's keystroke-level tracked changes have no
 equivalent. On GitHub the check reads nothing more (the commit reads the

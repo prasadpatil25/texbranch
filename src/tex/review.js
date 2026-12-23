@@ -223,26 +223,61 @@ function raced(err) {
  * Apply `change` (record -> record) and commit it to `<branch>-review`; a
  * write refused for a moved ref is read again and the change applied to
  * that, up to `tries` times. A change that changes nothing makes no commit.
+ * @param {(made: {commit: string, parent: string|null, blob: string}) => void} [options.onCommit]
+ *   told of the commit once it has landed, and of the one it stands on
  * @returns {Promise<Object>} the record as it now stands
  */
-export async function updateReview(host, branch, change, { message = "review: update", tries = 4, retryDelayMs = 1000 } = {}) {
+export async function updateReview(host, branch, change, { message = "review: update", tries = 4, retryDelayMs = 1000, onCommit = () => {} } = {}) {
   for (let attempt = 1; ; attempt++) {
     if (attempt > 1 && retryDelayMs) await new Promise((r) => setTimeout(r, retryDelayMs * (attempt - 1)));
     const current = await readReview(host, branch);
     const next = normalizeReview(change(current.review));
     if (JSON.stringify(next) === JSON.stringify(current.review)) return next;
     const bytes = encoder.encode(JSON.stringify(next, null, 2) + "\n");
+    const blob = await blobId(bytes);
+    let made;
     try {
-      await host.commit({
+      made = await host.commit({
         branch: reviewRef(branch),
         message: REVIEW_MESSAGE.test(message) ? message : `review: ${message}`,
-        files: [{ path: REVIEW_FILE, bytes, id: await blobId(bytes), ...(current.blob ? { replaces: current.blob } : {}) }],
+        files: [{ path: REVIEW_FILE, bytes, id: blob, ...(current.blob ? { replaces: current.blob } : {}) }],
         parent: current.commit,
         branchExists: !!current.commit
       });
-      return next;
     } catch (err) {
       if (attempt >= tries || !raced(err)) throw err;
+      continue;
     }
+    onCommit({ commit: made.commit, parent: current.commit, blob });
+    return next;
+  }
+}
+
+/**
+ * Whether a read of the record is still news once it is back. The page reads
+ * the record when its ref moves and writes it on a click, and the two cross:
+ * a read sent before a write landed came back after it with the record as it
+ * was, and a comment just resolved was open again until the next check, up
+ * to 30 s later (seen on github.com). A read is dropped when a write of this
+ * page's landed since it was sent, or when it answers a head this page has
+ * written over: GitHub's ref reads lag its writes.
+ */
+export class ReviewReads {
+  constructor() {
+    this.writes = 0;
+    /** The heads this page's commits stand on; null, no record yet. */
+    this.behind = new Set();
+  }
+
+  /** @param {{parent: string|null}} made what updateReview()'s onCommit is told */
+  wrote({ parent }) {
+    this.writes++;
+    this.behind.add(parent);
+  }
+
+  /** Before a read is sent: a function that says, of the head it answers, whether to take it. */
+  begin() {
+    const writes = this.writes;
+    return (commit) => writes === this.writes && !this.behind.has(commit);
   }
 }

@@ -81,9 +81,21 @@ const SHELLS = ["sh", "bash", "dash"];
  * which one answered so a skipped test can say why.
  */
 export function findShell() {
+  return firstShell("command -v awk >/dev/null");
+}
+
+/**
+ * A shell that is bash, or null: for the GitHub engine's workflow, whose steps
+ * the runner gives to bash. Git's `sh` on Windows is bash; Ubuntu's is dash,
+ * which has no `export -f`.
+ */
+export function findBash() {
+  return firstShell('command -v awk >/dev/null && [ -n "$BASH_VERSION" ]');
+}
+
+function firstShell(test) {
   for (const shell of [process.env.RRD_SH, ...SHELLS].filter(Boolean)) {
-    const probe = spawnSync(shell, ["-c", "command -v awk >/dev/null && echo ok"],
-                            { encoding: "utf8" });
+    const probe = spawnSync(shell, ["-c", `${test} && echo ok`], { encoding: "utf8" });
     if (!probe.error && probe.stdout.trim() === "ok") return shell;
   }
   return null;

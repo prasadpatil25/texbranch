@@ -236,7 +236,7 @@ Tests run with Node alone:
 
 ```
 node src/test-tex-project.mjs                                        # one suite
-Get-ChildItem src/test*.mjs | ForEach-Object { node $_.FullName }    # all of them
+node tools/test-all.mjs                                               # all of them
 node tools/smoke-projects.mjs                                         # the pages, in headless Chrome
 ```
 

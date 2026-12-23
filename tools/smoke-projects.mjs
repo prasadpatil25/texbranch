@@ -1848,7 +1848,7 @@ async function branchSessionSection(branch) {
     ((await readReview(host, branch)).review.threads.find((t) => t.id === `suggestion-${RUN}`) || {}).resolved?.outcome === "accepted", REAL ? 60000 : 15000));
   await page(`[...document.querySelector("#reviewList .rv-card").querySelectorAll("button")].find((b) => b.textContent === "Resolve").click(); true`);
   record("Resolve moves the comment to Resolved", await waitFor("resolved",
-    `!document.querySelector("#reviewList .rv-card") && document.querySelector('.review-tabs [data-show="resolved"] span').textContent === "2" && document.getElementById("reviewBadge").hidden`, 15000));
+    `!document.querySelector("#reviewList .rv-card") && document.querySelector('.review-tabs [data-show="resolved"] span').textContent === "2" && document.getElementById("reviewBadge").hidden`, REAL ? 25000 : 15000));
   await click("#reviewBack");
 
   // Theirs is one comment line: a document again, for the build and for the
@@ -2038,12 +2038,23 @@ async function branchSessionSection(branch) {
     await type("clear; dd if=/dev/urandom of=/root/smoke-mounts bs=64k count=2 2>/dev/null; sync; " +
       "while :; do [ -e /proc/self/stat ] && [ -c /dev/null ] || echo \"mounts-gone-$((2+3))\"; sleep 0.02; done");
     await sleep(1500);
-    // The 128 KB written owe the machine, so "synced" is a sync that landed
-    // while the loop ran (one can start and end between two looks for it).
+    // The 128 KB written owe the machine, so this sync makes a commit, and the
+    // machine's head says it landed: "synced" alone was still the label from
+    // before the click, and on github.com the steps below ran while the
+    // upload was going out.
+    const headBefore = await page(`window.__smoke.state.machine.head`);
     await click("#sync");
-    const syncLanded = await waitFor("the sync to land", `!window.__smoke.state.syncing && document.getElementById("syncstate").textContent === "synced"`, 120000);
+    const syncLanded = await waitFor("the sync to land", `window.__smoke.state.machine.head !== ${JSON.stringify(headBefore)} &&
+      !window.__smoke.state.syncing && document.getElementById("syncstate").textContent === "synced"`, 120000);
     await sleep(1500);
-    await key("c", { ctrlKey: true });
+    // Pressed until it answers, as a person would: one that lands as a sleep
+    // ends has no program in the foreground to take it (busybox's ash has not
+    // taken the terminal back yet), and the loop ran on, holding every check
+    // after it (seen once, on a busy computer; the next Ctrl+C ended it).
+    for (let i = 0; i < 5; i++) {
+      await key("c", { ctrlKey: true });
+      if (await waitFor("the loop's end", `/machine:\\/project# *$/m.test(${grid})`, 3000)) break;
+    }
     const across = `(document.getElementById("shellView").querySelector(".sh-back").innerText + "\\n" + ${grid})`;
     record("a program running across a sync finds /proc and /dev the whole time",
       syncLanded && await waitFor("the prompt after the loop", `/machine:\\/project# *$/m.test(${grid})`, 10000) &&

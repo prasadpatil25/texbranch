@@ -10,7 +10,7 @@
 import http from "node:http";
 import {
   anchorAt, locate, addThread, reply, resolve, reopen, removeThread, renameFile, openThreads,
-  emptyReview, normalizeReview, readReview, updateReview, reviewRef, REVIEW_FILE
+  emptyReview, normalizeReview, readReview, updateReview, ReviewReads, reviewRef, REVIEW_FILE
 } from "./tex/review.js";
 import { createHost } from "./host/index.js";
 import { blobId } from "./core/objectid.js";
@@ -114,6 +114,26 @@ console.log("\nthe record on <branch>-review");
     const before = fake.snapshot(reviewRef("thesis")).head;
     await updateReview(host, "thesis", (r) => r);
     eq("a change that changes nothing makes no commit", fake.snapshot(reviewRef("thesis")).head, before);
+
+    // The page's check read the record while a comment was being resolved,
+    // came back last, and the comment was open again until the next check.
+    const reads = new ReviewReads();
+    const early = reads.begin();
+    const old = await readReview(host, "thesis");
+    let made = null;
+    await updateReview(host, "thesis", (r) => resolve(r, "t1", { by: "ana", when: "w", outcome: "resolved" }),
+      { onCommit: (m) => { made = m; reads.wrote(m); } });
+    const landed = fake.snapshot(reviewRef("thesis"));
+    eq("a write says the commit it made and the one it stands on", [made.commit, made.parent], [landed.head, old.commit]);
+    check("a read sent before a write landed is not taken after it", !early(old.commit) && !early(made.commit));
+    check("nor one sent after that still answers the head written over", !reads.begin()(old.commit));
+    check("and the head it wrote, or a newer one, is", reads.begin()(made.commit) && reads.begin()("f".repeat(40)));
+    const kept = { review: (await readReview(host, "thesis")).review, commit: made.commit, blob: made.blob };
+    check("what a write tells is what a read of it says", (await readReview(host, "thesis", { since: kept })) === kept &&
+      (await readReview(host, "thesis")).blob === made.blob);
+    let told = false;
+    await updateReview(host, "thesis", (r) => r, { onCommit: () => { told = true; } });
+    check("a change that changes nothing tells of no commit", !told);
 
     // A project named "notes-review" beside a project "notes": the review
     // read it as a record with no comments yet, and the first comment on

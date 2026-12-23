@@ -14,7 +14,7 @@
 import { StateField, StateEffect } from "@codemirror/state";
 import { Decoration, EditorView, WidgetType } from "@codemirror/view";
 import {
-  emptyReview, readReview, updateReview, addThread, reply, resolve, reopen, removeThread, renameFile,
+  emptyReview, readReview, updateReview, ReviewReads, addThread, reply, resolve, reopen, removeThread, renameFile,
   openThreads, anchorAt, locate, newId, reviewRef
 } from "../src/tex/review.js";
 import { relativeTime } from "../src/tex/projects.js";
@@ -74,7 +74,7 @@ export function initReview({ editorView, openPath, waitOpen, onOpen }) {
   // shared listing is compared with; fed: tex.js's check lists the refs
   // ("rrd-heads"), so this module asks for nothing until its ref moves.
   const st = { host: null, branch: null, me: "", review: emptyReview(), show: "open", compose: null, focus: null, loaded: false,
-               drafts: new Map(), files: null, scrolledTo: null, composeUnsent: null, read: null, fed: false };
+               drafts: new Map(), files: null, scrolledTo: null, composeUnsent: null, read: null, reads: null, fed: false };
   const extensions = [marksField, marksTheme];
   const handOver = () => document.dispatchEvent(new CustomEvent("rrd-editor-extensions", { detail: { extensions } }));
   handOver();
@@ -93,11 +93,15 @@ export function initReview({ editorView, openPath, waitOpen, onOpen }) {
   async function load() {
     if (!st.host) return;
     const { host, branch } = st;
+    const current = st.reads.begin();
     try {
       // A head that has not moved returns the record read last time, its
       // tree and file not read again.
       const read = await readReview(host, branch, { since: st.read });
       if (host !== st.host || branch !== st.branch) return;
+      // Overtaken by a change made here, or a lagging read of the ref: the
+      // next listing's head is not the one kept, and is read then.
+      if (!current(read.commit)) return;
       st.read = read;
       const { review } = read;
       const changed = JSON.stringify(review) !== JSON.stringify(st.review);
@@ -110,7 +114,14 @@ export function initReview({ editorView, openPath, waitOpen, onOpen }) {
   }
   async function change(fn, message) {
     if (!st.host) throw new Error("Open the project first.");
-    st.review = await updateReview(st.host, st.branch, fn, { message });
+    const { host, branch, reads } = st;
+    let made = null;
+    const review = await updateReview(host, branch, fn, { message, onCommit: (m) => { made = m; reads.wrote(m); } });
+    if (host !== st.host || branch !== st.branch) return;
+    // A later change of this page's already stands on this one, and is shown.
+    if (made && reads.behind.has(made.commit)) return;
+    st.review = review;
+    if (made) st.read = { review, commit: made.commit, blob: made.blob };
     render();
     mark();
   }
@@ -122,6 +133,7 @@ export function initReview({ editorView, openPath, waitOpen, onOpen }) {
     st.review = emptyReview();
     st.loaded = false;
     st.read = null;
+    st.reads = new ReviewReads();
     st.fed = false;
     st.drafts.clear();
     handOver();
@@ -138,7 +150,7 @@ export function initReview({ editorView, openPath, waitOpen, onOpen }) {
     if (!st.host || host !== st.host || branch !== st.branch || !heads) return;
     st.fed = true;
     const head = heads.get(reviewRef(branch)) ?? null;
-    if (!st.read || head !== st.read.commit) load();
+    if (!st.reads.behind.has(head) && (!st.read || head !== st.read.commit)) load();
   });
   setInterval(() => { if (document.visibilityState === "visible" && !st.fed) load(); }, POLL_MS);
   document.addEventListener("visibilitychange", () => { if (document.visibilityState === "visible" && !st.fed) load(); });

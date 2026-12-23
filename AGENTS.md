@@ -162,6 +162,7 @@ texs/             sample documents baked into the TeX image's /project;
                   like need them in place
 tools/            bridge.mjs (loopback reach into a machine), fake-github.mjs;
                   contrast.mjs (the WCAG contrast audit the smoke tests run);
+                  test-all.mjs (every suite, several at a time);
                   actions/tex-compile.yml (the GitHub engine's workflow, the
                   copy the page installs; rrd-compile.previous.yml is the
                   version before the font-scan rule, byte for byte, to copy
@@ -224,8 +225,14 @@ Every suite is a standalone file, run directly:
 
 ```
 node src/test.mjs            # one suite
-Get-ChildItem src/test*.mjs | ForEach-Object { node $_.FullName }   # all of them
+node tools/test-all.mjs      # all of them, four at a time
+node tools/test-all.mjs xref # those with a word in their name
 ```
+
+GitHub runs all of them on every pull request and on `main`, on Linux and on
+Windows, in a fresh checkout (`.github/workflows/test.yml`), after checking that
+the pages' scripts parse. The smoke tests are not run there: they need the TeX
+image.
 
 Each prints `N passed, 0 failed` and exits non-zero on failure. There is no
 shared test library: each file defines its own `check(name, ok, detail)` /

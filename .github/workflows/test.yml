@@ -1,0 +1,56 @@
+# The unit suites on every pull request and on main.
+#
+# On Linux and on Windows both: the app is developed on Windows and served from
+# Linux, and a checkout differs between them in line endings and paths. One suite
+# failed in every fresh Windows checkout, unseen, because the checkout it was
+# always run in was an older one.
+#
+# The suites need no network, no token and nothing installed. What a checkout
+# lacks (the TeX image, the samples in texs/) its suites skip with a reason. The
+# smoke tests need that image and a browser, and stay a run by hand (AGENTS.md).
+name: tests
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: tests-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  suites:
+    strategy:
+      # A failure on one system says nothing about the other: let both finish.
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    steps:
+      # Pinned by commit: a tag can be moved to other code.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 22
+
+      # The suites import src/, not the pages' own scripts, and `node --check` on
+      # a .js file with imports passes whatever is in it: a copy named .mjs does not.
+      - name: The pages' scripts parse
+        shell: bash
+        run: |
+          mkdir "$RUNNER_TEMP/parse"
+          for script in app/*.js; do
+            copy="$RUNNER_TEMP/parse/$(basename "$script" .js).mjs"
+            cp "$script" "$copy"
+            node --check "$copy"
+          done
+
+      - name: Unit suites
+        run: node tools/test-all.mjs

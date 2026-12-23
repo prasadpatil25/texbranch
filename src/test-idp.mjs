@@ -197,8 +197,10 @@ function fakeStack() {
       };
       listeners.get(port)(socket);
       socket.onData(encoder.encode(`GET ${target} HTTP/1.1\r\nHost: 10.0.2.2\r\n\r\n`));
-      // The handler is async; let it settle before reading what it wrote.
-      for (let spin = 0; spin < 50 && !chunks.length; spin++) await new Promise((r) => setImmediate(r));
+      // The handler is async and signs on another thread: wait for its answer by
+      // the clock. Fifty turns of the loop were not always enough for a signature.
+      const until = Date.now() + 5000;
+      while (!chunks.length && Date.now() < until) await new Promise((r) => setImmediate(r));
       const text = decoder.decode(Buffer.concat(chunks.map(Buffer.from)));
       const [head, ...rest] = text.split("\r\n\r\n");
       return { status: Number(head.split(" ")[1]), body: rest.join("\r\n\r\n") };

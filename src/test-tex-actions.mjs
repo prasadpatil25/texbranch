@@ -651,10 +651,10 @@ console.log("a package the copy lacks is fetched alone, not the whole tree with 
 
   // fetch_lacked and the compile step's loop, through a shell: what each
   // answer of packages.js does to the build.
-  const { findShell } = await import("../tools/fake-github.mjs");
+  const { findBash } = await import("../tools/fake-github.mjs");
   const { spawnSync } = await import("node:child_process");
-  const shell = findShell();
-  if (!shell) console.log("  SKIP  no POSIX shell here to run fetch_lacked on");
+  const shell = findBash();
+  if (!shell) console.log("  SKIP  no bash here to run fetch_lacked on");
   else {
     const fn = text.match(/\nfetch_lacked\(\) \{\n[\s\S]*?\n\}\n/)[0];
     const loop = text.slice(text.indexOf("for round in 1 2 3 4; do")).match(/^[\s\S]*?\n {2}done\n/)[0];
@@ -692,12 +692,12 @@ console.log("a build that failed on what the last build left");
 {
   // The workflow's compile_carried, run through a shell with compile_once
   // stubbed: which failures compile again from the sources alone.
-  const { findShell } = await import("../tools/fake-github.mjs");
-  const shell = findShell();
+  const { findBash } = await import("../tools/fake-github.mjs");
+  const shell = findBash();
   const fn = WORKFLOW.match(/\n( {10}compile_carried\(\) \{\n[\s\S]*?\n {10}\}\n)/)[1]
     .split("\n").map((line) => line.replace(/^ {10}/, "")).join("\n");
   if (!shell) {
-    console.log("  SKIP  no POSIX shell here to run compile_carried on");
+    console.log("  SKIP  no bash here to run compile_carried on");
   } else {
     const { mkdtempSync, writeFileSync: write, readFileSync: read, existsSync, rmSync } = await import("node:fs");
     const { tmpdir } = await import("node:os");
@@ -872,10 +872,10 @@ console.log("the preflight before the compile on the repository's copy");
      named(project, null), ["inputenc.sty", "amsmath.sty", "beamerposter.sty", "nowhere.sty", "gone.sty", "afterpercent.sty", "hidden.sty"]);
   eq("a document that loads nothing asks nothing", named({ "paper/main.tex": "\\documentclass{article}\n" }, ""), []);
 
-  const { findShell } = await import("../tools/fake-github.mjs");
-  const shell = findShell();
+  const { findBash } = await import("../tools/fake-github.mjs");
+  const shell = findBash();
   if (!shell) {
-    console.log("  SKIP  no POSIX shell here to run preflight_packages on");
+    console.log("  SKIP  no bash here to run preflight_packages on");
   } else {
     // The function under bash -e, as a run step is: node prints the names
     // it is handed, tex is a kpsewhich over the copy's files.
@@ -951,10 +951,10 @@ console.log("project/, fetched beside the restore");
     for (i++; i < lines.length && (!lines[i].trim() || /^ {10}/.test(lines[i])); i++) out.push(lines[i].replace(/^ {10}/, ""));
     return out.join("\n").trimEnd();
   };
-  const { findShell } = await import("../tools/fake-github.mjs");
-  const shell = findShell();
+  const { findBash } = await import("../tools/fake-github.mjs");
+  const shell = findBash();
   if (!shell) {
-    console.log("  SKIP  no POSIX shell here to run the fetch on");
+    console.log("  SKIP  no bash here to run the fetch on");
   } else {
     const { mkdtempSync, existsSync, readFileSync: read, rmSync } = await import("node:fs");
     const { tmpdir } = await import("node:os");

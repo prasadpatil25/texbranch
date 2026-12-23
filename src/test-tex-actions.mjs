@@ -661,7 +661,7 @@ console.log("a package the copy lacks is fetched alone, not the whole tree with 
     const build = (answers, lacks) => {
       const r = spawnSync(shell, [], { encoding: "utf8", input: [
         "set -e", 'RUNNER_TEMP=$(mktemp -d); HOME="$RUNNER_TEMP/home"; mkdir -p "$HOME/texlive-own/rrd"; : > "$HOME/texlive-own/rrd/packages.tsv"',
-        "TREE=own; COMPILER=pdflatex; known=/dev/null; : > latexmk.out 2>/dev/null || cd $RUNNER_TEMP",
+        "TREE=own; COMPILER=pdflatex; known=/dev/null",
         'cd "$RUNNER_TEMP"; : > latexmk.out; echo 0 > runs; echo 0 > asks',
         "now() { echo 5; }", 'setenv() { export "$1=$2"; }',
         `node() { local n; n=$(($(cat asks) + 1)); echo $n > asks; echo "${answers.join(" ")}" | tr ' ' '\n' | sed -n "\${n}p"; }`,

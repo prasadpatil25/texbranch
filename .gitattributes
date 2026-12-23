@@ -16,6 +16,10 @@
 *.html text
 *.css  text
 
+# The tests' samples are read byte for byte (a .aux label cut off at its line's
+# end), and a checkout with autocrlf made CRLF of the ones with no rule above.
+src/testdata/** text eol=lf
+
 # Binaries git must not touch. Normalising line endings inside a disk image or a
 # package archive corrupts it silently.
 *.img      binary

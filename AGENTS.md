@@ -22,6 +22,9 @@ src/host/         adapter.js (the Host contract + capabilities), github.js,
                   gitlab.js, forgejo.js, device-flow.js (GitHub's device
                   sign-in, for the bridge and the page alike), signin.js
                   (the relay signin.json names for the page's hostname),
+                  session.js (renewing a sign-in that expires, across tabs),
+                  exchange.js + renew-sw.js (the renewal's request, made by a
+                  service worker so it outlives the page),
                   index.js (createHost); each host also shares: sharing(),
                   invite(), removeAccess(), invitationsToMe() (GitHub's)
 src/device/       the five-operation device contract + memory.js and nbd.js;
@@ -227,7 +230,7 @@ Get-ChildItem src/test*.mjs | ForEach-Object { node $_.FullName }   # all of the
 Each prints `N passed, 0 failed` and exits non-zero on failure. There is no
 shared test library: each file defines its own `check(name, ok, detail)` /
 `eq` / `same` helpers and a header comment saying why the suite exists. Follow
-that shape when adding one. Current state: 74 suites, 5325 assertions, no
+that shape when adding one. Current state: 75 suites, 5353 assertions, no
 network, no tokens (`test-fake-github.mjs` self-skips with a reason when there
 is no POSIX shell; `test-tex-xz.mjs` compares with the system's `xz` -- Git
 Bash has one, PowerShell's PATH usually not -- and without it runs 5 of its
@@ -2027,7 +2030,22 @@ BroadcastChannel, `rrd-auth`): a renewal is announced and the other tabs
 keep the newer pair of the same account in their own store, and a tab
 whose refresh token is refused asks the others for theirs (400 ms) before
 giving up -- the question carries no access token, and only a newer pair
-of the same account answers it. **A sign-in that is over is said once, with
+of the same account answers it. **A page left during its renewal took the
+new pair with it**: GitHub spends the refresh token when it reads the
+request, the answer came to nobody, and the next page was signed out (the
+smoke test used to wait for every renewal before leaving a page). So a
+service worker makes the request (`src/host/renew-sw.js`, its logic in
+`src/host/exchange.js`; scoped to `src/host/`, so it controls no page) and
+keeps the answer under the refresh token that bought it until a page says
+it has stored it: the next page asks with the spent token it finds and gets
+that answer, GitHub asked once. A sign-in kept in the browser waits in
+IndexedDB (`rrd-renewals`, emptied by signing out), a tab's own only in the
+worker's memory, never on disk. Without service workers the page asks the
+relay itself, as before. **Only GitHub's refusal ends a sign-in**: an answer
+that carries no `error` of its own (the relay's 502 page) or a 429 said
+nothing about the refresh token and signed the person out all the same; it
+is a failed request now, tried again with the next.
+**A sign-in that is over is said once, with
 the way back**: the renewal's `signedOut` error (refused, past six months,
 gone from the browser) makes tex.js say it in a bar above the editor
 (`signedOutNow()`, "Sign in again"; both pages) and tell the editor page,

@@ -47,7 +47,7 @@ on any device.
 | What runs | Native TeX Live 2026 on GitHub's runner, with latexmk | BusyTeX (TeX Live 2026 compiled to WebAssembly) in your browser | A 32-bit Linux VM in the tab, with TeX Live 2026 |
 | Compilers | pdfLaTeX, XeLaTeX, LuaLaTeX; BibTeX and biber | pdfLaTeX, XeLaTeX, LuaLaTeX; BibTeX and biber | pdfLaTeX, LaTeX (DVI), and XeLaTeX and LuaLaTeX when installed; BibTeX |
 | Packages | All of TeX Live | Most of TeX Live; what is missing is fetched from a TeX Live mirror and unpacked in the page, before the compile or while TeX runs | Most of TeX Live; missing packages installed with `tlmgr` from the same mirror |
-| Speed (measured) | First build in a repository about 4 min; then 15-25 s from click to PDF | A small document in 1-2 s; a 38-page thesis in 45 s, then 15 s | Seconds for a small document; minutes a pass for a large one |
+| Speed (measured) | First build in a repository about 4 min; then 15-25 s from click to PDF | A small document in 1-2 s; a 38-page thesis in 30-50 s, then 15 s after an edit | Seconds for a small document; minutes a pass for a large one |
 | Needs | A GitHub repository; Actions minutes for a private one | About 340 MB downloaded once, then kept by the browser | Nothing beyond the page; it starts when needed |
 | Best for | Big documents, everything in TeX Live | Fast edit-compile loops, working from a weak connection | A terminal, installing packages, tools the others lack |
 

@@ -24,6 +24,14 @@
 // the tabs also talk (`signinPeers()`, a BroadcastChannel): a tab that
 // renews says so and the others keep the new pair, and a tab whose refresh
 // token is refused asks the others for theirs before giving up.
+//
+// The request itself is a service worker's (src/host/exchange.js), so that a
+// page left before the answer came does not take the new pair with it. And
+// only GitHub's refusal ends a sign-in: an answer that is not one (a 502, a
+// rate limit's page) said nothing about the refresh token, and used to sign
+// the person out all the same.
+
+import { askRelay, renewalWorker } from "./exchange.js";
 
 export const RENEW_LOCK = "rrd-auth-renew";
 
@@ -133,9 +141,10 @@ export function appFields(answer, now = Date.now(), app = false) {
  * tabs and a refused one asks them first.
  * @param {{signin: {relay: string, app: {clientId: string}}, stores: object,
  *          readAuth: Function, writeAuth: Function, fetchImpl?: Function, locks?: object,
- *          now?: Function, peers?: object}} options
+ *          now?: Function, peers?: object, worker?: object}} options
  */
-export function githubAppRenewer({ signin, stores, readAuth, writeAuth, fetchImpl, locks, now = () => Date.now(), peers = null }) {
+export function githubAppRenewer({ signin, stores, readAuth, writeAuth, fetchImpl, locks, now = () => Date.now(), peers = null,
+                                   worker = renewalWorker() }) {
   const doFetch = fetchImpl || ((...args) => globalThis.fetch(...args));
   const lockManager = locks !== undefined ? locks : (globalThis.navigator && globalThis.navigator.locks) || null;
   return ({ token, force = false } = {}) => {
@@ -155,17 +164,25 @@ export function githubAppRenewer({ signin, stores, readAuth, writeAuth, fetchImp
       const client = stored.app ? signin && signin.app && signin.app.clientId : signin && signin.clientId;
       if (!client) throw signedOut("This site cannot renew the GitHub sign-in: sign in again.");
       const exchange = async (refresh) => {
-        const response = await doFetch(`${signin.relay}/login/oauth/access_token`, {
-          method: "POST",
-          headers: { "Content-Type": "application/x-www-form-urlencoded", Accept: "application/json" },
-          body: new URLSearchParams({ client_id: client, grant_type: "refresh_token", refresh_token: refresh }).toString()
-        });
-        const answer = await response.json().catch(() => ({}));
-        return { answer, refused: answer.error || `HTTP ${response.status}` };
+        const request = { url: `${signin.relay}/login/oauth/access_token`, client, refresh, keep: stored.remember === true };
+        const { status, answer, at } = await worker.exchange(request) || await askRelay(request, doFetch, now);
+        if (!answer.access_token && (!answer.error || status === 429)) {
+          throw new Error(`The GitHub sign-in could not be renewed just now (HTTP ${status}). It is tried again with the next request.`);
+        }
+        return { answer, at };
       };
-      let { answer, refused } = await exchange(stored.refresh);
+      /** The new pair in the browser's keeping; then the worker need not hold it. */
+      const store = (from, { answer, at }) => {
+        const next = { ...from, token: answer.access_token, ...appFields(answer, at, from.app === true) };
+        if (!next.refreshExpiresAt) next.refreshExpiresAt = from.refreshExpiresAt;
+        writeAuth(stores, next);
+        worker.taken(from.refresh);
+        if (peers) peers.announce(next);
+        return next;
+      };
       let base = stored;
-      if (!answer.access_token && peers) {
+      let got = await exchange(base.refresh);
+      if (!got.answer.access_token && peers) {
         // Spent by another tab, which kept the new pair in its own storage.
         const theirs = await peers.ask(stored);
         if (theirs) {
@@ -173,16 +190,19 @@ export function githubAppRenewer({ signin, stores, readAuth, writeAuth, fetchImp
             expiresAt: theirs.expiresAt, refreshExpiresAt: theirs.refreshExpiresAt || stored.refreshExpiresAt };
           writeAuth(stores, base);
           if (base.expiresAt > now() + STILL_GOOD_MS) return { token: base.token, expiresAt: base.expiresAt };
-          ({ answer, refused } = await exchange(base.refresh));
+          got = await exchange(base.refresh);
         }
       }
-      if (!answer.access_token) {
-        throw signedOut("Your GitHub sign-in could not be renewed: GitHub no longer accepts it. Sign in again.", refused);
+      const refused = () => signedOut("Your GitHub sign-in could not be renewed: GitHub no longer accepts it. Sign in again.", got.answer.error);
+      if (!got.answer.access_token) throw refused();
+      let next = store(base, got);
+      // An answer that waited for a page longer than its token lives (the
+      // browser closed on it yesterday): its refresh token is still good.
+      if (got.answer.refresh_token && next.expiresAt <= now()) {
+        got = await exchange(next.refresh);
+        if (!got.answer.access_token) throw refused();
+        next = store(next, got);
       }
-      const next = { ...base, token: answer.access_token, ...appFields(answer, now(), base.app === true) };
-      if (!next.refreshExpiresAt) next.refreshExpiresAt = base.refreshExpiresAt;
-      writeAuth(stores, next);
-      if (peers) peers.announce(next);
       return { token: next.token, expiresAt: next.expiresAt };
     };
     return lockManager && lockManager.request ? lockManager.request(RENEW_LOCK, run) : run();

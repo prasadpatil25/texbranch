@@ -1269,6 +1269,20 @@ async function run() {
     console.log(`      ${JSON.stringify(etsii)}`);
     record("spanish.ldf came from the machine's mirror", etsii.fromTree.includes("spanish.ldf"), JSON.stringify(etsii.fromTree));
     record("and babel knows the option", !etsii.errors.some((e) => /Unknown option 'spanish'/.test(e)), JSON.stringify(etsii.errors));
+    // The next compile, after an edit: what README.md says of a thesis is these two times.
+    await page(`(async () => {
+      const text = new TextDecoder().decode(await __smoke.texFiles.read(__smoke.guestRun, __smoke.state.emulator, { path: "etsii.tex" }));
+      const edited = text.replace("\\\\end{document}", "Smoke edit of the thesis.\\n\\\\end{document}");
+      await __smoke.texFiles.apply(__smoke.guestRun, __smoke.state.emulator, { writes: [{ path: "etsii.tex", bytes: new TextEncoder().encode(edited) }] });
+      await __smoke.refreshFiles();
+      return edited !== text;
+    })()`);
+    const etsiiAgain = await timed("BusyTeX pdfLaTeX compile of the ETSII template after an edit: click to result",
+      `__smoke.state.lastResult = null; document.getElementById("compile").click()`,
+      `!__smoke.state.compiling && !!__smoke.state.lastResult && __smoke.state.lastResult.job === "etsii"`, 20 * MIN);
+    await noteEngine();
+    await noteBusy();
+    record("and again after an edit", etsiiAgain === true && await page(`!!__smoke.state.lastResult.pdf`), String(etsiiAgain));
 
     if (ETSII_MACHINE) {
       // The same thesis on the machine, as a user's branch compiled it, from

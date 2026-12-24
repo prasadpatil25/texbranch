@@ -64,6 +64,92 @@ import { readDiskFile, writeDiskFile, scriptOutput, quote } from "./files.js";
 import { gunzip } from "./archive.js";
 import { MAX_LINE_BYTES } from "../guest/runner.js";
 
+/**
+ * What a preamble does to the PDF rather than to TeX's memory, held back while
+ * it is dumped and done by the run that loads the format, where the body
+ * starts (mylatexformat's own list for \openout, \MYLATEX@opens). TeX that the
+ * dump reads before the preamble, in the tab (busytex-format.js) and on the
+ * machine (buildFormat()); both parts wait for the package they are about.
+ *
+ * pgf writes a shading into the PDF the moment it is declared, and TikZ's
+ * fadings library and tcolorbox's skins declare twelve. A format keeps their
+ * numbers and not what they number, and pdfTeX crashes at the first one used:
+ * on the machine that was exit code 139, a PDF of 208 bytes, no error in the
+ * log. A fading is a box, which a format does keep, but one that is only a
+ * held shading waits with it. A shading with colours of its user's own ([...]
+ * in its declaration) is made when it is used, and is left alone.
+ *
+ * What a declaration comes to can change between the two moments: a colour or
+ * a length redefined later in the preamble. So each is worked out where it
+ * was declared and again where it is made, and any difference is an error,
+ * which both engines answer by running without the format.
+ *
+ * pdfcol's colour stacks, which a breakable tcolorbox sets its text's colour
+ * with: pdfTeX numbers them from 1 in every run and a format keeps the number
+ * alone, "unknown color stack number 1" at the first use. Each is opened
+ * again, and must get the number it had: with another package's stack before
+ * it, that stack's own number would now be this one's, with nothing said.
+ */
+export const HOLD = String.raw`\makeatletter
+\def\rrd@hold#1{\g@addto@macro\MYLATEX@opens{#1}}
+\def\rrd@ifempty#1{\if\relax\detokenize{#1}\relax\expandafter\@firstoftwo\else\expandafter\@secondoftwo\fi}
+\def\rrd@changed{\errmessage{The preamble's format cannot be used: something in it changed after it was declared}}
+\def\rrd@shading#1#2#3{\begingroup#1\endgroup
+  \global\expandafter\let\csname rrd@held@#2\endcsname\rrd@now
+  \rrd@hold{\rrd@make{#1}{#2}{#3}}}
+\def\rrd@make#1#2#3{\begingroup#1\endgroup
+  \expandafter\ifx\csname rrd@held@#2\endcsname\rrd@now\else\rrd@changed\fi#3}
+\def\rrd@colours{\pgf@shading@device|\pgf@pdfparseddomain|\pgf@pdfparsedfunction|}
+\def\rrd@length#1#2{\pgf@parsefunc{#2}\pgfmathparse{#1}\xdef\rrd@now{\rrd@colours\pgfmathresult}}
+\def\rrd@centre#1#2{\pgf@parsefunc{#2}\pgf@process{#1}\xdef\rrd@now{\rrd@colours\the\pgf@x,\the\pgf@y}}
+\def\rrd@function#1#2#3#4{\pgf@process{#1}\edef\rrd@from{\the\pgf@x,\the\pgf@y}\pgf@process{#2}%
+  \edef\rrd@to{\the\pgf@x,\the\pgf@y}#3\xdef\rrd@now{\pgf@shading@device|\rrd@from|\rrd@to|#4}}
+\def\rrd@rest{\rrd@stop\pgfuseshading{}}
+\long\def\rrd@simple#1\pgfuseshading#2#3\rrd@end{\def\rrd@tail{#3}\rrd@ifempty{#1}%
+  {\ifx\rrd@tail\rrd@rest\ifcsname rrd@held@#2\endcsname\rrd@simpletrue\fi\fi}{}}
+\newif\ifrrd@simple
+\def\rrd@pgf{%
+  \let\rrd@horizontal\pgf@declarehorizontalshading
+  \let\rrd@vertical\pgf@declareverticalshading
+  \let\rrd@radial\pgf@declareradialshading
+  \let\rrd@functional\pgf@declarefunctionalshading
+  \let\rrd@fading\pgfdeclarefading
+  \rrd@hold{%
+    \let\pgf@declarehorizontalshading\rrd@horizontal
+    \let\pgf@declareverticalshading\rrd@vertical
+    \let\pgf@declareradialshading\rrd@radial
+    \let\pgf@declarefunctionalshading\rrd@functional
+    \let\pgfdeclarefading\rrd@fading}%
+  \def\pgf@declarehorizontalshading[##1]##2##3##4{\rrd@ifempty{##1}%
+    {\rrd@shading{\rrd@length{##3}{##4}}{##2}{\pgfdeclarehorizontalshading{##2}{##3}{##4}}}%
+    {\rrd@horizontal[##1]{##2}{##3}{##4}}}%
+  \def\pgf@declareverticalshading[##1]##2##3##4{\rrd@ifempty{##1}%
+    {\rrd@shading{\rrd@length{##3}{##4}}{##2}{\pgfdeclareverticalshading{##2}{##3}{##4}}}%
+    {\rrd@vertical[##1]{##2}{##3}{##4}}}%
+  \def\pgf@declareradialshading[##1]##2##3##4{\rrd@ifempty{##1}%
+    {\rrd@shading{\rrd@centre{##3}{##4}}{##2}{\pgfdeclareradialshading{##2}{##3}{##4}}}%
+    {\rrd@radial[##1]{##2}{##3}{##4}}}%
+  \def\pgf@declarefunctionalshading[##1]##2##3##4##5##6{\rrd@ifempty{##1}%
+    {\rrd@shading{\rrd@function{##3}{##4}{##5}{##6}}{##2}{\pgfdeclarefunctionalshading{##2}{##3}{##4}{##5}{##6}}}%
+    {\rrd@functional[##1]{##2}{##3}{##4}{##5}{##6}}}%
+  \long\def\pgfdeclarefading##1##2{\rrd@simplefalse
+    \rrd@simple##2\rrd@stop\pgfuseshading{}\rrd@end
+    \ifrrd@simple\rrd@hold{\pgfdeclarefading{##1}{##2}}\else\rrd@fading{##1}{##2}\fi}}
+\def\rrd@pdfcol{%
+  \let\rrd@stack\pdfcolInitStack
+  \rrd@hold{\let\pdfcolInitStack\rrd@stack}%
+  \def\pdfcolInitStack##1{\rrd@stack{##1}\rrd@hold{\rrd@again{##1}}}}
+\def\rrd@again#1{%
+  \expandafter\let\expandafter\rrd@number\csname pdfcol@Stack@#1\endcsname
+  \global\expandafter\let\csname pdfcol@Stack@#1\endcsname\relax
+  \pdfcolInitStack{#1}%
+  \ifnum\rrd@number=\csname pdfcol@Stack@#1\endcsname\else\rrd@changed\fi}
+\AddToHook{package/pgfcore/after}{\rrd@pgf}
+\AddToHook{package/pdfcol/after}{\rrd@pdfcol}
+\makeatother
+`;
+const HOLD_FILE = "hold.tex";
+
 /** Where formats live inside the chroot, and its tmpfs's mountpoint. */
 export const FORMAT_ROOT = "run";
 const FORMAT_SUBDIR = "rrd-fmt";
@@ -198,7 +284,8 @@ export async function ensureFormatDir(run, { mountpoint = MOUNTPOINT } = {}) {
  * `<name>.fmt.gz` for the browser to keep (compressedFormat()); a dump that
  * is somehow not gzip is stored as it is, with no `.gz`. The recorder list
  * gets the engine and the base format as two more inputs, so a kept format
- * is also checked against those.
+ * is also checked against those. HOLD is read first and is in neither list:
+ * it is this file's, not the document's, and gone with the tmpfs.
  *
  * @param {Function} run the runner the dump itself uses (stoppable or not)
  * @param {Object} emulator the 9p side, for reading the recorder list
@@ -215,10 +302,13 @@ export async function buildFormat(run, emulator, {
   if (!await ensureFormatDir(cleanup, { mountpoint })) return { ok: false, ms: Date.now() - started };
   const base = FORMAT_ENGINES[compiler];
   const temp = `${name}-partial`;
+  await writeDiskFile(cleanup, emulator, {
+    path: `${FORMAT_ROOT}/${FORMAT_SUBDIR}/${HOLD_FILE}`, bytes: new TextEncoder().encode(HOLD), mountpoint
+  });
   const dumped = await inside(
     run,
     `cd /project && rm -f ${FORMAT_DIR}/${temp}.* && ${compiler} -ini -interaction=nonstopmode -recorder ` +
-    `-jobname=${temp} -output-directory=${FORMAT_DIR} '&${base}' mylatexformat.ltx ${job}.tex > /dev/null && ` +
+    `-jobname=${temp} -output-directory=${FORMAT_DIR} '&${base}' '\\input' ${FORMAT_DIR}/${HOLD_FILE} '\\input' mylatexformat.ltx ${job}.tex > /dev/null && ` +
     `cd ${FORMAT_DIR} && test -s ${temp}.fmt && ` +
     `{ gunzip -c ${temp}.fmt > ${name}.fmt 2>/dev/null && mv ${temp}.fmt ${name}.fmt.gz || mv ${temp}.fmt ${name}.fmt; } && ` +
     `{ grep '^INPUT ' ${temp}.fls; echo "INPUT $(kpsewhich -engine=pdftex ${base}.fmt)"; ` +
@@ -237,7 +327,7 @@ export async function buildFormat(run, emulator, {
     );
     // Not the document itself (header): its preamble is compared as text.
     inputs = localInputs(fls).filter((path) => path !== `${job}.tex`);
-    files = dumpInputs(fls).filter((path) => path !== `${job}.tex`);
+    files = dumpInputs(fls).filter((path) => path !== `${job}.tex` && path !== `${FORMAT_DIR}/${HOLD_FILE}`);
   } catch {
     // Without the list the format cannot be checked against its inputs; it is
     // not used.

@@ -960,6 +960,47 @@ async function run() {
       return true;
     })()`);
 
+    // tcolorbox's preamble puts shadings into the PDF while it is read, and
+    // opens a colour stack: neither is in a format, so each is held back from
+    // the dump (HOLD, src/tex/preamble.js). The edit uses what the format was
+    // never checked on, and must give what a compile from scratch gives.
+    console.log("\na tcolorbox preamble loaded ready-made (BusyTeX pdfLaTeX)");
+    const boxHead = "\\documentclass{article}\n\\usepackage[most]{tcolorbox}\n\\begin{document}\n";
+    const boxEdit = "\\begin{tcolorbox}[breakable,enhanced,title=T]\\color{blue}Text\\end{tcolorbox}\n" +
+      "\\begin{tcolorbox}[enhanced,underlay vignette={size=3mm}]Vignette\\end{tcolorbox}\n" +
+      "\\tikz \\fill[blue,path fading=east] (0,0) rectangle (4,1);\n";
+    const writeBox = (body) => page(`(async () => {
+      await __smoke.texFiles.write(__smoke.guestRun, __smoke.state.emulator, { path: "tcbox.tex", bytes: new TextEncoder().encode(${JSON.stringify(boxHead)} + ${JSON.stringify(body)} + "\\n\\\\end{document}\\n") });
+      await __smoke.refreshFiles();
+      __smoke.setMain("tcbox.tex", { remember: false });
+      return true;
+    })()`);
+    const boxShown = `!__smoke.state.compiling && __smoke.state.lastResult && __smoke.state.lastResult.backend === "busytex" && __smoke.state.lastResult.job === "tcbox"`;
+    await writeBox("Plain.");
+    const boxBefore = (await logLines()).length;
+    await timed("BusyTeX compile with tcolorbox, its preamble read: click to result", `__smoke.state.lastResult = null; document.getElementById("compile").click()`, boxShown, 20 * MIN);
+    await waitFor("the tcolorbox preamble made a format",
+      `[...document.querySelectorAll("#log > div")].slice(${boxBefore}).some((d) => /the preamble is loaded ready-made from now on/.test(d.textContent))`, MIN).catch(() => {});
+    record("a tcolorbox preamble is checked and loaded ready-made",
+      (await logLines()).slice(boxBefore).some((l) => /the preamble is loaded ready-made from now on/.test(l)), (await logLines()).slice(boxBefore).slice(-3).join(" / "));
+    await writeBox(boxEdit);
+    await timed("BusyTeX compile with tcolorbox, its preamble loaded: click to result", `__smoke.state.lastResult = null; document.getElementById("compile").click()`, boxShown, 20 * MIN);
+    await page(`window.__box = __smoke.state.lastResult; true`);
+    await page(`__smoke.state.lastResult = null; document.getElementById("cleanCompile").click()`);
+    await waitFor("the tcolorbox document from scratch", boxShown, 5 * MIN);
+    const boxed = await page(`(async () => { const { samePdf } = await import("/src/tex/busytex-format.js"); const a = window.__box, b = __smoke.state.lastResult;
+      const loaded = (r) => (r.rawLog || "").includes("--fmt /tmp/rrd-format/");
+      return { errors: [a, b].map((r) => r.log.errors.length), loaded: [a, b].map(loaded), same: await samePdf(a.pdf, b.pdf) }; })()`);
+    record("a box, a vignette and a fading come out as they do from scratch",
+      JSON.stringify(boxed) === JSON.stringify({ errors: [0, 0], loaded: [true, false], same: true }), JSON.stringify(boxed));
+    await page(`(async () => {
+      await __smoke.texFiles.remove(__smoke.guestRun, { path: "tcbox.tex" });
+      for (const out of ["tcbox.pdf", "tcbox.log", "tcbox.aux", "tcbox.synctex.gz"]) await __smoke.texFiles.remove(__smoke.guestRun, { path: out }).catch(() => {});
+      __smoke.setMain("main.tex", { remember: false });
+      await __smoke.refreshFiles();
+      return true;
+    })()`);
+
     // An argument never closed: TeX reports it where the file ended, and
     // pdfTeX writes no PDF at all. The page reads the file (not the open one,
     // so from the disk) and places the error at the brace, saying why there

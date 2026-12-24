@@ -348,6 +348,8 @@ export async function compile(run, emulator, {
   // count: one pass is the usual answer when the last compile's files were
   // already right, and the count alone read as if only one ever ran.
   let stopped = "ceiling";
+  // Whether the last pass ended in a crash, half-way through its PDF.
+  let broken = false;
 
   for (let pass = 1; pass <= maxPasses; pass++) {
     rerun = false;
@@ -368,13 +370,16 @@ export async function compile(run, emulator, {
     // that is not installed: everything the dump read was on the disk, so the
     // missing one is the body's, the install loop below is its answer, and
     // the whole pass this spent without the format failed the same way.
+    // A crash is a failure too, though its log only stops: a shading a format
+    // had lost ended pdfTeX with a segmentation fault, and read by its errors
+    // alone the pass was clean, its PDF of 208 bytes the compile's.
     if (preamble) {
       formatOutcome.used = true;
-      if (log.errors.length && !log.missingFiles.length) {
+      if ((log.errors.length || crashed(result.code)) && !log.missingFiles.length) {
         preamble = null;
         result = await runPass();
         log = await readLog();
-        if (!log.errors.length) {
+        if (!log.errors.length && !crashed(result.code)) {
           formatOutcome.rejected = true;
           onStep({ type: "format-rejected", pass, format });
         }
@@ -397,6 +402,13 @@ export async function compile(run, emulator, {
       attempts++;
       result = await runPass();
       log = await readLog();
+    }
+
+    // A crash of the engine's own is an error like any other, and the PDF it
+    // was writing is not one (below).
+    broken = crashed(result.code);
+    if (broken && !log.errors.length) {
+      log.errors.push({ message: `${engine} crashed (exit code ${result.code})`, file: null, line: null, excerpt: "" });
     }
 
     const ms = Date.now() - passStarted;
@@ -543,7 +555,7 @@ export async function compile(run, emulator, {
   let pdf = null;
   let dvi = null;
   let convert = null;
-  const stale = !await written(run, artifact, before.signature);
+  const stale = broken || !await written(run, artifact, before.signature);
   const targets = !log.errors.length ? xrefTargets(await projectSources(), job) : [];
   const wanted = [
     ...(stale ? [] : [artifact, `${job}.synctex.gz`]),
@@ -667,6 +679,9 @@ export async function compile(run, emulator, {
     totalMs
   };
 }
+
+/** Whether an exit code is a signal's: 128 and its number, 139 a segmentation fault. */
+const crashed = (code) => code > 128;
 
 /**
  * Passes shorter than this are not digested (compile()'s `digestAfterMs`,

@@ -3,7 +3,7 @@
 // A format is a copy of what the preamble left in TeX's memory, and not all
 // of a preamble is in TeX's memory. The journal sample's fails every run
 // that loads it, the thesis's sets another number of pages without a word,
-// tcolorbox's loses PDF objects. So busytex-format.js uses none it has not
+// one that puts a form in the PDF crashes the engine. So busytex-format.js uses none it has not
 // checked on the very document, and this suite plays both sides over a fake
 // filesystem: formats that are used, and every way one must not be.
 //
@@ -11,6 +11,7 @@
 
 import { deflateSync } from "node:zlib";
 import { TabFormats, samePdf, pdfObjects, FORMAT_FOLDER } from "./tex/busytex-format.js";
+import { HOLD } from "./tex/preamble.js";
 import { shapeRuns } from "./tex/busytex-runs.js";
 
 let passed = 0;
@@ -75,21 +76,27 @@ const STOCK = "/texlive/pdflatex.fmt";
 const COMMAND = ["pdflatex", "-synctex=1", "--interaction=nonstopmode", "--fmt", STOCK, "main.tex"];
 
 /** An engine: each run takes time on `clock`, the preamble 1000 ms of it when it is read. */
-function engine({ runMs = 200, preambleMs = 1000, dumps = true, broken = () => "", other = false } = {}) {
+function engine({ runMs = 200, preambleMs = 1000, dumps = true, broken = () => "", other = false, crashes = () => false } = {}) {
   const FS = new FakeFs();
-  const Module = { FS, HEAPU8: new Uint8Array(16) };
+  let Module = { FS, HEAPU8: new Uint8Array(16) };
   const e = { FS, clock: 0, ran: [] };
   const pipeline = {
     project_dir: ROOT, mem_header_size: 8, Module: Promise.resolve(Module), error_messages_fatal: [],
     _run_cmd(M, fs, cmd, errors, verbose, logPath, blg, auxPath, bbl, header, logs) {
       const fmt = cmd[cmd.indexOf("--fmt") + 1];
       if (cmd.includes("-ini")) {
+        e.dumped = { cmd: cmd.join(" "), hold: fs.readFile(`${FORMAT_FOLDER}/hold.tex`, { encoding: "utf8" }) };
         e.ran.push("dump"); e.clock += preambleMs;
         if (dumps) fs.writeFile(`${FORMAT_FOLDER}/main.fmt`, "format");
         fs.writeFile(`${FORMAT_FOLDER}/main.fls`, `INPUT ${ROOT}/main.tex\nINPUT ${ROOT}/macros.sty\nINPUT /texlive/article.cls\n`);
         return { exit_code: 0, log: "" };
       }
       const loaded = fmt !== STOCK;
+      // An engine that has crashed fails its next run too, whatever it is.
+      if (M.dead || crashes(loaded, fs.readFile(`${ROOT}/main.tex`, { encoding: "utf8" }))) {
+        e.ran.push(M.dead ? "dead" : "crash"); M.dead = true;
+        throw new Error("memory access out of bounds");
+      }
       e.ran.push(loaded ? "format" : "stock"); e.clock += runMs + (loaded ? 0 : preambleMs);
       const source = fs.readFile(`${ROOT}/main.tex`, { encoding: "utf8" });
       const error = source.includes("\\oops") ? "! Undefined control sequence.\n" : loaded ? broken(source) : "";
@@ -98,8 +105,18 @@ function engine({ runMs = 200, preambleMs = 1000, dumps = true, broken = () => "
       const log = `${error}Output written on main.pdf (1 page, 10 bytes).`;
       logs.push({ cmd: cmd.join(" "), log });
       return { exit_code: 0, log };
+    },
+    preload_data_packages_js: ["texlive-extra.js"], env: { A: 1 },
+    async reload_module(env, dir, packs) { e.ran.push(`new engine: ${env.A} ${dir} ${packs}`); return (Module = { FS, HEAPU8: new Uint8Array(16) }); },
+    // The pipeline's own: the sources written, the engine run until it settles.
+    async compile(files) {
+      const M = await this.Module;
+      for (const file of files) FS.writeFile(`${ROOT}/${file.path}`, file.contents);
+      for (let i = 0; i < 2; i++) this._run_cmd(M, FS, COMMAND, [], "silent", "main.log", "main.blg", "main.aux", "main.bbl", new Uint8Array(8), e.logs);
+      return { pdf: FS.readFile(`${ROOT}/main.pdf`), exit_code: 0 };
     }
   };
+  e.pipeline = pipeline;
   const formats = new TabFormats({ now: () => e.clock });
   const real = globalThis.performance.now;
   const runs = shapeRuns(pipeline, { formats });
@@ -116,6 +133,8 @@ function engine({ runMs = 200, preambleMs = 1000, dumps = true, broken = () => "
   e.compile = (...text) => { e.write(...text); e.ran.length = 0; runs.reset(); e.run(); e.run(); return e.ran.join(" "); };
   e.prepare = () => { e.ran.length = 0; performance.now = () => e.clock; return runs.prepare().finally(() => { performance.now = real; }); };
   e.runs = runs;
+  // A whole compile, as the worker is asked for one.
+  e.whole = (files) => { performance.now = () => e.clock; return pipeline.compile(files).finally(() => { performance.now = real; }); };
   return e;
 }
 
@@ -125,6 +144,8 @@ console.log("a format is made after a compile, checked, and loaded by the next o
   eq("the first compile reads the preamble", e.compile("one").includes("format"), false);
   const made = await e.prepare();
   eq("the preamble is dumped and the last run made again with it", [made.state, e.ran.join(" "), made.saves], ["ready", "dump format", 1000]);
+  check("after what a format cannot keep has been held back", e.dumped.hold === HOLD &&
+    e.dumped.cmd.includes(`&${STOCK.replace(".fmt", "")} \\input ${FORMAT_FOLDER}/hold.tex \\input mylatexformat.ltx main.tex`), e.dumped.cmd);
   eq("the PDF the compile left is left as it was", D.decode(e.FS.readFile(`${ROOT}/main.pdf`)).includes("/F72"), false);
   check("an edit of the body compiles with it", /^format( format)?$/.test(e.compile("two")), e.ran.join(" "));
   eq("made once: the next idle moment has nothing to do", [(await e.prepare()).state, e.ran.length], ["skipped", 0]);
@@ -176,6 +197,40 @@ for (const [name, options] of [
   e.write("\\oops"); e.ran.length = 0; e.runs.reset();
   const result = e.run();
   check("an error of the document's own is shown, and the format kept", /^! Undefined/m.test(result.log) && e.formats.current !== null, e.ran.join(" "));
+}
+
+console.log("an engine that crashes on what a format lost is replaced, and nobody sees it");
+{
+  // The live site's: the trial crashed, the preamble was not refused, and the
+  // compile after it ran on the crashed engine and failed.
+  const e = engine({ crashes: (loaded) => loaded });
+  e.compile("one");
+  const got = await e.prepare();
+  eq("a trial that crashes refuses the preamble and takes a new engine", [got.state, got.crashed, e.ran],
+     ["refused", true, ["dump", "crash", "new engine: 1 /project texlive-extra.js"]]);
+  const M = await e.pipeline.Module;
+  check("which the next compile runs on", !M.dead);
+  e.compile("two");
+  eq("and the preamble is not tried again", [(await e.prepare()).state, e.ran.length], ["skipped", 0]);
+}
+const source = (body) => [{ path: "main.tex", contents: `\\documentclass{article}\\usepackage{macros}\n\\begin{document}\n${body}\n\\end{document}` },
+                          { path: "macros.sty", contents: "one" }];
+{
+  const e = engine({ crashes: (loaded, text) => loaded && text.includes("shading") });
+  await e.whole(source("one"));
+  eq("a format that worked on one body", (await e.prepare()).state, "ready");
+  e.ran.length = 0;
+  const result = await e.whole(source("a shading"));
+  eq("and crashes on the next: the same compile again, on a new engine, from the sources", e.ran.slice(0, 3),
+     ["crash", "new engine: 1 /project texlive-extra.js", "stock"]);
+  eq("whose answer is the compile's, knowing its own files from what it wrote", [!!result.pdf, Object.keys(result.generated)], [true, ["main.aux"]]);
+  eq("and the format is dropped", e.formats.current, null);
+}
+{
+  const e = engine({ crashes: (loaded, text) => text.includes("bad") });
+  let error = null;
+  try { await e.whole(source("bad")); } catch (err) { error = err; }
+  eq("a crash with no format loaded is the engine's own, and is said", [error && error.message, e.ran], ["memory access out of bounds", ["crash"]]);
 }
 
 console.log("and none is made where it would not help");

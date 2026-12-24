@@ -15,19 +15,30 @@
 // made again with the format must leave the same files and the same PDF:
 // object for object, its dates, ID and font labels apart (samePdf()). One
 // that does not is refused for that preamble. That also catches what a
-// preamble writes into the PDF while it is read: tcolorbox's shadings are 24
-// objects a format does not keep, whether the document uses them or not, so
-// their count differs and the format is refused before a page could lack
-// one. What
+// preamble writes into the PDF while it is read, which a format does not
+// keep: it is in the PDF whether the document uses it or not, so the count
+// of objects differs before a page could lack one. What
 // it was dumped from is then compared at every run -- the preamble's text,
 // every project file the dump read, and the project's list of files, since a
 // preamble may ask whether one exists -- and an error in a run that used it
 // is run again without it, so an error shown is always the document's.
 //
+// The commonest such preambles are pgf's: a shading is written the moment it
+// is declared, and TikZ's fadings library and tcolorbox's skins declare
+// twelve (24 objects), so no document with tcolorbox[most] had a format. Those
+// declarations are held back from the dump and made by the run that loads it
+// (preamble.js HOLD). Measured in headless Chrome: a tcolorbox page's run 877 -> 415 ms,
+// a page of TikZ, pgfplots, tcolorbox and hyperref 2.1 -> 0.6 s.
+//
+// A run that uses what the format lost does not fail in words: it reads past
+// the engine's memory, and the engine is no good after. A trial that crashes
+// refuses the preamble, and whoever asked for it takes a new engine
+// (busytex-runs.js); before, the next compile was the one that failed.
+//
 // A document whose runs are long is left alone: its preamble is a small part
 // of them, and the check is a run nobody asked for.
 
-import { preambleOf, formatEligible, localInputs } from "./preamble.js";
+import { preambleOf, formatEligible, localInputs, HOLD } from "./preamble.js";
 import { filesState, sameFiles } from "./busytex-runs.js";
 
 export const FORMAT_FOLDER = "/tmp/rrd-format";
@@ -142,7 +153,8 @@ export class TabFormats {
    * Dump the last compile's preamble and check the format on it (header).
    * `last` is that compile as busytex-runs.js saw it: its final run's
    * command, state and time, and the names of the project's own files.
-   * @returns {Promise<{state: "ready"|"refused"|"skipped", reason?: string, ms: number, saves?: number}>}
+   * `crashed` says the engine is not to be used again.
+   * @returns {Promise<{state: "ready"|"refused"|"skipped", reason?: string, ms: number, saves?: number, crashed?: boolean}>}
    */
   async prepare(pipeline, runCmd, last) {
     const started = this.now();
@@ -162,6 +174,17 @@ export class TabFormats {
     if (this.current && this.commandWith(FS, root, last.cmd, last.names)) return answer("skipped", "ready already");
 
     this.current = null;
+    try {
+      return await this._try(pipeline, Module, runCmd, last, { job, root, preamble, answer });
+    } catch (err) {
+      this.refused.add(preamble);
+      return answer("refused", `the engine stopped: ${(err && err.message) || err}`, { crashed: true });
+    }
+  }
+
+  /** The dump and its check (prepare()). */
+  async _try(pipeline, Module, runCmd, last, { job, root, preamble, answer }) {
+    const { FS } = Module;
     // The heap as the pipeline leaves it between runs: what _run_cmd restores.
     const header = Uint8Array.from(Module.HEAPU8.slice(0, pipeline.mem_header_size));
     const run = (cmd, folder) => runCmd.call(pipeline, Module, FS, cmd, pipeline.error_messages_fatal || [], "silent",
@@ -171,8 +194,9 @@ export class TabFormats {
     const stock = last.cmd[last.cmd.indexOf("--fmt") + 1];
     // Under the document's own name: a preamble that writes \jobname into a
     // macro keeps it.
+    FS.writeFile(`${FORMAT_FOLDER}/hold.tex`, HOLD);
     run(["pdflatex", "-ini", "-interaction=nonstopmode", "-recorder", `-jobname=${job}`, `-output-directory=${FORMAT_FOLDER}`,
-      `&${stock.replace(/\.fmt$/, "")}`, "mylatexformat.ltx", `${job}.tex`], `${FORMAT_FOLDER}/`);
+      `&${stock.replace(/\.fmt$/, "")}`, "\\input", `${FORMAT_FOLDER}/hold.tex`, "\\input", "mylatexformat.ltx", `${job}.tex`], `${FORMAT_FOLDER}/`);
     const path = `${FORMAT_FOLDER}/${job}.fmt`;
     const refused = (reason) => {
       this.refused.add(preamble);

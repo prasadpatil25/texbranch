@@ -237,7 +237,7 @@ image.
 Each prints `N passed, 0 failed` and exits non-zero on failure. There is no
 shared test library: each file defines its own `check(name, ok, detail)` /
 `eq` / `same` helpers and a header comment saying why the suite exists. Follow
-that shape when adding one. Current state: 75 suites, 5353 assertions, no
+that shape when adding one. Current state: 75 suites, 5370 assertions, no
 network, no tokens (`test-fake-github.mjs` self-skips with a reason when there
 is no POSIX shell; `test-tex-xz.mjs` compares with the system's `xz` -- Git
 Bash has one, PowerShell's PATH usually not -- and without it runs 5 of its
@@ -2523,16 +2523,42 @@ Measured, so do not undo these without measuring again:
   compile after biber is outside biber's `try`: an engine crash there is
   the engine's (`engineCrashed`, the machine fallback), not a biber failure
   with the first run's PDF shown.
+- **What a format loses is held back from the dump** (`HOLD` in
+  `src/tex/preamble.js`, TeX read before mylatexformat, for the machine's dump
+  and the tab's): pgf writes a shading into the PDF the moment it is declared
+  -- TikZ's fadings library and `tcolorbox[most]` declare twelve, beamer
+  themes some -- and a format keeps the number of an object that is in no
+  file. pdfTeX crashed at the first one used. On the machine that was exit
+  code 139, a PDF of 208 bytes and no error in the log, so the pass counted as
+  clean and every later compile did the same; in the tab it crashed the
+  engine. The declarations, the fadings made of them and pdfcol's colour
+  stacks (a breakable tcolorbox's) now run where the body starts, in the run
+  that loads the format. Each shading is worked out at both moments and a
+  difference (a colour redefined later in the preamble) is an error, so the
+  pass is run without the format; a colour stack must get the number it had.
+  A pass whose exit code is a signal's is a failed one whatever its log says
+  (`crashed()` in `src/tex/compile.js`), and its PDF is not shown.
+  `formatKey()` carries a number for the way formats are dumped: raise it when
+  HOLD changes, or this browser's kept ones stay as they were. Measured: a
+  breakable tcolorbox page's pass on the machine 14.1 s → 5.2 s; in the tab a
+  tcolorbox page's run 0.88 → 0.42 s, one of TikZ, pgfplots, tcolorbox and
+  hyperref 2.1 → 0.6 s, a six-page CV 1.2 → 0.54 s. Every PDF was compared
+  with one made without the format (`samePdf()`). Not held: an object a
+  package makes itself with `\immediate\pdfxform` or `\pdfobj`; its format is
+  refused.
 - **The tab dumps a preamble format too** (`src/tex/busytex-format.js`,
   mylatexformat, in the engine's memory for the session): between compiles, a
   second after one that settled, the preamble is dumped and the last run is
   made again with it; the format is used only when that PDF holds the same
   objects as the one shown (`samePdf()`: dates, the ID, font labels and
   repeated colour operators apart) and the run was at least 10% faster.
-  Refused otherwise, for that preamble: tcolorbox's shadings are PDF objects
-  a format does not keep (24 of them). Measured in headless Chrome: a
+  Refused otherwise, for that preamble. Measured in headless Chrome: a
   pgfplots page's recompile 1.1 s → 0.33 s, a beamer deck 1.1 s →
-  0.34-0.40 s. An error under a format is run again without it. **Draft
+  0.34-0.40 s. An error under a format is run again without it. A trial that
+  crashes the engine refuses the preamble and takes a new engine
+  (`freshEngine()` in `busytex-runs.js`), and a compile that crashes under a
+  format is made again on a new one: the crash used to be left for the next
+  compile to fail on. **Draft
   figures were measured and rejected**: the journal sample gained nothing
   beyond the noise. **Only the open chapter** (`#onlyChapter`, the tab's
   engine, never remembered) puts `\includeonly` on the main document's first

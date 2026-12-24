@@ -127,7 +127,14 @@ export function shapeRuns(pipeline, { decodeCaretEscapes = null, formats = null 
   const handle = {
     runs: 0, skipped: 0, last: null, inputs: null, halt: false, carried: null, formats,
     // Between compiles: the last one's preamble made a format for the next.
-    prepare: () => (formats ? formats.prepare(pipeline, runCmd, handle.last) : Promise.resolve({ state: "skipped", ms: 0 })),
+    // A crash in it leaves an engine whose next run fails too ("mitem ==
+    // NULL", measured), so that one is replaced here, while nobody waits.
+    async prepare() {
+      if (!formats) return { state: "skipped", ms: 0 };
+      const answer = await formats.prepare(pipeline, runCmd, handle.last);
+      if (answer.crashed) freshEngine(pipeline);
+      return answer;
+    },
     reset() { this.runs = 0; this.skipped = 0; this.last = null; this.inputs = null; }
   };
 
@@ -182,6 +189,7 @@ export function shapeRuns(pipeline, { decodeCaretEscapes = null, formats = null 
     handle.runs++;
     const started = clock();
     const fast = formats && !handle.clean ? formats.commandWith(FS, root, cmd, handle.inputs) : null;
+    handle.fast = !!fast;
     let result = runCmd.call(this, Module, FS, fast || cmd, errorMessages, verbose, logPath, blgPath, auxPath, ...rest);
     // An error in a run that loaded the format is run again without it, so
     // the error shown is the document's; if there is none then, the format
@@ -220,7 +228,23 @@ export function shapeRuns(pipeline, { decodeCaretEscapes = null, formats = null 
       const carried = new Set(handle.carried || []);
       handle.inputs = new Set((Array.isArray(args[0]) ? args[0] : [])
         .map((file) => String(file.path)).filter((path) => !carried.has(path)));
-      const result = await compile.apply(this, args);
+      let result;
+      handle.fast = false;
+      try {
+        result = await compile.apply(this, args);
+      } catch (err) {
+        // The engine crashed in a run that had loaded the format: what the
+        // body uses may be what the format lost. The same compile again on a
+        // new engine, from the sources; a crash without one is the engine's.
+        if (!handle.fast) throw err;
+        handle.fast = false;
+        formats.refuse();
+        freshEngine(this);
+        const { inputs } = handle;
+        handle.reset();
+        handle.inputs = inputs;
+        result = await compile.apply(this, args);
+      }
       if (!result || typeof result !== "object") return result;
       const last = handle.last;
       return {
@@ -235,6 +259,16 @@ export function shapeRuns(pipeline, { decodeCaretEscapes = null, formats = null 
   }
   pipeline.__rrdRuns = handle;
   return handle;
+}
+
+/**
+ * Another engine in place of one that crashed, with the packs it was made
+ * with: the pipeline's own way to load one, as its constructor does.
+ */
+function freshEngine(pipeline) {
+  pipeline.Module = pipeline.reload_module(pipeline.env, pipeline.project_dir, pipeline.preload_data_packages_js, false);
+  // The next compile awaits it and says what is wrong.
+  pipeline.Module.catch(() => {});
 }
 
 const clock = () => (typeof performance !== "undefined" ? performance.now() : Date.now());

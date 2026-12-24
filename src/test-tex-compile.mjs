@@ -758,6 +758,29 @@ console.log("\na preamble format rides every pass");
   check("and is still reported", result.log.errors.length > 0);
 }
 {
+  // pdfTeX crashed on a shading its format had lost: exit code 139, a log
+  // that only stops, a PDF of 208 bytes. Judged by the log's errors alone the
+  // pass was clean, and every later compile did the same.
+  const crash = async (crashes) => {
+    const emulator = fakeEmulator({ "main.tex": new TextEncoder().encode("\\documentclass{article}\n"),
+      "main.log": cleanLog, "main.pdf": new Uint8Array([1]) });
+    const guest = scriptedGuest([
+      [/pdflatex/, (cmd) => ["", crashes(cmd) ? 139 : 0]],
+      [/^grep -q .*citation/, ["", 1]],
+      [/^test -f /, (cmd) => { const p = tested(cmd); return ["", p && emulator.assets[p] ? 0 : 1]; }]
+    ], emulator);
+    const result = await compile(guest, emulator, { format: "/run/rrd-fmt/pre-1" });
+    return { result, runs: guest.seen.filter((cmd) => cmd.includes("pdflatex")).length };
+  };
+  const lost = await crash((cmd) => cmd.includes("-fmt="));
+  eq("a crash with the format is a failed pass: run again without it, and the format rejected",
+     [lost.runs, lost.result.format, lost.result.log.errors.length, !!lost.result.pdf], [2, { used: true, rejected: true }, 0, true]);
+  const own = await crash(() => true);
+  eq("a crash without one too is an error, not the format's",
+     [own.result.format, own.result.log.errors.map((e) => e.message)], [{ used: true, rejected: false }, ["pdflatex crashed (exit code 139)"]]);
+  eq("and what it left of a PDF is not the compile's", own.result.pdf, null);
+}
+{
   const emulator = fakeEmulator({ "main.tex": new TextEncoder().encode("\\documentclass{article}\n"),
     "main.log": cleanLog, "main.pdf": new Uint8Array([1]) });
   const guest = scriptedGuest([

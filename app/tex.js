@@ -2920,10 +2920,16 @@ async function usablePreamble(job, compiler) {
   }
 }
 
-/** A document's key among the kept formats: host, repository, branch, job and compiler. */
+/**
+ * A document's key among the kept formats: host, repository, branch, job and
+ * compiler, and the way the format was dumped. Formats dumped before HOLD
+ * (src/tex/preamble.js) crash on a shading they lost, a preamble refused for
+ * a colour stack is no longer one to refuse, and a digest from then may name
+ * a PDF such a crash left: a new number leaves all three behind.
+ */
 function formatKey(job, compiler) {
   const host = state.host;
-  return `${host.endpoint}/${host.owner}/${host.repo}#${currentBranch()}\n${job}\n${compiler}`;
+  return `${host.endpoint}/${host.owner}/${host.repo}#${currentBranch()}\n${job}\n${compiler}\n2`;
 }
 
 /**

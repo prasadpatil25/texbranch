@@ -10,6 +10,7 @@
 // Run with: node src/test-tex-preamble.mjs
 
 import {
+  HOLD,
   preambleOf, formatEligible, localInputs, inputSignature, buildFormat, formatPresent,
   ensureFormatDir, FORMAT_DIR, dumpInputs, filesSignature, plainBase, baseUsable,
   compressedFormat, restoreFormat, memoryFormatStore
@@ -134,7 +135,8 @@ console.log("\nthe signature of those files");
 console.log("\ndumping the preamble");
 {
   const emulator = fakeEmulator({
-    "/disk/run/rrd-fmt/pre-1.inputs": enc("INPUT ./main.tex\nINPUT /usr/share/texmf-dist/x.sty\nINPUT ./macros.tex\n")
+    "/disk/run/rrd-fmt/pre-1.inputs": enc("INPUT ./main.tex\nINPUT /usr/share/texmf-dist/x.sty\nINPUT ./macros.tex\n" +
+      "INPUT /run/rrd-fmt/hold.tex\n")
   });
   const guest = scriptedGuest([
     [/mount \| grep -q ' \/disk\/run type tmpfs '/, ["", 1]],
@@ -151,7 +153,12 @@ console.log("\ndumping the preamble");
   eq("everything it read, for a later session's check", built.files, ["/usr/share/texmf-dist/x.sty", "macros.tex"]);
   const dump = guest.seen.find((c) => c.includes("mylatexformat.ltx"));
   check("the dump is mylatexformat over pdflatex's own format",
-        /pdflatex -ini -interaction=nonstopmode -recorder /.test(dump) && dump.includes("'\\''&pdflatex'\\'' mylatexformat.ltx main.tex"), dump);
+        /pdflatex -ini -interaction=nonstopmode -recorder /.test(dump) && dump.includes("'\\''&pdflatex'\\'' '\\''\\input'\\'' /run/rrd-fmt/hold.tex '\\''\\input'\\'' mylatexformat.ltx main.tex"), dump);
+  // What a format loses is held back from the dump: read before the preamble,
+  // so in place before it, and in no list a later session checks.
+  check("after the file that holds shadings and colour stacks back, on the tmpfs before the dump",
+        guest.seen.findIndex((c) => /^mkdir -p .*cp .*'\/disk\/run\/rrd-fmt\/hold\.tex'/.test(c)) >= 0 &&
+        guest.seen.findIndex((c) => c.includes("/hold.tex'")) < guest.seen.indexOf(dump), JSON.stringify(guest.seen));
   check("into the tmpfs, under a temporary name, renamed only when it is there",
         dump.includes(`-output-directory=${FORMAT_DIR}`) && dump.includes("-jobname=pre-1-partial") &&
         dump.includes("cd /run/rrd-fmt && test -s pre-1-partial.fmt && "), dump);
@@ -163,6 +170,21 @@ console.log("\ndumping the preamble");
   check("the tmpfs is mounted over the chroot's /run, never the disk",
         guest.seen.some((c) => /mount -t tmpfs -o size=\d+m tmpfs \/disk\/run/.test(c)));
   check("and the dump's console line fits", dump.length < 900, String(dump.length));
+}
+{
+  // TeX that every dump reads, so a slip in it costs every document its
+  // format: its braces balance, each macro it uses is its own or pgf's by
+  // name, and everything it replaces is put back before anything held runs.
+  const code = HOLD.replace(/\\[{}]/g, "");
+  eq("the held-back list's braces balance", code.split("{").length, code.split("}").length);
+  const defined = new Set([...HOLD.matchAll(/\\(?:def|newif\\if|let|edef|xdef)\\?(rrd@\w+)/g)].map((m) => m[1]));
+  const used = new Set([...HOLD.matchAll(/\\(?:if)?(rrd@[a-z]+)/g)].map((m) => m[1]));
+  eq("it uses no name it does not define", [...used].filter((n) => ![...defined].some((d) => n === d || n === `${d}true` || n === `${d}false`)
+     && !["rrd@now", "rrd@from", "rrd@to", "rrd@tail", "rrd@number", "rrd@stop", "rrd@end"].includes(n)), []);
+  const replaced = [...HOLD.matchAll(/\n  \\(?:long\\)?def\\(pgf[\w@]+|pdfcol\w+)/g)].map((m) => m[1]);
+  eq("the declarations it replaces", replaced, ["pgf@declarehorizontalshading", "pgf@declareverticalshading", "pgf@declareradialshading",
+     "pgf@declarefunctionalshading", "pgfdeclarefading", "pdfcolInitStack"]);
+  check("each is put back by the run that loads the format", replaced.every((n) => HOLD.includes(`{\\let\\${n}\\rrd@`) || HOLD.includes(`\n    \\let\\${n}\\rrd@`)));
 }
 {
   const emulator = fakeEmulator();

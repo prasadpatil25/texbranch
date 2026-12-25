@@ -1558,7 +1558,7 @@ async function run() {
     synced.paths.includes("manifest.json") && synced.paths.includes("project/main.tex"));
   // The WASM lanes put nothing on the disk: installing Lato for BusyTeX made
   // this sync 470 chunks, 117.5 MB; unpacked in memory it is a few chunks.
-  const uploads = (await logLines()).map((l) => l.match(/(\d+) chunks, (\d+) uploaded, ([\d.]+) MB/)).filter(Boolean);
+  const uploads = (await logLines()).map((l) => l.match(/(\d+) chunks?, (\d+) uploaded, ([\d.]+) MB/)).filter(Boolean);
   const last = uploads.at(-1);
   // The poster's packages are installed onto the disk by tlmgr, so that sync
   // is large by design.
@@ -1624,7 +1624,7 @@ async function run() {
   record("the branch boots again", rebooted === true, String(rebooted));
   if (rebooted !== true) return;
   const lines = await logLines();
-  const restored = lines.map((l) => l.match(/restored (\d+) chunks in [\d.]+ s: (\d+) from this browser's copy, (\d+) downloaded/)).find(Boolean);
+  const restored = lines.map((l) => l.match(/restored (\d+) chunks? in [\d.]+ s: (\d+) from this browser's copy, (\d+) downloaded/)).find(Boolean);
   record("its chunks are restored", !!restored && Number(restored[1]) > 0, restored ? restored[0] : "no restore line");
   if (restored) {
     // The copy is counted by object, and chunks with the same bytes share one

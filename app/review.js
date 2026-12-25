@@ -18,6 +18,7 @@ import {
   openThreads, anchorAt, locate, newId, reviewRef
 } from "../src/tex/review.js";
 import { relativeTime } from "../src/tex/projects.js";
+import { applyEdit } from "../src/tex/editing.js";
 
 const POLL_MS = 30000;
 const $ = (id) => document.getElementById(id);
@@ -309,9 +310,13 @@ export function initReview({ editorView, openPath, waitOpen, onOpen }) {
         say(`The text this suggestion changes is no longer in ${thread.file}: reject it, or make the change by hand.`, "bad");
         return;
       }
-      const view = editorView();
-      view.dispatch({ changes: { from: at.from, to: at.to, insert: thread.replacement },
-        selection: { anchor: at.from + thread.replacement.length }, scrollIntoView: true, userEvent: "input.review" });
+      // Resolved only once the text has it: an edit the editor refused left
+      // the suggestion marked accepted and the file as it was.
+      if (!applyEdit(editorView(), { changes: { from: at.from, to: at.to, insert: thread.replacement },
+        selection: { anchor: at.from + thread.replacement.length }, scrollIntoView: true, userEvent: "input.review" })) {
+        say("The editor takes no edits while the machine starts or stops. Accept it again in a moment.", "bad");
+        return;
+      }
       await change((r) => resolve(r, thread.id, { by: st.me, when: now(), outcome: "accepted" }), `accept a suggestion in ${thread.file}`);
       say(`Accepted: ${thread.file} changed, and saves as your own edit.`, "ok");
     } catch (err) {

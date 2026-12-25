@@ -43,8 +43,8 @@ class Chip extends WidgetType {
 }
 
 class Figure extends WidgetType {
-  constructor(name, path, preview) { super(); this.name = name; this.path = path; this.preview = preview; }
-  eq(other) { return other.name === this.name && other.path === this.path; }
+  constructor(name, path, preview, version) { super(); this.name = name; this.path = path; this.preview = preview; this.version = version; }
+  eq(other) { return other.name === this.name && other.path === this.path && other.version === this.version; }
   toDOM() {
     const box = document.createElement("span");
     box.className = "cm-vis-figure";
@@ -88,9 +88,10 @@ const line = (cls) => {
  * The extension: `active()` says whether to draw (Visual is on and the open
  * file is a LaTeX source), `files()` the project's paths and `from()` the
  * open file's, for a figure's file; `preview(path)` answers an image URL or
- * null. The page dispatches an empty transaction when `active()` changes.
+ * null, and `version(path)` changes when that image is no longer the file's.
+ * The page dispatches an empty transaction when any of them changes.
  */
-export function visualEditor({ active, files, from, preview }) {
+export function visualEditor({ active, files, from, preview, version = () => 0 }) {
   function build(state, spans, dirs) {
     if (!spans) return Decoration.none;
     const doc = state.doc;
@@ -138,7 +139,7 @@ export function visualEditor({ active, files, from, preview }) {
         case "figure": {
           if (open || !oneLine(s.from, s.to)) { add(mark("cm-vis-source"), s.from, s.to); break; }
           const path = resolveGraphic(s.name, project, { dirs, from: from() || "" });
-          out.push(Decoration.replace({ widget: new Figure(s.name, path, preview) }).range(s.from, s.to));
+          out.push(Decoration.replace({ widget: new Figure(s.name, path, preview, version(path)) }).range(s.from, s.to));
           break;
         }
       }

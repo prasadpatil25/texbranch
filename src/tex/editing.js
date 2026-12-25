@@ -356,6 +356,21 @@ export function placeDiagnostics(items, { open, main, files }) {
   return placed;
 }
 
+/**
+ * Make an edit in a CodeMirror view the way a key would: false, and nothing
+ * done, when the editor takes none. Its read-only state (the machine
+ * starting) stops the keyboard and the editor's own commands but not a
+ * dispatch, and its change filter (the machine stopping) drops a dispatch's
+ * changes without a word; either way the caller must not go on as if the
+ * text had changed.
+ */
+export function applyEdit(view, spec) {
+  if (view.state.readOnly) return false;
+  const before = view.state.doc;
+  view.dispatch(spec);
+  return view.state.doc !== before;
+}
+
 /** Files a preview can show in place of the editor, by extension. */
 const PREVIEW_TYPES = new Map([
   ["png", "image/png"], ["jpg", "image/jpeg"], ["jpeg", "image/jpeg"],

@@ -825,6 +825,8 @@ function openProjects() {
   $("whoami").textContent = state.auth.login ? `signed in as ${state.auth.login}` : "";
   state.host = hostFor(state.auth);
   state.listing = null;
+  state.rows = [];
+  state.selected.clear();
   writes.confirmed = emptyMeta();
   state.meta = shownMeta();
   refresh();
@@ -839,9 +841,10 @@ function openProjects() {
  */
 async function showInvitations(box) {
   box.hidden = true;
-  box.replaceChildren();
   let list = [];
   try { list = await hostFor(state.auth, { account: true }).invitationsToMe(); } catch { return; }
+  // Emptied once the answer is here: asked for twice, each listed them all.
+  box.replaceChildren();
   for (const invitation of list) {
     const row = document.createElement("div");
     row.className = "invite";
@@ -882,16 +885,22 @@ function rebuildRows() {
 }
 
 async function refresh() {
+  // Another repository can be opened while this one is listed. The late
+  // answer then replaced its list, and Delete forever on a row of it would
+  // have gone to the repository open now.
+  const host = state.host;
+  const current = () => host === state.host;
   state.busy = true;
   $("refresh").disabled = true;
   if (!state.listing) $("rows").innerHTML = '<tr class="skeleton"><td></td><td colspan="3">Loading projects...</td></tr>';
   try {
     const [listing, record] = await Promise.all([
-      state.host.listBranches(),
+      host.listBranches(),
       // Titles and tags are a hint: a record that cannot be read leaves the
       // list with branch names, and says so.
-      readMeta(state.host).catch((err) => { banner(`Titles and tags could not be read: ${err.message}`, "bad"); return null; })
+      readMeta(host).catch((err) => { if (current()) banner(`Titles and tags could not be read: ${err.message}`, "bad"); return null; })
     ]);
+    if (!current()) return;
     state.listing = listing;
     if (record) writes.confirmed = record.meta;
     state.meta = shownMeta();
@@ -900,11 +909,14 @@ async function refresh() {
       banner("This token cannot ask for the branches' times, so the list is sorted by name.");
     }
   } catch (err) {
-    banner(`Could not list the projects: ${err.message}`, "bad");
+    if (current()) banner(`Could not list the projects: ${err.message}`, "bad");
   } finally {
-    state.busy = false;
-    $("refresh").disabled = false;
-    render();
+    // A repository opened since has a reading of its own under way.
+    if (current()) {
+      state.busy = false;
+      $("refresh").disabled = false;
+      render();
+    }
   }
 }
 
@@ -920,7 +932,8 @@ async function refresh() {
 const writes = { confirmed: emptyMeta(), pending: [], chain: Promise.resolve() };
 
 function shownMeta() {
-  return writes.pending.reduce((m, entry) => normalizeMeta(entry.change(m)), writes.confirmed);
+  return writes.pending.filter((entry) => entry.host === state.host)
+    .reduce((m, entry) => normalizeMeta(entry.change(m)), writes.confirmed);
 }
 
 function showMeta() {
@@ -936,7 +949,7 @@ function showMeta() {
 function changeMeta(change, message) {
   // The repository it was made in, whichever is open when its turn comes.
   const host = state.host;
-  const entry = { change };
+  const entry = { change, host };
   writes.pending.push(entry);
   showMeta();
   const done = writes.chain.then(async () => {

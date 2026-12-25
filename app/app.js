@@ -632,7 +632,7 @@ function setMounted(on) {
   if (!serving) {
     serveStatus(on
       ? "Ready. Serve puts a web server on the disk and gives the machine a URL."
-      : "Mount the disk first — the web server and the site both live on it.");
+      : "Mount the disk first: the web server and the site both live on it.");
   }
   $("alpine").disabled = !on || !!state.alpine;
   if (!on) { $("packages").disabled = true; $("packagesBtn").disabled = true; }
@@ -1131,7 +1131,7 @@ $("serveBtn").addEventListener("click", async () => {
       directory,
       onStep: (message) => log(message)
     });
-    serveStatus(`Serving ${directory} at ${serving.url} — open it in another tab. ` +
+    serveStatus(`Serving ${directory} at ${serving.url}: open it in another tab. ` +
                 `Inside the machine, "rrd help" lists what it can do from there.`, "ok");
     enable(["unserveBtn", "idpBtn"], true);
     idpStatus("Ready. This installs an IdP onto the disk and runs a full flow against it.");
@@ -1224,7 +1224,7 @@ $("idpLoginBtn").addEventListener("click", async () => {
 
     idpWho(`Signed in as ${claims.name || claims.sub}` +
            `${claims.email ? ` (${claims.email})` : ""}. Verified against the JWKS this site serves. ` +
-           `The key is public, so this proves nothing — which is the point.`, "ok");
+           `The key is public, so this proves nothing, which is the point.`, "ok");
     log(`signed in as ${claims.sub}, token verified against the published JWKS`);
   } catch (err) {
     idpWho(err.message, "bad");
@@ -1382,7 +1382,7 @@ async function autoServe() {
     const note = document.createElement("div");
     note.style.cssText = "margin-top:8px";
     note.textContent = failed.length
-      ? `${failed[0].layer}: ${failed[0].check} — ${failed[0].detail}`
+      ? `${failed[0].layer}: ${failed[0].check}: ${failed[0].detail}`
       : `Checked: ${report.rows.filter((r) => r.ok).length} of ${report.rows.length} layers healthy, ` +
         `the last one is for the other tab to answer.`;
     panel.append(note);

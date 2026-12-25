@@ -1714,7 +1714,7 @@ async function run() {
   if (third !== true) return;
   const thirdLines = await logLines();
   record("the failure is said, with the project lane off",
-    thirdLines.some((l) => /pull failed — the smoke test failed this read on purpose.*does not commit/.test(l)),
+    thirdLines.some((l) => /pull failed: the smoke test failed this read on purpose.*does not commit/.test(l)),
     thirdLines.filter((l) => /pull failed/.test(l)).join(" | "));
   const afterBoot = await branchState(branch);
   record("and nothing is committed at boot", JSON.stringify(afterBoot.messages) === JSON.stringify(beforeThird.messages),

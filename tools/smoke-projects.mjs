@@ -2230,8 +2230,10 @@ async function branchSessionSection(branch) {
         back: v.querySelector(".sh-back").childElementCount, spare: v.querySelector(".sh-spare").offsetHeight }; })()`);
     record("after clear no old line shows above the prompt (the leftover height is below the grid)",
       above.gap >= -0.5 && above.spare >= 0 && above.spare < 18, JSON.stringify(above));
+    // The prompt after the numbers: "60" alone is in the command's own echo,
+    // and Clear pressed before the prompt was back left an empty line.
     await type("seq 1 60");
-    await waitFor("the numbers", `${grid}.includes("60")`, 20000);
+    await waitFor("the numbers", `/60\\s*\\n\\s*machine:\\/project#\\s*$/.test(${grid})`, 20000);
     await click("#panelClear");
     const cleared = await page(`(() => { const v = document.getElementById("shellView");
       return { back: v.querySelector(".sh-back").childElementCount, text: v.querySelector(".sh-grid").innerText.trim() }; })()`);

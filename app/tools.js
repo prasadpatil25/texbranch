@@ -13,6 +13,7 @@ import { searchFiles, replaceMatches, queryPattern, isSearchable, MATCH_LIMIT } 
 import { doiIn, fetchEntry, parseEntry, entryKey, tidyEntry, keyOfDoi, appendEntry, bibFilesIn } from "../src/tex/doi.js";
 import { mathRanges, mathMacros, toMathML } from "../src/tex/mathml.js";
 import { bibEntries } from "../src/tex/assist.js";
+import { applyEdit } from "../src/tex/editing.js";
 
 const $ = (id) => document.getElementById(id);
 const plural = (n, word) => `${n} ${word}${n === 1 ? "" : word === "match" ? "es" : "s"}`;
@@ -59,7 +60,9 @@ export function initTools({ editorView, flash }) {
         while (from < before.length && before[from] === after[from]) from++;
         let end = 0;
         while (end < before.length - from && end < after.length - from && before[before.length - 1 - end] === after[after.length - 1 - end]) end++;
-        view.dispatch({ changes: { from, to: before.length - end, insert: after.slice(from, after.length - end) }, userEvent: "input" });
+        if (!applyEdit(view, { changes: { from, to: before.length - end, insert: after.slice(from, after.length - end) }, userEvent: "input" })) {
+          throw new Error(`${here} takes no edits while the machine starts or stops`);
+        }
         done.set(here, { before, after: view.state.doc.toString() });
       }
     }
@@ -176,6 +179,9 @@ export function initTools({ editorView, flash }) {
       await search();
       say(`Put back ${plural(back.size, "file")}.${kept ? ` ${plural(kept, "file")} changed since and ${kept === 1 ? "was" : "were"} left.` : ""}`);
     } catch (err) {
+      // Asked again, it puts back what this one did not.
+      found.undo = undo;
+      $("searchUndo").hidden = false;
       say(`Not everything was put back: ${err.message}`, true);
     }
   }
@@ -210,7 +216,7 @@ export function initTools({ editorView, flash }) {
 
   // ---------------------------------------------------------- a citation from its DOI
 
-  const cite = { doi: null, entry: null, key: null, has: null, seq: 0 };
+  const cite = { doi: null, entry: null, key: null, has: null, seq: 0, adding: false };
   const citeSay = (text, warn = false) => { $("doiMsg").textContent = text; $("doiMsg").classList.toggle("warn", warn); };
 
   function resetCite() {
@@ -264,13 +270,17 @@ export function initTools({ editorView, flash }) {
 
   async function addCitation() {
     const api = project();
-    if (!api || !(cite.entry || cite.has)) return;
+    // Pressed twice, the entry went into the file twice.
+    if (!api || !(cite.entry || cite.has) || cite.adding) return;
     const path = $("doiBib").value;
+    cite.adding = true;
     try {
       if (cite.entry) await update(api, [path], (_, text) => appendEntry(text, cite.entry));
     } catch (err) {
       citeSay(`The entry was not added: ${err.message}`, true);
       return;
+    } finally {
+      cite.adding = false;
     }
     $("doiDialog").close();
     const view = openView(api);

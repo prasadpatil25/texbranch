@@ -26,7 +26,7 @@ import { titleOf, readAuth, relativeTime } from "../src/tex/projects.js";
 import { loadSignin } from "../src/host/signin.js";
 import { isBuildOutput } from "../src/tex/project.js";
 import { isDocument } from "../src/tex/maindoc.js";
-import { diagnosticCounts } from "../src/tex/editing.js";
+import { applyEdit, diagnosticCounts } from "../src/tex/editing.js";
 import { initReview } from "./review.js";
 import { visualEditor, isVisualFile } from "./visual.js";
 import { initTools } from "./tools.js";
@@ -122,6 +122,7 @@ try { visualOn = localStorage.getItem(VISUAL_KEY) === "1"; } catch { /* ignore *
 // reads it as Download does; dropped when the file leaves the project, and
 // asked again after a failure.
 const figures = new Map();   // path -> Promise<string|null>
+const figureVersions = new Map();   // path -> how often its preview was dropped: the drawn one is then old
 function figure(path) {
   if (!figures.has(path)) {
     const asked = new Promise((resolve) => {
@@ -134,16 +135,22 @@ function figure(path) {
   }
   return figures.get(path);
 }
-function forgetFigures() {
+function dropFigures(old) {
   let gone = false;
   for (const [path, asked] of [...figures]) {
-    if (files && files.has(path)) continue;
+    if (!old(path)) continue;
     figures.delete(path);
+    figureVersions.set(path, (figureVersions.get(path) || 0) + 1);
     gone = true;
     asked.then((url) => { if (url) URL.revokeObjectURL(url); }, () => {});
   }
-  if (gone || visualOn) refreshVisual();
+  return gone;
 }
+// Replaced under its own name (an upload, another writer's version).
+document.addEventListener("rrd-changed", (event) => {
+  const changed = new Set(event.detail.paths);
+  if (dropFigures((path) => changed.has(path))) refreshVisual();
+});
 
 function refreshVisual() {
   const view = editorView();
@@ -232,6 +239,9 @@ function runEditor(fn) {
   view.focus();
 }
 
+/** What an edit is told while the machine starts or stops (applyEdit()). */
+const NO_EDITS = "The editor takes no edits while the machine starts or stops. Try again in a moment.";
+
 function flash(text, kind = "warn") {
   const el = $("status");
   el.className = `status ${kind}`;
@@ -252,7 +262,7 @@ function formatView(view) {
   const edits = formatEdits(state.doc.toString(), { indent: state.facet(indentUnit), fromLine, toLine });
   const what = empty ? "the file" : (fromLine === toLine ? "the line" : `lines ${fromLine}-${toLine}`);
   if (!edits.length) { flash(`Formatted: ${what} needed no change.`, "ok"); return; }
-  view.dispatch({ changes: edits, userEvent: "input.format" });
+  if (!applyEdit(view, { changes: edits, userEvent: "input.format" })) { flash(NO_EDITS); return; }
   flash(`Formatted ${what}: ${edits.length} line${edits.length === 1 ? "" : "s"} changed.`, "ok");
 }
 // Shift+Alt+F, as in VS Code; ahead of the default keymap. Handed over now
@@ -325,11 +335,11 @@ document.addEventListener("click", (event) => {
 //
 // Which file is open, tex.js says two ways: the tree's highlighted row,
 // drawn when the tree is, and the save line, which names the file the
-// moment it opens: the bare name, or the name followed by a dash and
-// "unsaved" or "preview", or "opening" before it. Whichever spoke last wins.
+// moment it opens: the bare name, or the name and "(unsaved)" or
+// "(preview)", or "opening" before it. Whichever spoke last wins.
 
-/** The dash tex.js puts between a file name and what it says of it. */
-const DASH = String.fromCharCode(0x2014);
+/** What tex.js's save line says of a file after its name. */
+const SAID = / \((?:unsaved|preview|waiting for the machine…)\)$/;
 const TABS_KEY = `editor.tabs:${params.get("repo") || ""}:${params.get("branch") || ""}`;
 let openPath = "";
 let tabs = [];
@@ -359,11 +369,22 @@ function closeTab(path) {
   renderTabs();
 }
 
+let tabsDrawn = null;
 function renderTabs() {
   const strip = $("fileTabs");
-  const unsaved = / unsaved$/.test($("savestate").textContent);
+  const unsaved = /\(unsaved\)$/.test($("savestate").textContent);
   const main = $("mainDoc").value;
   const shown = tabs.length ? tabs : [""];
+  // The save line repeating the tab says nothing; its other words stay.
+  // Gone, not invisible: hidden by visibility it kept its width, a gap as
+  // wide as the file's name between the cursor and the compile setup.
+  $("savestate").style.display = $("savestate").textContent === openPath ? "none" : "";
+  // The save line changes with every keystroke and every save. Drawn again
+  // each time, the strip scrolled back to the open tab under the reader, and
+  // a tab replaced between a press and its release lost the click.
+  const drawing = JSON.stringify([shown, openPath, main, unsaved]);
+  if (drawing === tabsDrawn) return;
+  tabsDrawn = drawing;
   strip.replaceChildren(...shown.map((path) => {
     const tab = document.createElement("span");
     const on = path === openPath;
@@ -400,10 +421,6 @@ function renderTabs() {
     return tab;
   }));
   strip.querySelector(".filetab.on")?.scrollIntoView({ block: "nearest", inline: "nearest" });
-  // The save line repeating the tab says nothing; its other words stay.
-  // Gone, not invisible: hidden by visibility it kept its width, a gap as
-  // wide as the file's name between the cursor and the compile setup.
-  $("savestate").style.display = $("savestate").textContent === openPath ? "none" : "";
 }
 
 /** Review (app/review.js), made below once the log view it shares the pane with is. */
@@ -434,12 +451,12 @@ function fromTree() {
   if (on) fileOpened(on.dataset.path); else renderTabs();
 }
 function fromSaveLine() {
-  const named = $("savestate").textContent.replace(/^opening /, "").split(` ${DASH} `)[0];
+  const named = $("savestate").textContent.replace(/^opening /, "").replace(SAID, "");
   if (named && known(named)) fileOpened(named); else renderTabs();
 }
 document.addEventListener("rrd-files", (event) => {
   files = new Set(event.detail.files);
-  forgetFigures();
+  if (dropFigures((path) => !files.has(path)) || visualOn) refreshVisual();
   // A file gone (deleted, renamed, removed on the branch) takes its tab.
   const kept = tabs.filter((path) => files.has(path));
   if (kept.length !== tabs.length) { tabs = kept; keepTabs(); }
@@ -788,7 +805,8 @@ review = initReview({ editorView, openPath: () => openPath, waitOpen, onOpen: ()
 // it reads are declared above, and again when tex.js says its editor is
 // there ("rrd-editor-ready"): tex.js can still be loading at this point.
 const visualExtensions = [visualEditor({
-  active: () => visualOn && isVisualFile(openPath), files: () => files || [], from: () => openPath, preview: figure
+  active: () => visualOn && isVisualFile(openPath), files: () => files || [], from: () => openPath, preview: figure,
+  version: (path) => figureVersions.get(path) || 0
 })];
 const handOverVisual = () => document.dispatchEvent(new CustomEvent("rrd-editor-extensions", { detail: { source: "visual", extensions: visualExtensions } }));
 handOverVisual();
@@ -946,7 +964,9 @@ function showFix(item, target, answer, shown, box, provider, { button, previous 
       if (ok.length) {
         const view = editorView();
         const doc = view.state.doc;
-        view.dispatch({ changes: ok.map((e) => ({ from: doc.line(e.line).from, to: doc.line(e.line).to, insert: e.new })), userEvent: "input.fix" });
+        if (!applyEdit(view, { changes: ok.map((e) => ({ from: doc.line(e.line).from, to: doc.line(e.line).to, insert: e.new })), userEvent: "input.fix" })) {
+          throw new Error(NO_EDITS);
+        }
         view.focus();
       }
       note.textContent = (ok.length ? `Applied ${ok.length === 1 ? "the edit" : `${ok.length} edits`}; Ctrl+Z takes ${ok.length === 1 ? "it" : "them"} back. Compile to check.` : "Nothing applied.") +
@@ -1531,6 +1551,8 @@ $("busytexClear").addEventListener("click", async (event) => {
 // Home goes through Close project once the machine runs, so the work is
 // synced first; before that there is nothing of this tab's to lose.
 $("home").addEventListener("click", (event) => {
+  // A new tab or window asked for: this one stays as it is.
+  if (event.ctrlKey || event.metaKey || event.shiftKey) return;
   if (booted()) {
     event.preventDefault();
     $("switch").click();

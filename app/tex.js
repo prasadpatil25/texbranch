@@ -807,9 +807,13 @@ async function glanceOpen(name) {
   const seq = ++openSeq;
   const bytes = await state.glance.read(name);
   if (seq !== openSeq || state.booted) return false;
+  // Its read-only state must not be kept as the file's (openFile()'s buffers).
+  state.glanceShown = true;
+  state.currentFile = name;
+  state.dirty = false;
+  $("savestate").textContent = name;
   if (isBinary(name, bytes)) {
-    await showPreview(name, bytes);
-    state.previewing = true;
+    if (!await showPreview(name, bytes)) return false;
   } else {
     hidePreview();
     view.setState(EditorState.create({
@@ -817,13 +821,7 @@ async function glanceOpen(name) {
       extensions: [editorExtensions, EditorState.readOnly.of(true)]
     }));
     reconfigureEditor();
-    state.previewing = false;
   }
-  // Its read-only state must not be kept as the file's (openFile()'s buffers).
-  state.glanceShown = true;
-  state.currentFile = name;
-  state.dirty = false;
-  $("savestate").textContent = name;
   renderTree();
   renderOutline();
   return true;
@@ -1018,19 +1016,21 @@ async function branchOpen(name) {
   if (state.dirty) await saveNow();
   const bytes = await sessionRead(session, name);
   if (seq !== openSeq || !branchMode()) return false;
+  // Typed while the read was out: the file being left's, written before its
+  // state is put away (as openFile() does), or the swap below drops it.
+  if (state.dirty) await saveNow();
+  if (seq !== openSeq || !branchMode()) return false;
   const fromGlance = state.glanceShown;
   state.glanceShown = false;
   if (state.currentFile && !state.previewing && !fromGlance) buffers.put(state.currentFile, view.state);
   if (isBinary(name, bytes)) {
     state.currentFile = name;
     state.dirty = false;
-    await showPreview(name, bytes);
-    state.previewing = true;
-    $("savestate").textContent = `${name} — preview`;
+    $("savestate").textContent = `${name} (preview)`;
+    if (!await showPreview(name, bytes)) return false;
   } else {
     const text = new TextDecoder().decode(bytes);
     hidePreview();
-    state.previewing = false;
     view.setState(buffers.take(name, text) ?? EditorState.create({ doc: text, extensions: editorExtensions }));
     reconfigureEditor();
     state.currentFile = name;
@@ -1050,6 +1050,16 @@ async function diskApply({ writes = [], removes = [] }) {
   const session = state.branchSession;
   for (const { path, bytes } of writes) { session.edits.set(path, bytes); session.files.add(path); }
   for (const path of removes) { session.edits.delete(path); session.files.delete(path); }
+  announceChanged(writes.map(({ path }) => path));
+}
+
+/**
+ * Files whose content is new, for the editor page's figures in Visual mode
+ * ("rrd-changed"): "rrd-files" names the files there are, and a figure
+ * replaced under its own name showed its old picture until a reload.
+ */
+function announceChanged(paths) {
+  if (paths.length) document.dispatchEvent(new CustomEvent("rrd-changed", { detail: { paths } }));
 }
 
 /**
@@ -2073,7 +2083,7 @@ $("boot").addEventListener("click", async (event) => {
         // (commitProject): from an empty index a commit sends the workspace
         // as the whole project, which on GitHub replaces project/ with it.
         pulled = null;
-        log(`project: pull failed — ${err.message}. This session does not commit the project's files, ` +
+        log(`project: pull failed: ${err.message}. This session does not commit the project's files, ` +
             "since the branch's are not known; the machine still syncs, and a reload tries again", "warn");
       }
     } else {
@@ -3178,7 +3188,7 @@ $("provision").addEventListener("click", async () => {
       }
       log(`${files.length} packages staged (${(manifest.compressedBytes / 1048576).toFixed(0)} MB)`);
 
-      status("Installing TeX — the first install takes about 45 minutes.", "warn");
+      status("Installing TeX: the first install takes about 45 minutes.", "warn");
       await alpineModule.installPackages(guestRun, {
         names: files,
         onStep: (s) => {
@@ -3754,6 +3764,7 @@ async function refreshFiles() {
   noteOffBranch(state.files.filter((path) => !projectModule.isTreePath(path)));
   await resolveMain();
   renderTree();
+  announceChanged(changes.changed);
   // Completion's index catches up in the background; nothing waits for it.
   refreshAssist();
   return changes;
@@ -3930,7 +3941,7 @@ async function closeEditor() {
 
 async function newFile(folder = "") {
   if (notYet()) return;
-  const input = prompt("New file — a path in the project (folders are created as needed):",
+  const input = prompt("New file: its path in the project (folders are created as needed)",
                        folder ? `${folder}/` : "");
   if (input === null) return;
   await fileOp(async () => {
@@ -4022,10 +4033,11 @@ try {
   if (Array.isArray(closed)) sidebar.closed = new Set(closed.filter((p) => typeof p === "string"));
 } catch { /* storage may be unavailable */ }
 
-function applySidebar() {
+function applySidebar({ keep = true } = {}) {
   $("sidebar").classList.toggle("collapsed", sidebar.collapsed);
   document.querySelector("main").style.setProperty("--sidebar-w", `${sidebar.collapsed ? 36 : sidebar.width}px`);
   $("sidebarToggle").innerHTML = sidebar.collapsed ? "&#9656;" : "&#9666;";
+  if (!keep) return;   // mid-drag: storage is written once, at its end
   try {
     localStorage.setItem("tex.sidebarWidth", String(sidebar.width));
     localStorage.setItem("tex.sidebarCollapsed", sidebar.collapsed ? "1" : "");
@@ -4044,7 +4056,7 @@ function renderTree() {
   if (!state.files.length) {
     const empty = document.createElement("div");
     empty.className = "empty";
-    empty.textContent = state.booted ? "No files yet — Add files." : "The project appears here after Boot.";
+    empty.textContent = state.booted ? "No files yet. Add files to begin." : "The project appears here after Boot.";
     box.appendChild(empty);
     return;
   }
@@ -4259,14 +4271,12 @@ $("sidebarToggle").addEventListener("click", () => {
     const move = (e) => {
       sidebar.width = Math.max(SIDEBAR_MIN_WIDTH,
         Math.min(startWidth + Math.round(e.clientX - startX), SIDEBAR_MAX_WIDTH));
-      applySidebar();
+      applySidebar({ keep: false });
     };
-    const done = () => {
-      grip.removeEventListener("pointermove", move);
-      grip.removeEventListener("pointerup", done);
-    };
+    // Lost however the drag ends: a touch the browser took over sends no
+    // pointerup, and the grip went on following the pointer.
     grip.addEventListener("pointermove", move);
-    grip.addEventListener("pointerup", done);
+    grip.addEventListener("lostpointercapture", () => { grip.removeEventListener("pointermove", move); applySidebar(); }, { once: true });
   });
 }
 
@@ -4287,11 +4297,11 @@ try {
   if (saved >= EDITOR_SPLIT_MIN && saved <= EDITOR_SPLIT_MAX) split.editor = saved;
 } catch { /* storage may be unavailable */ }
 
-function applySplit() {
+function applySplit({ keep = true } = {}) {
   const main = document.querySelector("main");
   main.style.setProperty("--editor-fr", `${split.editor}fr`);
   main.style.setProperty("--pdf-fr", `${1 - split.editor}fr`);
-  try { localStorage.setItem("tex.editorSplit", String(split.editor)); } catch { /* ignore */ }
+  if (keep) try { localStorage.setItem("tex.editorSplit", String(split.editor)); } catch { /* ignore */ }
 }
 
 {
@@ -4310,14 +4320,10 @@ function applySplit() {
       if (span <= 0) return;
       split.editor = Math.max(EDITOR_SPLIT_MIN,
         Math.min(startSplit + (e.clientX - startX) / span, EDITOR_SPLIT_MAX));
-      applySplit();
-    };
-    const done = () => {
-      grip.removeEventListener("pointermove", move);
-      grip.removeEventListener("pointerup", done);
+      applySplit({ keep: false });
     };
     grip.addEventListener("pointermove", move);
-    grip.addEventListener("pointerup", done);
+    grip.addEventListener("lostpointercapture", () => { grip.removeEventListener("pointermove", move); applySplit(); }, { once: true });
   });
 }
 
@@ -4408,7 +4414,7 @@ async function openFile(name, { refresh = true, trusted = false } = {}) {
   let bytes = copy;
   const hadPending = !!pending;
   if (!bytes) {
-    if (busy) $("savestate").textContent = `opening ${name} — waiting for the machine…`;
+    if (busy) $("savestate").textContent = `opening ${name} (waiting for the machine…)`;
     bytes = await readProjectFile(name);
     if (seq !== openSeq) return false;
   }
@@ -4416,6 +4422,7 @@ async function openFile(name, { refresh = true, trusted = false } = {}) {
   // to the file being left, so it is written before that file's state is put
   // away.
   await leaveFile(guestLock.busy);
+  if (seq !== openSeq) return false;
   // A file the glance showed is the branch's text, read-only: not kept as the file's state.
   const fromGlance = state.glanceShown;
   state.glanceShown = false;
@@ -4424,9 +4431,8 @@ async function openFile(name, { refresh = true, trusted = false } = {}) {
   if (isBinary(name, bytes)) {
     state.currentFile = name;
     state.dirty = false;
-    await showPreview(name, bytes);
-    state.previewing = true;
-    $("savestate").textContent = `${name} — preview`;
+    $("savestate").textContent = `${name} (preview)`;
+    if (!await showPreview(name, bytes)) return false;
   } else {
     const text = new TextDecoder().decode(bytes);
     hidePreview();
@@ -4436,7 +4442,7 @@ async function openFile(name, { refresh = true, trusted = false } = {}) {
     reconfigureEditor();
     state.currentFile = name;
     state.dirty = hadPending;
-    $("savestate").textContent = hadPending ? `${name} — unsaved` : name;
+    $("savestate").textContent = hadPending ? `${name} (unsaved)` : name;
     applyDiagnostics();
     if (lintOn() && !state.lint.has(name)) guestLock.run(() => lintFile(name)).catch(() => {});
   }
@@ -4559,9 +4565,21 @@ async function readProjectFile(path) {
 
 const preview = { url: null, pdf: null };
 
-/** Put a binary file in the editor pane's place. Read-only by construction. */
+/** Counts what the preview pane has shown: a drawing whose number has passed is not the one on screen. */
+let previewSeq = 0;
+
+/**
+ * Put a binary file in the editor pane's place. Read-only by construction.
+ * Drawing a PDF figure takes a moment, and another file can be opened in it:
+ * the pane is a preview from the start, not from the drawing's end -- marked
+ * at the end, the text file opened meanwhile became a "preview", which is
+ * never saved, and what was typed into it was lost. Resolves to whether this
+ * preview is still the one shown.
+ */
 async function showPreview(name, bytes) {
   hidePreview();
+  const seq = previewSeq;
+  state.previewing = true;
   const box = $("preview");
   $("editor").hidden = true;
   box.hidden = false;
@@ -4577,8 +4595,11 @@ async function showPreview(name, bytes) {
       box.append(img, caption);
     } else if (kind && kind.kind === "pdf") {
       // Its own document, not the viewer's: the compiled PDF stays where it is.
-      preview.pdf = await pdfjs.getDocument({ data: bytes.slice(), ...PDF_OPTIONS }).promise;
-      const page = await preview.pdf.getPage(1);
+      const pdf = await pdfjs.getDocument({ data: bytes.slice(), ...PDF_OPTIONS }).promise;
+      if (seq !== previewSeq) { destroyPdf(pdf); return false; }
+      preview.pdf = pdf;
+      const page = await pdf.getPage(1);
+      if (seq !== previewSeq) return false;
       const base = page.getViewport({ scale: 1 });
       const width = Math.max(200, box.clientWidth - 24);
       const viewport = page.getViewport({ scale: Math.min(2, width / base.width) * (devicePixelRatio || 1) });
@@ -4588,14 +4609,16 @@ async function showPreview(name, bytes) {
       canvas.style.width = `${viewport.width / (devicePixelRatio || 1)}px`;
       box.append(canvas, caption);
       await page.render({ canvasContext: canvas.getContext("2d"), viewport }).promise;
-      if (preview.pdf.numPages > 1) caption.textContent += ` · page 1 of ${preview.pdf.numPages}`;
+      if (seq === previewSeq && pdf.numPages > 1) caption.textContent += ` · page 1 of ${pdf.numPages}`;
     } else {
       box.append(caption);
     }
   } catch (err) {
+    if (seq !== previewSeq) return false;   // its document went with it
     caption.textContent += ` · could not be shown (${err.message})`;
     if (!caption.isConnected) box.append(caption);
   }
+  return seq === previewSeq;
 }
 
 /**
@@ -4638,6 +4661,7 @@ document.addEventListener("rrd-figure", (event) => {
 });
 
 function hidePreview() {
+  previewSeq++;
   if (preview.url) { URL.revokeObjectURL(preview.url); preview.url = null; }
   if (preview.pdf) { destroyPdf(preview.pdf); preview.pdf = null; }
   $("preview").innerHTML = "";
@@ -4734,7 +4758,7 @@ function texCompletions(context) {
         seen.add(entry.key);
         options.push({
           label: entry.key, type: "constant", detail: entry.year, apply: applyKey(entry.key),
-          info: [entry.author, entry.title].filter(Boolean).join(" — ") || undefined
+          info: [entry.author, entry.title].filter(Boolean).join(": ") || undefined
         });
       }
     }
@@ -5228,7 +5252,7 @@ async function restoreFile(path, id, sha) {
     log(`restored ${path} as of ${sha}; the next sync commits it`, "ok");
     if (state.currentFile === path) await openFile(path);
   });
-  histStatus(`${path} restored — it is synced with the next sync`);
+  histStatus(`${path} restored; the next sync carries it`);
 }
 
 /**
@@ -5282,7 +5306,7 @@ async function restoreProject(version) {
     if (open && removes.includes(open)) await closeEditor();
     else if (open && writes.some(([p]) => p === open)) await openFile(open);
   });
-  histStatus(`restored to ${sha} — it is synced with the next sync`);
+  histStatus(`restored to ${sha}; the next sync carries it`);
 }
 
 $("history").addEventListener("click", () => { openHistory().catch((err) => histStatus(err.message)); });
@@ -5786,7 +5810,7 @@ async function runCompile({ onlyIfCurrent = false, auto = false } = {}) {
       if (!state.chrootReady) await ensureChroot();
       if (!state.provisioned) {
         const ready = await hasTexlive();
-        if (!ready) throw new Error("this machine has no TeX yet — press Install TeX");
+        if (!ready) throw new Error("this machine has no TeX yet: press Install TeX");
         state.provisioned = true;
       }
       if (!state.engines) await probeCompilers();
@@ -6116,25 +6140,25 @@ async function runCompile({ onlyIfCurrent = false, auto = false } = {}) {
           }
           if (e.type === "bibtex") log(`${dep}bibtex${e.name ? ` ${e.name}` : ""}: ${e.ms} ms, exit ${e.code}`);
           if (e.type === "xref-build") {
-            log(`compiling ${e.job}.tex first — ${e.file} is missing or out of date`);
+            log(`compiling ${e.job}.tex first: ${e.file} is missing or out of date`);
           }
           if (e.type === "xref") {
             log(`${e.file}: ${e.labels} labels from ${e.from}.aux for ${e.reader}.tex`, "ok");
           }
           if (e.type === "xref-failed") {
-            log(`${e.file} could not be built from ${e.job}.tex — ` +
+            log(`${e.file} could not be built from ${e.job}.tex: ` +
                 `pointers into it print ?? until it compiles` +
                 (e.message ? ` (${e.message})` : ""), "warn");
           }
           if (e.type === "convert") {
             log(`${e.engine}: ${e.ms} ms, exit ${e.code}` +
-                (e.code === 0 ? " — the DVI became a PDF" : ""), e.code === 0 ? "" : "warn");
+                (e.code === 0 ? ": the DVI became a PDF" : ""), e.code === 0 ? "" : "warn");
           }
           if (e.type === "installed") {
             const what = e.added.length
               ? `${e.added.length} installed`
               : "already on the disk";
-            log(`${e.packages.join(", ")} for ${e.files.join(", ")} — ${what}`,
+            log(`${e.packages.join(", ")} for ${e.files.join(", ")}: ${what}`,
                 e.added.length ? "ok" : "");
           }
           if (e.type === "missing") {
@@ -6253,7 +6277,7 @@ async function runCompile({ onlyIfCurrent = false, auto = false } = {}) {
     // the last word (log.js engineMismatch(): any package, by its own error).
     const unicodeOnly = engineMismatch(result.log);
     if (unicodeOnly.length) {
-      log(`${unicodeOnly.join(", ")} need${unicodeOnly.length > 1 ? "" : "s"} XeLaTeX or LuaLaTeX, not pdfLaTeX — ` +
+      log(`${unicodeOnly.join(", ")} need${unicodeOnly.length > 1 ? "" : "s"} XeLaTeX or LuaLaTeX, not pdfLaTeX: ` +
           "the compiler menu offers those engines where the machine carries them", "warn");
     }
     // A program the document runs through shell escape that did not run: the
@@ -7196,7 +7220,7 @@ function showDiagnostics(logResult, job, { pdf = true, fresh = false, sources = 
     // The log's file stack names the innermost file being read, which may be a
     // class or a package. The list outlives a file switch, so it names the
     // file whenever the log did.
-    where.textContent = (item.line ? `line ${item.line}` : "—") +
+    where.textContent = (item.line ? `line ${item.line}` : "-") +
                         (item.file ? ` · ${item.file}` : "");
     const message = document.createElement("span");
     message.textContent = item.count > 1 ? `${item.message} ×${item.count}` : item.message;
@@ -7950,7 +7974,7 @@ async function pushProject(prepared, { message, force = [] } = {}) {
     }
     return true;
   } catch (err) {
-    log("project: push failed — " + err.message + "; it is tried again after the next idle stretch", "warn");
+    log("project: push failed: " + err.message + "; it is tried again after the next idle stretch", "warn");
     return false;
   }
 }
@@ -8706,7 +8730,7 @@ try {
   panel.collapsed = localStorage.getItem("tex.panelCollapsed") === "1";
 } catch { /* storage may be unavailable */ }
 
-function applyPanel() {
+function applyPanel({ keep = true } = {}) {
   const el = $("panel");
   el.style.height = panel.collapsed ? "" : `${panel.height}px`;
   el.classList.toggle("collapsed", panel.collapsed);
@@ -8727,6 +8751,7 @@ function applyPanel() {
       if (following) el.scrollTop = el.scrollHeight;
     }
   }
+  if (!keep) return;
   try {
     localStorage.setItem("tex.panelTab", panel.tab);
     localStorage.setItem("tex.panelHeight", String(panel.height));
@@ -8822,14 +8847,10 @@ $("panelClear").addEventListener("click", () => {
     const move = (e) => {
       panel.height = Math.max(PANEL_MIN_HEIGHT,
         Math.min(startHeight + Math.round(startY - e.clientY), Math.round(innerHeight * 0.7)));
-      applyPanel();
-    };
-    const done = () => {
-      grip.removeEventListener("pointermove", move);
-      grip.removeEventListener("pointerup", done);
+      applyPanel({ keep: false });
     };
     grip.addEventListener("pointermove", move);
-    grip.addEventListener("pointerup", done);
+    grip.addEventListener("lostpointercapture", () => { grip.removeEventListener("pointermove", move); applyPanel(); }, { once: true });
   });
 }
 
@@ -8921,9 +8942,9 @@ function termPlaceholder() {
     $("termInput").placeholder = "the machine is off: a command starts it (about 10 to 20 s), then runs at /project";
     return;
   }
-  const open = state.currentFile ? ` — ${state.currentFile} is open` : "";
+  const open = state.currentFile ? `; ${state.currentFile} is open` : "";
   $("termInput").placeholder =
-    `command — runs in the machine's TeX chroot at /project${open}; ↑ history`;
+    `command: runs in the machine's TeX chroot at /project${open}; ↑ history`;
 }
 
 /** The chroot's resolver line, written once a boot when the disk's differs. */
@@ -8938,7 +8959,7 @@ async function runTerminalCommand(line) {
   if (!line.trim()) return;
   if (termBusy) {
     // Not silently: the line stays in the box, and the way out is named.
-    status("A command is still running — Ctrl+C interrupts it.", "warn");
+    status("A command is still running; Ctrl+C interrupts it.", "warn");
     return;
   }
   if (!state.booted) {
@@ -8983,7 +9004,7 @@ async function runTerminalCommand(line) {
     if (guestLock.busy) $("termInput").placeholder = "waiting for the machine…";
     release = await guestLock.acquire();
     termRunning = true;
-    $("termInput").placeholder = "running… — Ctrl+C interrupts";
+    $("termInput").placeholder = "running… (Ctrl+C interrupts)";
     // Sync unmounts the chroot's kernel mounts; put them back before using it.
     if (!state.chrootReady) await ensureChroot();
     // The chroot's resolver is the router, where v86 answers DNS
@@ -9051,7 +9072,7 @@ $("termInput").addEventListener("keydown", (event) => {
   if (termBusy && event.ctrlKey && (event.key === "c" || event.key === "C")) {
     event.preventDefault();
     if (!termRunning) {
-      status("The command has not started — the machine is busy with another operation.", "warn");
+      status("The command has not started: the machine is busy with another operation.", "warn");
       return;
     }
     termInterrupted = true;

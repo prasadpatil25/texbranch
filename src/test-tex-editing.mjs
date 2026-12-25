@@ -13,8 +13,7 @@
 import {
   SaveGate, DirtyPaths, Buffers, FileCopies, PendingSaves, isBinary, projectFile, placeDiagnostics,
   listDiagnostics, diagnosticSources, diagnosticCounts, previewKind, guestChanges, renames, filesUnder, editableText, checkNewPath, isCompiledPdf,
-  stopProblem, rememberKey, rememberedKey, forgetKey
-} from "./tex/editing.js";
+  stopProblem, rememberKey, rememberedKey, forgetKey, applyEdit } from "./tex/editing.js";
 import { parse as parseLog } from "./tex/log.js";
 import { candidates as mainCandidates, chooseMain, needsSources, isDocument, jobOf, chapterName, onlyChapter } from "./tex/maindoc.js";
 
@@ -501,6 +500,25 @@ console.log("text that will be written back");
   let said = "";
   try { editableText("old.bib", Uint8Array.from([0x4d, 0xfc, 0x6c])); } catch (err) { said = err.message; }
   check("and refused when it is not UTF-8, which would lose its accents", said.includes("old.bib is not UTF-8 text"), said);
+}
+
+console.log("an edit the page makes in the editor");
+{
+  // A CodeMirror view as far as applyEdit() reads one: the state's document
+  // is another object once it changed, and the same one when a change filter
+  // dropped the change.
+  const fakeView = ({ readOnly = false, filtered = false } = {}) => {
+    const v = { state: { readOnly, doc: { text: "old" } }, dispatched: 0 };
+    v.dispatch = (spec) => { v.dispatched++; if (!filtered) v.state = { ...v.state, doc: { text: spec.changes.insert } }; };
+    return v;
+  };
+  const edit = { changes: { from: 0, to: 3, insert: "new" } };
+  const plain = fakeView();
+  check("is made, and said to be", applyEdit(plain, edit) === true && plain.state.doc.text === "new");
+  const readOnly = fakeView({ readOnly: true });
+  check("not in a read-only state, which a dispatch would pass", applyEdit(readOnly, edit) === false && readOnly.dispatched === 0);
+  const stopping = fakeView({ filtered: true });
+  check("and one a change filter dropped is said not to be made", applyEdit(stopping, edit) === false && stopping.state.doc.text === "old");
 }
 
 console.log(`\n${passed} passed, ${failed} failed`);

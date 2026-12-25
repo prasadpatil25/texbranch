@@ -93,7 +93,7 @@ export async function check(session, { directory = "/disk/www", port = 80 } = {}
   console.log(`stack: ${JSON.stringify(net.stats)}`);
   console.log(ok
     ? `every layer this tab can see is healthy. Open ${url} in a second tab for the last one.`
-    : `first failure: ${rows.find((r) => r.ok === false).layer} — ${rows.find((r) => r.ok === false).check}`);
+    : `first failure: ${rows.find((r) => r.ok === false).layer}: ${rows.find((r) => r.ok === false).check}`);
 
   return { ok, rows, stats: { ...net.stats }, url };
 }

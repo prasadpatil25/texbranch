@@ -142,8 +142,8 @@ console.log("signOut");
   check("TeX Live's containers and BusyTeX's packs stay (public, slow to fetch again)",
         idb.dbs.get("rrd-containers").stores.get("containers").size === 1 && idb.dbs.get("EM_PRELOAD_CACHE").stores.get("PACKAGES").size === 1);
   check("the one it does not have is not made", !idb.dbs.has("rrd-formats"));
-  eq("the private databases are the journal, the chunks, the formats, the seeds and an untaken renewal", PRIVATE_DATABASES,
-     ["rrd-journal", "rrd-objects", "rrd-formats", "rrd-seeds", "rrd-renewals"]);
+  eq("the private databases are the journal, the chunks, the formats, the tab's results, the seeds and an untaken renewal", PRIVATE_DATABASES,
+     ["rrd-journal", "rrd-objects", "rrd-formats", "rrd-results", "rrd-seeds", "rrd-renewals"]);
 
   const partial = fakeIndexedDB({ "rrd-journal": { edits: { k: {} } }, "rrd-objects": { bytes: { c: 1 } } }, { refuse: ["rrd-objects"] });
   const local2 = new Store({ [AUTH_KEY]: "{}" });

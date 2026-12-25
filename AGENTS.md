@@ -56,7 +56,10 @@ src/tex/           project.js (the project lane), merge.js (the three-way
                   busytex (BusyTeX: the WASM pdfLaTeX, XeLaTeX and LuaLaTeX),
                   busytex-worker (its single-file .bcf read, and its files
                   through busytex-cache: this browser's copy), busytex-runs
-                  (the engine runs a BusyTeX compile leaves out), busytex-format
+                  (the engine runs a BusyTeX compile leaves out), busytex-results
+                  (each document's last good compile in the tab, kept by this
+                  browser: its PDF while nothing changed, and the files the
+                  next one starts from), busytex-format
                   (the tab's preamble format, checked before it is used), bibtex8 (pdfTeX's
                   .aux escapes for BusyTeX's BibTeX), biber (BusyTeX's
                   standalone biber runner, used by both compile lanes),
@@ -239,7 +242,7 @@ image.
 Each prints `N passed, 0 failed` and exits non-zero on failure. There is no
 shared test library: each file defines its own `check(name, ok, detail)` /
 `eq` / `same` helpers and a header comment saying why the suite exists. Follow
-that shape when adding one. Current state: 76 suites, 5396 assertions, no
+that shape when adding one. Current state: 76 suites, 5441 assertions, no
 network, no tokens (`test-fake-github.mjs` self-skips with a reason when there
 is no POSIX shell; `test-tex-xz.mjs` compares with the system's `xz` -- Git
 Bash has one, PowerShell's PATH usually not -- and without it runs 5 of its
@@ -1931,7 +1934,8 @@ tab between a save and any sync and restores the edit.
 **Signing out removes this browser's copies of private projects**
 (`src/tex/signout.js`, the projects page's Sign out): the sign-in, the
 Suggest fix key, and the journal, the chunk copies (`rrd-objects`), the
-formats (`rrd-formats`) and the seeds (`rrd-seeds`), each database emptied
+formats (`rrd-formats`), the tab's last compiles with their PDFs
+(`rrd-results`) and the seeds (`rrd-seeds`), each database emptied
 store by store -- `deleteDatabase` would wait for an open editor's
 connections to close, and every open behind it with it -- and never made
 when absent (the open's upgrade is aborted, so its owner still makes it
@@ -1965,6 +1969,7 @@ node tools/smoke-tex.mjs --etsii-machine  # --etsii, plus the template from scra
 node tools/smoke-projects.mjs           # projects.html + editor.html, in-memory GitHub (~4 min)
 node tools/smoke-projects.mjs --real    # the same on github.com: GITHUB_TOKEN + RRD_REPO, a repository kept for tests
 node tools/smoke-projects.mjs --busytex # plus BusyTeX loaded twice in one profile, the second from this browser's copy
+SMOKE_ONLY=tab node tools/smoke-projects.mjs  # the tab's engine alone, without the machine (about a minute)
 node tools/smoke-projects.mjs --remote-assets  # the large files from another origin, as a static deployment fetches them
 node tools/smoke-projects.mjs --https          # plus the machine's https:// through the dev relay to api.github.com (needs the internet)
 node tools/smoke-projects.mjs --apk-timing     # --https, plus apk add python3 timed in its parts from Alpine's mirror (about 20 minutes)
@@ -2610,6 +2615,29 @@ Measured, so do not undo these without measuring again:
   nothing; the labels an `\Sref` project hands over went the same way. And
   bibtex8's decoded `.aux` is put back raw once it has run: left decoded, it
   never equalled what pdfTeX writes, and the run after was never left out.
+- **A tab compile with nothing changed runs no engine, and a new session
+  starts where the last one ended** (`src/tex/busytex-results.js`). The
+  fixed point above still cost one engine run a click, and the carried files
+  were the page's memory. Now each good compile leaves, per project,
+  document and engine, the files a pass reads back and, when it owed nothing,
+  its PDF, SyncTeX and log beside a SHA-256 over everything it read: the
+  project's files, the engine's build (SOURCE.txt), and the TeX tree
+  (`stamp()`: the mirror's index, or on the machine its package databases,
+  `treeStamp()`). `compile({ keep })` asks before it loads the engine. An
+  answer is kept only when another compile would print the same: no error, the
+  runs at their fixed point, no file named missing, nothing the mirror failed
+  to give (`tree.incomplete`), and biber's `.bcf` as biber read it, which is
+  no TeX run's to read, so the fixed point says nothing of it. One chapter
+  alone is never an answer. A failed compile and Clean drop the record.
+  Written 2 s after compiles pause, and when the tab is hidden; IndexedDB
+  `rrd-results`, 20 documents, 128 MB, an answer over 32 MB left out; signing
+  out empties it. As with latexmk, a document that prints the date is not
+  recompiled for it. Raise `RESULTS_VERSION` when the way the runs are made
+  changes what they print. On the machine the PDF is written back only when
+  the disk holds another. Measured on the ETSII thesis template (38 pages),
+  headless Chrome, one run, click to PDF: from nothing 51.0 s; unchanged
+  13-15 s before, 0.5 s now; a project reopened, unchanged, 0.5 s; reopened
+  and edited 15.8 s, against 55.6 s with nothing kept.
 - **The machine chain reads in archives too** (`readMany()` in
   `src/tex/compile.js`): the root `.tex` sources in one command before the
   passes (they were a `read()` each, for an xref scan that finds nothing in

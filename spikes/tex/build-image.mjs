@@ -305,7 +305,7 @@ async function main() {
       probe = await alpine.inside(run, "command -v pdflatex", { timeoutMs: 900000 });
     } catch { /* the machine never came back; the original error says more */ }
     if (!probe || !/pdflatex/.test(probe.output)) throw err;
-    console.log(`    apk reported: ${String(err.message).slice(0, 200)} — pdflatex is present, continuing`);
+    console.log(`    apk reported: ${String(err.message).slice(0, 200)}; pdflatex is present, continuing`);
   } finally {
     stop();
   }

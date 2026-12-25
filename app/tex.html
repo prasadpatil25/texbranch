@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>LaTeX — Repo as Root Disk</title>
+<title>LaTeX - Repo as Root Disk</title>
 <link rel="stylesheet" href="../vendor/fonts/fonts.css">
 <!--
   CodeMirror 6 arrives as ESM whose modules import each other by bare specifier.
@@ -72,7 +72,7 @@
     // A resource error carries no reason. Ask the server directly what it
     // made of the URL -- fetch() does not care about MIME type the way a
     // module loader does, so this works even when the loader rejected one.
-    el.textContent = "Failed to load " + src + " — asking the server why…";
+    el.textContent = "Failed to load " + src + "; asking the server why…";
     fetch(src, { cache: "no-store" }).then(async (r) => {
       const type = r.headers.get("content-type") || "(no Content-Type header)";
       let advice = "Reload the page.";
@@ -81,7 +81,7 @@
       } else if (!/javascript|ecmascript/i.test(type)) {
         advice = "Module scripts must be served with a JavaScript MIME type. Run python serve.py, which sets one; other servers may not.";
       } else if (r.ok) {
-        advice = "The server answers it correctly now — reload the page.";
+        advice = "The server answers it correctly now: reload the page.";
       }
       el.textContent = "Failed to load " + src + ": the server answered " +
         r.status + " with Content-Type " + type + ". " + advice;
@@ -100,7 +100,7 @@
       const el = document.getElementById("status");
       if (!el) return;
       el.className = "status bad";
-      el.textContent = "This page must be served over http, not opened as a file — " +
+      el.textContent = "This page must be served over http, not opened as a file: " +
         "modules and imports do not load from file://. Run: python serve.py";
     });
   }
@@ -650,7 +650,7 @@ pre.term .cur { background: var(--accent); color: var(--bg); }
       <span id="compilestate" style="color:var(--ink-3)" title="Click for the last compile's full log"></span>
       <span class="spacer"></span>
       <button id="showInPdf" disabled title="Jump to this line's place in the PDF">In PDF</button>
-      <button id="downloadPdf" disabled title="Save the compiled PDF to this machine — or the DVI, when the LaTeX compiler ran without a converter">Download PDF</button>
+      <button id="downloadPdf" disabled title="Save the compiled PDF to this computer, or the DVI, when the LaTeX compiler ran without a converter">Download PDF</button>
       <button id="publish" disabled>Publish</button>
     </div>
     <div class="pdftools">
@@ -738,7 +738,7 @@ pre.term .cur { background: var(--accent); color: var(--bg); }
       <div id="termrow">
         <span id="termprompt">/project&nbsp;$</span>
         <input id="termInput" spellcheck="false" autocomplete="off" disabled
-               placeholder="command — runs in the machine's TeX chroot at /project">
+               placeholder="command: runs in the machine's TeX chroot at /project">
       </div>
     </div>
     <div class="tabpane" id="pane-console"><div id="log"></div></div>

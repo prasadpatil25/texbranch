@@ -163,6 +163,8 @@ texs/             sample documents baked into the TeX image's /project;
 tools/            bridge.mjs (loopback reach into a machine), fake-github.mjs;
                   contrast.mjs (the WCAG contrast audit the smoke tests run);
                   test-all.mjs (every suite, several at a time);
+                  smoke-ui.mjs (the pages' races in a browser, 20 s, no
+                  machine and no TeX image);
                   actions/tex-compile.yml (the GitHub engine's workflow, the
                   copy the page installs; rrd-compile.previous.yml is the
                   version before the font-scan rule, byte for byte, to copy
@@ -237,7 +239,7 @@ image.
 Each prints `N passed, 0 failed` and exits non-zero on failure. There is no
 shared test library: each file defines its own `check(name, ok, detail)` /
 `eq` / `same` helpers and a header comment saying why the suite exists. Follow
-that shape when adding one. Current state: 75 suites, 5370 assertions, no
+that shape when adding one. Current state: 76 suites, 5377 assertions, no
 network, no tokens (`test-fake-github.mjs` self-skips with a reason when there
 is no POSIX shell; `test-tex-xz.mjs` compares with the system's `xz` -- Git
 Bash has one, PowerShell's PATH usually not -- and without it runs 5 of its
@@ -1815,6 +1817,22 @@ its own; the file being left is saved behind the holder too
 (`leaveFile()`), its copy taking the text at once. Without a copy the
 editor says it is waiting for the machine, and the latest click wins.
 
+**A file opened is overtaken by the next one, at any await.** Drawing a PDF
+figure's preview takes a moment, and `state.previewing` was set when it
+ended: a text file opened meanwhile was marked a preview, which `saveNow()`
+never writes, and what was typed into it was lost without a word. The mark is
+now set as the preview starts, and `showPreview()` answers whether it is still
+the one shown (`previewSeq`). `branchOpen()` also dropped what was typed while
+the next file's read was out; it saves again after the read, as `openFile()`
+did. **An edit the page makes goes through `applyEdit()`**
+(`src/tex/editing.js`): read-only stops the keyboard, not a dispatch, and the
+change filter of a stopping machine drops the change silently, so Accept in
+Review marked a suggestion accepted with the text unchanged. **The projects
+page checks its host after every wait** (`refresh()`): a slow listing of one
+repository replaced the list of the one opened since, whose rows' actions go
+to the open repository. `tools/smoke-ui.mjs` drives each of these; run it
+after any change to `app/`.
+
 **What the page offers around the editor, and the rules they keep.** Clean
 (compile from scratch) removes the main document's build outputs
 (`cleanable()` in `src/tex/project.js`) and keeps its PDF, another root
@@ -1930,6 +1948,7 @@ The suites never boot a machine, and two bugs reached a real tab because of it
 change to `app/` or anything the page drives, run the smoke test:
 
 ```
+node tools/smoke-ui.mjs             # the pages' races: no machine, no TeX image, about 20 s
 node tools/smoke-tex.mjs            # in-memory GitHub (tools/fake-git-host.mjs)
 node tools/smoke-tex.mjs --real     # github.com: GITHUB_TOKEN + RRD_REPO=owner/repo
 node tools/smoke-tex.mjs --busytex  # the above, plus the WASM lane: BusyTeX XeLaTeX and pdfLaTeX
@@ -2796,6 +2815,8 @@ how to shrink them. Use a repo you do not mind filling with junk.
   new colour, or a new surface under old text, must pass the audit in both
   themes, and a theme chosen in the page must look exactly as the system's
   same theme does.
+- No em dash in what the pages say: a comma, a colon or parentheses
+  (`src/test-app-text.mjs` reads every page and its scripts).
 - Module headers are prose that explain why: what was measured, what was
   rejected, what it costs. Inline comments mark decisions, especially surprising
   ones, with the reason. Keep that style; do not add comments that restate code.

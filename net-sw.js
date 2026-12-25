@@ -253,7 +253,7 @@ function forwardable(headers) {
 function offline(machine) {
   return problem(
     503, "This machine is not running",
-    `No tab is hosting machine ${machine}. Open the app, start the machine and serve it again — ` +
+    `No tab is hosting machine ${machine}. Open the app, start the machine and serve it again: ` +
     `its disk is safe in the repository either way.`,
     machine
   );

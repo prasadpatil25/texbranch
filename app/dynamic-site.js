@@ -132,7 +132,7 @@ echo "<tr><td class=k>sha256</td><td>$(printf '%s' "$text" | sha256sum | cut -c1
 echo "<tr><td class=k>$(esc "$calc")</td><td>$(esc "$sum")</td></tr>"
 echo "</table>"
 echo "<table>"
-echo "<tr><td class=k>ran as pid</td><td>$$ &mdash; a new one every request</td></tr>"
+echo "<tr><td class=k>ran as pid</td><td>$$, a new one every request</td></tr>"
 echo "<tr><td class=k>guest clock</td><td>$(date)</td></tr>"
 echo "<tr><td class=k>uptime</td><td>$(uptime | sed 's/^ *//')</td></tr>"
 echo "<tr><td class=k>kernel</td><td>$(uname -srm)</td></tr>"

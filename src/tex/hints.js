@@ -157,6 +157,110 @@ const SAME_METRICS = new Set(["Gelasio", "Carlito", "Caladea", "Arimo", "Tinos"]
 
 const usepackage = (name) => `\\usepackage{${name}}`;
 
+/** The source with comments and filecontents files blanked, every character still at its place. */
+function codeOf(source) {
+  const blank = (text) => text.replace(/[^\n]/g, " ");
+  return String(source || "")
+    .replace(/\\begin\s*\{(filecontents\*?)\}[\s\S]*?\\end\s*\{\1\}/g, blank)
+    .replace(/((?:^|[^\\])(?:\\\\)*)(%[^\n]*)/gm, (_, before, comment) => before + blank(comment));
+}
+
+/** Past a command's arguments at `at`: [options]{names}[date], or null when one does not close. */
+function argumentsEnd(code, at) {
+  let end = at;
+  for (const open of ["[", "{", "["]) {
+    const next = end + /^[ \t]*\n?[ \t]*/.exec(code.slice(end))[0].length;
+    if (code[next] !== open) { if (open === "{") return null; continue; }
+    const close = open === "[" ? "]" : "}";
+    let braces = 0;
+    let i = next + 1;
+    for (; i < code.length; i++) {
+      if (code[i] === "\\") i++;
+      else if (braces === 0 && code[i] === close) break;
+      else if (code[i] === "{") braces++;
+      else if (code[i] === "}") braces--;
+    }
+    if (i >= code.length) return null;
+    end = i + 1;
+  }
+  return end;
+}
+
+/** Commands named \if... that take their branches as arguments, with no \fi (etoolbox, ifthen), and \iff. */
+const NO_FI = /^\\if(?:f|thenelse|def(?!ined)[a-z]*|undef|blank|str[a-z]*|bool|toggle|cs(?!name)[a-z]+|num(?:comp|equal|greater|less|odd)|dim[a-z]+|patchable|in[a-z]*list[a-z]*|empty)\*?$/;
+
+/** Packages that ask to be loaded after hyperref; any other goes before it, as hyperref asks. */
+const AFTER_HYPERREF = new Set(["cleveref", "glossaries", "bookmark"]);
+
+/**
+ * Where a hint's \usepackage line (`add`) goes in a document: after its last
+ * package, or before hyperref and cleveref, which must come late (amsmath
+ * after cleveref is an error), or after \documentclass in a document that
+ * loads none. Only a load that always runs is gone by: beside one inside
+ * \ifxetex ... \fi, or in a macro's or a hook's argument, the new line
+ * would be loaded by some engines only, or not when it is needed.
+ * @param {string} source the document, with \n line endings
+ * @param {string} add the line, `\usepackage{name}`
+ * @returns {{at: number, insert: string, line: number, already?: undefined}|{already: true, line: number}|null}
+ *   what to insert and the line it ends up on; `already` with the line that
+ *   loads the package; null for a file with no \documentclass
+ */
+export function preambleLine(source, add) {
+  const text = String(source || "");
+  const code = codeOf(text);
+  const body = code.search(/\\begin\s*\{document\}/);
+  const head = body < 0 ? code : code.slice(0, body);
+  const lineOf = (at) => text.slice(0, at).split("\n").length;
+  const named = /\{([^}]*)\}/.exec(add);
+  const wanted = named ? named[1].trim() : "";
+
+  let classEnd = null;
+  let braces = 0;
+  let branches = 0;
+  const loads = [];
+  const token = /\\(?:[A-Za-z@]+|[^])|[{}]/g;
+  for (let m; (m = token.exec(head));) {
+    const word = m[0];
+    if (word === "{") braces++;
+    else if (word === "}") braces = Math.max(0, braces - 1);
+    else if (word === "\\newif") token.exec(head);   // the switch it names is not one being tested
+    else if (word === "\\fi") branches = Math.max(0, branches - 1);
+    else if (/^\\if/.test(word) && !NO_FI.test(word)) branches++;
+    else if (word === "\\documentclass" || word === "\\usepackage" || word === "\\RequirePackage") {
+      const end = argumentsEnd(head, token.lastIndex);
+      if (end === null) continue;
+      if (word === "\\documentclass") classEnd ??= end;
+      else {
+        const names = /\{([^{}]*)\}(?:\s*\[[^\]]*\])?$/.exec(head.slice(m.index, end));
+        loads.push({ at: m.index, end, names: names ? names[1].split(",").map((name) => name.trim()) : [],
+                     always: classEnd !== null && !braces && !branches });
+      }
+      token.lastIndex = end;
+    }
+  }
+  if (classEnd === null) return null;
+  const has = loads.find((load) => load.names.includes(wanted));
+  if (has) return { already: true, line: lineOf(has.at) };
+
+  const always = loads.filter((load) => load.always);
+  const late = !AFTER_HYPERREF.has(wanted) && always.find((load) => load.names.some((name) => name === "hyperref" || name === "cleveref"));
+  if (late) {
+    const start = head.lastIndexOf("\n", late.at) + 1;
+    const at = head.slice(start, late.at).trim() ? late.at : start;
+    return { at, insert: `${add}\n`, line: lineOf(at) };
+  }
+  const end = always.length ? always[always.length - 1].end : classEnd;
+  // After the rest of its line when that is blank or a comment; else the
+  // line is split there, and what followed goes on below.
+  const newline = head.indexOf("\n", end);
+  const rest = head.slice(end, newline < 0 ? head.length : newline);
+  if (!rest.trim() && (newline >= 0 || body < 0)) {
+    const at = newline < 0 ? text.length : newline;
+    return { at, insert: `\n${add}`, line: lineOf(at) + 1 };
+  }
+  return { at: end, insert: `\n${add}\n`, line: lineOf(end) + 1 };
+}
+
 /** The font an error names: fontspec's "The font "X" cannot be found", or `! Font TU/X(0)/... =X at ...`. */
 function fontOf(error) {
   if (error.font) return error.font;
@@ -257,7 +361,7 @@ function quoted(line) {
  * @param {{message: string, more?: string, command?: string, file?: string|null}} error from log.js parse()
  * @param {{engine?: string}} [log] the parsed log, for the engine that ran
  * @param {{source?: string|null}} [context] the text of the file the error is in, when the page has it
- * @returns {{text: string, add?: string, line?: number}|null} `add` is a line the document can take;
+ * @returns {{text: string, add?: string, line?: number}|null} `add` is a line the preamble can take (preambleLine());
  *   `line`, where the error's cause is when that is not where TeX stopped
  */
 export function hintFor(error, log = {}, { source = null } = {}) {

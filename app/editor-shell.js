@@ -715,15 +715,18 @@ function logCard(item) {
     if (item.add) {
       const code = document.createElement("code");
       code.textContent = item.add;
-      const copy = document.createElement("button");
-      copy.type = "button";
-      copy.textContent = "Copy";
-      copy.title = "Copy this line, to paste into the preamble";
-      copy.addEventListener("click", () => {
-        navigator.clipboard?.writeText(item.add).then(() => { copy.textContent = "Copied"; },
-          () => { copy.textContent = "Select and copy"; });
+      const add = document.createElement("button");
+      add.type = "button";
+      add.textContent = "Add to preamble";
+      add.title = "Put this line into the main document's preamble";
+      add.addEventListener("click", () => {
+        add.disabled = true;
+        document.dispatchEvent(new CustomEvent("rrd-add-preamble", { detail: { line: item.add, reply: (added) => {
+          added.then((said) => { add.textContent = said; },
+            (err) => { add.disabled = false; flash(`Not added: ${err.message}.`, "bad"); });
+        } } }));
       });
-      hint.append(" ", code, " ", copy);
+      hint.append(" ", code, " ", add);
     }
     card.append(hint);
   }

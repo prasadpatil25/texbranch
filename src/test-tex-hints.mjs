@@ -10,7 +10,7 @@
 // Run with: node src/test-tex-hints.mjs
 
 import { parse } from "./tex/log.js";
-import { hintFor, fontAlternative, unclosedBrace } from "./tex/hints.js";
+import { hintFor, fontAlternative, unclosedBrace, preambleLine } from "./tex/hints.js";
 
 let passed = 0, failed = 0;
 const failures = [];
@@ -179,6 +179,46 @@ const runawaySource = "\\documentclass{article}\n\\begin{document}\nText {with} 
   check("without it, the general hint", /never closed before the file ends/.test(hintFor(runaway, log).text) && !hintFor(runaway, log).line);
   check("a long line is cut", /…"/.test(hintFor(runaway, log, { source: `\\x{${"y".repeat(100)}\n` }).text));
   check("no PDF from pdfTeX says why XeLaTeX had pages", /XeLaTeX keeps those pages/.test((hintFor(fatal, log) || {}).text || ""), JSON.stringify(fatal));
+}
+
+console.log("where a package's line goes in the preamble");
+{
+  const add = "\\usepackage{booktabs}";
+  /** The document with the line put in, checked to be on the line said. */
+  const put = (source, line = add) => {
+    const place = preambleLine(source, line);
+    if (!place || place.already) return place;
+    const out = source.slice(0, place.at) + place.insert + source.slice(place.at);
+    return out.split("\n")[place.line - 1] === line ? out : `line ${place.line} of: ${out}`;
+  };
+  const doc = (...preamble) => ["\\documentclass[11pt]{article}", ...preamble, "\\begin{document}", "x", "\\end{document}", ""].join("\n");
+  eq("after the last package", put(doc("\\usepackage{a}", "\\usepackage[x]{b} % b", "\\title{T}")),
+     doc("\\usepackage{a}", "\\usepackage[x]{b} % b", add, "\\title{T}"));
+  eq("after \\documentclass when there is none", put(doc("\\title{T}")), doc(add, "\\title{T}"));
+  eq("after a load over several lines, its options' braces and all", put(doc("\\usepackage[", "  a={x]y},", "  b", "]{geometry}", "\\title{T}")),
+     doc("\\usepackage[", "  a={x]y},", "  b", "]{geometry}", add, "\\title{T}"));
+  eq("and after its date", put(doc("\\usepackage{a}[2020/01/01]")), doc("\\usepackage{a}[2020/01/01]", add));
+  eq("not after one in a comment", put(doc("\\usepackage{a}", "\\title{T}", "% \\usepackage{b}")),
+     doc("\\usepackage{a}", add, "\\title{T}", "% \\usepackage{b}"));
+  eq("nor after one only some engines load", put(doc("\\usepackage{a}", "\\ifxetex", "\\usepackage{fontspec}", "\\else", "\\usepackage[T1]{fontenc}", "\\fi")),
+     doc("\\usepackage{a}", add, "\\ifxetex", "\\usepackage{fontspec}", "\\else", "\\usepackage[T1]{fontenc}", "\\fi"));
+  eq("a switch being made is no test of it", put(doc("\\newif\\ifdraft", "\\usepackage{a}")), doc("\\newif\\ifdraft", "\\usepackage{a}", add));
+  eq("nor is a test that takes its branches as arguments", put(doc("\\ifthenelse{\\x}{y}{z}", "\\usepackage{a}")), doc("\\ifthenelse{\\x}{y}{z}", "\\usepackage{a}", add));
+  eq("nor after one in a hook's argument", put(doc("\\usepackage{a}", "\\AtBeginDocument{\\usepackage{b}}")),
+     doc("\\usepackage{a}", add, "\\AtBeginDocument{\\usepackage{b}}"));
+  eq("nor after one of a file the document writes", put(doc("\\usepackage{a}", "\\begin{filecontents}{my.sty}", "\\RequirePackage{b}", "\\end{filecontents}")),
+     doc("\\usepackage{a}", add, "\\begin{filecontents}{my.sty}", "\\RequirePackage{b}", "\\end{filecontents}"));
+  eq("before hyperref, which asks to come last", put(doc("\\usepackage{a}", "\\usepackage[hidelinks]{hyperref}", "\\usepackage{cleveref}")),
+     doc("\\usepackage{a}", add, "\\usepackage[hidelinks]{hyperref}", "\\usepackage{cleveref}"));
+  eq("but cleveref after it", put(doc("\\usepackage{hyperref}"), "\\usepackage{cleveref}"), doc("\\usepackage{hyperref}", "\\usepackage{cleveref}"));
+  eq("and hyperref before cleveref", put(doc("\\usepackage{cleveref}"), "\\usepackage{hyperref}"), doc("\\usepackage{hyperref}", "\\usepackage{cleveref}"));
+  eq("a package loaded already is named by its line, and not added again", preambleLine(doc("\\usepackage{a,", " booktabs }"), add), { already: true, line: 2 });
+  check("one in the body is not a load", typeof put(doc() + "\\usepackage{booktabs}\n") === "string");
+  eq("a document on one line keeps its order", put("\\documentclass{article}\\usepackage{a}\\begin{document}x\\end{document}"),
+     "\\documentclass{article}\\usepackage{a}\n" + add + "\n\\begin{document}x\\end{document}");
+  eq("a file that ends in its preamble", put("\\documentclass{article}"), "\\documentclass{article}\n" + add);
+  eq("a chapter has no preamble", preambleLine("\\section{One}\n", add), null);
+  eq("nor does a class only a comment names", preambleLine("% \\documentclass{article}\n", add), null);
 }
 
 console.log(`\n${passed} passed, ${failed} failed`);

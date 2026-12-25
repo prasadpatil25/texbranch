@@ -239,7 +239,7 @@ image.
 Each prints `N passed, 0 failed` and exits non-zero on failure. There is no
 shared test library: each file defines its own `check(name, ok, detail)` /
 `eq` / `same` helpers and a header comment saying why the suite exists. Follow
-that shape when adding one. Current state: 76 suites, 5377 assertions, no
+that shape when adding one. Current state: 76 suites, 5396 assertions, no
 network, no tokens (`test-fake-github.mjs` self-skips with a reason when there
 is no POSIX shell; `test-tex-xz.mjs` compares with the system's `xz` -- Git
 Bash has one, PowerShell's PATH usually not -- and without it runs 5 of its
@@ -1690,7 +1690,9 @@ in `src/tex/log.js`; an error inside a `.lua` file is the file:line form).
 **Each error carries a hint** (`hintFor()` in `src/tex/hints.js`), shown
 under it in the panel and in the gutter's tooltip: the package a command or
 an environment needs (the command is the one TeX stopped at, `command` on
-the parsed error), with the `\usepackage` line to copy; a pdfTeX primitive
+the parsed error), with the `\usepackage` line and Add to preamble, which puts it in the
+main document as an undoable edit (`preambleLine()`: after the last package
+that always loads, before hyperref and cleveref, never inside an `\if`); a pdfTeX primitive
 under XeLaTeX or LuaLaTeX (the AAAI template's `\pdfinfo`); a Microsoft
 font TeX Live does not carry and the family that takes its place,
 metric-compatible where one exists (Georgia is Gelasio; `font` on the

@@ -32,7 +32,8 @@ import { publish, escapeHtml } from "../src/core/publish.js";
 import { PROFILE, ROOTFS_URL, ROOTFS_NAME, IMAGE, baseGeometry, bootState, stateUrl, COMPILERS, DEFAULT_COMPILER, checkJob } from "../src/tex/profile.js";
 import * as texFiles from "../src/tex/files.js";
 import * as projectModule from "../src/tex/project.js";
-import { compile, upToDate, passSummary, DIGEST_AFTER_MS } from "../src/tex/compile.js";
+import { compile, upToDate, passSummary, plural, DIGEST_AFTER_MS } from "../src/tex/compile.js";
+import { preambleLine } from "../src/tex/hints.js";
 import * as preambleModule from "../src/tex/preamble.js";
 import { EditJournal, idbJournalStore } from "../src/tex/journal.js";
 import { busytexCompiler, driverFor, ASSETS as BUSYTEX_ASSETS } from "../src/tex/busytex.js";
@@ -69,7 +70,7 @@ import {
   searchPages, COLUMN_PADDING
 } from "../src/tex/viewer.js";
 import {
-  editableText, SaveGate, DirtyPaths, Buffers, FileCopies, PendingSaves, isBinary, projectFile, placeDiagnostics,
+  applyEdit, editableText, SaveGate, DirtyPaths, Buffers, FileCopies, PendingSaves, isBinary, projectFile, placeDiagnostics,
   listDiagnostics, diagnosticSources, previewKind, guestChanges, renames, filesUnder, checkNewPath, isCompiledPdf,
   stopProblem, rememberKey, rememberedKey, forgetKey
 } from "../src/tex/editing.js";
@@ -1958,12 +1959,12 @@ $("boot").addEventListener("click", async (event) => {
       restoring.push(state.machine.hydrate({
         onProgress: ({ applied, total, cached }) => {
           if (applied === total || applied % 25 === 0) {
-            status(`Restoring ${applied} of ${total} chunks` +
+            status(`Restoring ${applied} of ${plural(total, "chunk")}` +
                    (cached ? `, ${cached} from this browser.` : "."), "idle");
           }
         }
       }).then((result) => {
-        log(`restored ${result.chunks} chunks in ${((performance.now() - hydrating) / 1000).toFixed(1)} s: ` +
+        log(`restored ${plural(result.chunks, "chunk")} in ${((performance.now() - hydrating) / 1000).toFixed(1)} s: ` +
             `${result.cached} from this browser's copy, ${result.fetched} downloaded`, "ok");
         return result;
       }));
@@ -3184,16 +3185,16 @@ $("provision").addEventListener("click", async () => {
       for (const pkg of manifest.packages) {
         const bytes = await fetchArrayBuffer(asset(PROFILE.packagesUrl) + pkg.file);
         await state.emulator.create_file(pkg.file, new Uint8Array(bytes));
-        if (++fetched % 10 === 0) status(`Fetched ${fetched} of ${files.length} packages.`, "idle");
+        if (++fetched % 10 === 0) status(`Fetched ${fetched} of ${plural(files.length, "package")}.`, "idle");
       }
-      log(`${files.length} packages staged (${(manifest.compressedBytes / 1048576).toFixed(0)} MB)`);
+      log(`${plural(files.length, "package")} staged (${(manifest.compressedBytes / 1048576).toFixed(0)} MB)`);
 
       status("Installing TeX: the first install takes about 45 minutes.", "warn");
       await alpineModule.installPackages(guestRun, {
         names: files,
         onStep: (s) => {
-          if (s.type === "installing") log(`apk is installing ${s.count} packages; this is the long part`, "warn");
-          if (s.type === "installed") log(`${s.added.length} packages installed`, "ok");
+          if (s.type === "installing") log(`apk is installing ${plural(s.count, "package")}; this is the long part`, "warn");
+          if (s.type === "installed") log(`${plural(s.added.length, "package")} installed`, "ok");
         },
         // The trigger scripts that generate the formats take the better part of
         // an hour on their own and end by exiting 41; the spike established that
@@ -3985,7 +3986,7 @@ async function renamePath(path, { folder = false } = {}) {
     }
     await refreshFiles();
     scheduleSync();
-    log(`renamed ${path}${folder ? "/" : ""} to ${to}${folder ? `/ (${moves.length} files)` : ""}`, "ok");
+    log(`renamed ${path}${folder ? "/" : ""} to ${to}${folder ? `/ (${plural(moves.length, "file")})` : ""}`, "ok");
     // The editor page's review threads follow the file (app/review.js).
     document.dispatchEvent(new CustomEvent("rrd-renamed", { detail: { from: path, to } }));
   });
@@ -5288,7 +5289,7 @@ async function restoreProject(version) {
     return;
   }
   await fileOp(async () => {
-    histStatus(`restoring ${writes.length + removes.length} files…`);
+    histStatus(`restoring ${plural(writes.length + removes.length, "file")}…`);
     for (const [path] of writes) { state.project.dirty.mark(path); pendingSaves.drop(path); }
     for (const path of removes) { state.project.dirty.mark(path); pendingSaves.drop(path); }
     await texFiles.apply(guestRun, state.emulator, {
@@ -5394,7 +5395,7 @@ async function uploadEntries(entries) {
         uploaded.add(path);
       }
       done += batch.length;
-      status(`Added ${done} of ${entries.length} files.`, "idle");
+      status(`Added ${done} of ${plural(entries.length, "file")}.`, "idle");
       batch = [];
       size = 0;
     };
@@ -5899,7 +5900,7 @@ async function runCompile({ onlyIfCurrent = false, auto = false } = {}) {
             }
             if (e.type === "engine") {
               $("compilestate").textContent = "compiling.";
-              log(`BusyTeX ready: ${e.driver}, ${e.files} project files`);
+              log(`BusyTeX ready: ${e.driver}, ${plural(e.files, "project file")}`);
             }
             if (e.type === "tree" && e.files.length) {
               // A font package is hundreds of files: the sources are named, the rest counted.
@@ -6060,17 +6061,17 @@ async function runCompile({ onlyIfCurrent = false, auto = false } = {}) {
           `the repository's own copy of TeX Live in ${s(runner.pull)} s lacked ${lacked.join(", ") || "something"} ` +
           `(found in ${s(runner.first)} s), the whole of TeX Live was restored in ${s(runner.whole)} s, and the compile on it ` +
           `took ${s(runner.compile)} s (latexmk exit ${exit}; ${record.texlive || "TeX Live"}` +
-          (record.carried ? `; ${record.carried} files carried from the last build` : "") + ")" +
+          (record.carried ? `; ${plural(record.carried, "file")} carried from the last build` : "") + ")" +
           (out.url ? `; ${out.url}` : ""), exit === 0 ? "ok" : "warn");
       else log(`GitHub build: ${s(ms)} s from the dispatch to ${to}; on the runner, ${tree} in ${s(runner.pull)} s ` +
           `and the compile ${s(runner.compile == null ? null : runner.compile - (runner.packages || 0))} s (latexmk exit ${exit}; ` +
           `${record.texlive || "TeX Live"}${packages}` +
-          (record.carried ? `; ${record.carried} files carried from the last build` : "") +
+          (record.carried ? `; ${plural(record.carried, "file")} carried from the last build` : "") +
           (record.stateRetry ? ", which broke it, so it ran again from the sources" : "") +
           (record.clean ? "; from scratch" : "") + ")" +
           (out.url ? `; ${out.url}` : ""), exit === 0 ? "ok" : "warn");
       for (const x of record.xref || []) {
-        log(`GitHub build: ${x.file} from ${x.job}.aux, ${x.labels} labels` +
+        log(`GitHub build: ${x.file} from ${x.job}.aux, ${plural(x.labels, "label")}` +
             (x.latexmk ? ` (latexmk exit ${x.latexmk} on ${x.job}.tex)` : ""), x.labels ? "ok" : "warn");
       }
       const code = exit === 0 ? 0 : 1;
@@ -6143,7 +6144,7 @@ async function runCompile({ onlyIfCurrent = false, auto = false } = {}) {
             log(`compiling ${e.job}.tex first: ${e.file} is missing or out of date`);
           }
           if (e.type === "xref") {
-            log(`${e.file}: ${e.labels} labels from ${e.from}.aux for ${e.reader}.tex`, "ok");
+            log(`${e.file}: ${plural(e.labels, "label")} from ${e.from}.aux for ${e.reader}.tex`, "ok");
           }
           if (e.type === "xref-failed") {
             log(`${e.file} could not be built from ${e.job}.tex: ` +
@@ -6267,7 +6268,7 @@ async function runCompile({ onlyIfCurrent = false, auto = false } = {}) {
     const pending = backend === "machine" && !result.log.errors.length &&
       result.log.warnings.find((w) => w.kind === "rerun");
     if (pending) {
-      log(`the last of ${result.passes.length} passes still asked for another (${pending.message}); ` +
+      log(`the last of ${plural(result.passes.length, "pass", "passes")} still asked for another (${pending.message}); ` +
           "the chain stops at its ceiling, so compile again for one more", "warn");
     }
 
@@ -6520,7 +6521,7 @@ function pageTree({ engine = "BusyTeX" } = {}) {
           const started = performance.now();
           const { files: unpacked, kept } = await containerInPage(entry.file, installer.indexId);
           for (const [name, data] of unpacked) if (!found.has(name) && (whole || names.includes(name))) found.set(name, data);
-          log(`${engine} ${kept ? "took" : "unpacked"} ${entry.file} (${unpacked.size} files) ` +
+          log(`${engine} ${kept ? "took" : "unpacked"} ${entry.file} (${plural(unpacked.size, "file")}) ` +
               `${kept ? "from this browser's copy" : "in this tab"} for ` +
               `${(plan.reasons.get(pkg) || []).join(", ")} (${((performance.now() - started) / 1000).toFixed(1)} s)`);
         } catch (err) {
@@ -6641,7 +6642,7 @@ function machineTree(token, { progname = "pdflatex", engine = "BusyTeX" } = {}) 
           const started = performance.now();
           const unpacked = await texFiles.containerFiles(run, state.emulator, { file: entry.file, bytes });
           for (const [name, data] of unpacked) if (!found.has(name) && (whole || names.includes(name))) found.set(name, data);
-          log(`${engine} unpacked ${entry.file} (${unpacked.size} files) in memory for ` +
+          log(`${engine} unpacked ${entry.file} (${plural(unpacked.size, "file")}) in memory for ` +
               `${(plan.reasons.get(pkg) || []).join(", ")}, without installing it ` +
               `(${((performance.now() - started) / 1000).toFixed(1)} s)`);
         } catch (err) {
@@ -6856,7 +6857,7 @@ async function loadInstaller() {
     const { map, repo, staged } = mergeInstallIndex(disk, served);
     if (map.size && repo.size) {
       const { installable, unpackable } = installSets(repo);
-      log(`the machine carries ${installable.size} installable packages and ${map.size} package-file mappings`);
+      log(`the machine carries ${plural(installable.size, "installable package")} and ${plural(map.size, "package-file mapping")}`);
       // The image's own packages are the tab's to unpack, never news.
       const beyond = [...installable].filter((name) => !staged.has(name));
       if (beyond.length) {
@@ -7084,7 +7085,7 @@ function showPasses(result) {
     const file = document.createElement("span");
     file.textContent = xref.file;
     const labels = document.createElement("b");
-    labels.textContent = `${xref.labels} labels`;
+    labels.textContent = `${plural(xref.labels, "label")}`;
     const from = document.createElement("span");
     from.textContent = `from ${xref.from}.aux`;
     row.append(file, labels, from);
@@ -7154,6 +7155,36 @@ async function gotoDiagnostic(item) {
   if (own || !item.file) gotoLine(item.line);
 }
 document.addEventListener("rrd-goto", (event) => { gotoDiagnostic(event.detail || {}).catch(report); });
+
+/**
+ * Put a hint's \usepackage line into the compiled document's preamble
+ * (preambleLine() in src/tex/hints.js says where), as an ordinary edit in
+ * the editor: saved and synced like typing, and one undo takes it back. The
+ * document opens at the line, so what changed is seen. Resolves to the word
+ * for the button: "Added", or "Already loaded" -- the second of two errors
+ * one package explains. editor.html's log view asks with "rrd-add-preamble".
+ */
+async function addToPreamble(line) {
+  if (!(state.booted || state.branchSession)) throw new Error("the project is still opening");
+  const main = [diagnosticsState.main, state.mainDoc].find((path) => path && state.files.includes(path));
+  if (!main) throw new Error("the document that was compiled is no longer in the project");
+  const open = () => state.currentFile === main && !state.previewing;
+  if (!open()) await openFile(main);
+  if (!open()) throw new Error(`${main} did not open in the editor`);
+  const place = preambleLine(view.state.doc.toString(), line);
+  if (!place) throw new Error(`${main} has no \\documentclass, so add ${line} where its preamble is`);
+  if (!place.already && !applyEdit(view, { changes: { from: place.at, insert: place.insert }, userEvent: "input.hint" })) {
+    throw new Error("the editor takes no edits while the machine starts or stops");
+  }
+  gotoLine(place.line);
+  status(place.already ? `${main} already loads it, on line ${place.line}. Compile again.`
+    : `Added ${line} to ${main}, line ${place.line}. Compile to check; Ctrl+Z takes it back.`, "ok");
+  return place.already ? "Already loaded" : "Added";
+}
+document.addEventListener("rrd-add-preamble", (event) => {
+  const { line, reply } = event.detail || {};
+  if (line && typeof reply === "function") reply(addToPreamble(line));
+});
 
 /**
  * The last compile's messages, in the list under the editor (the classic
@@ -7232,17 +7263,18 @@ function showDiagnostics(logResult, job, { pdf = true, fresh = false, sources = 
       if (item.add) {
         const code = document.createElement("code");
         code.textContent = item.add;
-        const copy = document.createElement("button");
-        copy.type = "button";
-        copy.textContent = "Copy";
-        copy.title = "Copy this line, to paste into the preamble";
-        copy.addEventListener("click", (event) => {
-          // The row's own click opens the file; this one only copies.
+        const add = document.createElement("button");
+        add.type = "button";
+        add.textContent = "Add to preamble";
+        add.title = "Put this line into the main document's preamble";
+        add.addEventListener("click", (event) => {
+          // The row's own click opens the file at the error; this one adds the line.
           event.stopPropagation();
-          navigator.clipboard?.writeText(item.add).then(() => { copy.textContent = "Copied"; },
-            () => { copy.textContent = "Select and copy"; });
+          add.disabled = true;
+          addToPreamble(item.add).then((said) => { add.textContent = said; },
+            (err) => { add.disabled = false; status(`Not added: ${err.message}.`, "bad"); });
         });
-        hint.append(" ", code, " ", copy);
+        hint.append(" ", code, " ", add);
       }
       message.append(hint);
     }
@@ -8502,7 +8534,7 @@ function renderSyncState() {
     const what = installOwed() ? "the install" : terminalOwed() ? "the disk" : "";
     text = `${what ? `uploading ${what}` : "syncing"}: ${upload.done} of ${upload.total}`;
     owing = !!what;
-    title = `Putting the machine's disk on the branch: ${upload.done} of ${upload.total} pieces of up to 256 KB sent` +
+    title = `Putting the machine's disk on the branch: ${upload.done} of ${plural(upload.total, "piece")} of up to 256 KB sent` +
       (left === null ? "" : left > 1 ? `, about ${left} minutes left` : ", under a minute left") +
       (owing ? `. Closing the tab before it is done loses what ${installOwed() ? "was installed" : "the terminal changed"}.` : ".");
   } else if (state.syncing) {
@@ -8621,7 +8653,7 @@ async function syncHeld({ autosave, lane, release = () => {} }) {
     if (result.skipped) {
       if (!autosave) status("Nothing to sync.", "idle");
     } else {
-      log(`${result.chunks} chunks, ${result.uploaded} uploaded, ` +
+      log(`${plural(result.chunks, "chunk")}, ${result.uploaded} uploaded, ` +
           `${(result.bytesUploaded / 1048576).toFixed(2)} MB in ${result.seconds.toFixed(1)} s ` +
           `-> ${result.commit.slice(0, 8)}`, "ok");
       if (!autosave) status(`Synced to ${result.commit.slice(0, 8)}.`, "ok");
@@ -8692,7 +8724,7 @@ $("publish").addEventListener("click", async () => {
         { path: "paper.pdf", bytes: state.lastResult.pdf }
       ]
     });
-    log(`published ${result.files} files to ${siteBranch} at ${result.commit.slice(0, 8)}`, "ok");
+    log(`published ${plural(result.files, "file")} to ${siteBranch} at ${result.commit.slice(0, 8)}`, "ok");
     if (!orphan) {
       // GitLab and Forgejo have no parentless commit; the site branch keeps a
       // history instead of being replaced each time.

@@ -62,7 +62,7 @@ function testScript() {
   const js = readFileSync(join(ROOT, "app/tex.js"), "utf8");
   const create = "...tokenRenewal(token) });";
   if (!js.includes(create)) throw new Error("tex.js no longer creates its host where this test expects");
-  return js.replace(create, "...tokenRenewal(token), endpoint: `${location.origin}/__github` });") + "\nwindow.__smoke = { view, state };\n";
+  return js.replace(create, "...tokenRenewal(token), endpoint: `${location.origin}/__github` });") + "\nwindow.__smoke = { view, state, showDiagnostics };\n";
 }
 
 const server = http.createServer(async (req, res) => {
@@ -289,6 +289,34 @@ try {
   await waitFor(`!!${figure}`);
   record("and its new version once the file is replaced", await waitFor(`${colour}.then((c) => c === "0,0,255")`, 5000));
   await page(`document.getElementById("modeCode").click(); true`);
+  });
+
+  // -------------------------------------------- a hint's package, added by its button
+  await section("add to preamble", EDITOR, OPENED, async () => {
+  await open("notes.tex");
+  await shows("notes.tex");
+  await page(`document.dispatchEvent(new CustomEvent("rrd-diagnostics", { detail: { fresh: true, pdf: false, job: "main", items: ["toprule", "midrule"].map((name) => ({
+    severity: "error", message: "Undefined control sequence.", file: "main.tex", line: 4, count: 1, hint: name + " comes from booktabs.", add: "\\\\usepackage{booktabs}" })) } })); true`);
+  const buttons = `[...document.querySelectorAll("#logsList .log-card .hint button")]`;
+  const loads = () => page(`window.__smoke.view.state.doc.toString().split("\\\\usepackage{booktabs}").length - 1`);
+  record("a hint with a line to add offers Add to preamble", (await page(`${buttons}.map((b) => b.textContent).join()`)) === "Add to preamble,Add to preamble");
+  await page(`${buttons}[0].click(); ${buttons}[0].click(); true`);
+  await waitFor(`${buttons}[0].textContent === "Added"`, 5000);
+  record("it opens the main document and adds the line after \\documentclass, once",
+    (await page(`window.__smoke.state.currentFile`)) === "main.tex" && (await page(`window.__smoke.view.state.doc.line(2).text`)) === "\\usepackage{booktabs}" && (await loads()) === 1,
+    `${await page(`window.__smoke.view.state.doc.line(2).text`)}, ${await loads()} times`);
+  await page(`${buttons}[1].click(); true`);
+  await waitFor(`${buttons}[1].textContent === "Already loaded"`, 5000);
+  record("a second error of the same package finds it loaded", (await loads()) === 1 && (await page(`${buttons}[1].textContent`)) === "Already loaded");
+  record("the line is saved like typing", await waitFor(`/usepackage\\{booktabs/.test(new TextDecoder().decode(window.__smoke.state.branchSession.edits.get("main.tex") || new Uint8Array()))`, 6000));
+  await page(`document.querySelector('[data-cmd="undo"]').click(); true`);
+  record("and one undo takes it back", (await loads()) === 0);
+  // The classic page's list, which this page fills and hides, from TeX's own lines.
+  await page(`import("/src/tex/log.js").then(({ parse }) => { window.__smoke.showDiagnostics(parse("./main.tex:4: Undefined control sequence.\\nl.4 \\\\toprule\\n"), "main"); return true; })`);
+  const strip = `document.querySelector("#diagnostics .hint button")`;
+  record("the classic page's list offers it for the same error", (await page(`${strip} && ${strip}.textContent`)) === "Add to preamble");
+  await page(`${strip}.click(); true`);
+  record("and adds the line too", await waitFor(`${strip}.textContent === "Added"`, 5000) && (await loads()) === 1);
   });
 
   // ------------------------------------------------------- a DOI pressed twice

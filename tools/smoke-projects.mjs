@@ -2624,7 +2624,7 @@ async function tabSessionSection(branch) {
   record("BusyTeX compiles the page's copy, the machine still off", done && !(await page(`window.__smoke.state.booted`)) &&
     (await page(`document.getElementById("pdfpages").childElementCount`)) > 0,
     `${await page(`document.getElementById("compilestate").textContent`)}, ${((Date.now() - t0) / 1000).toFixed(1)} s`);
-  const unpacked = text.match(/BusyTeX unpacked lato\.tar\.xz \([0-9]+ files\) in this tab[^\n]*/);
+  const unpacked = text.match(/BusyTeX unpacked lato\.tar\.xz \([0-9]+ files?\) in this tab[^\n]*/);
   record("Lato came from its container, unpacked in the page", !!unpacked, unpacked ? unpacked[0] : text.slice(-300));
   record("and the PDF has no errors", !/error/i.test(await page(`document.getElementById("compilestate").textContent`)));
 

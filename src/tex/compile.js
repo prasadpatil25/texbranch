@@ -699,7 +699,8 @@ export const DIGEST_AFTER_MS = 30000;
  */
 export const ERROR_PASS_MS = 60 * 1000;
 
-const plural = (n, one, many = `${one}s`) => `${n} ${n === 1 ? one : many}`;
+/** A count and its word: "1 file", "2 files". */
+export const plural = (n, one, many = `${one}s`) => `${n} ${n === 1 ? one : many}`;
 
 /**
  * How many times a compile ran TeX, and why that many, for the status bar

@@ -32,11 +32,12 @@ import { publish, escapeHtml } from "../src/core/publish.js";
 import { PROFILE, ROOTFS_URL, ROOTFS_NAME, IMAGE, baseGeometry, bootState, stateUrl, COMPILERS, DEFAULT_COMPILER, checkJob } from "../src/tex/profile.js";
 import * as texFiles from "../src/tex/files.js";
 import * as projectModule from "../src/tex/project.js";
-import { compile, upToDate, passSummary, plural, DIGEST_AFTER_MS } from "../src/tex/compile.js";
+import { compile, upToDate, treeStamp, passSummary, plural, DIGEST_AFTER_MS } from "../src/tex/compile.js";
 import { preambleLine } from "../src/tex/hints.js";
 import * as preambleModule from "../src/tex/preamble.js";
 import { EditJournal, idbJournalStore } from "../src/tex/journal.js";
 import { busytexCompiler, driverFor, ASSETS as BUSYTEX_ASSETS } from "../src/tex/busytex.js";
+import { KeptResults, idbResultStore } from "../src/tex/busytex-results.js";
 import { registerRemote, REMOTE_CHANNEL } from "../src/tex/remote.js";
 import { BiberRunner } from "../src/tex/biber.js";
 import { parseOwnerMap, mergeInstallIndex, installSets, planInstall, fontPackageFiles, familyFiles } from "../src/tex/packages.js";
@@ -141,6 +142,13 @@ if (objectCache && navigator.storage && navigator.storage.estimate) {
 // Preamble formats worth bringing back, kept between sessions so a session's
 // first compile skips the preamble too (src/tex/preamble.js formatStore).
 const formatStore = preambleModule.idbFormatStore();
+// And what the tab's engine left of each document's last good compile: its
+// PDF while nothing it read has changed, and the files the next one starts
+// from (src/tex/busytex-results.js).
+try {
+  const store = idbResultStore();
+  if (store) busytexCompiler.results = new KeptResults(store);
+} catch { /* no IndexedDB: a session starts from scratch */ }
 // Edits saved and not yet on the branch, kept by this browser so a crashed
 // or killed tab can offer them back at the next boot (src/tex/journal.js).
 // A hint like the stores above: no IndexedDB is a page without it.
@@ -481,6 +489,8 @@ registerRemote().then((endpoint) => { busytexCompiler.remoteEndpoint = endpoint;
 try {
   new BroadcastChannel(REMOTE_CHANNEL).onmessage = ({ data }) => {
     if (!state.compiling || !data || !data.file) return;
+    // A failed fetch is not an answer to keep: the next compile asks again.
+    if (data.error && state.tabTree) state.tabTree.incomplete = true;
     if (data.error) log(`the tab's engine could not fetch ${data.file} while compiling: ${data.error}`, "warn");
     else log(`the tab's engine fetched ${data.file} while compiling (${data.pkg}, ` +
       `${data.how === "copy" ? "from this browser's copy" : "unpacked"}, ${data.ms} ms)`);
@@ -2939,8 +2949,13 @@ async function usablePreamble(job, compiler) {
  * a PDF such a crash left: a new number leaves all three behind.
  */
 function formatKey(job, compiler) {
+  return `${formatScope()}\n${job}\n${compiler}\n2`;
+}
+
+/** The project this tab has open, as this browser's kept formats and compiles name it. */
+function formatScope() {
   const host = state.host;
-  return `${host.endpoint}/${host.owner}/${host.repo}#${currentBranch()}\n${job}\n${compiler}\n2`;
+  return `${host.endpoint}/${host.owner}/${host.repo}#${currentBranch()}`;
 }
 
 /**
@@ -5738,6 +5753,8 @@ const haltOnError = () => $("haltOnError").checked;
 
 /** What a compile says about compiling by itself, in a browser that never touched the switch. */
 function autoCompileByDefault(result, backend) {
+  // An answer without a compile says nothing of how long one takes.
+  if (result.upToDate) return;
   try { if (localStorage.getItem("tex.autoCompile") !== null) return; } catch { return; }
   const box = $("autoCompile");
   const quick = backend === "busytex" && result.totalMs <= AUTO_COMPILE_MS;
@@ -5876,13 +5893,17 @@ async function runCompile({ onlyIfCurrent = false, auto = false } = {}) {
         result = await machineCompile();
       }
     } else if (wasm) {
+      state.tabTree = state.booted ? machineTree(token, { progname: compiler }) : pageTree();
       try {
         result = await busytexCompiler.compile(cancellable(guestRun, token), state.emulator, {
           job,
           compiler,
           // Looked up as the engine running would: XeTeX-only files sit
           // under tex/xelatex/ (files.js treeFiles()).
-          tree: state.booted ? machineTree(token, { progname: compiler }) : pageTree(),
+          tree: state.tabTree,
+          // Its results are this project's, kept for the next compile and
+          // the next session.
+          keep: { scope: formatScope(), stamp: state.tabTree.stamp },
           // Without the machine, the page's copy of the branch's files (a branch session).
           source: state.booted ? null : sessionSource(),
           xref,
@@ -5901,6 +5922,9 @@ async function runCompile({ onlyIfCurrent = false, auto = false } = {}) {
             if (e.type === "engine") {
               $("compilestate").textContent = "compiling.";
               log(`BusyTeX ready: ${e.driver}, ${plural(e.files, "project file")}`);
+            }
+            if (e.type === "kept") {
+              log(`starting from what this browser kept of an earlier session's last compile (${plural(e.files, "file")}: labels, contents, bibliography)`);
             }
             if (e.type === "tree" && e.files.length) {
               // A font package is hundreds of files: the sources are named, the rest counted.
@@ -6222,7 +6246,11 @@ async function runCompile({ onlyIfCurrent = false, auto = false } = {}) {
 
     // What the next machine compile of this document compares against: this
     // one's digest, or none once its outputs moved without one.
-    if (result.upToDate) {
+    if (result.upToDate && backend === "busytex") {
+      log(`nothing changed since ${result.job}.tex's last compile in the tab, which ended with nothing owed: ` +
+          `its PDF${result.earlier ? ", kept by this browser from an earlier session," : ""} is this compile's ` +
+          `(checked in ${(result.totalMs / 1000).toFixed(1)} s, no engine run; Clean compiles it from scratch)`, "ok");
+    } else if (result.upToDate) {
       log(`nothing in the project or the machine's TeX tree changed since ${result.job}.tex's last compile, ` +
           `which ended with nothing owed: its PDF on the disk is this compile's (checked in ` +
           `${(result.totalMs / 1000).toFixed(1)} s, no pass run; Clean compiles it from scratch)`, "ok");
@@ -6343,8 +6371,9 @@ async function runCompile({ onlyIfCurrent = false, auto = false } = {}) {
     // A slow machine compile is offered the tab's engine (offerTab()).
     if (backend === "machine") offerTab(result, compiler).catch(() => {});
 
-    // An up-to-date answer wrote nothing: no file to show, nothing to sync.
-    if (!result.upToDate) {
+    // An up-to-date answer wrote nothing: no file to show, nothing to sync --
+    // unless the tab's put its PDF back over another's on the machine's disk.
+    if (!result.upToDate || result.wrote) {
       // What the compile wrote besides its build outputs -- xref-*.tex,
       // pdfa.xmpi -- joins the project lane, and the tree shows it.
       await reconcileOpenFile(await refreshFiles());
@@ -6525,22 +6554,32 @@ function pageTree({ engine = "BusyTeX" } = {}) {
               `${kept ? "from this browser's copy" : "in this tab"} for ` +
               `${(plan.reasons.get(pkg) || []).join(", ")} (${((performance.now() - started) / 1000).toFixed(1)} s)`);
         } catch (err) {
+          tree.incomplete = true;
           log(`unpacking ${entry.file} for ${engine} failed: ${err.message}`, "bad");
         }
       }
     } catch (err) {
+      tree.incomplete = true;
       log(`the TeX Live mirror could not be asked for ${names.join(", ")} (${err.message})`, "warn");
     }
     return found;
   };
-  return {
+  const tree = {
     find,
+    // Something asked for could not be read, so the compile is no answer to keep.
+    incomplete: false,
+    // The mirror's index: another one may carry other packages.
+    stamp: async () => {
+      const installer = await autoInstaller();
+      return installer && installer.indexId ? `mirror ${installer.indexId}` : null;
+    },
     fonts: async (families) => {
       const installer = await autoInstaller();
       const names = installer ? [...new Set(families.flatMap((family) => familyFiles(installer.map, family)))] : [];
       return names.length ? find(names, { whole: false }) : new Map();
     }
   };
+  return tree;
 }
 
 /**
@@ -6648,24 +6687,33 @@ function machineTree(token, { progname = "pdflatex", engine = "BusyTeX" } = {}) 
         } catch (err) {
           // What was found still goes to the engine; the log names the rest.
           if (err.cancelled) throw err;
+          tree.incomplete = true;
           log(`unpacking ${entry.file} for ${engine} failed: ${err.message}`, "bad");
         }
       }
       return found;
     } catch (err) {
       if (err.cancelled) throw err;
+      tree.incomplete = true;
       log(`the machine's TeX tree could not be asked for ${names.join(", ")} (${err.message})`, "warn");
       return new Map();
     }
   };
-  return {
+  const tree = {
     find,
+    incomplete: false,
+    // An install moves the machine's package databases, and what a compile finds.
+    stamp: async () => {
+      const [installer, databases] = [await autoInstaller(), await treeStamp(run)];
+      return databases ? `machine ${databases} ${installer ? installer.indexId : ""}` : null;
+    },
     fonts: async (families) => {
       const installer = await autoInstaller();
       const names = installer ? [...new Set(families.flatMap((family) => familyFiles(installer.map, family)))] : [];
       return names.length ? find(names, { whole: false }) : new Map();
     }
   };
+  return tree;
 }
 
 /** A line above the PDF saying what it is, or nothing. */
@@ -8287,7 +8335,11 @@ function checkBranch() {
 }
 
 setInterval(() => { if (document.visibilityState === "visible") checkBranch(); }, WATCH_MS);
-document.addEventListener("visibilitychange", () => { if (document.visibilityState === "visible") checkBranch(); });
+document.addEventListener("visibilitychange", () => {
+  if (document.visibilityState === "visible") checkBranch();
+  // A tab hidden may be one closing: its last compile is written now.
+  else busytexCompiler.results?.flush();
+});
 // Asked for at once (the smoke test; a Sync answers too).
 document.addEventListener("rrd-check-branch", () => { checkBranch(); });
 

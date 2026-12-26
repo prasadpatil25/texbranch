@@ -19,6 +19,8 @@ import {
   BusytexCompiler, ASSETS, texNeeds, packListUrl, texLogOf
 } from "./tex/busytex.js";
 import { shapeRuns, filesState, sameFiles, runKey, wrotePages } from "./tex/busytex-runs.js";
+import { KeptResults, memoryResultStore, sourcesSignature, overLimits, ANSWER_BYTES } from "./tex/busytex-results.js";
+import { treeStamp, passSummary } from "./tex/compile.js";
 import { parse as parseLog } from "./tex/log.js";
 import { tar, untar } from "./tex/archive.js";
 import { decodeCaretEscapes } from "./tex/bibtex8.js";
@@ -1471,6 +1473,230 @@ console.log("\na job's next compile starts where its last good one ended");
   FakeWorker.respond = null;
 }
 
+console.log("\na compile with nothing changed runs no engine, in this session or the next");
+{
+  const enc = new TextEncoder();
+  const release = `BusyTeX, SHA-256 ${"a".repeat(64)}\n`;
+  // SOURCE.txt names the build; the packs' list as everywhere here.
+  const fetchWith = (source) => async (url) => /SOURCE\.txt$/.test(String(url))
+    ? { ok: source !== null, text: async () => source } : packFetch(null)(url);
+  const pdf = (n) => new Uint8Array([37, 80, 68, 70, n]);
+  let compiles = 0;
+  let answer = {};
+  const respond = () => ({
+    pdf: pdf(++compiles), log: "Output written on main.pdf (1 page, 5 bytes).", exit_code: 0, fixed_point: true,
+    generated: { "main.aux": enc.encode("\\relax\n") }, ...answer
+  });
+  const project = new Map([
+    ["main.tex", enc.encode("\\documentclass{book}\n\\begin{document}\\include{one}\\end{document}\n")],
+    ["one.tex", enc.encode("One.\n")], ["refs.bib", enc.encode("@misc{x, title={X}}\n")]
+  ]);
+  // A branch session's project: no machine, no share.
+  const source = {
+    read: async ({ skip }) => {
+      const paths = [...project.keys()].filter((path) => !skip(path)).sort();
+      return { paths, files: new Map(paths.map((path) => [path, project.get(path)])) };
+    },
+    write: async () => {}
+  };
+  const store = memoryResultStore();
+  const session = ({ from = store, build = release } = {}) => {
+    const compiler = new BusytexCompiler({ WorkerImpl: FakeWorker, assets: base, fetchImpl: fetchWith(build) });
+    compiler.results = new KeptResults(from, { delayMs: 0 });
+    return compiler;
+  };
+  const steps = [];
+  let stamp = "mirror 1";
+  const compile = async (compiler, options = {}) => {
+    FakeWorker.respond = respond;
+    steps.length = 0;
+    const result = await compiler.compile(null, null, {
+      job: "main", source, keep: { scope: "host/o/r#b", stamp: async () => stamp }, onStep: (e) => steps.push(e), ...options
+    });
+    FakeWorker.respond = null;
+    await compiler.results.flush();
+    return result;
+  };
+  const ran = async (compiler, options) => {
+    const before = compiles;
+    const result = await compile(compiler, options);
+    return { runs: compiles - before, result };
+  };
+
+  const one = session();
+  const first = await ran(one);
+  eq("the first compile runs the engine", [first.runs, !!first.result.upToDate], [1, false]);
+  const second = await ran(one);
+  eq("the same sources again run none", [second.runs, second.result.upToDate, second.result.earlier], [0, true, false]);
+  eq("and answer with the PDF that compile wrote", [...second.result.pdf], [...first.result.pdf]);
+  eq("its log parsed, as a compile's", second.result.log.pages, 1);
+  eq("the status bar says so", passSummary(second.result).label, "up to date");
+  one.stop();
+
+  const worker = FakeWorker.last;
+  const two = session();
+  const reopened = await ran(two);
+  eq("a new session answers from this browser's copy", [reopened.runs, reopened.result.upToDate, reopened.result.earlier], [0, true, true]);
+  check("without loading the engine", FakeWorker.last === worker && !two.started);
+  eq("the same PDF", [...reopened.result.pdf], [...first.result.pdf]);
+
+  project.set("one.tex", enc.encode("Two.\n"));
+  const edited = await ran(two);
+  const sent = () => FakeWorker.last.posted.filter((m) => m.main_tex_path).at(-1);
+  eq("an edit, of the same length, runs it", [edited.runs, !!edited.result.upToDate], [1, false]);
+  check("from the .aux the earlier session left", sent().files.some((f) => f.path === "main.aux") &&
+    steps.some((e) => e.type === "kept" && e.files === 1));
+  project.set("one.tex", enc.encode("One.\n"));
+  eq("and so does undoing it: only the last compile's answer is kept", (await ran(two)).runs, 1);
+  eq("which is then the answer", (await ran(two)).runs, 0);
+
+  // What else decides the output.
+  stamp = "mirror 2";
+  eq("another TeX tree is another compile", (await ran(two)).runs, 1);
+  stamp = null;
+  eq("a tree that cannot be told apart is one every time", [(await ran(two)).runs, (await ran(two)).runs], [1, 1]);
+  stamp = "mirror 2";
+  await ran(two);
+  eq("another engine is another compile", (await ran(two, { compiler: "xelatex" })).runs, 1);
+  eq("a build output of this job in the project is not a source", (project.set("main.out", enc.encode("x")), (await ran(two)).runs), 0);
+  project.delete("main.out");
+  const chapter = await ran(two, { onlyPath: "one.tex" });
+  eq("one chapter alone is never answered from the whole document's", [chapter.runs, chapter.result.only], [1, "one"]);
+  await ran(two);
+  const kept = await ran(session());
+  eq("nor kept as it", [kept.runs, kept.result.only], [0, null]);
+
+  two.forget("main");
+  const clean = await ran(two);
+  eq("Clean compiles", clean.runs, 1);
+  check("from scratch", !sent().files.some((f) => f.path === "main.aux"));
+  const cleaned = session();
+  cleaned.forget("main");
+  eq("in a new session too, whose copy is not read", [(await ran(cleaned)).runs, sent().files.some((f) => f.path === "main.aux")], [1, false]);
+
+  // Compiles that owe something are not answers.
+  const owing = async (name, change, options = {}) => {
+    answer = change;
+    project.set("one.tex", enc.encode(`${name}\n`));
+    const compiler = session();
+    await ran(compiler, options);
+    const again = await ran(compiler, options);
+    answer = {};
+    return again.runs;
+  };
+  eq("a run that moved what it read is owed another", await owing("moved", { fixed_point: false }), 1);
+  eq("a document with an error compiles again", await owing("error", { log: "! Undefined control sequence.\nl.2 \\x\nOutput written on main.pdf (1 page, 5 bytes)." }), 1);
+  eq("so does one whose mirror did not answer", await owing("incomplete", {}, {
+    tree: { incomplete: true, find: async () => new Map(), fonts: async () => new Map() } }), 1);
+  answer = { exit_code: 1, log: "! Emergency stop.\n", pdf: null };
+  project.set("one.tex", enc.encode("fatal\n"));
+  await ran(session());
+  answer = {};
+  eq("a failed compile leaves nothing kept", store.map.size && [...store.map.keys()].some((key) => key.endsWith("pdftex_bibtex8")), false);
+
+  // Whose results they are.
+  const here = session();
+  await ran(here);
+  eq("another branch's are its own", (await ran(session(), { keep: { scope: "host/o/r#other", stamp: async () => stamp } })).runs, 1);
+  const switched = await ran(here, { keep: { scope: "host/o/r#third", stamp: async () => stamp } });
+  check("a branch switched to in one session starts from none of the last one's",
+    switched.runs === 1 && !sent().files.some((f) => f.path === "main.aux"));
+  const upgraded = await ran(session({ build: `SHA-256 ${"b".repeat(64)}` }));
+  check("another build of the engine takes neither the answer nor the .aux",
+    upgraded.runs === 1 && !sent().files.some((f) => f.path === "main.aux"));
+  const broken = { get: async () => { throw new Error("blocked"); }, put: async () => { throw new Error("quota"); }, delete: async () => { throw new Error("blocked"); } };
+  eq("a store that fails is a compile, not a failure", (await ran(session({ from: broken }))).runs, 1);
+
+  // Stopped while the project is read, before the engine is loaded.
+  const stopping = session();
+  let stopped = null;
+  const slow = { ...source, read: async (options) => { stopping.stop(); return source.read(options); } };
+  project.set("one.tex", enc.encode("stopped\n"));
+  await compile(stopping, { source: slow }).catch((err) => { stopped = err; });
+  check("a Stop during the check stops the compile", !!stopped && stopped.cancelled === true && !stopping.started);
+}
+{
+  // biber's .bcf is no TeX run's to read, so the runs' fixed point does not
+  // speak for it: one the last run changed owes another compile.
+  const enc = new TextEncoder();
+  const project = new Map([["main.tex", enc.encode("\\documentclass{article}\n\\usepackage{biblatex}\n\\begin{document}\\cite{x}\\end{document}\n")],
+    ["refs.bib", enc.encode("@misc{x, title={X}}\n")]]);
+  const source = { read: async () => ({ paths: [...project.keys()], files: new Map(project) }), write: async () => {} };
+  const fetchImpl = async (url) => /SOURCE\.txt$/.test(String(url)) ? { ok: true, text: async () => `SHA-256 ${"a".repeat(64)}` } : packFetch(null)(url);
+  const trial = async (bcf, biber) => {
+    let compiles = 0;
+    FakeWorker.respond = () => {
+      compiles++;
+      FakeWorker.project = new Map([["main.bcf", bcf(compiles)]]);
+      return { pdf: new Uint8Array([37]), log: "Output written on main.pdf (1 page, 1 bytes).", exit_code: 0, fixed_point: true,
+        generated: { "main.aux": enc.encode("\\relax\n") } };
+    };
+    const compiler = new BusytexCompiler({ WorkerImpl: FakeWorker, assets: base, fetchImpl });
+    const options = { job: "main", source, biber: { run: biber }, keep: { scope: "s", stamp: async () => "t" } };
+    await compiler.compile(null, null, options);
+    const before = compiles;
+    const result = await compiler.compile(null, null, options);
+    FakeWorker.respond = null;
+    FakeWorker.project = null;
+    compiler.stop();
+    return [compiles - before, !!result.upToDate];
+  };
+  const bbl = async () => ({ bbl: enc.encode("\\entry{x}\n"), output: "" });
+  eq("a biblatex document whose .bcf settled is answered", await trial(() => enc.encode("<bcf/>"), bbl), [0, true]);
+  eq("one whose .bcf still moves is not", (await trial((n) => enc.encode(`<bcf n="${n}"/>`), bbl))[1], false);
+  eq("nor one whose biber failed", (await trial(() => enc.encode("<bcf/>"), async () => { throw new Error("no biber"); }))[1], false);
+}
+{
+  // On the machine the outputs are files too: put back only when others are there.
+  const enc = new TextEncoder();
+  const disk = new Map([["/disk/project/main.tex", enc.encode("\\documentclass{article}\n\\begin{document}x\\end{document}\n")]]);
+  const emulator = fakeEmulator();
+  const guest = memoryGuest(disk, emulator);
+  const fetchImpl = async (url) => /SOURCE\.txt$/.test(String(url)) ? { ok: true, text: async () => `SHA-256 ${"a".repeat(64)}` } : packFetch(null)(url);
+  const compiler = new BusytexCompiler({ WorkerImpl: FakeWorker, assets: base, fetchImpl });
+  FakeWorker.respond = () => ({ pdf: new Uint8Array([37, 1]), log: "Output written on main.pdf (1 page, 2 bytes).", exit_code: 0, fixed_point: true, generated: {} });
+  const options = { job: "main", keep: { scope: "s", stamp: async () => "t" } };
+  await compiler.compile(guest, emulator, options);
+  const same = await compiler.compile(guest, emulator, options);
+  eq("the disk that holds the PDF is not written", [same.upToDate, same.wrote], [true, false]);
+  disk.set("/disk/project/main.pdf", new Uint8Array([37, 9]));
+  const other = await compiler.compile(guest, emulator, options);
+  eq("another engine's PDF there is replaced by the one shown", [other.upToDate, other.wrote, [...disk.get("/disk/project/main.pdf")]], [true, true, [37, 1]]);
+  FakeWorker.respond = null;
+  compiler.stop();
+  eq("the machine's tree is known by its package databases",
+     await treeStamp(async (command) => `${command}\ntree:120-17 688-18 \nrc=0`), "120-17 688-18");
+  eq("and not at all when they cannot be read",
+     await treeStamp(async (command) => `${command}\ntree:stat: can't stat '/x' \nrc=0`), null);
+}
+{
+  const bytes = (...list) => new Uint8Array(list);
+  const sign = (entries, context = {}) => sourcesSignature(new Map(entries), context);
+  check("a signature is the files' and the context's",
+    await sign([["a", bytes(1)], ["b", bytes(2)]]) === await sign([["b", bytes(2)], ["a", bytes(1)]]) &&
+    await sign([["a", bytes(1)]]) !== await sign([["a", bytes(2)]]) &&
+    await sign([["a", bytes(1)]]) !== await sign([["b", bytes(1)]]) &&
+    await sign([["a", bytes(1)]]) !== await sign([["a", bytes(1)]], { engine: 1 }));
+  eq("room is made for the newest, by count and by size", [
+    overLimits([1, 2, 3].map((n) => ({ key: n, bytes: 1, savedAt: n })), { records: 2, bytes: 9 }),
+    overLimits([1, 2, 3].map((n) => ({ key: n, bytes: 4, savedAt: n })), { records: 9, bytes: 9 })
+  ], [[1], [1]]);
+  const store = memoryResultStore();
+  const results = new KeptResults(store, { delayMs: 60000 });
+  const files = new Map([["main.aux", new Uint8Array([0, 1, 2, 3]).subarray(1, 3)]]);
+  const answer = { pdf: new Uint8Array(ANSWER_BYTES + 1), synctex: null, logText: "", rawLog: "" };
+  results.put("k", { files, project: new Map(), release: "r", signature: "s", answer });
+  check("a compile while a write waits reads what is waiting", (await results.get("k")).files.size === 1 && !store.map.size);
+  await results.flush();
+  const written = store.map.get("k");
+  check("a PDF too large to keep leaves the files alone", written.answer === null && written.signature === null && written.files.size === 1);
+  eq("a file that was a view is kept without the buffer behind it", written.files.get("main.aux").buffer.byteLength, 2);
+  results.put("k", { files, project: new Map() });
+  await results.delete("k");
+  await results.flush();
+  eq("a removal takes the write that waited with it", store.map.size, 0);
+}
+
 console.log("\nstop on first error in the tab");
 {
   // The pipeline runs pdfTeX with --halt-on-error and XeTeX without; with
@@ -1546,7 +1772,7 @@ console.log("\nstop on first error in the tab");
   const source = readFileSync(new URL("./tex/busytex.js", import.meta.url), "utf8");
   check("the request names halt_on_error from the compile's option", /halt_on_error: !!haltOnError/.test(source));
   check("and the other document of a cross-reference pair is compiled the same way",
-        /this\.compile\(run, emulator, \{ job: dep, compiler, tree, biber, source, haltOnError \}\)/.test(source));
+        /this\.compile\(run, emulator, \{ job: dep, compiler, tree, biber, source, haltOnError, keep \}\)/.test(source));
   const worker = readFileSync(new URL("./tex/busytex-worker.js", import.meta.url), "utf8");
   check("the worker sets it on the runs per compile", /runs\.halt = !!data\.halt_on_error/.test(worker));
 }

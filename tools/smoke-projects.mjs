@@ -21,6 +21,9 @@
 //   node tools/smoke-projects.mjs --apk-timing --https, plus apk add python3 timed in
 //                                              its parts: lists, download, install
 //                                              (minutes; Alpine's mirror through the relay)
+//   SMOKE_ONLY=tab node tools/smoke-projects.mjs
+//                                              the tab's engine alone, without the machine
+//                                              (SMOKE_ONLY=busytex: its two loads alone)
 //   ... --keep                                 leave the branches it made (--real)
 //
 // --real writes to RRD_REPO: projects named with this run's id, the
@@ -391,13 +394,13 @@ const projectsUrl = `${origin}/app/projects.html${REAL ? "" : `?api=${encodeURIC
 const made = new Set();
 const metaExisted = !!(await host.resolveRef(META_REF));
 
-async function put(branch, files) {
+async function put(branch, files, message = "create machine on smoke") {
   const head = await host.resolveRef(branch);
   const list = await Promise.all(Object.entries(files).map(async ([p, t]) => {
     const bytes = new TextEncoder().encode(t);
     return { path: p, bytes, id: await blobId(bytes) };
   }));
-  await host.commit({ branch, message: "create machine on smoke", files: list, parent: head ? head.commit : null });
+  await host.commit({ branch, message, files: list, parent: head ? head.commit : null });
   made.add(branch);
 }
 
@@ -409,6 +412,21 @@ async function run() {
     await send("Page.enable");
     await send("Runtime.enable");
     return busytexSection();
+  }
+  // SMOKE_ONLY=tab: the tab's engine without the machine, on a project of
+  // its own with contents and a biber bibliography (about a minute).
+  if (process.env.SMOKE_ONLY === "tab") {
+    await send("Page.enable");
+    await send("Runtime.enable");
+    const branch = `opencode-${RUN}-tab`;
+    await put(branch, {
+      "project/main.tex": "\\documentclass{article}\n\\usepackage[backend=biber]{biblatex}\n\\addbibresource{refs.bib}\n\\title{Tab}\n\\begin{document}\n" +
+        "\\maketitle\n\\tableofcontents\n\\section{One}\\label{one}\nSee~\\ref{two} and \\cite{x}.\n\\section{Two}\\label{two}\nText.\n\\printbibliography\n\\end{document}\n",
+      "project/refs.bib": "@book{x, title={A Book}, author={Ann Author}, year={2020}, publisher={P}}\n"
+    }, "project: smoke");
+    await go(projectsUrl);
+    await page(`sessionStorage.setItem("rrd.auth", ${JSON.stringify(JSON.stringify({ kind: "github", token, repo: `${owner}/${repo}`, login: REAL ? owner : "smoke-tester" }))}); true`);
+    return tabSessionSection(branch);
   }
   const THESIS = `opencode-${RUN}-Thesis`;
   const NOTES = `opencode-${RUN}-Old-Notes`;
@@ -2628,6 +2646,22 @@ async function tabSessionSection(branch) {
   record("Lato came from its container, unpacked in the page", !!unpacked, unpacked ? unpacked[0] : text.slice(-300));
   record("and the PDF has no errors", !/error/i.test(await page(`document.getElementById("compilestate").textContent`)));
 
+  // Compile again with nothing changed: the last answer, no engine run
+  // (src/tex/busytex-results.js). The first may owe a run its log did not ask for.
+  const compileAgain = async (label) => {
+    await page(`window.__last = window.__smoke.state.lastResult; true`);
+    const from = Date.now();
+    await click("#compile");
+    const ok = await waitFor(label, `!!window.__smoke.state.lastResult && window.__smoke.state.lastResult !== window.__last && window.__smoke.state.lastResult.backend === "busytex" && document.getElementById("compile").textContent !== "Stop"`, 600000);
+    const last = await page(`(() => { const r = window.__smoke.state.lastResult; return { upToDate: !!r.upToDate, earlier: !!r.earlier, pdf: r.pdf ? r.pdf.length : 0, ms: r.totalMs, runs: r.passes[0] ? r.passes[0].runs : 0, skipped: r.passes[0] ? r.passes[0].skipped : 0 }; })()`);
+    return { ok, ...last, wall: Date.now() - from, state: await page(`document.getElementById("compilestate").textContent`) };
+  };
+  let settled = await compileAgain("the unchanged recompile");
+  if (!settled.upToDate) settled = await compileAgain("the unchanged recompile, settled");
+  record("compiled again with nothing changed, no engine runs and the same PDF is the answer",
+    settled.ok && settled.upToDate && !settled.earlier && settled.pdf > 0 && /up to date/.test(settled.state) &&
+    /no engine run/.test(await consoleText()), `${settled.state}, ${settled.wall} ms`);
+
   // A new session: Lato comes from this browser's copy (src/tex/container-cache.js), not unpacked again.
   const firstMs = unpacked ? Number((unpacked[0].match(/\(([0-9.]+) s\)$/) || [])[1]) : NaN;
   // The edit on the branch first: the compile can end before the autosave's
@@ -2637,8 +2671,20 @@ async function tabSessionSection(branch) {
   await sleep(2000); // the copy is kept behind the compile
   await go(editorUrl);
   await waitFor("the session again", `/without its machine/.test(document.getElementById("log").textContent)`, 60000);
-  await click("#compile");
-  const again = await waitFor("the second session's compile", `!!window.__smoke.state.lastResult && window.__smoke.state.lastResult.backend === "busytex" && document.getElementById("compile").textContent !== "Stop"`, 600000);
+  // Its first compile, nothing changed: the last session's PDF, kept here.
+  const reopened = await compileAgain("the reopened project's compile");
+  record("the reopened project's first compile is the earlier session's PDF, no engine run",
+    reopened.ok && reopened.upToDate && reopened.earlier && reopened.pdf === settled.pdf &&
+    (await page(`document.getElementById("pdfpages").childElementCount`)) > 0 && !(await page(`window.__smoke.state.booted`)),
+    `${reopened.state}, ${reopened.wall} ms`);
+  // An edit compiles, from the files that session's compile left.
+  await page(`(() => { const v = window.__smoke.view; const at = v.state.doc.toString().lastIndexOf("\\\\end{document}"); v.dispatch({ changes: { from: at, insert: "Kept from an earlier session.\\n" } }); return true; })()`);
+  await sleep(2500);
+  const editedRun = await compileAgain("the second session's compile");
+  const again = editedRun.ok;
+  record("an edit then compiles, from the files the earlier session's compile left",
+    again && !editedRun.upToDate && /starting from what this browser kept of an earlier session's last compile/.test(await consoleText()),
+    `${editedRun.state}, ${editedRun.runs} engine run(s), ${editedRun.skipped} left out`);
   const kept = (await consoleText()).match(/BusyTeX took lato\.tar\.xz \([0-9]+ files\) from this browser's copy[^\n]*/);
   console.log(`      | ${unpacked ? unpacked[0] : "no unpack line"} | ${kept ? kept[0] : "no copy line"}`);
   record("a new session takes Lato from this browser's copy, not unpacked again", again && !!kept,

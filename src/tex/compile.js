@@ -758,6 +758,18 @@ export function passSummary(result) {
 const DIGEST_TREE = [TL_LOCAL_DB, "/usr/share/texmf-dist/ls-R"];
 
 /**
+ * The TeX tree as those databases say it is, for the tab's engine, which
+ * takes from it what its packs lack (busytex.js `keep.stamp`); null when the
+ * guest could not say.
+ */
+export async function treeStamp(run) {
+  const { ok, output } = await rc(run,
+    `echo "tree:$(stat -c '%s-%Y' ${DIGEST_TREE.map((path) => quote(`${MOUNTPOINT}${path}`)).join(" ")} 2>&1 | tr '\\n' ' ')"`);
+  const match = String(output).match(/tree:(\d+-\d+ \d+-\d+)/);
+  return ok && match ? match[1] : null;
+}
+
+/**
  * The digest a compile's outputs are known by (upToDate()): every project
  * file by content, a .git directory left out (a clone's history is not the
  * document's), and the TeX tree's package databases by size and time. By

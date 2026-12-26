@@ -888,6 +888,27 @@ async function run() {
     record("writes a PDF with no errors", busy.pdf && busy.errors === 0, JSON.stringify(busy));
     record("and the viewer shows its pages", busy.shown >= 1 && busy.shown === busy.pages, JSON.stringify(busy));
 
+    // Nothing changed: the last answer, no engine run (src/tex/busytex-results.js),
+    // the machine's package databases among what must not have moved. The disk's
+    // PDF is written only when it is not the one shown.
+    const tabAgain = async () => {
+      await page(`__smoke.state.lastResult = null; document.getElementById("compile").click()`);
+      await waitFor("the tab's compile again", `!__smoke.state.compiling && !!__smoke.state.lastResult`, 5 * MIN);
+      return page(`(async () => { const r = __smoke.state.lastResult;
+        const disk = (await __smoke.guestLock.run(() => __smoke.texFiles.readMany(__smoke.guestRun, __smoke.state.emulator, [r.job + ".pdf"]))).get(r.job + ".pdf");
+        return { upToDate: !!r.upToDate, wrote: !!r.wrote, ms: r.totalMs, onDisk: !!disk && disk.length === r.pdf.length && disk.every((b, i) => b === r.pdf[i]) }; })()`);
+    };
+    let same = await tabAgain();
+    if (!same.upToDate) same = await tabAgain();
+    record("compiled again with nothing changed, the tab runs no engine and writes nothing",
+      same.upToDate && !same.wrote && same.onDisk, JSON.stringify(same));
+    await page(`__smoke.guestLock.run(() => __smoke.texFiles.write(__smoke.guestRun, __smoke.state.emulator, { path: "main.pdf", bytes: new TextEncoder().encode("another engine's") })).then(() => true)`);
+    const putBack = await tabAgain();
+    record("another PDF on the disk is replaced by the one shown", putBack.upToDate && putBack.wrote && putBack.onDisk, JSON.stringify(putBack));
+    await page(`__smoke.guestLock.run(() => __smoke.guestRun("touch /disk/usr/share/texmf-dist/ls-R")).then(() => true)`);
+    const moved = await tabAgain();
+    record("and an install on the machine is another compile", !moved.upToDate && moved.onDisk, JSON.stringify(moved));
+
     // LuaLaTeX: BusyTeX's LuaHBTeX, a family found by name in luaotfload's
     // database (the pack's), and Lua run by the document. Its own file,
     // removed after, so the steps below see the project they always did.
@@ -1363,7 +1384,7 @@ async function run() {
         await noteEngine();
         const inTab = await page(`(() => { const r = __smoke.state.lastResult;
           return { backend: r.backend, pdf: !!r.pdf, pages: r.log.pages, errors: r.log.errors.length,
-            runs: r.passes[0].runs, skipped: r.passes[0].skipped,
+            runs: r.upToDate ? 0 : r.passes[0].runs, skipped: r.upToDate ? 0 : r.passes[0].skipped,
             engine: document.getElementById("engineKind").value }; })()`);
         console.log(`      ${JSON.stringify(inTab)}`);
         record("taken, it compiles the thesis with BusyTeX",
